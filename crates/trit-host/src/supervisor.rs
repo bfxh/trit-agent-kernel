@@ -2593,6 +2593,22 @@ mod tests {
         LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn mcp_stub_shell() -> &'static str {
+        static SHELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+        SHELL.get_or_init(|| {
+            // PowerShell 7 starts faster and is less affected by profile / AV than
+            // Windows PowerShell 5.1 on CI; fall back when pwsh is absent.
+            let probe = std::process::Command::new("pwsh")
+                .args(["-NoProfile", "-Command", "exit 0"])
+                .status();
+            if probe.map(|status| status.success()).unwrap_or(false) {
+                "pwsh"
+            } else {
+                "powershell"
+            }
+        })
+    }
+
     fn mcp_stub_spec(dir: &std::path::Path, log: &std::path::Path) -> ProcessSpec {
         if cfg!(windows) {
             let script = dir.join("mcp-stub.ps1");
@@ -2608,7 +2624,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 "#,
             )
             .unwrap();
-            ProcessSpec::new("powershell")
+            ProcessSpec::new(mcp_stub_shell())
                 .with_args([
                     "-NoProfile".to_string(),
                     "-ExecutionPolicy".to_string(),
@@ -2712,7 +2728,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 "#,
             )
             .unwrap();
-            ProcessSpec::new("powershell")
+            ProcessSpec::new(mcp_stub_shell())
                 .with_args([
                     "-NoProfile".to_string(),
                     "-ExecutionPolicy".to_string(),
@@ -3127,7 +3143,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 "#,
             )
             .unwrap();
-            ProcessSpec::new("powershell").with_args([
+            ProcessSpec::new(mcp_stub_shell()).with_args([
                 "-NoProfile".to_string(),
                 "-ExecutionPolicy".to_string(),
                 "Bypass".to_string(),
@@ -3292,7 +3308,10 @@ done
                 initial_backoff_ms: 0,
                 max_backoff_ms: 0,
             },
-        );
+        )
+        // CI Windows runners can take >30s to cold-start the stub under load;
+        // this is a test-side deadline, production keeps the 30s default.
+        .with_timeout(Duration::from_secs(90));
         assert_eq!(
             supervisor
                 .ensure_connected(&RecoveryContext::default())

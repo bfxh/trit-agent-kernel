@@ -16,6 +16,21 @@ fn temp_dir(tag: &str) -> PathBuf {
     path
 }
 
+fn stub_shell() -> &'static str {
+    static SHELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    SHELL.get_or_init(|| {
+        // PowerShell 7 is more predictable than Windows PowerShell 5.1 on CI.
+        let probe = Command::new("pwsh")
+            .args(["-NoProfile", "-Command", "exit 0"])
+            .status();
+        if probe.map(|status| status.success()).unwrap_or(false) {
+            "pwsh"
+        } else {
+            "powershell"
+        }
+    })
+}
+
 fn mcp_tool_stub(dir: &std::path::Path) -> ProcessSpec {
     if cfg!(windows) {
         let script = dir.join("mcp-stub.ps1");
@@ -35,7 +50,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 "#,
         )
         .unwrap();
-        ProcessSpec::new("powershell").with_args([
+        ProcessSpec::new(stub_shell()).with_args([
             "-NoProfile".to_string(),
             "-ExecutionPolicy".to_string(),
             "Bypass".to_string(),
@@ -100,7 +115,7 @@ fn cli_exposes_and_executes_mcp_tools() {
     let config = SupervisorConfig {
         mcp: vec![spec],
         interval_ms: 20,
-        mcp_timeout_ms: 30_000,
+        mcp_timeout_ms: 90_000,
         ..SupervisorConfig::default()
     };
     std::fs::write(&config_path, serde_json::to_string(&config).unwrap()).unwrap();
