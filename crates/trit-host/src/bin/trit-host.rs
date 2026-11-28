@@ -2529,6 +2529,13 @@ fn run_diagnostics(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
             "--live-mcp-arg/--live-wait-ms require --live-mcp <program>".to_owned(),
         ));
     }
+    if let Some(program) = live_program.as_deref() {
+        // 显式提示：这一步会真实执行给定程序，而不是只读静态检查。
+        eprintln!(
+            "warning: --live-mcp executes {program:?} inside {} for up to {live_wait_ms} ms; only pass trusted programs",
+            workspace.display()
+        );
+    }
     let live = live_program.map(|program| {
         let mut probe = trit_host::LiveMcpProbe::new(program)
             .with_wait_millis(live_wait_ms)

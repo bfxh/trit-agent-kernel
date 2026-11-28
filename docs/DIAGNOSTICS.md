@@ -41,6 +41,8 @@ trit-host diagnostics --workspace <dir> \
 ## 边界
 
 - 默认不拉任何进程：不传 `--live-mcp` 时命令在任何情况下都不会创建子进程。
+- `--live-mcp` 会真实执行给定程序（在 `--workspace` 下，最长 `--live-wait-ms`）：
+  只传受信程序；命令会先向 stderr 打一行 `warning: --live-mcp executes ...`。
 - `--live` 只做启动观测：不握手、不读 stdout、不读环境变量或 provider 凭据；stdin
   保持打开（多数 MCP server 把 stdin EOF 当退出信号），观测窗口结束后主动结束子进程，
   不让诊断挂住。
