@@ -45,6 +45,24 @@ pub fn merge_logs(logs: &[&TraceLog]) -> Result<Vec<TraceEvent>, Error> {
         }
     }
 
+    // 同 trace 的 seq 必须连续：缺口会让 HLC 把后一个事件排到前一个之前。
+    let mut per_trace: BTreeMap<&str, (u64, u64, u64)> = BTreeMap::new();
+    for event in &events {
+        let entry = per_trace
+            .entry(event.trace_id.as_str())
+            .or_insert((event.seq, event.seq, 0));
+        entry.0 = entry.0.min(event.seq);
+        entry.1 = entry.1.max(event.seq);
+        entry.2 += 1;
+    }
+    for (trace, (min, max, count)) in &per_trace {
+        if max.saturating_sub(*min).saturating_add(1) != *count {
+            return Err(Error::TraceGap {
+                trace: (*trace).to_owned(),
+            });
+        }
+    }
+
     let mut children = vec![Vec::new(); events.len()];
     let mut indegree = vec![0usize; events.len()];
     for (index, event) in events.iter().enumerate() {

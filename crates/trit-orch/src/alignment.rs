@@ -672,6 +672,19 @@ fn validate(
             if let Err(error) = safe_rel(root, path) {
                 report.fail("non-goal-paths", error, Some(&ng.id));
             }
+            if has_glob(path)
+                && GlobBuilder::new(&path.replace('\\', "/"))
+                    .literal_separator(false)
+                    .case_insensitive(cfg!(windows))
+                    .build()
+                    .is_err()
+            {
+                report.fail(
+                    "non-goal-glob",
+                    format!("{} 的 glob 非法：{path:?}", ng.id),
+                    Some(&ng.id),
+                );
+            }
         }
         for reference in &ng.artifacts {
             if !artifact_map.contains_key(reference) {
@@ -786,7 +799,7 @@ fn validate(
                         );
                         continue;
                     }
-                    if !norm_command(command).contains(&norm.to_lowercase()) {
+                    if !command_mentions_path(command, &norm) {
                         report.fail(
                             "evidence-command-path",
                             format!("{} 的 command 没有点名证据文件 {norm}", evidence.id),
@@ -1765,6 +1778,45 @@ fn norm_command(value: &str) -> String {
         .to_lowercase()
 }
 
+/// 命令是否点名了证据文件。
+///
+/// 必须按参数比较规范化后的整段路径：整命令子串匹配会让 `nottests/a.py`
+/// 命中 `tests/a.py`，把实际运行另一个文件的命令当成证据来源。
+fn command_mentions_path(command: &str, norm: &str) -> bool {
+    let norm = norm.replace('\\', "/");
+    let norm = norm.trim_start_matches("./").to_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    let suffix = format!("/{norm}");
+    let matches = |token: &str| {
+        token == norm
+            || token.ends_with(&suffix)
+            || token
+                .rsplit_once('=')
+                .is_some_and(|(_, value)| value == norm || value.ends_with(&suffix))
+    };
+    command_tokens(command).iter().any(|token| matches(token))
+}
+
+/// 证据命令的词法切分：空白分隔、去引号、反斜杠转正斜杠、小写化。
+///
+/// 证据命令由清单声明，形态有限；这里只需要稳定地取出路径参数，
+/// 不做完整 shell 解析。
+fn command_tokens(command: &str) -> Vec<String> {
+    command
+        .split_whitespace()
+        .map(|token| {
+            token
+                .trim_matches(|c| c == '"' || c == '\'')
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_lowercase()
+        })
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
 fn round3(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
 }
@@ -1883,6 +1935,52 @@ mod tests {
         let report = check(&root, &path, &AlignmentOptions::default());
         assert_eq!(report.status, "aligned");
         assert_eq!(report.counts.provenance_verified, 0);
+    }
+
+    #[test]
+    fn run_evidence_path_is_not_matched_by_substring() {
+        let root = root("v3-substring");
+        write(&root, "src/a.py", "x\n");
+        write(&root, "tests/a.py", "test_a\n");
+        write(&root, "nottests/a.py", "other\n");
+        let path = root.join("alignment.json");
+        let doc = manifest(
+            SCHEMA_V3,
+            "",
+            r#","goals":[{"id":"G1","text":"root"}]"#,
+            r#"{"id":"R1","text":"a","parent":"G1","artifacts":["A1"],"evidence":["E1"]}"#,
+            r#","artifacts":[{"id":"A1","path":"src/a.py"}],"evidence":[{"id":"E1","path":"tests/a.py","kind":"run","command":"python nottests/a.py"}]"#,
+        );
+        fs::write(&path, doc).unwrap();
+        let options = AlignmentOptions {
+            executed: Some(vec!["python nottests/a.py".to_owned()]),
+            ..AlignmentOptions::default()
+        };
+        let report = check(&root, &path, &options);
+        assert_ne!(report.status, "aligned", "{report:?}");
+        assert!(
+            report
+                .failures
+                .iter()
+                .any(|failure| failure.code == "evidence-command-path"),
+            "{report:?}"
+        );
+        assert_eq!(report.counts.provenance_verified, 0);
+    }
+
+    #[test]
+    fn command_path_matching_handles_quotes_assignments_and_prefixes() {
+        assert!(command_mentions_path("python tests/a.py", "tests/a.py"));
+        assert!(command_mentions_path("python \"tests/a.py\"", "tests/a.py"));
+        assert!(command_mentions_path(
+            "python --out=tests/a.py",
+            "tests/a.py"
+        ));
+        assert!(command_mentions_path(
+            "python ./repo/tests/a.py",
+            "tests/a.py"
+        ));
+        assert!(!command_mentions_path("python nottests/a.py", "tests/a.py"));
     }
 
     #[test]

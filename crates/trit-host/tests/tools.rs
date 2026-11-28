@@ -311,6 +311,7 @@ fn headless_run_writes_and_proves_from_local_receipts() {
             context: trit_host::ContextPolicy::default(),
             write_guard: None,
             resume: false,
+            cancel: None,
         },
     )
     .unwrap();
@@ -348,6 +349,7 @@ fn headless_run_rejects_escape_before_writing() {
             context: trit_host::ContextPolicy::default(),
             write_guard: None,
             resume: false,
+            cancel: None,
         },
     )
     .unwrap_err();
@@ -622,4 +624,69 @@ fn builtin_sandbox_uses_appcontainer_run() {
     assert_eq!(tail[1], "/C");
     assert_eq!(tail[0], "echo hi");
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn cancelled_turn_stops_before_any_tool_runs() {
+    let root = temp_workspace("cancel");
+    let cancel = trit_orch::CancelToken::new();
+    cancel.cancel();
+    let model = ScriptedModel::new(vec![Proposal {
+        tool_calls: vec![ToolRequest::write("w1", "write_file", "a.txt", "hello")],
+        ..Proposal::default()
+    }]);
+    let mut workspace = WorkspaceConfig::new(&root);
+    workspace.allow_write = true;
+    let error = run_headless(
+        turn(),
+        model,
+        HeadlessConfig {
+            workspace,
+            max_steps: 2,
+            session: None,
+            context: trit_host::ContextPolicy::default(),
+            write_guard: None,
+            resume: false,
+            cancel: Some(cancel),
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, AgentError::Cancelled), "{error:?}");
+    assert!(!root.join("a.txt").exists(), "取消后不得执行写工具");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn duplicate_call_id_cannot_reuse_an_old_receipt() {
+    let root = temp_workspace("dup-call-id");
+    std::fs::write(root.join("a.txt"), "hello").unwrap();
+    let model = ScriptedModel::new(vec![
+        Proposal {
+            tool_calls: vec![ToolRequest::read("call-0", "a.txt")],
+            ..Proposal::default()
+        },
+        Proposal {
+            tool_calls: vec![ToolRequest::read("call-0", "a.txt")],
+            ..Proposal::default()
+        },
+    ]);
+    let error = run_headless(
+        turn(),
+        model,
+        HeadlessConfig {
+            workspace: WorkspaceConfig::new(&root),
+            max_steps: 3,
+            session: None,
+            context: trit_host::ContextPolicy::default(),
+            write_guard: None,
+            resume: false,
+            cancel: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, AgentError::DuplicateCallId { call_id } if call_id == "call-0"),
+        "{error:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

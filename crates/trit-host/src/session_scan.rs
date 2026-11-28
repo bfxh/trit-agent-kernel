@@ -381,6 +381,8 @@ fn scan_session(path: &Path) -> Result<SessionEntry, AgentError> {
     let mut reasonix_lines = 0usize;
     let mut reasonix_tasks = Vec::new();
     let mut current: Option<SessionTask> = None;
+    let mut last_seq = 0u64;
+    let mut saw_seq = false;
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -388,6 +390,16 @@ fn scan_session(path: &Path) -> Result<SessionEntry, AgentError> {
         }
         json_lines += 1;
         if let Ok(record) = serde_json::from_str::<SessionRecord>(line) {
+            // 与权威读取器一致：未来 schema 或重复/倒退 seq 一律按坏行处理，
+            // 不能让它进入自动 Resume / 自动派发。
+            if record.schema != crate::session::SESSION_SCHEMA
+                || (saw_seq && record.seq <= last_seq)
+            {
+                corrupt_lines += 1;
+                continue;
+            }
+            last_seq = record.seq;
+            saw_seq = true;
             records.push(record);
             continue;
         }

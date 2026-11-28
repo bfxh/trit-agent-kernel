@@ -5,7 +5,7 @@
 //! shell 默认关闭；开启后优先走宿主提供的 OS 沙箱，否则必须显式允许无沙箱。
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
@@ -274,9 +274,10 @@ impl ShellSession {
         let mut status = None;
         loop {
             let mut line = Vec::new();
-            let read = self
-                .stdout
-                .read_until(b'\n', &mut line)
+            // 超长单行必须先有界：`read_until` 会把一条没有换行的输出读成
+            // 无界 Vec，宿主可能被 OOM 杀掉。
+            let limit = max.saturating_mul(4).max(64 * 1024);
+            let read = read_line_bounded(&mut self.stdout, &mut line, limit)
                 .map_err(|error| AgentError::Io(format!("shell read: {error}")))?;
             if read == 0 {
                 break;
@@ -1616,6 +1617,42 @@ fn glob_matches(matcher: &GlobMatcher, path: &Path) -> bool {
     matcher.is_match(path)
 }
 
+/// 有界读取一行：返回读入的字节数（0 表示 EOF）。
+///
+/// 超过 `limit` 的部分被丢弃并继续排空到换行为止：既不让超长单行无界分配，
+/// 也不会把后续输出误当成下一行。
+fn read_line_bounded<R: std::io::BufRead>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<usize> {
+    loop {
+        let (used, done) = {
+            let available = match reader.fill_buf() {
+                Ok(buffer) => buffer,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            if available.is_empty() {
+                return Ok(line.len());
+            }
+            let (used, end) = match available.iter().position(|byte| *byte == b'\n') {
+                Some(index) => (index + 1, index + 1),
+                None => (available.len(), available.len()),
+            };
+            let room = limit.saturating_sub(line.len());
+            let take = end.min(room);
+            line.extend_from_slice(&available[..take]);
+            let done = available[..used].last() == Some(&b'\n');
+            (used, done)
+        };
+        reader.consume(used);
+        if done {
+            return Ok(line.len());
+        }
+    }
+}
+
 fn truncate(mut text: String, max: usize) -> String {
     if text.len() <= max {
         return text;
@@ -1912,6 +1949,22 @@ mod tests {
             "{error}"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bounded_line_read_caps_oversized_lines() {
+        use std::io::Cursor;
+
+        let mut reader = Cursor::new(b"0123456789\nabc\n".to_vec());
+        let mut line = Vec::new();
+        let read = read_line_bounded(&mut reader, &mut line, 4).unwrap();
+        assert_eq!(read, 4, "超过上限的部分应被丢弃而不是继续增长");
+        assert_eq!(line, b"0123");
+        // 丢弃后仍然消费到换行，下一行不会从被截断的余量开始。
+        let mut next = Vec::new();
+        let read = read_line_bounded(&mut reader, &mut next, 16).unwrap();
+        assert_eq!(read, 4);
+        assert_eq!(next, b"abc\n");
     }
 
     #[cfg(unix)]

@@ -232,6 +232,8 @@ impl OpenAiProvider {
         let agent = ureq::AgentBuilder::new()
             .timeout(config.timeout)
             .timeout_connect(config.connect_timeout)
+            // 3xx 可能把自定义认证头带到未配置的目标；一律不跟随。
+            .redirects(0)
             .build();
         Self {
             config,
@@ -605,6 +607,9 @@ pub(crate) fn parse_message(
                             call_id,
                             tool: other.to_owned(),
                             read_only: spec.read_only,
+                            // browser 截图会写盘，目标在 arguments.path 里；放进
+                            // paths 才能让 claim / lease / mutation journal 看到真实落点。
+                            paths: declared_write_paths(other, &arguments),
                             arguments: Some(arguments),
                             ..ToolRequest::default()
                         });
@@ -666,6 +671,22 @@ pub(crate) fn parse_prefix(value: &Value) -> Option<PrefixSignal> {
         changed: changed || !reasons.is_empty(),
         reasons,
     })
+}
+
+/// 工具的声明写入路径：`paths` 是 host 侧 claim / lease / journal 的输入，
+/// 不能只有工具自己知道落点。
+fn declared_write_paths(tool: &str, arguments: &Value) -> Vec<String> {
+    if tool != "browser" {
+        return Vec::new();
+    }
+    if arguments.get("action").and_then(Value::as_str) != Some("screenshot") {
+        return Vec::new();
+    }
+    let path = arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("screenshot.png");
+    vec![path.to_owned()]
 }
 
 fn parse_arguments(value: &Value) -> Result<Value, AgentError> {
@@ -737,14 +758,12 @@ pub(crate) fn parse_usage(usage: Option<&Value>) -> HostUsage {
             ..HostUsage::default()
         };
     };
-    let prompt_tokens = usage
-        .get("prompt_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let completion_tokens = usage
-        .get("completion_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let prompt = usage.get("prompt_tokens").and_then(Value::as_u64);
+    let completion = usage.get("completion_tokens").and_then(Value::as_u64);
+    // 计费必需字段缺失时不能伪装成精确零用量；标 estimated 让成本路径保守处理。
+    let estimated = prompt.is_none() || completion.is_none();
+    let prompt_tokens = prompt.unwrap_or(0);
+    let completion_tokens = completion.unwrap_or(0);
     let cached = usage
         .get("prompt_cache_hit_tokens")
         .and_then(Value::as_u64)
@@ -769,7 +788,7 @@ pub(crate) fn parse_usage(usage: Option<&Value>) -> HostUsage {
         estimated: usage
             .get("estimated")
             .and_then(Value::as_bool)
-            .unwrap_or(false),
+            .unwrap_or(estimated),
     }
 }
 

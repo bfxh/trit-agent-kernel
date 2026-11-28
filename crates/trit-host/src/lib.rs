@@ -31,10 +31,20 @@ pub enum AgentError {
     EmptyProposal,
     #[error("turn exceeded {limit} steps without a completion claim")]
     StepLimit { limit: usize },
+    #[error("turn cancelled by host")]
+    Cancelled,
     #[error("kernel produced no brief for task {task}")]
     NoBrief { task: String },
     #[error("tool error: {0}")]
     Tool(String),
+    /// 工具结果不明：调用已经发出，但响应超时、断连、截断或无法解析。
+    ///
+    /// 与 [`AgentError::Tool`] 区分：后者是确定失败，可安全重试；前者可能已经
+    /// 产生副作用，重试前必须对账。
+    #[error("tool outcome in doubt: {0}")]
+    ToolInDoubt(String),
+    #[error("tool call id {call_id} was already used in this turn")]
+    DuplicateCallId { call_id: String },
     #[error("tool {tool} denied: {reason}")]
     ToolDenied { tool: String, reason: String },
     #[error("plan protocol: {message}")]
@@ -708,6 +718,8 @@ pub struct AgentHost<M, T> {
     receipt_epochs: BTreeMap<String, u64>,
     freshness_recovery: crate::context_projection::FreshnessRecovery,
     write_claim: Option<crate::permissions::WriteClaim>,
+    /// 宿主取消令牌：在步骤与工具边界检查，已取消的 turn 不再产生新副作用。
+    cancel: Option<trit_orch::CancelToken>,
 }
 
 impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
@@ -723,7 +735,20 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             receipt_epochs: BTreeMap::new(),
             freshness_recovery: crate::context_projection::FreshnessRecovery::default(),
             write_claim: None,
+            cancel: None,
         }
+    }
+
+    /// 绑定宿主取消令牌：每个步骤与每次工具执行前检查，取消后不再产生新副作用。
+    pub fn with_cancel(mut self, cancel: Option<trit_orch::CancelToken>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(trit_orch::CancelToken::is_cancelled)
     }
 
     /// 把任务级写入范围接到完成裁决：声明的 diff 路径与回执里的实际写入都必须落在
@@ -948,6 +973,9 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
         };
 
         for step in start_step..self.max_steps {
+            if self.cancelled() {
+                return Err(AgentError::Cancelled);
+            }
             context.step = step;
             context.usage = usage;
             let compacted = compact_receipts(&receipts, &self.context);
@@ -1018,6 +1046,10 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             context.digest = compacted.digest;
             context.projection = Some(self.context_projection.view());
             let proposal = self.model.proposal(&brief, &context)?;
+            // 模型调用返回后立刻检查取消：已取消的 turn 不再启动任何工具。
+            if self.cancelled() {
+                return Err(AgentError::Cancelled);
+            }
             log_session(
                 &mut session,
                 SessionEvent::Proposal {
@@ -1097,6 +1129,17 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                 return Err(AgentError::EmptyProposal);
             }
 
+            // 一个 call_id 只能对应一个证据身份：完成裁决按 ID 过滤时，重复 ID
+            // 会让旧 epoch 的回执被当成当前证据，从而用压缩前的旧结果背书完成。
+            let mut turn_ids: std::collections::BTreeSet<&str> =
+                self.receipt_epochs.keys().map(String::as_str).collect();
+            for request in &proposal.tool_calls {
+                if !turn_ids.insert(request.call_id.as_str()) {
+                    return Err(AgentError::DuplicateCallId {
+                        call_id: request.call_id.clone(),
+                    });
+                }
+            }
             let parallel_batch = proposal.tool_calls.len() > 1
                 && proposal
                     .tool_calls
@@ -1147,6 +1190,9 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                     };
                     prepared_attempts.push(attempt);
                 }
+            }
+            if self.cancelled() {
+                return Err(AgentError::Cancelled);
             }
             let mut batched = if parallel_batch {
                 self.tools
@@ -1231,7 +1277,8 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                 )?;
                 self.context_projection.append(step, &outcome);
                 self.receipt_epochs
-                    .insert(outcome.call_id.clone(), self.context_projection.epoch());
+                    .entry(outcome.call_id.clone())
+                    .or_insert_with(|| self.context_projection.epoch());
                 receipts.push(outcome);
                 if matches!(
                     self.freshness_recovery,
@@ -1588,6 +1635,8 @@ pub struct HeadlessConfig {
     /// 续跑：session 里最后一个 turn 未收尾时，从它的中间状态继续，而不是新起 turn。
     #[doc(hidden)]
     pub resume: bool,
+    /// 宿主取消令牌：主循环在步骤与工具边界检查，取消后不再产生新副作用。
+    pub cancel: Option<trit_orch::CancelToken>,
 }
 
 impl HeadlessConfig {
@@ -1599,6 +1648,7 @@ impl HeadlessConfig {
             context: ContextPolicy::default(),
             write_guard: None,
             resume: false,
+            cancel: None,
         }
     }
 }
@@ -1615,7 +1665,8 @@ pub fn run_headless<M: Model>(
     let mut host = AgentHost::new(model, tools)
         .with_max_steps(config.max_steps)
         .with_context(config.context)
-        .with_write_claim(claim);
+        .with_write_claim(claim)
+        .with_cancel(config.cancel);
     if let Some(path) = config.session {
         let mut log = SessionLog::open(path)?;
         if config.resume

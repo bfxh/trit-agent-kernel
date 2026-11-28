@@ -217,13 +217,14 @@ pub fn run_remote_subagent_reply(
     endpoint: &RemoteEndpoint,
     request: &SubagentRequest,
 ) -> Result<RemoteReply, AgentError> {
-    run_remote_subagent_reply_scoped(endpoint, request, None)
+    run_remote_subagent_reply_scoped(endpoint, request, None, None)
 }
 
 /// 带计划作用域的 [`run_remote_subagent_reply`]：幂等键变为 `scope|task@epoch`。
 pub fn run_remote_subagent_reply_scoped(
     endpoint: &RemoteEndpoint,
     request: &SubagentRequest,
+    cancel: Option<&trit_orch::CancelToken>,
     scope: Option<&str>,
 ) -> Result<RemoteReply, AgentError> {
     if let Some(scope) = scope {
@@ -231,6 +232,11 @@ pub fn run_remote_subagent_reply_scoped(
     }
     endpoint.validate()?;
     let _permit = crate::concurrency_limit::acquire();
+    // 排队等配额期间可能已被取消：拿到配额后、构造请求前再检查一次，
+    // 调用方返回 Aborted 之后不得再发出 POST。
+    if cancel.is_some_and(trit_orch::CancelToken::is_cancelled) {
+        return Ok(unresolved_reply(request, DelegationStatus::Aborted));
+    }
     let frame = encode_frame(request)?;
 
     let agent = agent_for(endpoint.timeout_secs);
@@ -366,11 +372,13 @@ pub fn run_remote_subagent_reply_cancellable_scoped(
     let endpoint_for_call = endpoint.clone();
     let request_for_call = request.clone();
     let scope_for_call = scope.map(str::to_string);
+    let cancel_for_call = cancel.clone();
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = sender.send(run_remote_subagent_reply_scoped(
             &endpoint_for_call,
             &request_for_call,
+            Some(&cancel_for_call),
             scope_for_call.as_deref(),
         ));
     });

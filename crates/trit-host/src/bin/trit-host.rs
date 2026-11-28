@@ -625,6 +625,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         context,
         write_guard: None,
         resume,
+        // CLI 的 Ctrl-C 由进程信号处理；宿主级取消令牌由 Fleet 与远程路径注入。
+        cancel: None,
     };
     let scripted = match provider.as_str() {
         "scripted" => {

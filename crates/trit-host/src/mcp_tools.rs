@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::mcp_http::HttpMcpClient;
 use crate::provider::{ToolCatalog, ToolSpec};
-use crate::supervisor::{McpSupervisor, RecoveryContext};
+use crate::supervisor::{McpSupervisor, RecoveryContext, SupervisorError};
 use crate::{AgentError, ToolExecutor, ToolOutcome, ToolRequest};
 
 #[derive(Debug, Clone)]
@@ -172,7 +172,12 @@ impl McpToolClient {
                 .get(index)
                 .ok_or_else(|| AgentError::Tool("HTTP MCP client is missing".into()))?;
             return client.call(&route.tool, arguments).map_err(|error| {
-                AgentError::Tool(format!("MCP {}/{}: {error}", route.server, route.tool))
+                let message = format!("MCP {}/{}: {error}", route.server, route.tool);
+                match error {
+                    // 传输类失败可能已产生副作用，必须保留「结果不明」分类。
+                    AgentError::ToolInDoubt(_) => AgentError::ToolInDoubt(message),
+                    _ => AgentError::Tool(message),
+                }
             });
         }
         let recovery = self
@@ -190,7 +195,14 @@ impl McpToolClient {
         supervisor
             .call_tool(&recovery, &route.tool, arguments, self.timeout)
             .map_err(|error| {
-                AgentError::Tool(format!("MCP {}/{}: {error}", route.server, route.tool))
+                let message = format!("MCP {}/{}: {error}", route.server, route.tool);
+                match error {
+                    // 超时、断连、写不进管道：请求可能已送达并执行。
+                    SupervisorError::Transport { .. } | SupervisorError::Stopped => {
+                        AgentError::ToolInDoubt(message)
+                    }
+                    _ => AgentError::Tool(message),
+                }
             })
     }
 }
@@ -234,8 +246,9 @@ impl<T: ToolExecutor> ToolExecutor for McpToolExecutor<T> {
             return match self.client.call(&request.tool, arguments) {
                 Ok(result) => Ok(mcp_outcome(request, true, false, summarize(&result))),
                 Err(error) => {
+                    // 只有确定的应用层失败才算可安全重试；传输类失败可能已执行。
+                    let in_doubt = matches!(error, AgentError::ToolInDoubt(_));
                     let message = error.to_string();
-                    let in_doubt = message.to_ascii_lowercase().contains("timeout");
                     Ok(mcp_outcome(request, false, in_doubt, message))
                 }
             };

@@ -25,21 +25,29 @@ impl ObligationGuard {
     }
 
     pub fn record_attempt(&mut self, obligation: &AdmissionObligation) {
+        let mut obligation = obligation.clone();
+        obligation.ensure_id();
         let attempts = self.attempts.entry(obligation.id.clone()).or_default();
         *attempts = attempts.saturating_add(1);
     }
 
     /// 义务已解决：清空计数，后续同 ID 的义务重新开始。
     pub fn record_fulfilled(&mut self, obligation: &AdmissionObligation) {
+        let mut obligation = obligation.clone();
+        obligation.ensure_id();
         self.attempts.remove(&obligation.id);
     }
 
     pub fn is_thrashed(&self, obligation: &AdmissionObligation) -> bool {
+        let mut obligation = obligation.clone();
+        obligation.ensure_id();
         self.attempts(&obligation.id) >= obligation.max_attempts
     }
 
     /// 超限后的升级路径；Escalate / Handoff / Defer 本身是终点，返回 None。
     pub fn escalation_for(&self, obligation: &AdmissionObligation) -> Option<AdmissionObligation> {
+        let mut obligation = obligation.clone();
+        obligation.ensure_id();
         let attempts = self.attempts(&obligation.id);
         let (kind, detail) = match obligation.kind {
             ObligationKind::Reconcile => (
@@ -67,7 +75,8 @@ impl ObligationGuard {
     ) -> (Vec<AdmissionObligation>, Vec<ObligationSkip>) {
         let mut available = Vec::new();
         let mut skipped = Vec::new();
-        for obligation in obligations {
+        for mut obligation in obligations {
+            obligation.ensure_id();
             if self.is_thrashed(&obligation) {
                 skipped.push(ObligationSkip {
                     id: obligation.id.clone(),

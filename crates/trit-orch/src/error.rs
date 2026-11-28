@@ -70,6 +70,12 @@ pub enum Error {
     EpochOverflow { id: String },
     #[error("task {task} declares effect operation {operation} more than once")]
     DuplicateEffectOperation { task: String, operation: String },
+    #[error("effect {operation} is shared by tasks {first} and {second}")]
+    SharedEffectOperation {
+        operation: String,
+        first: String,
+        second: String,
+    },
     #[error("plan revision overflows u64")]
     RevisionOverflow,
     #[error("effect {operation} is in doubt; reconcile before retrying")]
@@ -133,6 +139,8 @@ pub enum Error {
     TraceEventMissing { id: String },
     #[error("trace causality cycle at {id:?}")]
     TraceCausalityCycle { id: String },
+    #[error("trace {trace} has a seq gap; refusing to merge")]
+    TraceGap { trace: String },
     #[error("bad input json: {message}")]
     InputParse { message: String },
     #[error("bad context-compaction config: {message}")]
@@ -296,6 +304,7 @@ impl Error {
             Error::ProtectedInFlight { .. } => "protected_in_flight",
             Error::EpochOverflow { .. } => "epoch_overflow",
             Error::DuplicateEffectOperation { .. } => "duplicate_effect_operation",
+            Error::SharedEffectOperation { .. } => "shared_effect_operation",
             Error::RevisionOverflow => "revision_overflow",
             Error::EffectInDoubt { .. } => "effect_in_doubt",
             Error::EffectAlreadyApplied { .. } => "effect_already_applied",
@@ -316,6 +325,7 @@ impl Error {
             Error::TraceIncomplete { .. } => "trace_incomplete",
             Error::TraceEventMissing { .. } => "trace_event_missing",
             Error::TraceCausalityCycle { .. } => "trace_causality_cycle",
+            Error::TraceGap { .. } => "trace_gap",
             Error::InputParse { .. } => "input_parse",
             Error::ContextConfig { .. } => "context_config",
             Error::ClaimBlankOwner => "claim_blank_owner",

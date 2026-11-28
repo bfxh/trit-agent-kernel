@@ -712,6 +712,18 @@ impl LedgerServerView<'_> {
                 }
             }
         }
+        // 容量判定前先清理过期占位：否则全部 Pending 过期后，新 key 会永久 503。
+        let expired_keys: Vec<String> = state
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                matches!(entry, Entry::Pending { expires_at, .. } if now >= *expires_at)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in expired_keys {
+            state.entries.remove(&key);
+        }
         let victim = if state.entries.len() >= self.config.max_entries {
             state
                 .entries

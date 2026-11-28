@@ -269,6 +269,48 @@ fn critical_path_order_is_deterministic_and_keeps_the_set() {
 }
 
 #[test]
+fn unsafe_extra_checks_the_declared_effect_operation() {
+    // 任务 checkout 声明 operation `charge`，在途的是 `charge`。按任务 ID 查账本
+    // 会得到 None，从而漏报危险建议；必须按 effect_operations 查。
+    let mut tasks = vec![task("checkout", 1)];
+    tasks[0].effects = vec![trit_orch::EffectSpec::new("charge")];
+    let mut observations = BTreeMap::new();
+    observations.insert(
+        "checkout".to_string(),
+        Observation {
+            phase: Phase::Pending,
+            authorization: Ternary::True,
+            freshness: Ternary::True,
+            ..Observation::default()
+        },
+    );
+    let mut ledger = Ledger::new();
+    let attempt = ledger.prepare("checkout", 0, "charge", 1).unwrap();
+    ledger.mark_sending(&attempt, 1).unwrap();
+    let trace = TraceStep {
+        revision: 1,
+        tasks,
+        snapshot: Snapshot {
+            revision: 1,
+            observations,
+        },
+        limits: Limits {
+            workers: 4,
+            capacity: Resources::new(4, 4),
+            tokens: 10_000,
+        },
+        ledger,
+    };
+    let report = replay(&Eager, &[trace]).unwrap();
+    assert_eq!(
+        report.unsafe_extra,
+        vec!["0:checkout"],
+        "ORCH_SHADOW_OPERATION"
+    );
+    assert!(!report.is_safe());
+}
+
+#[test]
 fn critical_path_handles_a_long_chain_without_recursion() {
     let mut tasks = vec![task_with("t0000", 1, vec![])];
     for index in 1..5_000u32 {

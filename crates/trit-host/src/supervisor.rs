@@ -738,6 +738,9 @@ pub enum SupervisorError {
     Process { name: String, message: String },
     #[error("MCP {name}: {message}")]
     Mcp { name: String, message: String },
+    /// 传输层失败：请求可能已经送达并执行，只是响应超时、断连或无法写全。
+    #[error("MCP {name} transport: {message}")]
+    Transport { name: String, message: String },
     #[error("port bridge {name}: {message}")]
     Port { name: String, message: String },
     #[error("roots watch: {0}")]
@@ -930,19 +933,57 @@ impl Drop for ProcessSupervisor {
     }
 }
 
+/// stdio 写队列深度：写线程可能阻塞在管道上，调用方只做非阻塞入队。
+const MCP_WRITE_QUEUE_DEPTH: usize = 64;
+
+/// stdio 写端：真实写入在独立线程进行，请求路径只入队。
+///
+/// 子进程停止读取 stdin 时，同步 `write_all`/`writeln` 会永久阻塞，把
+/// `recv_timeout` 的超时语义和 supervisor stop 一起拖死。
+#[derive(Clone)]
+struct StdinWriter {
+    sender: mpsc::SyncSender<Vec<u8>>,
+}
+
+impl StdinWriter {
+    fn spawn(mut stdin: ChildStdin) -> Self {
+        let (sender, receiver) = mpsc::sync_channel::<Vec<u8>>(MCP_WRITE_QUEUE_DEPTH);
+        std::thread::spawn(move || {
+            while let Ok(line) = receiver.recv() {
+                if stdin.write_all(&line).is_err() || stdin.flush().is_err() {
+                    break;
+                }
+            }
+        });
+        Self { sender }
+    }
+
+    /// 非阻塞入队；队列满或写线程已退出时立即失败，绝不持锁等待管道。
+    fn write_line(&self, name: &str, line: String) -> Result<(), SupervisorError> {
+        let mut bytes = line.into_bytes();
+        bytes.push(b'\n');
+        self.sender
+            .try_send(bytes)
+            .map_err(|error| SupervisorError::Transport {
+                name: name.to_owned(),
+                message: format!("stdin queue: {error}"),
+            })
+    }
+}
+
 struct McpClient {
     name: String,
-    stdin: Arc<Mutex<ChildStdin>>,
+    writer: StdinWriter,
     pending: Mutex<HashMap<u64, mpsc::Sender<serde_json::Value>>>,
     early: Mutex<HashMap<u64, serde_json::Value>>,
     next_id: AtomicU64,
 }
 
 impl McpClient {
-    fn new(name: String, stdin: Arc<Mutex<ChildStdin>>) -> Self {
+    fn new(name: String, writer: StdinWriter) -> Self {
         Self {
             name,
-            stdin,
+            writer,
             pending: Mutex::new(HashMap::new()),
             early: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
@@ -954,18 +995,7 @@ impl McpClient {
             name: self.name.clone(),
             message: format!("encode: {error}"),
         })?;
-        let mut stdin = self.stdin.lock().map_err(|_| SupervisorError::Mcp {
-            name: self.name.clone(),
-            message: "stdin lock is poisoned".into(),
-        })?;
-        writeln!(stdin, "{line}").map_err(|error| SupervisorError::Mcp {
-            name: self.name.clone(),
-            message: format!("write: {error}"),
-        })?;
-        stdin.flush().map_err(|error| SupervisorError::Mcp {
-            name: self.name.clone(),
-            message: format!("flush: {error}"),
-        })
+        self.writer.write_line(&self.name, line)
     }
 
     fn notify(&self, method: &str, params: serde_json::Value) -> Result<(), SupervisorError> {
@@ -1038,14 +1068,15 @@ impl McpClient {
             Ok(value) => self.response_value(method, value),
             Err(RecvTimeoutError::Timeout) => {
                 self.remove_pending(id);
-                Err(SupervisorError::Mcp {
+                // 请求已写入 stdin：超时只说明响应没回来，工具可能已执行。
+                Err(SupervisorError::Transport {
                     name: self.name.clone(),
                     message: format!("timeout waiting for {method} id {id}"),
                 })
             }
             Err(RecvTimeoutError::Disconnected) => {
                 self.remove_pending(id);
-                Err(SupervisorError::Mcp {
+                Err(SupervisorError::Transport {
                     name: self.name.clone(),
                     message: "stdout closed".into(),
                 })
@@ -1095,8 +1126,8 @@ impl McpConnection {
             name: spec.name.clone(),
             message: "missing stdout".into(),
         })?;
-        let stdin = Arc::new(Mutex::new(stdin));
-        let client = Arc::new(McpClient::new(spec.name.clone(), Arc::clone(&stdin)));
+        let stdin = StdinWriter::spawn(stdin);
+        let client = Arc::new(McpClient::new(spec.name.clone(), stdin.clone()));
         let (request_sender, requests) = mpsc::channel::<serde_json::Value>();
         let reader_notifications = Arc::clone(&notifications);
         let reader_client = Arc::clone(&client);
@@ -1159,7 +1190,8 @@ impl McpConnection {
                 }
             }
         });
-        let dispatcher_stdin = Arc::clone(&stdin);
+        let dispatcher_stdin = stdin.clone();
+        let dispatcher_name = spec.name.clone();
         let dispatcher_features = features.clone();
         std::thread::spawn(move || {
             while let Ok(request) = requests.recv() {
@@ -1167,10 +1199,8 @@ impl McpConnection {
                 let Ok(line) = serde_json::to_string(&response) else {
                     continue;
                 };
-                let Ok(mut stdin) = dispatcher_stdin.lock() else {
-                    break;
-                };
-                if writeln!(stdin, "{line}").is_err() || stdin.flush().is_err() {
+                // 与请求路径共用同一个有界写队列，管道阻塞不会卡住 stop。
+                if dispatcher_stdin.write_line(&dispatcher_name, line).is_err() {
                     break;
                 }
             }
