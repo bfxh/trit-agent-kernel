@@ -168,6 +168,37 @@ fn default_report_has_no_live_section() {
 }
 
 #[test]
+fn live_mcp_prints_risk_warning_to_stderr() {
+    let dir = temp_dir("live-warning");
+    let workspace = dir.to_str().unwrap();
+    #[cfg(windows)]
+    let (program, script) = ("cmd", "ping -n 3 127.0.0.1 >nul");
+    #[cfg(not(windows))]
+    let (program, script) = ("sh", "sleep 2");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .args([
+            "diagnostics",
+            "--workspace",
+            workspace,
+            "--live-mcp",
+            program,
+            "--live-mcp-arg",
+            if cfg!(windows) { "/C" } else { "-c" },
+            "--live-mcp-arg",
+            script,
+            "--live-wait-ms",
+            "200",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--live-mcp executes"), "{stderr}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn live_mcp_probe_collects_redacted_stderr() {
     let dir = temp_dir("live");
     let workspace = dir.to_str().unwrap();

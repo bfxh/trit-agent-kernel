@@ -269,8 +269,11 @@ B7.5 ─> B7.6 Delegation ─> B7.8 Surfaces / diagnostics
   `writes` / `requires_sandbox`）、write journal 对账、可选会话与投影摘要、warnings。
   命令不启动 MCP/gateway/子进程，也不创建目录或账本；所有探测都先看文件是否存在。
   见 `docs/DIAGNOSTICS.md` 与 `tests/diagnostics_cli.rs`。
-- 仍待补：`--live`（显式启动 MCP、启动阶段与脱敏 stderr、超时与风险提示）；HTTP/SSE
-  `serve` 的 loopback 拒绝用例；ACP 适配。
+- 已落地（第二刀，`--live` 风险提示与 serve loopback 用例）：`--live-mcp` 启动前向
+  stderr 打一条「会执行给定程序」的 warning；`ServeConfig::validate` 的 loopback 拒绝
+  与 `RemoteServer::bind` 的非 loopback/token 强制都有用例。
+- 仍待补：ACP 适配；SSE 服务端的断线重连用例（当前 SSE 覆盖在 provider 与 HTTP MCP
+  客户端）。
 - 不做：主题、市场、窗口、Tauri 业务状态。
 - 验收：loopback 拒绝用例字节一致；SSE 断线重连；静态诊断不启动进程；`--live` 有风险提示与超时；桌面只读运行中 host。
 - 依赖：B7.5/B7.6。

@@ -211,6 +211,22 @@ fn bearer_token_requires_an_exact_header() {
 }
 
 #[test]
+fn remote_server_rejects_non_loopback_without_token() {
+    let error = match RemoteServer::bind(RemoteServerConfig::new("0.0.0.0:0")) {
+        Ok(_) => panic!("non-loopback bind without a token must fail"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("non-loopback bind requires a bearer token"),
+        "{error}"
+    );
+    // loopback 无 token 仍然允许。
+    RemoteServer::bind(RemoteServerConfig::new("127.0.0.1:0")).unwrap();
+}
+
+#[test]
 fn remote_round_trip_over_loopback() {
     let request = request();
     let (url, handle) = serve_once(|body, auth| {
