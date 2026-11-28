@@ -30,7 +30,9 @@
 | [LIBRARY-STACK.md](LIBRARY-STACK.md) | 现行规范 | 工作区依赖与公开 API |
 | [RIGHTS.md](RIGHTS.md) | 政策草案，非法律意见 | 各仓库 LICENSE / NOTICE |
 | [MERGE-POLICY.md](MERGE-POLICY.md) | 现行流程 | CI 与 PR 模板 |
-| [REASONIX-PORT-MATRIX.md](REASONIX-PORT-MATRIX.md) | B7.1–B7.4 首版已落地 | `reasonix_wire` / `provider_stream` / `context_projection` / `permissions` |
+| [BUILD-AND-CI.md](BUILD-AND-CI.md) | 现行门禁对照 | `.github/workflows/ci.yml`、`rust-toolchain.toml` |
+| [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md) | 平台编译门与运行时验证状态；国产系统未验证 | CI `test` / `cross-check` |
+| [REASONIX-PORT-MATRIX.md](REASONIX-PORT-MATRIX.md) | B7.1–B7.8 多批已落地（PR #11–#34）；剩余见 §7 | `reasonix_wire` / `provider_stream` / `context_projection` / `permissions` |
 | [REPO-BOUNDARY.md](REPO-BOUNDARY.md) | 已实现 | `.agent/repo.json`、`trit-orch repo-gate`、`trit-host --repo-identity` |
 | [ALIGNMENT.md](ALIGNMENT.md) | v1/v2/v3 与 scaffold 已实现；self-test/stress 契约由 Rust 测试承接 | `trit-orch::alignment`、`trit-orch alignment` / `alignment-scaffold` CLI |
 | [DELIVERY.md](DELIVERY.md) | 已实现 | `trit-orch::delivery`、`trit-orch delivery` CLI、`.agent/delivery/` 账本 |

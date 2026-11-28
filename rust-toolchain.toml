@@ -1,0 +1,7 @@
+# 本仓 MSRV 见 Cargo.toml 的 workspace.package.rust-version（1.88）。
+# 本地默认 stable；CI 的 test / cross-check / stress 也用 stable，
+# verified-core 为 Verus 固定 1.100.0。升级 MSRV 时三处一起改。
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
