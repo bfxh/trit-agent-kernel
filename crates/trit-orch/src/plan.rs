@@ -352,14 +352,26 @@ fn task_index(tasks: &[TaskSpec]) -> Result<BTreeMap<&str, usize>, Error> {
 }
 
 fn validate_effects(tasks: &[TaskSpec]) -> Result<(), Error> {
+    // 跨任务也不能共享 operation：prepare 只写一条 Attempt，dispatch_ready
+    // 会把同一个 Attempt 派生给多个任务。
+    let mut owners: BTreeMap<&str, &str> = BTreeMap::new();
     for spec in tasks {
-        let mut seen = BTreeSet::new();
         for operation in crate::effect_operations(spec) {
-            if !seen.insert(operation) {
-                return Err(Error::DuplicateEffectOperation {
-                    task: spec.task.id.clone(),
-                    operation: operation.to_owned(),
-                });
+            match owners.insert(operation, spec.task.id.as_str()) {
+                Some(previous) if previous != spec.task.id => {
+                    return Err(Error::SharedEffectOperation {
+                        operation: operation.to_owned(),
+                        first: previous.to_owned(),
+                        second: spec.task.id.clone(),
+                    });
+                }
+                Some(_) => {
+                    return Err(Error::DuplicateEffectOperation {
+                        task: spec.task.id.clone(),
+                        operation: operation.to_owned(),
+                    });
+                }
+                None => {}
             }
         }
     }

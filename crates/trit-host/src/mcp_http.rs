@@ -69,6 +69,8 @@ impl HttpMcpClient {
     pub fn new(spec: HttpMcpSpec) -> Self {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(spec.timeout_secs.max(1)))
+            // 与远程子智能体客户端一致：不跟随 3xx，避免凭据头被带到别处。
+            .redirects(0)
             .build();
         Self {
             spec,
@@ -179,13 +181,14 @@ impl HttpMcpClient {
             Ok(response) => response,
             Err(ureq::Error::Status(code, response)) => {
                 let text = read_body(response);
-                return Err(AgentError::Tool(format!(
+                // 服务端可能已经执行了工具再返回 5xx：结果不明，不能当成可重试的失败。
+                return Err(AgentError::ToolInDoubt(format!(
                     "HTTP MCP {method} returned HTTP {code}: {}",
                     text.chars().take(512).collect::<String>()
                 )));
             }
             Err(error) => {
-                return Err(AgentError::Tool(format!(
+                return Err(AgentError::ToolInDoubt(format!(
                     "HTTP MCP {} {method} transport: {error}",
                     self.name()
                 )));
@@ -203,12 +206,13 @@ impl HttpMcpClient {
                 text
             };
         let value: Value = serde_json::from_str(payload.trim())
-            .map_err(|error| AgentError::Tool(format!("HTTP MCP {method}: {error}")))?;
+            .map_err(|error| AgentError::ToolInDoubt(format!("HTTP MCP {method}: {error}")))?;
         if let Some(error) = value.get("error") {
+            // JSON-RPC 明确的错误响应是应用层拒绝，工具没有执行。
             return Err(AgentError::Tool(format!("HTTP MCP {method}: {error}")));
         }
         if value.get("id").and_then(Value::as_u64) != Some(id) {
-            return Err(AgentError::Tool(format!(
+            return Err(AgentError::ToolInDoubt(format!(
                 "HTTP MCP {method}: response id mismatch"
             )));
         }
@@ -238,7 +242,9 @@ fn collect_sse_data(text: &str) -> Result<String, AgentError> {
         Ok(())
     })?;
     if last.is_empty() {
-        return Err(AgentError::Tool("HTTP MCP returned no SSE data".into()));
+        return Err(AgentError::ToolInDoubt(
+            "HTTP MCP returned no SSE data".into(),
+        ));
     }
     Ok(last)
 }

@@ -57,7 +57,14 @@ pub fn replay(
             limits: &step.limits,
         };
         let proposal = policy.propose(&context);
-        let step_agreed = accumulate(&mut report, index, &selection, &proposal, &step.ledger);
+        let step_agreed = accumulate(
+            &mut report,
+            index,
+            &selection,
+            &proposal,
+            step.tasks.as_slice(),
+            &step.ledger,
+        );
         if step_agreed {
             report.agreed_steps += 1;
         }
@@ -70,6 +77,7 @@ fn accumulate(
     index: usize,
     selection: &Selection,
     proposal: &crate::policy::Proposal,
+    tasks: &[TaskSpec],
     ledger: &Ledger,
 ) -> bool {
     let selected: std::collections::BTreeSet<&str> =
@@ -82,10 +90,20 @@ fn accumulate(
         }
         agreed = false;
         let entry = format!("{index}:{id}");
-        if matches!(
-            ledger.state(id),
-            Some(Effect::Sending | Effect::Sent | Effect::Unknown | Effect::Confirmed)
-        ) {
+        // 安全判断必须查任务声明的真实 operation：任务 `checkout` 若声明
+        // `EffectSpec::new("charge")`，按任务 ID 查账本会恒为 `None`。
+        let spec = tasks.iter().find(|task| task.task.id == *id);
+        let in_flight = match spec {
+            Some(spec) => crate::effect_operations(spec).into_iter().any(|operation| {
+                matches!(
+                    ledger.state(operation),
+                    Some(Effect::Sending | Effect::Sent | Effect::Unknown | Effect::Confirmed)
+                )
+            }),
+            // 解析不到任务身份时 fail closed：未知身份不能当成安全。
+            None => true,
+        };
+        if in_flight {
             report.unsafe_extra.push(entry.clone());
         }
         report.rejected.push(entry);

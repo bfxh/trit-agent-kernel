@@ -199,6 +199,7 @@ pub fn run_with_config(
         .collect();
 
     if active_count == 0 {
+        let deferred_count = deferred_out.len();
         return Ok(RuntimeReport {
             workers,
             completed: Vec::new(),
@@ -211,7 +212,7 @@ pub fn run_with_config(
                 completed: 0,
                 failed: 0,
                 cancelled: 0,
-                deferred: 0,
+                deferred: deferred_count,
                 preemptions: 0,
                 steps: 0,
                 peak_usage: Resources::default(),
@@ -254,11 +255,14 @@ pub fn run_with_config(
         .0
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let deferred_ids: BTreeSet<String> =
+        state.deferred.iter().map(|task| task.id.clone()).collect();
     let leftover: Vec<String> = state
         .jobs
         .iter()
         .enumerate()
         .filter_map(|(position, job)| job.as_ref().map(|_| state.ids[position].clone()))
+        .filter(|id| !deferred_ids.contains(id))
         .collect();
     for id in leftover {
         state.cancelled.insert(id);

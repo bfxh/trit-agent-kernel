@@ -305,7 +305,9 @@ fn run(command: &str, input: &str) -> Result<Value, trit_orch::Error> {
                     tasks: plan.tasks().to_vec(),
                     snapshot: request.snapshot.clone(),
                     limits: request.limits.clone(),
-                    ledger: Ledger::new(),
+                    // 轨迹必须保存选批实际使用的账本：写入空账本会让回放看不到
+                    // 在途效果，危险重派不会被判为 unsafe_extra。
+                    ledger: request.ledger.clone(),
                 })?;
             }
             Ok(json!({

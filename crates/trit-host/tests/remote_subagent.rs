@@ -1003,7 +1003,8 @@ fn scoped_idempotency_isolates_plans_and_dedupes_within_scope() {
     let request = request();
 
     let started = Instant::now();
-    let first = run_remote_subagent_reply_scoped(&endpoint, &request, Some("plan-a")).unwrap();
+    let first =
+        run_remote_subagent_reply_scoped(&endpoint, &request, None, Some("plan-a")).unwrap();
     assert!(first.result.reusable(), "{:?}", first.result.status);
     assert!(
         started.elapsed() >= Duration::from_millis(450),
@@ -1011,7 +1012,8 @@ fn scoped_idempotency_isolates_plans_and_dedupes_within_scope() {
     );
 
     let started = Instant::now();
-    let other = run_remote_subagent_reply_scoped(&endpoint, &request, Some("plan-b")).unwrap();
+    let other =
+        run_remote_subagent_reply_scoped(&endpoint, &request, None, Some("plan-b")).unwrap();
     assert!(other.result.reusable(), "{:?}", other.result.status);
     assert!(
         started.elapsed() >= Duration::from_millis(450),
@@ -1019,7 +1021,8 @@ fn scoped_idempotency_isolates_plans_and_dedupes_within_scope() {
     );
 
     let started = Instant::now();
-    let repeat = run_remote_subagent_reply_scoped(&endpoint, &request, Some("plan-a")).unwrap();
+    let repeat =
+        run_remote_subagent_reply_scoped(&endpoint, &request, None, Some("plan-a")).unwrap();
     assert!(repeat.result.reusable(), "{:?}", repeat.result.status);
     assert!(
         started.elapsed() < Duration::from_millis(300),
@@ -1032,8 +1035,8 @@ fn scoped_idempotency_isolates_plans_and_dedupes_within_scope() {
 #[test]
 fn unsafe_idempotency_scope_is_rejected_before_network() {
     let endpoint = endpoint("http://127.0.0.1:9/run", None, 1);
-    let error =
-        run_remote_subagent_reply_scoped(&endpoint, &request(), Some("../escape")).unwrap_err();
+    let error = run_remote_subagent_reply_scoped(&endpoint, &request(), None, Some("../escape"))
+        .unwrap_err();
     assert!(
         error.to_string().contains("not a safe namespace"),
         "unexpected error: {error}"

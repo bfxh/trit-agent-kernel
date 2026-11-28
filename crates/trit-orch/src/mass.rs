@@ -36,12 +36,8 @@ pub fn undecided_mass(tasks: &[TaskSpec], snapshot: &Snapshot) -> UndecidedMass 
             mass.unknown += 1;
             continue;
         }
-        let verdict = observation
-            .evidence
-            .as_ref()
-            .map_or(EvidenceVerdict::Neither, |report| {
-                report.judgment(spec.epoch)
-            });
+        // 双轨（evidence_rails）与 legacy evidence 由 judgment 统一裁决。
+        let verdict = observation.judgment(spec.epoch);
         match verdict {
             EvidenceVerdict::Proved | EvidenceVerdict::Refuted => {}
             EvidenceVerdict::Neither => mass.unknown += 1,

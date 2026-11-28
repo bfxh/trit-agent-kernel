@@ -131,11 +131,23 @@ fn run_subagent_reply_with_cancel(
         .map_err(|error| AgentError::Io(error.to_string()))?;
 
     let frame = encode_frame(request)?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&frame)
-            .map_err(|error| AgentError::Io(error.to_string()))?;
-        // stdin 在此 drop：子进程读到 EOF，知道请求结束。
+    // stdin 写入放独立线程：子进程不读 stdin 时，同步 `write_all` 会永久阻塞，
+    // 下面的 deadline / 取消检查就根本轮不到执行。
+    let (write_sender, write_receiver) = mpsc::channel::<Result<(), String>>();
+    match child.stdin.take() {
+        Some(mut stdin) => {
+            std::thread::spawn(move || {
+                let outcome = stdin
+                    .write_all(&frame)
+                    .and_then(|()| stdin.flush())
+                    .map_err(|error| error.to_string());
+                // stdin 在此 drop：子进程读到 EOF，知道请求结束。
+                let _ = write_sender.send(outcome);
+            });
+        }
+        None => {
+            let _ = write_sender.send(Ok(()));
+        }
     }
 
     let stdout = child
@@ -157,7 +169,20 @@ fn run_subagent_reply_with_cancel(
 
     let deadline = Instant::now() + config.timeout;
     let poll = config.timeout.min(CANCEL_POLL);
+    let mut write_settled = false;
     let stdout = loop {
+        if !write_settled {
+            match write_receiver.try_recv() {
+                Ok(Ok(())) => write_settled = true,
+                Ok(Err(message)) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(AgentError::Io(format!("subagent stdin: {message}")));
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => write_settled = true,
+            }
+        }
         match receiver.recv_timeout(poll) {
             Ok(stdout) => break stdout,
             Err(RecvTimeoutError::Timeout) => {
@@ -184,7 +209,7 @@ fn run_subagent_reply_with_cancel(
             )));
         }
     };
-    let exit = child.wait().ok().and_then(|status| status.code());
+    let exit = wait_with_deadline(&mut child, deadline, cancel);
 
     let mut buffer = buffer;
     match decode_frame::<SubagentResponse>(&mut buffer) {
@@ -214,6 +239,29 @@ fn run_subagent_reply_with_cancel(
             model: None,
         }),
         Err(error) => Err(AgentError::Kernel(error)),
+    }
+}
+
+/// 在 deadline / 取消约束下回收子进程。
+///
+/// stdout 关闭但进程继续运行时，同步 `wait` 会永久阻塞；超时后必须 kill 再回收。
+fn wait_with_deadline(
+    child: &mut std::process::Child,
+    deadline: Instant,
+    cancel: Option<&CancelToken>,
+) -> Option<i32> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.code(),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        if cancel.is_some_and(CancelToken::is_cancelled) || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(CANCEL_POLL);
     }
 }
 

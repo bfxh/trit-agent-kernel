@@ -40,7 +40,10 @@ impl Receipt {
             CheckResult::Refuted
         } else {
             match self.exit {
-                Exit::Completed { code: 0 } if self.assertions_passed >= spec.min_assertions => {
+                Exit::Completed { code: 0 }
+                    if self.assertions_passed > 0
+                        && self.assertions_passed >= spec.min_assertions =>
+                {
                     CheckResult::Passed
                 }
                 _ => CheckResult::Inconclusive,

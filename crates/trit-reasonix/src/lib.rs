@@ -5,9 +5,9 @@
 
 use serde::{Deserialize, Serialize};
 use trit_orch::{
-    AdherenceReport, CheckReport, CheckResult, EffectSpec, EvidenceRails, EvidenceSpec,
-    EvidenceVerdict, Observation, Phase, Resources, Task, TaskBrief, TaskGuidance, TaskSpec,
-    Ternary, TokenUsage, check_adherence,
+    AdherenceReport, AdherenceViolation, CheckReport, CheckResult, EffectSpec, EvidenceRails,
+    EvidenceSpec, EvidenceVerdict, Observation, Phase, Resources, Task, TaskBrief, TaskGuidance,
+    TaskSpec, Ternary, TokenUsage, check_adherence,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -164,6 +164,16 @@ pub fn judge_completion(
     };
     let verdict = observation.judgment(brief.epoch);
     let adherence = check_adherence(brief, &observation);
+    // 证据 Floor：低于 `min_assertions` 时不能给可完成的 Proved。
+    let verdict = if adherence
+        .violations
+        .iter()
+        .any(|violation| matches!(violation, AdherenceViolation::EvidenceBelowSpec { .. }))
+    {
+        EvidenceVerdict::Neither
+    } else {
+        verdict
+    };
     Ok(CompletionJudgment {
         verdict,
         ternary: verdict.value(),

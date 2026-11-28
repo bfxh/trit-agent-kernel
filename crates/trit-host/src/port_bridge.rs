@@ -4,14 +4,21 @@
 //! 在超时窗口内重试，而不是立刻收到 connection refused。已建立的连接仍会随
 //! 后端进程退出而断开——这不是内核级 FD 交接或连接迁移。
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+/// 单个 bridge 允许同时存在的转发连接数：每个连接会 spawn 线程，
+/// 无上限等于把线程与 socket 耗尽交给外部调用方。
+const MAX_CONNECTIONS: usize = 64;
+
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
 fn default_connect_timeout_ms() -> u64 {
     30_000
@@ -54,6 +61,8 @@ pub struct PortBridge {
     target: SocketAddr,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    /// 活动转发连接：stop/drop 时逐个关闭，否则已建立的 `io::copy` 会一直跑。
+    active: Arc<Mutex<HashMap<u64, TcpStream>>>,
 }
 
 impl PortBridge {
@@ -74,12 +83,37 @@ impl PortBridge {
         let thread_stop = Arc::clone(&stop);
         let timeout = Duration::from_millis(spec.connect_timeout_ms.max(1));
         let retry = Duration::from_millis(spec.retry_ms.max(1));
+        let active: Arc<Mutex<HashMap<u64, TcpStream>>> = Arc::new(Mutex::new(HashMap::new()));
+        let thread_active = Arc::clone(&active);
         let handle = thread::spawn(move || {
             while !thread_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((client, _)) => {
+                        let id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
+                        {
+                            let mut table = thread_active
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            // 超过上限直接关闭，不 spawn 新线程。
+                            if table.len() >= MAX_CONNECTIONS {
+                                let _ = client.shutdown(Shutdown::Both);
+                                continue;
+                            }
+                            match client.try_clone() {
+                                Ok(tracked) => {
+                                    table.insert(id, tracked);
+                                }
+                                Err(_) => {
+                                    let _ = client.shutdown(Shutdown::Both);
+                                    continue;
+                                }
+                            }
+                        }
                         let stop = Arc::clone(&thread_stop);
-                        thread::spawn(move || forward(client, target, timeout, retry, stop));
+                        let active = Arc::clone(&thread_active);
+                        thread::spawn(move || {
+                            forward(client, target, timeout, retry, stop, active, id)
+                        });
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -94,6 +128,7 @@ impl PortBridge {
             target,
             stop,
             handle: Some(handle),
+            active,
         })
     }
 
@@ -114,6 +149,15 @@ impl PortBridge {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+        // accept 循环只负责停止接新连接；已建立的 `io::copy` 必须显式关闭，
+        // 否则 stop/drop 之后活动转发线程会长期存活。
+        let mut table = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (_, stream) in table.drain() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
     }
 }
 
@@ -130,13 +174,30 @@ fn resolve(address: &str) -> io::Result<SocketAddr> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "address resolves to nothing"))
 }
 
+/// forward 退出（任何路径）时注销自己的登记，避免表里留下已死的写端。
+struct ActiveConnection {
+    active: Arc<Mutex<HashMap<u64, TcpStream>>>,
+    id: u64,
+}
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        if let Ok(mut table) = self.active.lock() {
+            table.remove(&self.id);
+        }
+    }
+}
+
 fn forward(
     mut client: TcpStream,
     target: SocketAddr,
     timeout: Duration,
     retry: Duration,
     stop: Arc<AtomicBool>,
+    active: Arc<Mutex<HashMap<u64, TcpStream>>>,
+    id: u64,
 ) {
+    let _registered = ActiveConnection { active, id };
     let deadline = Instant::now() + timeout;
     let mut backend = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());

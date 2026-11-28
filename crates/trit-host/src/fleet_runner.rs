@@ -92,6 +92,7 @@ where
             context: ContextPolicy::default(),
             write_guard: None,
             resume: false,
+            cancel: None,
         };
         let outcome = run_headless(turn_spec_from_task(task), (self.model)(task), config)
             .map_err(|error| error.to_string())?;

@@ -88,6 +88,7 @@ fn config(root: &std::path::Path, session: Option<PathBuf>) -> HeadlessConfig {
         context: trit_host::ContextPolicy::default(),
         write_guard: None,
         resume: false,
+        cancel: None,
     }
 }
 

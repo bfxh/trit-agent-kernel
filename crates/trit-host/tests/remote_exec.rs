@@ -186,9 +186,13 @@ fn per_task_workspace_separates_plan_scopes() {
         timeout_secs: 30,
     };
     for scope in ["plan-a", "plan-b"] {
-        let reply =
-            run_remote_subagent_reply_scoped(&endpoint, &request_for(&task("t1")), Some(scope))
-                .unwrap();
+        let reply = run_remote_subagent_reply_scoped(
+            &endpoint,
+            &request_for(&task("t1")),
+            None,
+            Some(scope),
+        )
+        .unwrap();
         assert!(reply.result.reusable(), "{:?}", reply.result.status);
     }
     assert_eq!(
