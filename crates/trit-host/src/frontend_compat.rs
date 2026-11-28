@@ -306,6 +306,16 @@ impl FeatureGate {
         ])
     }
 
+    /// 只读能力清单；前端 / 示例据此生成自己的能力表，不暴露可变句柄。
+    pub fn specs(&self) -> impl Iterator<Item = &FeatureSpec> {
+        self.specs.values()
+    }
+
+    /// 只读组清单。
+    pub fn groups(&self) -> &[FeatureGroupSpec] {
+        &self.groups
+    }
+
     pub fn resolve(&self, frontend: &FrontendCapabilities, request: &GateRequest) -> GateReport {
         let mut decisions = BTreeMap::new();
         let mut stack = Vec::new();

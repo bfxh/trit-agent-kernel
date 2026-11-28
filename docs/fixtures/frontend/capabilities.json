@@ -1,0 +1,12 @@
+{
+  "api_level": 1,
+  "features": [
+    "checkpoint.files",
+    "checkpoint.git",
+    "context.cache_ledger",
+    "context.catalog",
+    "mcp.tools",
+    "session.migration",
+    "shell.persistent"
+  ]
+}

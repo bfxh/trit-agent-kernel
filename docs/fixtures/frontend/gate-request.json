@@ -1,0 +1,4 @@
+{
+  "enable": ["shell.persistent"],
+  "disable": ["checkpoint.git"]
+}
