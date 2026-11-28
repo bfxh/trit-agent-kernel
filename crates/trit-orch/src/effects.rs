@@ -298,7 +298,11 @@ fn fence_guard(operation: &str, record: &Record, fence: u64) -> Result<(), Error
 
 // ---------------------------------------------------------------- 持久化与派发闸门
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+
+/// 台账文件读取上限；超过按损坏处理，避免一个巨大 JSON 把内存吃光。
+const MAX_LEDGER_BYTES: u64 = 64 * 1024 * 1024;
 
 /// 台账的 JSON 落盘。写临时文件再改名，避免半截文件被当成有效台账。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,6 +321,18 @@ impl LedgerStore {
 
     /// 读台账；文件不存在视为空台账，其余错误照实返回。
     pub fn load(&self) -> Result<Ledger, Error> {
+        // 台账路径被换成符号链接时，读取会落到链接目标（任意文件）；一律拒绝。
+        if std::fs::symlink_metadata(&self.path)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(self.io(std::io::Error::other("effect ledger is a symlink")));
+        }
+        if std::fs::metadata(&self.path).is_ok_and(|metadata| metadata.len() > MAX_LEDGER_BYTES) {
+            return Err(self.io(std::io::Error::other(format!(
+                "effect ledger exceeds {MAX_LEDGER_BYTES} bytes"
+            ))));
+        }
         match std::fs::read_to_string(&self.path) {
             Ok(text) => Ledger::from_json(&text),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Ledger::new()),
@@ -332,7 +348,16 @@ impl LedgerStore {
         {
             std::fs::create_dir_all(parent).map_err(|error| self.io(error))?;
         }
-        std::fs::write(&temporary, ledger.to_json()).map_err(|error| self.io(error))?;
+        // create_new 拒绝已有的临时文件（包括被预置成符号链接的情况），
+        // 避免把台账写进链接目标。
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(|error| self.io(error))?;
+        file.write_all(ledger.to_json().as_bytes())
+            .map_err(|error| self.io(error))?;
+        drop(file);
         match std::fs::rename(&temporary, &self.path) {
             Ok(()) => Ok(()),
             // Windows 不允许 rename 覆盖已存在文件；先删再改名，窗口期由 tmp 文件兜底。

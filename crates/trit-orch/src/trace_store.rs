@@ -4,13 +4,25 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use trit_schedule::checkpoint::{CheckpointLock, lock_dir};
 
 use crate::trace::{RedactionPolicy, TraceEvent, TraceEventKind, TraceLog, TracePayload};
 use crate::{Error, TraceStep};
 
+/// 轨迹文件读取上限；超过按损坏处理，避免一个巨大 JSONL 把内存吃光。
+const MAX_TRACE_BYTES: u64 = 512 * 1024 * 1024;
+
 /// 一行一个 `TraceEvent` 的追加式存储。
 ///
-/// 同一文件的并发追加由宿主串行化；这里只保证单次 append 的字节完整落盘。
+/// 同一文件的并发读写由 `<trace>.lock` 目录锁串行化：`append` / `load` /
+/// `rewrite` 都会先抢锁（5 秒超时），锁实现复用 `trit-schedule` 的目录抢占 +
+/// owner 记录 + 陈旧恢复。
+///
+/// 锁只覆盖**本机多进程**：共享目录上其它主机的锁按 `owner.host` 视为占有，
+/// 不做自动回收（pid 跨主机无意义）；跨主机协调请使用 `remote-ledger` /
+/// `ClaimStore` 的租约，残留锁目录需人工清理。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceEventStore {
     path: PathBuf,
@@ -25,6 +37,16 @@ impl TraceEventStore {
         &self.path
     }
 
+    /// 跨进程锁目录：与 trace 文件同目录的 `.lock`。
+    fn lock_path(&self) -> PathBuf {
+        self.path.with_extension("lock")
+    }
+
+    fn lock(&self) -> Result<CheckpointLock, Error> {
+        lock_dir(&self.lock_path(), Duration::from_secs(5))
+            .map_err(|error| self.io(std::io::Error::other(error.to_string())))
+    }
+
     pub fn append(&self, event: &TraceEvent) -> Result<(), Error> {
         if event.schema != TraceEvent::CURRENT_SCHEMA {
             return Err(Error::TraceSchema {
@@ -32,6 +54,7 @@ impl TraceEventStore {
                 expected: TraceEvent::CURRENT_SCHEMA,
             });
         }
+        let _lock = self.lock()?;
         let line = serde_json::to_string(event).map_err(|error| Error::TraceParse {
             path: self.path.display().to_string(),
             line: 0,
@@ -53,6 +76,16 @@ impl TraceEventStore {
     }
 
     pub fn load(&self) -> Result<Vec<TraceEvent>, Error> {
+        let _lock = self.lock()?;
+        self.load_unlocked()
+    }
+
+    fn load_unlocked(&self) -> Result<Vec<TraceEvent>, Error> {
+        if fs::metadata(&self.path).is_ok_and(|metadata| metadata.len() > MAX_TRACE_BYTES) {
+            return Err(self.io(std::io::Error::other(format!(
+                "trace file exceeds {MAX_TRACE_BYTES} bytes"
+            ))));
+        }
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -125,7 +158,9 @@ impl TraceEventStore {
         &self,
         transform: impl Fn(&TraceEvent) -> Option<TraceEvent>,
     ) -> Result<usize, Error> {
-        let events = self.load()?;
+        // 重写与 append 共用同一把跨进程锁：否则 load 后的 rename 会吞掉并发 append。
+        let _lock = self.lock()?;
+        let events = self.load_unlocked()?;
         let mut rewritten = Vec::with_capacity(events.len());
         let mut changed = 0;
         for event in events {
@@ -155,7 +190,12 @@ impl TraceEventStore {
             fs::create_dir_all(parent).map_err(|error| self.io(error))?;
         }
         {
-            let mut file = fs::File::create(&temporary).map_err(|error| self.io(error))?;
+            // create_new 拒绝已存在的临时文件（包括被预置成符号链接的情况）。
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .map_err(|error| self.io(error))?;
             for event in events {
                 let line = serde_json::to_string(event).map_err(|error| Error::TraceParse {
                     path: self.path.display().to_string(),

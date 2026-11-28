@@ -140,3 +140,24 @@ fn store_redacts_then_compacts_old_payloads_without_dropping_events() {
     let chain = log.why("t1:2").unwrap();
     assert_eq!(chain.events.len(), 2, "压缩后因果链仍可审计");
 }
+
+#[test]
+fn redaction_keeps_numeric_token_fields() {
+    let mut spec = trit_orch::TaskSpec::default();
+    spec.task.id = "t1".into();
+    spec.max_tokens = 4096;
+    let event = TraceEvent::new("t1", 1, TraceEventKind::PlanPatched, "c1", 100).with_payload(
+        TracePayload::Plan {
+            revision: 1,
+            tasks: vec![spec],
+        },
+    );
+    let redacted = event.redacted_with(&RedactionPolicy::default());
+    let Some(TracePayload::Plan { tasks, .. }) = redacted.payload else {
+        panic!("plan payload must survive redaction");
+    };
+    assert_eq!(
+        tasks[0].max_tokens, 4096,
+        "max_tokens 是数值，不能替换成字符串"
+    );
+}

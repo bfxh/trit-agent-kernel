@@ -13,6 +13,8 @@ use crate::AgentError;
 
 pub const SETTINGS_SCHEMA: u32 = 1;
 pub const SETTINGS_PATH: &str = ".agent/settings.json";
+/// 设置文件读取上限；前端持久化的是小 JSON，超大文件按损坏处理。
+const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 /// 价目表仍按美元维护，展示与预算默认按此汇率折算人民币。
 pub const DEFAULT_USD_CNY: f64 = 7.2;
 
@@ -168,6 +170,22 @@ pub fn load(root: &Path) -> Result<Settings, AgentError> {
     if !path.is_file() {
         return Ok(Settings::default());
     }
+    // 设置文件在 workspace 内，可能被写入方换成符号链接；读前一律拒绝。
+    if std::fs::symlink_metadata(&path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(AgentError::SessionState(format!(
+            "settings {} is a symlink",
+            path.display()
+        )));
+    }
+    if std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > MAX_SETTINGS_BYTES) {
+        return Err(AgentError::SessionState(format!(
+            "settings {} exceeds {MAX_SETTINGS_BYTES} bytes",
+            path.display()
+        )));
+    }
     let text = std::fs::read_to_string(&path).map_err(|error| {
         AgentError::SessionState(format!("settings {}: {error}", path.display()))
     })?;
@@ -187,6 +205,16 @@ pub fn load(root: &Path) -> Result<Settings, AgentError> {
 /// 写回设置；父目录不存在时创建。
 pub fn save(root: &Path, settings: &Settings) -> Result<(), AgentError> {
     let path = path_for(root);
+    // 目标被换成符号链接时，write 会覆盖链接目标（任意文件）。
+    if std::fs::symlink_metadata(&path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(AgentError::Io(format!(
+            "settings {} is a symlink",
+            path.display()
+        )));
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| AgentError::Io(format!("settings dir: {error}")))?;
@@ -278,6 +306,42 @@ mod tests {
         save(&root, &settings).unwrap();
         let loaded = load(&root).unwrap();
         assert_eq!(loaded, settings);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_rejects_oversized_settings() {
+        let root = std::env::temp_dir().join(format!(
+            "trit-settings-big-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".agent")).unwrap();
+        let path = root.join(".agent/settings.json");
+        std::fs::write(&path, "{}").unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(1024 * 1024 + 1).unwrap();
+        drop(file);
+        assert!(load(&root).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_rejects_symlinked_settings() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!(
+            "trit-settings-link-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".agent")).unwrap();
+        let target = root.join("target.json");
+        std::fs::write(&target, "{}").unwrap();
+        symlink(&target, root.join(".agent/settings.json")).unwrap();
+        assert!(load(&root).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 

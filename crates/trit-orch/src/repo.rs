@@ -16,6 +16,8 @@ use crate::{Error, Ternary};
 pub const SCHEMA: &str = "repo-identity/1";
 /// identity 文件默认路径。
 pub const DEFAULT_PATH: &str = ".agent/repo.json";
+/// identity 文件读取上限；它只是小 JSON，超大文件按坏身份处理。
+const MAX_REPO_BYTES: u64 = 1024 * 1024;
 
 /// 仓库在智能体体系里的角色。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +50,23 @@ impl RepoIdentity {
     /// 从 `<root>/.agent/repo.json` 读取；文件缺失或坏 JSON 都返回错误。
     pub fn load(root: &Path) -> Result<Self, Error> {
         let path = root.join(DEFAULT_PATH);
+        // 身份文件在 workspace 内；符号链接会把读取引到别处，超大文件会吃内存。
+        if fs::symlink_metadata(&path)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(Error::InputParse {
+                message: format!("repo identity {} is a symlink", path.display()),
+            });
+        }
+        if fs::metadata(&path).is_ok_and(|metadata| metadata.len() > MAX_REPO_BYTES) {
+            return Err(Error::InputParse {
+                message: format!(
+                    "repo identity {} exceeds {MAX_REPO_BYTES} bytes",
+                    path.display()
+                ),
+            });
+        }
         let bytes = fs::read(&path).map_err(|error| Error::InputParse {
             message: format!("read {}: {error}", path.display()),
         })?;
@@ -156,6 +175,42 @@ mod tests {
         let decision = gate(&root, "bfxh/trit", "agent");
         assert_eq!(decision.gate, Ternary::False);
         assert!(decision.reason.contains("repo mismatch"));
+    }
+
+    #[test]
+    fn oversized_identity_is_rejected() {
+        let root = std::env::temp_dir().join(format!(
+            "trit-repo-big-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".agent")).unwrap();
+        let path = root.join(DEFAULT_PATH);
+        fs::write(&path, "{}").unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(MAX_REPO_BYTES + 1).unwrap();
+        drop(file);
+        assert!(RepoIdentity::load(&root).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_identity_is_rejected() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!(
+            "trit-repo-link-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".agent")).unwrap();
+        let target = root.join("target.json");
+        fs::write(&target, "{}").unwrap();
+        symlink(&target, root.join(DEFAULT_PATH)).unwrap();
+        assert!(RepoIdentity::load(&root).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

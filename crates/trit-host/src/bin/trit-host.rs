@@ -714,6 +714,22 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
     let loaded_cache_ledger = match cache_ledger_path.as_ref() {
         Some(path) if path.exists() => {
+            // 路径来自 CLI，但仍拒绝符号链接/超大文件：前者会读到别处，后者会吃内存。
+            if std::fs::symlink_metadata(path)
+                .map(|metadata| metadata.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(fail(format!(
+                    "cache ledger {} is a symlink",
+                    path.display()
+                )));
+            }
+            if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 16 * 1024 * 1024) {
+                return Err(fail(format!(
+                    "cache ledger {} is too large",
+                    path.display()
+                )));
+            }
             let text = std::fs::read_to_string(path)
                 .map_err(|error| fail(format!("read cache ledger {}: {error}", path.display())))?;
             serde_json::from_str::<CacheLedger>(&text)

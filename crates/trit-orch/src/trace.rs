@@ -1015,11 +1015,13 @@ fn redact_value(value: &mut serde_json::Value, policy: &RedactionPolicy) -> bool
             let mut changed = false;
             for (key, value) in map.iter_mut() {
                 let key_lower = key.to_ascii_lowercase();
-                if policy
+                let sensitive = policy
                     .sensitive_keys
                     .iter()
-                    .any(|sensitive| key_lower.contains(&sensitive.to_ascii_lowercase()))
-                {
+                    .any(|sensitive| key_lower.contains(&sensitive.to_ascii_lowercase()));
+                // 只替换字符串值：`tokens` / `max_tokens` 这类数值字段会被
+                // `token` 子串命中，若换成字符串会让整个 payload 反序列化失败。
+                if sensitive && matches!(value, serde_json::Value::String(_)) {
                     *value = serde_json::Value::String(policy.replacement.clone());
                     changed = true;
                 } else {

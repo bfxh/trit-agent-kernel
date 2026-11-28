@@ -10,6 +10,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AdmissionObligation, Error, ObligationKind, Ternary};
 
+/// 交接包单个字段/列表元素的最大字节数；交接包来自跨机，必须有界。
+const MAX_HANDOFF_FIELD_LEN: usize = 4096;
+/// 交接包列表（decisions/claims/evidence/...）的最大条目数。
+const MAX_HANDOFF_LIST: usize = 256;
+/// 回执表的最大条目数，防止无界的 key 把内存撑爆。
+const MAX_RECEIPTS: usize = 4096;
+
 /// 回执的正常四态。顺序固定，不能跳级。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReceiptState {
@@ -164,6 +171,9 @@ impl ReceiptLedger {
         if let Some(existing) = self.receipts.get(key) {
             return Ok(existing.clone());
         }
+        if self.receipts.len() >= MAX_RECEIPTS {
+            return Err(Error::ReceiptLimit { max: MAX_RECEIPTS });
+        }
         let receipt = DeliveryReceipt::sent(id, key)?;
         self.receipts.insert(key.to_owned(), receipt.clone());
         Ok(receipt)
@@ -251,6 +261,11 @@ impl HandoffPacket {
                     field: field.to_owned(),
                 });
             }
+            if value.trim().len() > MAX_HANDOFF_FIELD_LEN {
+                return Err(Error::HandoffFieldTooLong {
+                    field: field.to_owned(),
+                });
+            }
         }
         for (field, values) in [
             ("decisions", &self.decisions),
@@ -258,8 +273,21 @@ impl HandoffPacket {
             ("claims", &self.claims),
             ("evidence", &self.evidence),
         ] {
+            if values.len() > MAX_HANDOFF_LIST {
+                return Err(Error::HandoffListTooLong {
+                    field: field.to_owned(),
+                });
+            }
             if values.iter().any(|value| value.trim().is_empty()) {
                 return Err(Error::HandoffFieldBlank {
+                    field: field.to_owned(),
+                });
+            }
+            if values
+                .iter()
+                .any(|value| value.trim().len() > MAX_HANDOFF_FIELD_LEN)
+            {
+                return Err(Error::HandoffFieldTooLong {
                     field: field.to_owned(),
                 });
             }

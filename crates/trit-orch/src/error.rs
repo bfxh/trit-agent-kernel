@@ -189,8 +189,14 @@ pub enum Error {
         from: String,
         to: String,
     },
+    #[error("receipt ledger exceeds {max} entries")]
+    ReceiptLimit { max: usize },
     #[error("handoff field is blank: {field}")]
     HandoffFieldBlank { field: String },
+    #[error("handoff field is too long: {field}")]
+    HandoffFieldTooLong { field: String },
+    #[error("handoff list is too long: {field}")]
+    HandoffListTooLong { field: String },
     #[error("handoff packet {id} expired")]
     HandoffExpired { id: String },
     #[error("{operation}: cannot move from {from} to {to}")]
@@ -336,7 +342,10 @@ impl Error {
             Error::ReceiptFailed { .. } => "receipt_failed",
             Error::ReceiptAlreadyActed { .. } => "receipt_already_acted",
             Error::ReceiptSkip { .. } => "receipt_skip",
+            Error::ReceiptLimit { .. } => "receipt_limit",
             Error::HandoffFieldBlank { .. } => "handoff_field_blank",
+            Error::HandoffFieldTooLong { .. } => "handoff_field_too_long",
+            Error::HandoffListTooLong { .. } => "handoff_list_too_long",
             Error::HandoffExpired { .. } => "handoff_expired",
             Error::InvalidTransition { .. } => "invalid_transition",
             Error::UnknownShadowPolicy { .. } => "unknown_shadow_policy",

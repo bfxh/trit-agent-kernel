@@ -180,7 +180,21 @@ fn apply_moves(dir: &Path, report: &mut ArchiveReport) {
             .push(format!("create archive dir {}: {error}", dir.display()));
         return;
     }
+    // 归档目录本身或 manifest 被换成符号链接时，rename/append 会写到链接目标。
+    if is_symlink(dir) {
+        report
+            .failures
+            .push(format!("refusing symlink archive dir {}", dir.display()));
+        return;
+    }
     let manifest = dir.join(MANIFEST);
+    if is_symlink(&manifest) {
+        report.failures.push(format!(
+            "refusing symlink archive manifest {}",
+            manifest.display()
+        ));
+        return;
+    }
     for candidate in &report.candidates {
         let source = PathBuf::from(&candidate.path);
         let target = PathBuf::from(&candidate.target);
@@ -200,13 +214,22 @@ fn apply_moves(dir: &Path, report: &mut ArchiveReport) {
             ));
             continue;
         }
-        if let Some(parent) = target.parent()
-            && let Err(error) = std::fs::create_dir_all(parent)
-        {
-            report
-                .failures
-                .push(format!("create {}: {error}", parent.display()));
-            continue;
+        if let Some(parent) = target.parent() {
+            // 目标父目录必须是真实目录：archive 内任一子目录被换成符号链接，
+            // rename 就会把会话写到归档目录之外。
+            if let Err(error) = reject_symlink_ancestors(dir, parent) {
+                report.failures.push(format!(
+                    "refusing symlink archive path {}: {error}",
+                    parent.display()
+                ));
+                continue;
+            }
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                report
+                    .failures
+                    .push(format!("create {}: {error}", parent.display()));
+                continue;
+            }
         }
         match std::fs::rename(&source, &target) {
             Ok(()) => {
@@ -237,12 +260,45 @@ fn apply_moves(dir: &Path, report: &mut ArchiveReport) {
 }
 
 fn append_manifest(path: &Path, line: &str) -> std::io::Result<()> {
+    // 归档目录内的 manifest 被换成符号链接时，append 会写到链接目标。
+    if is_symlink(path) {
+        return Err(std::io::Error::other("archive manifest is a symlink"));
+    }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)?;
     writeln!(file, "{line}")?;
     file.sync_all()
+}
+
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// 拒绝 `base` 之下、`path` 之上任一组件是符号链接。
+fn reject_symlink_ancestors(base: &Path, path: &Path) -> std::io::Result<()> {
+    let Ok(relative) = path.strip_prefix(base) else {
+        return Ok(());
+    };
+    let mut current = base.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(std::io::Error::other(format!(
+                    "symlink component {}",
+                    current.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 fn is_session_log(path: &Path) -> bool {
@@ -396,6 +452,64 @@ mod tests {
             std::fs::read_to_string(archive.join("a.jsonl")).unwrap(),
             "occupied"
         );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_archive_subdir() {
+        use std::os::unix::fs::symlink;
+        let base = root("symlink-subdir");
+        let sessions = base.join("sessions");
+        let archive = base.join("archive");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(sessions.join("sub")).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        write_session(&sessions.join("sub"), "a.jsonl", "alpha", None);
+        symlink(&outside, archive.join("sub")).unwrap();
+
+        let report = run_archive(ArchiveOptions {
+            roots: vec![sessions.clone()],
+            archive_dir: Some(archive.clone()),
+            keep_days: 0,
+            apply: true,
+            cache: None,
+        })
+        .unwrap();
+        assert_eq!(report.moved.len(), 0, "{report:?}");
+        assert!(!report.failures.is_empty(), "{report:?}");
+        assert!(sessions.join("sub/a.jsonl").exists());
+        assert!(!outside.join("a.jsonl").exists());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_manifest() {
+        use std::os::unix::fs::symlink;
+        let base = root("symlink-manifest");
+        let sessions = base.join("sessions");
+        let archive = base.join("archive");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
+        write_session(&sessions, "a.jsonl", "alpha", None);
+        let target = base.join("manifest-target");
+        std::fs::write(&target, "keep").unwrap();
+        symlink(&target, archive.join(MANIFEST)).unwrap();
+
+        let report = run_archive(ArchiveOptions {
+            roots: vec![sessions.clone()],
+            archive_dir: Some(archive.clone()),
+            keep_days: 0,
+            apply: true,
+            cache: None,
+        })
+        .unwrap();
+        assert_eq!(report.moved.len(), 0, "{report:?}");
+        assert!(!report.failures.is_empty(), "{report:?}");
+        assert!(sessions.join("a.jsonl").exists());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
         let _ = std::fs::remove_dir_all(base);
     }
 
