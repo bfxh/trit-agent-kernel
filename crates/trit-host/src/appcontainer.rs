@@ -136,6 +136,13 @@ fn unix_now() -> u64 {
 /// profile 清单格式：`<name>\t<unix_secs>`，一行一个；旧版无时间戳的行按“刚用过”处理。
 fn read_profiles(workspace: &Path) -> Result<Vec<(String, u64)>, String> {
     let path = workspace.join(PROFILE_LIST);
+    // 清单落在可写 workspace 里：符号链接会让 prune 去撤销/删除别处的 profile。
+    if std::fs::symlink_metadata(&path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!("profile list is a symlink: {}", path.display()));
+    }
     if std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > MAX_PROFILE_LIST_BYTES) {
         return Err(format!("profile list too large: {}", path.display()));
     }
@@ -151,11 +158,28 @@ fn read_profiles(workspace: &Path) -> Result<Vec<(String, u64)>, String> {
             Some((name, stamp)) => (name.trim(), stamp.trim().parse::<u64>().unwrap_or(now)),
             None => (line, now),
         };
-        if !name.is_empty() {
+        // 只认本模块生成的 profile 名；被沙箱内进程篡改的条目一律忽略。
+        if valid_profile_name(name) {
             entries.push((name.to_owned(), stamp));
         }
     }
     Ok(entries)
+}
+
+/// profile 名必须落在 `profile_name` 的命名空间里，且不能是路径/设备名。
+///
+/// 不要求固定 16 位十六进制：旧清单里还有手写名，严格格式会让它们被静默丢弃。
+fn valid_profile_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("trit-sandbox-") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.len() <= 64
+        && !rest.starts_with('.')
+        && !rest.ends_with('.')
+        && rest
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
 }
 
 fn write_profiles(workspace: &Path, entries: &[(String, u64)]) -> Result<usize, String> {
@@ -426,6 +450,16 @@ fn quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_list_only_accepts_namespaced_names() {
+        assert!(valid_profile_name("trit-sandbox-0123456789abcdef"));
+        assert!(valid_profile_name("trit-sandbox-legacy"));
+        assert!(!valid_profile_name("trit-sandbox-"));
+        assert!(!valid_profile_name("trit-sandbox-../../evil"));
+        assert!(!valid_profile_name("other-sandbox-0123456789abcdef"));
+        assert!(!valid_profile_name("trit-sandbox-a/b"));
+    }
 
     #[test]
     fn profile_name_is_stable_and_workspace_scoped() {

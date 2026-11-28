@@ -208,38 +208,34 @@ fn task_completed(dir: &Path, id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// 续跑前归档未完成的旧 session，避免新 turn 追加进同一文件。
-///
-/// 只做同目录 rename；失败直接返回错误，由调用方 fail closed。
-fn archive_incomplete_session(dir: &Path, id: &str) -> Result<(), String> {
-    let path = safe_task_path(dir, id);
-    if !path.is_file() {
-        return Ok(());
-    }
-    let stem = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "session".to_owned());
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0);
-    let archived = dir.join(format!("{stem}.prev-{nanos}.jsonl"));
-    std::fs::rename(&path, &archived)
-        .map_err(|error| format!("archive {}: {error}", path.display()))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionAction {
+    Missing,
+    Resume,
+    Corrupt,
+    TaskMismatch,
+    NoOpenTurn,
 }
 
-/// 该任务的 session 能否从中间状态续跑。
+/// 只读判定 session 状态；不归档、不改文件。
 ///
-/// 只有「未收尾 turn 的 task 与本次要跑的 task 一致」才算可恢复；日志损坏、
-/// 断点属于别的 task（例如任务改过名）都返回 false，调用方退回归档重跑。
-fn session_resumable(dir: &Path, id: &str) -> bool {
+/// 损坏日志、任务不匹配或已收尾都返回明确的非 `Resume` 状态，调用方必须
+/// fail closed；静默归档后重跑会重复已发生的副作用。
+fn classify_session(dir: &Path, id: &str) -> SessionAction {
     let path = safe_task_path(dir, id);
-    SessionLog::open(&path)
-        .ok()
-        .and_then(|log| log.load().ok())
-        .and_then(|records| crate::session::resume_turn(&records).ok().flatten())
-        .is_some_and(|resume| resume.task == id)
+    if !path.is_file() {
+        return SessionAction::Missing;
+    }
+    let records = match SessionLog::open(&path).and_then(|log| log.load()) {
+        Ok(records) => records,
+        Err(_) => return SessionAction::Corrupt,
+    };
+    match crate::session::resume_turn(&records) {
+        Ok(Some(resume)) if resume.task == id => SessionAction::Resume,
+        Ok(Some(_)) => SessionAction::TaskMismatch,
+        Ok(None) => SessionAction::NoOpenTurn,
+        Err(_) => SessionAction::Corrupt,
+    }
 }
 
 /// 任务 id 只允许 `[A-Za-z0-9._-]`，避免 meta 里的 `../` 把 session 写出目录。
@@ -317,11 +313,22 @@ fn execute_once(
             .unwrap_or_else(|| fallback_workspace.clone());
         let session = safe_task_path(&session_dir, &task.task.id);
         reject_symlink(&session)?;
-        // 能从中断 turn 的中间状态恢复就不归档：归档会丢掉已经拿到的证据。
-        // 日志损坏或断点属于别的任务时退回「归档后重跑」，保持旧语义。
-        let resumable = session_resumable(&session_dir, &task.task.id);
-        if !resumable && let Err(error) = archive_incomplete_session(&session_dir, &task.task.id) {
-            return Err(error);
+        // 只有文件不存在才允许新起；中断 turn 可恢复；损坏、任务不匹配或已收尾
+        // 一律 fail closed，不能静默归档后重放副作用。
+        let action = classify_session(&session_dir, &task.task.id);
+        match action {
+            SessionAction::Missing | SessionAction::Resume => {}
+            SessionAction::Corrupt => {
+                return Err("session log is corrupt; refusing to archive or rerun".into());
+            }
+            SessionAction::TaskMismatch => {
+                return Err(
+                    "session log belongs to another task; refusing to archive or rerun".into(),
+                );
+            }
+            SessionAction::NoOpenTurn => {
+                return Err("session has no open turn; refusing to archive or rerun".into());
+            }
         }
         if let Some(parent) = parents.get(&task.task.id) {
             let mut meta_path = session.as_os_str().to_os_string();
@@ -338,7 +345,7 @@ fn execute_once(
             session: Some(session),
             context: ContextPolicy::default(),
             write_guard: None,
-            resume: resumable,
+            resume: matches!(action, SessionAction::Resume),
         };
         let outcome = run_headless(turn_spec_from_task(task), model, headless)
             .map_err(|error| error.to_string())?;
@@ -359,7 +366,7 @@ fn execute_once(
     };
     let report = execute(
         &plan,
-        FleetConfig::new(options.workers.max(1)),
+        FleetConfig::new(options.workers.clamp(1, 64)),
         cancel,
         runner,
     )
@@ -650,27 +657,7 @@ mod tests {
     }
 
     #[test]
-    fn archive_incomplete_session_moves_old_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "trit-archive-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("task.run.jsonl"), "{}\n").unwrap();
-        archive_incomplete_session(&dir, "task.run").unwrap();
-        assert!(!dir.join("task.run.jsonl").exists());
-        let archived = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .any(|entry| entry.file_name().to_string_lossy().contains(".prev-"));
-        assert!(archived);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn session_resumable_requires_matching_task_and_open_turn() {
+    fn classify_session_requires_matching_task_and_open_turn() {
         let dir = std::env::temp_dir().join(format!(
             "trit-resumable-{}-{:?}",
             std::process::id(),
@@ -701,23 +688,29 @@ mod tests {
         .unwrap();
         drop(log);
 
-        assert!(
-            session_resumable(&dir, "old.run"),
+        assert_eq!(
+            classify_session(&dir, "old.run"),
+            SessionAction::Resume,
             "同任务的中断 turn 应可恢复"
         );
-        assert!(
-            !session_resumable(&dir, "new.run"),
-            "任务改名后断点属于别人，必须退回归档重跑"
+        // 任务改名后日志文件里仍是旧 task，断点属于别人。
+        std::fs::copy(dir.join("old.run.jsonl"), dir.join("renamed.jsonl")).unwrap();
+        assert_eq!(
+            classify_session(&dir, "renamed"),
+            SessionAction::TaskMismatch,
+            "任务改名后断点属于别人，必须 fail closed"
         );
-        assert!(
-            !session_resumable(&dir, "missing.run"),
-            "没有日志时不可恢复"
+        assert_eq!(
+            classify_session(&dir, "missing.run"),
+            SessionAction::Missing,
+            "没有日志时允许新起"
         );
 
         std::fs::write(dir.join("broken.run.jsonl"), "not-json\n").unwrap();
-        assert!(
-            !session_resumable(&dir, "broken.run"),
-            "损坏日志必须退回归档重跑"
+        assert_eq!(
+            classify_session(&dir, "broken.run"),
+            SessionAction::Corrupt,
+            "损坏日志必须 fail closed"
         );
 
         let mut log = SessionLog::open(dir.join("done.run.jsonl")).unwrap();
@@ -734,7 +727,11 @@ mod tests {
         })
         .unwrap();
         drop(log);
-        assert!(!session_resumable(&dir, "done.run"), "已收尾 turn 不可恢复");
+        assert_eq!(
+            classify_session(&dir, "done.run"),
+            SessionAction::NoOpenTurn,
+            "已收尾 turn 不可恢复"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -273,7 +273,7 @@ fn build_default_tools() -> Vec<ToolSpec> {
         ToolSpec {
             name: "tools_batch".into(),
             description:
-                "Run up to 64 read-only tools (read_file/search_code/glob/download) in one call; returns compact per-call results."
+                "Run up to 64 read-only tools (read_file/search_code/glob) in one call; returns compact per-call results."
                     .into(),
             read_only: true,
             input_schema: Some(serde_json::json!({

@@ -104,7 +104,7 @@ impl GitCheckpointStore {
         }
         let store = Self { dir, root };
         if !store.dir.join("HEAD").exists() {
-            let mut init = Command::new("git");
+            let mut init = Command::new(crate::child_env::resolve_program("git"));
             crate::child_env::sanitize(&mut init);
             let output = init
                 .args(["init", "--bare", "-q"])
@@ -558,7 +558,8 @@ impl GitCheckpointStore {
     }
 
     fn git_output(&self, args: &[&str]) -> Result<std::process::Output, AgentError> {
-        let mut command = Command::new("git");
+        // 不用裸 `git`：Windows 会先搜当前目录，workspace 内同名 exe 可劫持。
+        let mut command = Command::new(crate::child_env::resolve_program("git"));
         crate::child_env::sanitize(&mut command);
         command
             .arg("--git-dir")

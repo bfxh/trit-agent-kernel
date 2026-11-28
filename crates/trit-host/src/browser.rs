@@ -40,19 +40,67 @@ impl Default for BrowserConfig {
 }
 
 /// 浏览器导航只允许 http/https；`about:blank` 是启动空页的例外。
-/// 禁止 `file:` / `data:` / `javascript:` 等能读取宿主文件或执行宿主侧脚本的来源。
+/// 禁止 `file:` / `data:` / `javascript:` 等能读取宿主文件或执行宿主侧脚本的来源，
+/// 也禁止 loopback / 私网 / 链路本地地址：否则模型可借浏览器访问本机服务或云元数据。
 fn validate_navigation_url(url: &str) -> Result<(), AgentError> {
     let trimmed = url.trim();
     if trimmed.eq_ignore_ascii_case("about:blank") {
         return Ok(());
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        return Ok(());
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(AgentError::Tool(format!(
+            "browser navigation scheme is not allowed: {url}"
+        )));
     }
-    Err(AgentError::Tool(format!(
-        "browser navigation scheme is not allowed: {url}"
-    )))
+    let host = navigation_host(&lower)
+        .ok_or_else(|| AgentError::Tool(format!("browser navigation has no host: {url}")))?;
+    if is_blocked_navigation_host(host) {
+        return Err(AgentError::Tool(format!(
+            "browser navigation to a local or private address is not allowed: {url}"
+        )));
+    }
+    Ok(())
+}
+
+/// 从已小写的 URL 里取 host（处理 IPv6 方括号与 userinfo）。
+fn navigation_host(lower: &str) -> Option<&str> {
+    let rest = lower.split_once("://").map(|(_, rest)| rest)?;
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    (!host.is_empty()).then_some(host)
+}
+
+fn is_blocked_navigation_host(host: &str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    let Ok(ip) = host.parse::<std::net::IpAddr>() else {
+        // 域名不做 DNS 解析：解析到私网的域名需要出口侧防护，这里只挡字面地址。
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_unspecified() || v4.is_private() || v4.is_link_local()
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_loopback()
+                    || v4.is_unspecified()
+                    || v4.is_private()
+                    || v4.is_link_local();
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+    }
 }
 
 /// 一个标签页（CDP target + flatten session）。
@@ -327,7 +375,8 @@ fn find_chrome(explicit: Option<&Path>) -> Option<PathBuf> {
         return path.is_file().then(|| path.to_path_buf());
     }
     if let Ok(path) = std::env::var("TRIT_CHROME") {
-        let path = PathBuf::from(path);
+        // 相对名经 PATH 解析，避免当前目录里的同名 exe 被当成 Chrome。
+        let path = crate::child_env::resolve_program(&path);
         if path.is_file() {
             return Some(path);
         }
@@ -354,11 +403,27 @@ fn find_chrome(explicit: Option<&Path>) -> Option<PathBuf> {
 }
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()))
+    // 目录名必须不可预测：可预测的临时目录会被同机攻击者预先创建，塞一个
+    // 伪造的 DevToolsActivePort，把 CDP 连接引到任意 WebSocket。
+    use ring::rand::{SecureRandom, SystemRandom};
+    let random = SystemRandom::new();
+    for _ in 0..16 {
+        let mut bytes = [0u8; 16];
+        if random.fill(&mut bytes).is_err() {
+            break;
+        }
+        let name: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!("{prefix}-{name}"));
+        if std::fs::create_dir(&dir).is_ok() {
+            return dir;
+        }
+    }
+    // 随机源不可用时的退化路径：进程内序号仍然避开固定/可预测路径。
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+    let _ = std::fs::create_dir(&dir);
+    dir
 }
 
 fn read_devtools_port(dir: &Path, timeout: Duration) -> Result<(u16, String), AgentError> {
@@ -386,6 +451,9 @@ fn read_devtools_port(dir: &Path, timeout: Duration) -> Result<(u16, String), Ag
 struct WebSocket {
     stream: TcpStream,
 }
+
+/// 单条 WebSocket 消息（含所有分片）的上限；防止对端无限分片吃光内存。
+const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
 impl WebSocket {
     fn connect(host: &str, port: u16, path: &str) -> Result<Self, AgentError> {
@@ -467,6 +535,9 @@ impl WebSocket {
             match opcode {
                 0x1 | 0x0 => {
                     payload.extend_from_slice(&data);
+                    if payload.len() > MAX_WEBSOCKET_MESSAGE_BYTES {
+                        return Err(AgentError::Tool("websocket message too large".into()));
+                    }
                     if fin {
                         return String::from_utf8(payload)
                             .map_err(|error| AgentError::Tool(format!("websocket text: {error}")));
@@ -592,7 +663,7 @@ mod tests {
     fn navigation_schemes_are_limited_to_http_https() {
         for allowed in [
             "https://example.com",
-            "http://127.0.0.1:8080",
+            "http://example.com:8080/run",
             "about:blank",
         ] {
             assert!(validate_navigation_url(allowed).is_ok(), "{allowed}");
@@ -603,6 +674,13 @@ mod tests {
             "data:text/html,<script>1</script>",
             "javascript:alert(1)",
             "ftp://example.com/x",
+            // loopback / 私网 / 链路本地 / 云元数据：不让模型借浏览器打本机或内网。
+            "http://127.0.0.1:8080",
+            "http://localhost:3000",
+            "http://[::1]:8080/",
+            "http://10.0.0.1/",
+            "http://192.168.1.1/",
+            "http://169.254.169.254/latest/meta-data",
         ] {
             assert!(validate_navigation_url(denied).is_err(), "{denied}");
         }

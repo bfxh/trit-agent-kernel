@@ -136,6 +136,8 @@ pub struct WorkspaceConfig {
     pub forbid_hardlinks: bool,
     pub forbid: Vec<PathBuf>,
     pub max_output_bytes: usize,
+    /// 单次 `read_file` 的最大字节数；超过直接报错，避免大文件吃光内存。
+    pub max_read_bytes: usize,
     /// 无沙箱 shell 使用持久 bash 会话；沙箱模式仍逐条执行。
     pub persistent_shell: bool,
     pub max_search_file_bytes: usize,
@@ -152,6 +154,7 @@ impl WorkspaceConfig {
             forbid_hardlinks: true,
             forbid: Vec::new(),
             max_output_bytes: 32 * 1024,
+            max_read_bytes: 8 * 1024 * 1024,
             persistent_shell: true,
             max_search_file_bytes: 1024 * 1024,
         }
@@ -168,6 +171,7 @@ pub struct LocalTools {
     forbid_hardlinks: bool,
     forbid: Vec<PathBuf>,
     max_output_bytes: usize,
+    max_read_bytes: usize,
     persistent_shell: bool,
     max_search_file_bytes: usize,
     shell_session: Mutex<Option<ShellSession>>,
@@ -177,7 +181,10 @@ pub struct LocalTools {
 fn persistent_shell_candidates() -> Vec<(PathBuf, Vec<&'static str>)> {
     let mut candidates = Vec::new();
     if let Ok(shell) = std::env::var("TRIT_SHELL") {
-        candidates.push((PathBuf::from(shell), vec!["--noprofile", "--norc"]));
+        candidates.push((
+            crate::child_env::resolve_program(&shell),
+            vec!["--noprofile", "--norc"],
+        ));
     }
     #[cfg(windows)]
     {
@@ -367,6 +374,7 @@ impl LocalTools {
             forbid_hardlinks: config.forbid_hardlinks,
             forbid,
             max_output_bytes: config.max_output_bytes,
+            max_read_bytes: config.max_read_bytes,
             persistent_shell: config.persistent_shell,
             max_search_file_bytes: config.max_search_file_bytes,
             shell_session: Mutex::new(None),
@@ -470,11 +478,12 @@ impl LocalTools {
     fn read_file(&self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
         let raw = self.first_path(request)?;
         let relative = self.resolve_relative(raw)?;
+        self.reject_symlink_ancestors(&relative, raw)?;
         self.reject_symlink(&relative, raw)?;
 
         let mut options = OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No);
-        let mut file = self
+        let file = self
             .dir
             .open_with(&relative, &options)
             .map_err(|error| AgentError::Io(format!("read {raw}: {error}")))?;
@@ -487,8 +496,17 @@ impl LocalTools {
         if metadata.is_file() && self.forbid_hardlinks && link_count(&file)? > 1 {
             return Err(AgentError::Tool(format!("refusing hardlinked file: {raw}")));
         }
-        let mut content = String::new();
-        file.read_to_string(&mut content)
+        let mut bytes = Vec::new();
+        file.take(self.max_read_bytes as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| AgentError::Io(format!("read {raw}: {error}")))?;
+        if bytes.len() > self.max_read_bytes {
+            return Err(AgentError::Tool(format!(
+                "file too large: {raw} exceeds {} bytes",
+                self.max_read_bytes
+            )));
+        }
+        let content = String::from_utf8(bytes)
             .map_err(|error| AgentError::Io(format!("read {raw}: {error}")))?;
         Ok(ToolOutcome {
             call_id: request.call_id.clone(),
@@ -508,6 +526,7 @@ impl LocalTools {
             return Ok(PathBuf::new());
         }
         let relative = self.resolve_relative(raw)?;
+        self.reject_symlink_ancestors(&relative, raw)?;
         self.reject_symlink(&relative, raw)?;
         if self.is_forbidden_absolute(&self.root.join(&relative)) {
             return Err(AgentError::Tool(format!("path is forbidden: {raw}")));
@@ -594,6 +613,11 @@ impl LocalTools {
             .git_exclude(true)
             .follow_links(false);
         let mut results = Vec::new();
+        // 遍历上限：只读工具也不能让一次调用扫完整个大仓库、吃掉全部 IO。
+        const MAX_SEARCH_FILES: usize = 20_000;
+        const MAX_SEARCH_BYTES: usize = 256 * 1024 * 1024;
+        let mut scanned_files = 0usize;
+        let mut scanned_bytes = 0usize;
         for entry in walker.build().flatten() {
             let Some(file_type) = entry.file_type() else {
                 continue;
@@ -613,9 +637,14 @@ impl LocalTools {
             {
                 continue;
             }
+            if scanned_files >= MAX_SEARCH_FILES || scanned_bytes >= MAX_SEARCH_BYTES {
+                break;
+            }
             let Some(text) = self.read_search_text(relative) else {
                 continue;
             };
+            scanned_files += 1;
+            scanned_bytes = scanned_bytes.saturating_add(text.len());
             let display = relative.to_string_lossy().replace('\\', "/");
             for (index, line) in text.lines().enumerate() {
                 if matcher.is_match(line) {
@@ -938,6 +967,10 @@ impl LocalTools {
         let to_raw = &request.paths[1];
         let from = self.resolve_relative(from_raw)?;
         let to = self.resolve_relative(to_raw)?;
+        // 两端都要做祖先检查：跨设备回退不走 cap-std 的 rename，目标父目录若是
+        // 符号链接会把文件写到 workspace 外。
+        self.reject_symlink_ancestors(&from, from_raw)?;
+        self.reject_symlink_ancestors(&to, to_raw)?;
         self.reject_symlink(&from, from_raw)?;
         self.reject_symlink(&to, to_raw)?;
         // 移动的落点同样受语言用途约束（不能把 .py 挪到生产路径）。
@@ -962,7 +995,7 @@ impl LocalTools {
         match self.dir.rename(&from, &self.dir, &to) {
             Ok(()) => {}
             Err(error) if is_cross_device(&error) => {
-                self.copy_then_remove(&from, &to).map_err(|error| {
+                self.copy_then_remove(&from, &to, to_raw).map_err(|error| {
                     AgentError::Io(format!("move {from_raw} -> {to_raw}: {error}"))
                 })?;
             }
@@ -984,14 +1017,23 @@ impl LocalTools {
         })
     }
 
-    fn copy_then_remove(&self, from: &Path, to: &Path) -> Result<(), AgentError> {
-        let source = self.root.join(from);
-        let target = self.root.join(to);
-        std::fs::copy(&source, &target)
-            .map_err(|error| AgentError::Io(format!("copy {}: {error}", source.display())))?;
+    fn copy_then_remove(&self, from: &Path, to: &Path, to_raw: &str) -> Result<(), AgentError> {
+        // 跨设备回退不能用 std::fs::copy：它跟随符号链接、绕过 cap-std 的目录
+        // 句柄，也看不到硬链接。读源、写目标都走同一套守卫。
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        let mut source = self
+            .dir
+            .open_with(from, &options)
+            .map_err(|error| AgentError::Io(format!("copy {}: {error}", from.display())))?;
+        let mut bytes = Vec::new();
+        source
+            .read_to_end(&mut bytes)
+            .map_err(|error| AgentError::Io(format!("copy {}: {error}", from.display())))?;
+        self.write_bytes_safe(to, to_raw, &bytes)?;
         self.dir
             .remove_file(from)
-            .map_err(|error| AgentError::Io(format!("remove {}: {error}", source.display())))?;
+            .map_err(|error| AgentError::Io(format!("remove {}: {error}", from.display())))?;
         Ok(())
     }
 
@@ -1396,9 +1438,20 @@ impl LocalTools {
         let url = args["url"]
             .as_str()
             .ok_or_else(|| AgentError::Tool("download requires url".into()))?;
+        let trimmed = url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        // 只接受 http(s)；`file://` 会让下载器读本机文件，`-` 开头会被当成
+        // 下游命令的选项。参数一律用 `--` 终止选项解析。
+        if !(lower.starts_with("http://") || lower.starts_with("https://"))
+            || trimmed.starts_with('-')
+        {
+            return Err(AgentError::Tool(
+                "download requires an http(s) url that does not start with '-'".into(),
+            ));
+        }
         let command = std::env::var("TRIT_FLUXDOWN").unwrap_or_else(|_| "fluxdown".into());
-        let output = std::process::Command::new(&command)
-            .args(["add", "--local", url])
+        let output = std::process::Command::new(crate::child_env::resolve_program(&command))
+            .args(["add", "--local", "--", trimmed])
             .output()
             .map_err(|error| {
                 AgentError::Tool(format!(
@@ -1416,7 +1469,7 @@ impl LocalTools {
         Ok(ToolOutcome {
             call_id: request.call_id.clone(),
             tool: request.tool.clone(),
-            command: Some(format!("{command} add --local {url}")),
+            command: Some(format!("{command} add --local -- {trimmed}")),
             passed: true,
             assertions: 0,
             written_paths: Vec::new(),
@@ -1478,14 +1531,14 @@ fn is_cross_device(error: &std::io::Error) -> bool {
 fn shell_command(command: &str) -> Command {
     #[cfg(windows)]
     {
-        let mut process = Command::new("cmd");
+        let mut process = Command::new(crate::child_env::resolve_program("cmd"));
         process.args(["/C", command]);
         crate::child_env::sanitize(&mut process);
         process
     }
     #[cfg(not(windows))]
     {
-        let mut process = Command::new("sh");
+        let mut process = Command::new(crate::child_env::resolve_program("sh"));
         process.args(["-c", command]);
         crate::child_env::sanitize(&mut process);
         process
@@ -1599,13 +1652,37 @@ mod tests {
         let tools = LocalTools::new(config).unwrap();
         std::fs::write(root.join("a.txt"), "hello").unwrap();
         tools
-            .copy_then_remove(Path::new("a.txt"), Path::new("b.txt"))
+            .copy_then_remove(Path::new("a.txt"), Path::new("b.txt"), "b.txt")
             .unwrap();
         assert!(!root.join("a.txt").exists());
         assert_eq!(
             std::fs::read_to_string(root.join("b.txt")).unwrap(),
             "hello"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_path_refuses_symlink_ancestor_on_target() {
+        use std::os::unix::fs::symlink;
+        let root = temp("move-symlink-ancestor");
+        let outside = root
+            .parent()
+            .unwrap()
+            .join(format!("trit-move-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, root.join("link")).unwrap();
+        std::fs::write(root.join("a.txt"), "x").unwrap();
+        let mut config = WorkspaceConfig::new(&root);
+        config.allow_write = true;
+        let tools = LocalTools::new(config).unwrap();
+        let error = tools
+            .move_path(&ToolRequest::move_path("m", "a.txt", "link/b.txt"))
+            .unwrap_err();
+        assert!(error.to_string().contains("symlink ancestor"), "{error}");
+        let _ = std::fs::remove_dir_all(&outside);
         let _ = std::fs::remove_dir_all(root);
     }
 

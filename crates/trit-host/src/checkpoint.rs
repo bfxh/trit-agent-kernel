@@ -509,6 +509,7 @@ impl RewindJournal {
         std::fs::create_dir_all(dir)
             .map_err(|error| AgentError::Io(format!("rewind journal dir: {error}")))?;
         let path = dir.join(REWIND_JOURNAL);
+        repair_rewind_tail(&path)?;
         let records = read_rewind_records(&path)?;
         let seq = records.last().map_or(0, |record| record.seq);
         Ok(Self {
@@ -723,6 +724,57 @@ impl RewindJournal {
         file.write_all(line.as_bytes())
             .map_err(|error| AgentError::Io(format!("write rewind journal: {error}")))
     }
+}
+
+/// 修复崩溃留下的残缺尾行：只处理「文件末尾没有换行」的未完成写入。
+///
+/// 带换行的完整行一律不动——中间行损坏或未来 schema 必须在读取阶段
+/// fail closed，不能被静默截断。尾段本身能解析时只补一个换行（记录已
+/// 写完，只差换行落盘）；否则截掉这段未提交的写入。
+fn repair_rewind_tail(path: &Path) -> Result<(), AgentError> {
+    // 账本路径被换成符号链接时，下面的写入会截断链接目标（任意文件）。
+    if std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(AgentError::Io(format!(
+            "refusing symlink rewind journal {}",
+            path.display()
+        )));
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(AgentError::Io(format!("read {}: {error}", path.display())));
+        }
+    };
+    if matches!(bytes.last(), None | Some(b'\n')) {
+        return Ok(());
+    }
+    let tail_start = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |index| index + 1);
+    let complete = std::str::from_utf8(&bytes[tail_start..])
+        .ok()
+        .and_then(|text| serde_json::from_str::<RewindRecord>(text.trim()).ok())
+        .is_some_and(|record| record.schema == REWIND_SCHEMA);
+    if complete {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .map_err(|error| AgentError::Io(format!("open {}: {error}", path.display())))?;
+        return file
+            .write_all(b"\n")
+            .map_err(|error| AgentError::Io(format!("write {}: {error}", path.display())));
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|error| AgentError::Io(format!("open {}: {error}", path.display())))?;
+    file.set_len(tail_start as u64)
+        .map_err(|error| AgentError::Io(format!("truncate {}: {error}", path.display())))
 }
 
 fn read_rewind_records(path: &Path) -> Result<Vec<RewindRecord>, AgentError> {
@@ -1353,6 +1405,23 @@ mod tests {
         recorder.snapshot(root, "a.txt").unwrap();
         recorder.finish().unwrap();
         store
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewind_open_refuses_symlinked_journal() {
+        use std::os::unix::fs::symlink;
+        let store_dir = temp_root("rewind-symlink");
+        let target = store_dir.join("target.txt");
+        std::fs::write(&target, "keep").unwrap();
+        symlink(&target, store_dir.join(REWIND_JOURNAL)).unwrap();
+        let error = match RewindJournal::open(&store_dir) {
+            Ok(_) => panic!("symlinked rewind journal must be refused"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("symlink"), "{error}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(store_dir);
     }
 
     #[test]

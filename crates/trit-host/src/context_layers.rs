@@ -778,7 +778,7 @@ impl CacheTiers {
 /// `ttl_secs` / `max_entries` 为 0 表示不限制。旧版持久化 ledger 没有
 /// `last_accessed` 与 LRU 顺序，加载后按 0 处理：不参与 TTL 淘汰，直到
 /// 下一次观测刷新；容量淘汰前会先补齐 LRU 顺序。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheLedger {
     entries: BTreeMap<String, CacheStat>,
     #[serde(default)]
@@ -787,6 +787,18 @@ pub struct CacheLedger {
     ttl_secs: u64,
     #[serde(default)]
     max_entries: usize,
+}
+
+impl Default for CacheLedger {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            lru_order: Vec::new(),
+            ttl_secs: 0,
+            // 0 表示无界；默认必须有限，否则长会话的 ledger 会一直增长。
+            max_entries: 512,
+        }
+    }
 }
 
 impl CacheLedger {

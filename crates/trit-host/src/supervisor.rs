@@ -5,7 +5,7 @@
 //! 不做端口级零停机承诺，只保证自动恢复路径和可审计的重启次数。
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -749,6 +749,8 @@ pub enum SupervisorError {
 }
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+/// 单条 MCP JSON-RPC 行的字节上限；超过即视为协议违约并断开连接。
+const MAX_MCP_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MCP_SUPPORTED_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 
 #[cfg(unix)]
@@ -1099,11 +1101,30 @@ impl McpConnection {
         let reader_notifications = Arc::clone(&notifications);
         let reader_client = Arc::clone(&client);
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else {
-                    break;
+            let mut reader = BufReader::new(stdout);
+            let mut buffer = Vec::new();
+            loop {
+                buffer.clear();
+                // 单行没有上限时，一个畸形/恶意 MCP 帧就能把宿主内存吃光。
+                let read = match reader
+                    .by_ref()
+                    .take(MAX_MCP_LINE_BYTES as u64 + 1)
+                    .read_until(b'\n', &mut buffer)
+                {
+                    Ok(read) => read,
+                    Err(_) => break,
                 };
-                let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                if read == 0 {
+                    break;
+                }
+                if buffer.len() > MAX_MCP_LINE_BYTES {
+                    // 超长行视为协议违约：断开连接，让 supervisor 走重连/退避。
+                    break;
+                }
+                let Ok(line) = std::str::from_utf8(&buffer) else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
                     continue;
                 };
                 if let Some(method) = value.get("method").and_then(serde_json::Value::as_str) {

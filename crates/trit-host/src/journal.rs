@@ -143,6 +143,7 @@ impl MutationJournal {
                 JournalError::Io(format!("create {}: {error}", parent.display()))
             })?;
         }
+        repair_incomplete_tail(&path)?;
         let records = read_records(&path)?;
         let seq = records.last().map_or(0, |record| record.seq);
         Ok(Self { root, path, seq })
@@ -644,8 +645,16 @@ fn report_records(records: Vec<JournalRecord>) -> Result<JournalReport, JournalE
                 None => report.orphans += 1,
             },
             JournalPhase::Rollback => {
-                open.remove(&record.op_id);
-                report.rolled_back += 1;
+                if record.passed {
+                    open.remove(&record.op_id);
+                    report.rolled_back += 1;
+                } else if open.contains_key(&record.op_id) {
+                    // 回滚失败不能把 begin 从 in_doubt 里删掉；保留未闭合记录，
+                    // 让启动/推进路径继续 fail closed。
+                    report.failed += 1;
+                } else {
+                    report.orphans += 1;
+                }
             }
         }
     }
@@ -724,6 +733,60 @@ fn truncate(text: &str, limit: usize) -> String {
     let mut out: String = text.chars().take(limit).collect();
     out.push('…');
     out
+}
+
+/// 修复崩溃留下的残缺尾行：只处理「文件末尾没有换行」的未完成写入。
+///
+/// 带换行的完整行一律不动——中间行损坏或未来 schema 必须在读取阶段
+/// fail closed，不能被静默截断。尾段本身能解析时只补一个换行（记录已
+/// 写完，只差换行落盘）；否则截掉这段未提交的写入。
+fn repair_incomplete_tail(path: &Path) -> Result<(), JournalError> {
+    // 账本路径被换成符号链接时，下面的写入会截断链接目标（任意文件）。
+    if std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(JournalError::Io(format!(
+            "refusing symlink journal {}",
+            path.display()
+        )));
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(JournalError::Io(format!(
+                "read {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    if matches!(bytes.last(), None | Some(b'\n')) {
+        return Ok(());
+    }
+    let tail_start = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |index| index + 1);
+    let complete = std::str::from_utf8(&bytes[tail_start..])
+        .ok()
+        .and_then(|text| serde_json::from_str::<JournalRecord>(text.trim()).ok())
+        .is_some_and(|record| record.schema == JOURNAL_SCHEMA);
+    if complete {
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(path)
+            .map_err(|error| JournalError::Io(format!("open {}: {error}", path.display())))?;
+        return file
+            .write_all(b"\n")
+            .map_err(|error| JournalError::Io(format!("write {}: {error}", path.display())));
+    }
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|error| JournalError::Io(format!("open {}: {error}", path.display())))?;
+    file.set_len(tail_start as u64)
+        .map_err(|error| JournalError::Io(format!("truncate {}: {error}", path.display())))
 }
 
 fn read_records(path: &Path) -> Result<Vec<JournalRecord>, JournalError> {
@@ -814,6 +877,24 @@ mod tests {
             in_doubt: false,
             output: "ok".into(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_refuses_symlinked_journal() {
+        use std::os::unix::fs::symlink;
+        let root = root("symlink-journal");
+        let target = root.join("target.txt");
+        std::fs::write(&target, "keep").unwrap();
+        std::fs::create_dir_all(root.join(".agent")).unwrap();
+        symlink(&target, root.join(".agent/write-journal.jsonl")).unwrap();
+        let error = match MutationJournal::open(&root) {
+            Ok(_) => panic!("symlinked journal must be refused"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("symlink"), "{error}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

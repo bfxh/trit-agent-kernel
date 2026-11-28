@@ -227,7 +227,13 @@ impl SessionLog {
         let temporary =
             self.path
                 .with_extension(format!("tmp.{}.{}", std::process::id(), self.seq));
-        std::fs::write(&temporary, text).map_err(|error| self.io(error))?;
+        {
+            // 先落盘并 fsync，再原子替换；崩溃时宁可保留旧文件，也不留半份会话。
+            let mut file = std::fs::File::create(&temporary).map_err(|error| self.io(error))?;
+            file.write_all(text.as_bytes())
+                .map_err(|error| self.io(error))?;
+            file.sync_all().map_err(|error| self.io(error))?;
+        }
         match std::fs::rename(&temporary, &self.path) {
             Ok(()) => {}
             Err(_) => {
@@ -702,6 +708,26 @@ impl<M: Model, T: ToolExecutor> Session<M, T> {
         let index = self.state.next_turn();
         self.host.begin_turn(index, &turn.objective)?;
         let result = self.host.run_turn_with_session(turn, &mut self.log);
+        let complete = result
+            .as_ref()
+            .map(|outcome| outcome.judgment.is_complete())
+            .unwrap_or(false);
+        let end = self.host.end_turn(complete);
+        self.state = recover(&self.log.load()?)?;
+        let outcome = result?;
+        end?;
+        Ok(outcome)
+    }
+
+    /// 从最后一个未完成 turn 的断点续跑；不追加第二个 `TurnStarted`。
+    pub fn run_turn_resume(
+        &mut self,
+        turn: &TurnSpec,
+        resume: TurnResume,
+    ) -> Result<TurnOutcome, AgentError> {
+        let result = self
+            .host
+            .run_turn_resume_with_session(turn, &mut self.log, resume);
         let complete = result
             .as_ref()
             .map(|outcome| outcome.judgment.is_complete())

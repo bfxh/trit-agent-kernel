@@ -93,6 +93,7 @@ impl HttpMcpClient {
 
     /// 发现工具；成功后缓存 TTL 时间，失败不缓存。
     pub fn tools(&self) -> Result<Vec<McpTool>, AgentError> {
+        validate_http_mcp_url(&self.spec.url)?;
         let now = Instant::now();
         {
             let cache = self
@@ -134,6 +135,7 @@ impl HttpMcpClient {
     }
 
     pub fn call(&self, tool: &str, arguments: Value) -> Result<Value, AgentError> {
+        validate_http_mcp_url(&self.spec.url)?;
         self.initialize()?;
         let result = self.rpc("tools/call", json!({"name": tool, "arguments": arguments}))?;
         if result.get("isError").and_then(Value::as_bool) == Some(true) {
@@ -239,6 +241,39 @@ fn collect_sse_data(text: &str) -> Result<String, AgentError> {
         return Err(AgentError::Tool("HTTP MCP returned no SSE data".into()));
     }
     Ok(last)
+}
+
+/// HTTP MCP 端点只允许 https，或 loopback 上的明文 http。
+///
+/// 配置里的 `headers` 可能带 `Authorization`；明文发往非 loopback 等于把凭据
+/// 交给网络上的任意中间人。
+fn validate_http_mcp_url(url: &str) -> Result<(), AgentError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(AgentError::Tool("HTTP MCP url is empty".into()));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return Ok(());
+    }
+    if let Some(rest) = lower.strip_prefix("http://") {
+        let authority = rest.split(['/', '?']).next().unwrap_or("");
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let host = if let Some(rest) = host_port.strip_prefix('[') {
+            rest.split(']').next().unwrap_or("")
+        } else {
+            host_port.split(':').next().unwrap_or("")
+        };
+        if matches!(host, "127.0.0.1" | "localhost" | "::1") {
+            return Ok(());
+        }
+        return Err(AgentError::Tool(format!(
+            "plaintext http MCP url is only allowed on loopback: {trimmed}"
+        )));
+    }
+    Err(AgentError::Tool(format!(
+        "HTTP MCP url must use https (or loopback http): {trimmed}"
+    )))
 }
 
 #[cfg(test)]

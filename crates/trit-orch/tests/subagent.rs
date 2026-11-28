@@ -185,6 +185,9 @@ fn remote_endpoint_requires_https_or_loopback() {
     }
     for url in [
         "http://agents.example.com/run",
+        "http://localhost:80@evil.example/run",
+        "http://127.0.0.1@evil.example/run",
+        "http://[::1]:80@evil.example/run",
         "",
         "ftp://example.com",
         "https://",

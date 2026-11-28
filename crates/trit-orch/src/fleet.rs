@@ -164,7 +164,7 @@ where
         tasks.push(task);
     }
 
-    let mut runtime_config = RuntimeConfig::new(config.workers);
+    let mut runtime_config = RuntimeConfig::new(config.workers.min(64));
     if let Some(capacity) = config.capacity {
         runtime_config = runtime_config.with_capacity(capacity);
     }

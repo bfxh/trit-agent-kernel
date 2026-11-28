@@ -59,6 +59,13 @@ pub struct PortBridge {
 impl PortBridge {
     pub fn start(spec: &PortBridgeSpec) -> io::Result<Self> {
         let listen = resolve(&spec.listen)?;
+        // 端口桥没有鉴权；绑到非 loopback 等于把本地 MCP 端点暴露给网络。
+        if !listen.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "port bridge listen address must be loopback",
+            ));
+        }
         let target = resolve(&spec.target)?;
         let listener = TcpListener::bind(listen)?;
         listener.set_nonblocking(true)?;
