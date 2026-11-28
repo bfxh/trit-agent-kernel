@@ -1,0 +1,110 @@
+# 降低幻觉：证据绑定、工具验证与不确定性
+
+> 本文回答两个问题：外部论文里哪些方法真的能降低幻觉，以及本仓库哪些机制已经对应、哪些还缺。
+> 结论先行：**不靠「让模型别幻觉」的提示词，靠宿主可判定的证据**——完成声明必须绑定回执，
+> 回执由宿主执行并落 trace；证据不足时返回 `Unknown` 而不是「完成」。
+
+## 1. 幻觉的工程定义
+
+按本仓库的判定语言，幻觉分三类：
+
+| 类型 | 表现 | 宿主能否判定 |
+| --- | --- | --- |
+| 事实幻觉 | 编造不存在的文件、API、命令输出 | 能：文件/命令回执可复算 |
+| 状态幻觉 | 声称「已改」「已跑」「已通过」，但实际没发生 | 能：写 journal / 工具回执 / trace 可对账 |
+| 过度自信 | 证据不足或互相冲突，仍声称完成 | 能：证据 rails 聚合出 `Unknown` / `Conflicted` |
+
+对应到本仓库：`CompletionClaim` 的 `backed` / `passed` / `conflicted` 必须由宿主填写，
+模型只能提交 **criterion 请求**；`Manual` 断言永远不能单独证明完成。
+
+## 2. 论文里的方法
+
+| 方法 | 论文 | 核心机制 | 对本仓库的启发 |
+| --- | --- | --- | --- |
+| Self-RAG | [arXiv:2310.11511](https://arxiv.org/abs/2310.11511) | 按需检索 + reflection token：是否需要检索、检索内容是否支持、回答是否有用 | 证据不足时触发「再检索 / 再验证」，而不是硬答；引用准确率可单独度量 |
+| Chain-of-Verification (CoVe) | [arXiv:2309.11495](https://arxiv.org/abs/2309.11495) | 先起草，再生成验证问题，**独立**回答验证问题，最后修正 | 同一 criterion 的多次回执必须独立产生，不能拿同一次调用自证 |
+| CRITIC | [arXiv:2305.11738](https://arxiv.org/abs/2305.11738) | 用外部工具（搜索、代码解释器）批评初稿，再按反馈修正 | 验证命令必须由宿主执行并记录 exit code / stderr，模型不能自报 |
+| FLARE | [arXiv:2305.06983](https://arxiv.org/abs/2305.06983) | 生成过程中按置信度触发检索 | 低置信（证据少、缓存命中低、回执不一致）时返回 `Unknown` 并建议再检索 |
+| Self-Consistency | [arXiv:2203.11171](https://arxiv.org/abs/2203.11171) | 多路径采样后投票/边缘化 | 成本高；可只对关键 criterion 做「多回执一致率」，低于阈值不背书 |
+| Semantic entropy | [arXiv:2302.09664](https://arxiv.org/abs/2302.09664) | 对语义簇估计不确定性，识别可能幻觉 | 用「多回执语义是否一致」近似不确定性，而不是模型自报置信度 |
+| RAG survey | [arXiv:2312.10997](https://arxiv.org/abs/2312.10997) | 检索增强的边界与失败模式 | 检索到 ≠ 用到；上下文是否真的进入请求要有 receipt |
+| PhD | [arXiv:2403.11116](https://arxiv.org/abs/2403.11116) | 用「似是而非 / 错误上下文」构造幻觉评估集 | 反例集要包含「上下文看起来对、实际错」的样本 |
+
+共同点：**外部可验证信号**（检索、工具、独立验证、投票/一致性）比「让模型反思」可靠；
+反思本身也可能编造理由。
+
+## 3. 本仓库已实现的映射
+
+| 论文机制 | 本仓库实现 | 位置 |
+| --- | --- | --- |
+| 证据绑定 | `CompletionClaim.criteria[].backed/passed/conflicted` 由宿主填写；`claim_rails` 映射为 `Passed/Refuted/Conflicted/Inconclusive` | `crates/trit-reasonix/src/lib.rs` |
+| 三值 / Belnap 裁决 | `EvidenceRails` 聚合；`is_complete()` 只在 `Proved`；`Neither` / `Conflicted` 都不算完成 | `crates/trit-orch/src/evidence_rails.rs`、`observation.judgment` |
+| 独立验证（CoVe） | `CriterionKind::Verification { command }` 的回执由宿主工具执行；同一 criterion 可有多条回执聚合 | `crates/trit-host/src/lib.rs` 的 `claim_backing` |
+| 工具批评（CRITIC） | verification 命令通过只读 `ToolRequest::verification` 执行；`read_only` 来自工具静态属性，模型参数不可自报 | `crates/trit-host/src/tools.rs`、`openai.rs` 的 `bash_read_only_argument_is_ignored` |
+| 引用定位 | `locator`（`Lx` / `Lx-Ly` / `text:<片段>`）校验证据文件的行号/片段；`sha256` 校验内容 | `crates/trit-orch/src/alignment.rs` |
+| 状态对账 | write claim / lease / mutation journal：声称写过的必须有 `begin/finish`，崩溃后 `in_doubt` fail-closed | `crates/trit-host/src/permissions.rs`、`journal.rs` |
+| 审计轨迹 | `TraceEvent` 双时间（`event_time` / `observed_at`）、因果边、缺口、重放；`TraceEventStore` 目录锁串行化 | `crates/trit-orch/src/trace.rs`、`trace_store.rs` |
+| 上下文复用信号 | `CacheLedger` 校准 prefix 命中率；`hit_potential` 三值化；低命中触发 `LowCacheHit` 选批压力 | `crates/trit-host/src/context_layers.rs` |
+| 反例测试 | 空 `Diff`、零断言、超时、断流、`conflicted`、故障注入等用例 | `crates/trit-host/tests/*`、`crates/trit-orch/tests/*` |
+
+## 4. 还可落地的改进（按优先级）
+
+### P0：证据链
+
+1. **criterion 级回执强制**：每个 `Verification` / `Diff` criterion 至少一条宿主回执；`Manual`
+   永远只进 `Inconclusive`（已有，保持）。
+2. **引用定位默认化**：对「文件存在 / 行号 / 片段」类证据，默认要求 `locator` 或 `sha256`，
+   缺定位的 claim 降为 `Unknown`。
+3. **回执来源校验**：claim 的 criterion 必须来自 `ToolRequest` 回执（call_id 对账），
+   不能由模型文本直接构造（已有 `claim_backing` 的对账，建议补「来源 call_id 必填」测试）。
+
+### P1：不确定性与再验证
+
+4. **低置信触发再验证**：`cache` 低命中、exact 样本 < 3、多回执不一致时返回 `Unknown`，
+   并在 brief 里建议「再检索 / 再运行验证命令」（对应 FLARE / Self-RAG）。
+5. **criterion 级一致率**：同一 criterion 的多条回执做一致率统计，低于阈值不背书
+   （Self-Consistency 的廉价版，只对关键 criterion 做）。
+6. **语义不确定性**：多回执的「结论」做语义聚类（而非 token 级），簇数 > 1 时返回
+   `Conflicted`（semantic entropy 的工程近似）。
+
+### P2：自检与外部工具
+
+7. **CoVe 式独立验证问题**：宿主为每个 criterion 生成独立验证问题（例如「该命令是否真的
+   以 0 退出？」），用独立回执回答；禁止同一次调用的输出自证。
+8. **CRITIC 式工具反馈**：verification 必须记录 exit code / stderr 摘要；失败回执不能
+   被改写成通过。
+9. **检索确实进入请求**：context receipt 记录哪些 item 进入请求、是否被裁剪；缓存命中只
+   说明「复用」，不说明「用到了」。
+
+### P3：评估
+
+10. **反幻觉 golden 集**：空 `Diff`、零断言、超时、断流、`conflicted`、低缓存命中、
+    工具输出与 claim 不一致、错误上下文（PhD 风格）等反例，断言 `Refuted` / `Unknown`。
+11. **缓存命中测试**：命中率边界、窗口截断、置信阈值、空窗口、精确/估计样本分离
+    （见 `crates/trit-host/tests/context_layers.rs`）。
+
+## 5. 明确不做
+
+- 不采用模型自报的置信度（「我很确定」）。
+- 不把 CoT 长度、措辞、格式当证据。
+- 不把缓存命中当事实证据——它只是「上下文被复用」的信号。
+- 不自动接受 `Manual` 断言。
+- 不允许模型自报 `read_only` / 完成状态（已有测试固定）。
+
+## 6. 参考
+
+- Asai et al. *Self-RAG: Learning to Retrieve, Generate, and Critique through Self-Reflection.* arXiv:2310.11511.
+- Dhuliawala et al. *Chain-of-Verification Reduces Hallucination in Large Language Models.* arXiv:2309.11495.
+- Gou et al. *CRITIC: Large Language Models Can Self-Correct with Tool-Interactive Critiquing.* arXiv:2305.11738.
+- Jiang et al. *Active Retrieval Augmented Generation (FLARE).* arXiv:2305.06983.
+- Wang et al. *Self-Consistency Improves Chain of Thought Reasoning in Language Models.* arXiv:2203.11171.
+- Kuhn et al. *Semantic Uncertainty: Linguistic Invariances for Uncertainty Estimation in Natural Language Generation.* arXiv:2302.09664.
+- Gao et al. *Retrieval-Augmented Generation for Large Language Models: A Survey.* arXiv:2312.10997.
+- Liu et al. *PhD: A ChatGPT-Prompted Visual hallucination Evaluation Dataset.* arXiv:2403.11116.
+
+## 7. 与现有文档的关系
+
+- `docs/TRACE-AND-TIME.md`：双时间、因果、缺口、重放——审计「何时观察到什么」。
+- `docs/AGENT-TASKS/S-*.md`：S 级四门槛（独立 oracle、性质测试、性能预算、负结果入册）。
+- `docs/FRONTEND-CONTRACT.md`：能力门禁与三态渲染。
+- `docs/SESSION-ARCHIVE.md`、`docs/SESSION-INDEX.md`：会话汇总/投影，供反幻觉评估取样。

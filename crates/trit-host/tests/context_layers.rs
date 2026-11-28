@@ -1037,3 +1037,80 @@ fn cache_ledger_compress_retains_confidence_and_respects_budget() {
     assert!(budgeted.summary.contains("p|m|high"));
     assert!(budgeted.summary.contains("p|m|none"));
 }
+
+#[test]
+fn cache_stat_hit_rate_boundaries() {
+    let empty = trit_host::CacheWindowStats::default();
+    assert_eq!(empty.hit_rate_bp(), 0);
+    assert_eq!(empty.calibrated_hit_rate_bp(), 0);
+    assert_eq!(empty.confidence(), Ternary::False);
+
+    let all_hit = trit_host::CacheWindowStats {
+        samples: 3,
+        exact_samples: 3,
+        cache_hit_tokens: 300,
+        cache_miss_tokens: 0,
+        exact_hit_tokens: 300,
+        exact_miss_tokens: 0,
+    };
+    assert_eq!(all_hit.hit_rate_bp(), 10_000);
+    assert_eq!(all_hit.calibrated_hit_rate_bp(), 10_000);
+    assert_eq!(all_hit.confidence(), Ternary::True);
+
+    let all_miss = trit_host::CacheWindowStats {
+        samples: 1,
+        exact_samples: 1,
+        cache_hit_tokens: 0,
+        cache_miss_tokens: 100,
+        exact_hit_tokens: 0,
+        exact_miss_tokens: 100,
+    };
+    assert_eq!(all_miss.hit_rate_bp(), 0);
+    assert_eq!(all_miss.calibrated_hit_rate_bp(), 0);
+    assert_eq!(all_miss.confidence(), Ternary::Unknown);
+}
+
+#[test]
+fn cache_confidence_requires_three_exact_samples() {
+    for (exact, expected) in [
+        (0u64, Ternary::False),
+        (1, Ternary::Unknown),
+        (2, Ternary::Unknown),
+        (3, Ternary::True),
+    ] {
+        let stats = trit_host::CacheWindowStats {
+            samples: exact,
+            exact_samples: exact,
+            ..trit_host::CacheWindowStats::default()
+        };
+        assert_eq!(stats.confidence(), expected, "exact_samples={exact}");
+    }
+}
+
+#[test]
+fn windowed_respects_max_samples() {
+    let mut ledger = trit_host::CacheLedger::default();
+    for (hit, miss) in [(100u64, 0u64), (0, 100), (50, 50)] {
+        record_cache(&mut ledger, "window-limit", hit, miss, false);
+    }
+    let stat = ledger.stat_for("p", "m", "window-limit").unwrap();
+    let window = stat.windowed(
+        None,
+        trit_host::CacheWindow {
+            max_samples: 1,
+            max_age_ms: None,
+        },
+    );
+    assert_eq!(window.samples, 1);
+    assert_eq!(window.hit_rate_bp(), 5_000);
+}
+
+#[test]
+fn windowed_empty_has_zero_rates() {
+    let stat = trit_host::CacheStat::default();
+    let window = stat.windowed(None, trit_host::CacheWindow::default());
+    assert_eq!(window.samples, 0);
+    assert_eq!(window.hit_rate_bp(), 0);
+    assert_eq!(window.calibrated_hit_rate_bp(), 0);
+    assert_eq!(window.confidence(), Ternary::False);
+}
