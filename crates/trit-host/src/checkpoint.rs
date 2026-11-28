@@ -1504,6 +1504,8 @@ mod tests {
         assert_eq!(status.in_doubt[0].planned, ["a.txt"]);
         assert_eq!(status.in_doubt[0].touched_paths(), ["a.txt"]);
 
+        // 写者退出后再让 rewind 拿锁；in_doubt 仍必须拦住下一次回退。
+        drop(journal);
         let error = store.rewind_code(&root, 0).unwrap_err();
         match error {
             AgentError::SessionState(message) => {
@@ -1568,6 +1570,8 @@ mod tests {
         journal.applying(op_id, 0, "a.txt").unwrap();
         journal.applying(op_id, 0, "b.txt").unwrap();
 
+        // 模拟崩溃后进程退出：释放写锁，再交给恢复入口。
+        drop(journal);
         let store = CheckpointStore::open(&store_dir).unwrap();
         let recovery = store.recover_rewind(&root).unwrap();
         assert_eq!(recovery.attempted, 1);
@@ -1615,6 +1619,8 @@ mod tests {
             );
         std::fs::write(store_dir.join(REWIND_JOURNAL), text).unwrap();
 
+        // 崩溃/退出后写锁释放，恢复入口才是下一个写者。
+        drop(journal);
         let store = CheckpointStore::open(&store_dir).unwrap();
         let recovery = store.recover_rewind(&root).unwrap();
         assert_eq!(recovery.recovered, 0, "{recovery:?}");
@@ -1637,7 +1643,12 @@ mod tests {
         let second = RewindJournal::open(&store_dir);
         assert!(second.is_err(), "second writer must be rejected");
         // 只读状态查询不受影响。
-        assert!(RewindJournal::open_readonly(&store_dir).unwrap().report().is_ok());
+        assert!(
+            RewindJournal::open_readonly(&store_dir)
+                .unwrap()
+                .report()
+                .is_ok()
+        );
         drop(_holder);
         // 持有者释放后可再次获得写锁。
         assert!(RewindJournal::open(&store_dir).is_ok());
@@ -1658,6 +1669,8 @@ mod tests {
         // 备份文件被外部清掉：恢复必须失败并保持 in_doubt，而不是假装好了。
         std::fs::remove_dir_all(store_dir.join(REWIND_BACKUP_DIR)).unwrap();
 
+        // 写者退出后才能让恢复入口拿锁。
+        drop(journal);
         let store = CheckpointStore::open(&store_dir).unwrap();
         let recovery = store.recover_rewind(&root).unwrap();
         assert_eq!(recovery.recovered, 0);
