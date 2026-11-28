@@ -97,7 +97,10 @@ pub fn run_archive(options: ArchiveOptions) -> Result<ArchiveReport, AgentError>
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0);
-    let cutoff = now_ms.saturating_sub(options.keep_days.saturating_mul(DAY_MS));
+    // keep_days == 0 表示「不按年龄筛选」，而不是「早于现在」：后者会把同一毫秒
+    // 写出的会话漏掉（CI 上偶发候选为空）。
+    let cutoff = (options.keep_days > 0)
+        .then(|| now_ms.saturating_sub(options.keep_days.saturating_mul(DAY_MS)));
 
     let mut summary = ArchiveSummary {
         roots: roots
@@ -136,7 +139,9 @@ pub fn run_archive(options: ArchiveOptions) -> Result<ArchiveReport, AgentError>
     let mut candidates = Vec::new();
     if let Some(dir) = archive_dir.as_deref() {
         for entry in &scanned.sessions {
-            if entry.modified_ms >= cutoff {
+            if let Some(cutoff) = cutoff
+                && entry.modified_ms >= cutoff
+            {
                 continue;
             }
             let source = PathBuf::from(&entry.path);
