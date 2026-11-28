@@ -228,6 +228,15 @@ B7.5 ─> B7.6 Delegation ─> B7.8 Surfaces / diagnostics
   `records` + `turns` 全量行转储，投影缺失或被篡改时 `matches=false`。
   CLI 为 `session-index --session <jsonl> --db <path> [--rebuild|--verify]`，
   校验不一致或投影缺失时退出 1。见 `docs/SESSION-INDEX.md`。
+- 已落地（第八刀，崩溃恢复的三处 fail-closed 收紧）：并行工具批次在真正执行前先把
+  每个请求落盘为 `ToolRequested`、完成效果声明并把 attempt 置为 `Sending`，崩溃后
+  恢复器能看到整批可能已产生副作用的请求，而不是只看到先跑完的那几个；mutation /
+  rewind 账本在打开时修复崩溃残尾（只处理末尾无换行的残段，可解析则补换行，否则截到
+  最后一个完整记录边界），带换行的完整行与未知 schema 保持原样、继续 fail-closed；
+  write journal 的 `rollback` 只有成功（`passed`）才移出 `in_doubt`，回滚失败改为计入
+  `failed` 并保留未闭合 `begin`。fleet 续跑改为只读 `classify_session`：文件缺失才新起，
+  同任务未收尾 turn 续跑，日志损坏、断点属于别的任务或 turn 已收尾一律拒绝启动，
+  不再静默归档后重跑；CLI `--resume` 也走 `run_turn_resume`，不追加第二个 `TurnStarted`。
 - 仍待补：history 归档（跨会话汇总与冷数据搬迁）；Go 宿主 sidecar 的目录/文件布局
   属跨仓项，不在本内核范围。
 - 依赖：B7.3；与 B7.4 联动。

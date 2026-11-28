@@ -713,6 +713,26 @@ impl<M: Model, T: ToolExecutor> Session<M, T> {
         Ok(outcome)
     }
 
+    /// 从最后一个未完成 turn 的断点续跑；不追加第二个 `TurnStarted`。
+    pub fn run_turn_resume(
+        &mut self,
+        turn: &TurnSpec,
+        resume: TurnResume,
+    ) -> Result<TurnOutcome, AgentError> {
+        let result = self
+            .host
+            .run_turn_resume_with_session(turn, &mut self.log, resume);
+        let complete = result
+            .as_ref()
+            .map(|outcome| outcome.judgment.is_complete())
+            .unwrap_or(false);
+        let end = self.host.end_turn(complete);
+        self.state = recover(&self.log.load()?)?;
+        let outcome = result?;
+        end?;
+        Ok(outcome)
+    }
+
     /// 删除 `turn` 及之后的会话事件；`turn` 是 0-based 的已存在 turn。
     pub fn truncate_before_turn(&mut self, turn: usize) -> Result<usize, AgentError> {
         self.log.truncate_before_turn(turn)?;

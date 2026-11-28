@@ -1102,6 +1102,52 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                     .tool_calls
                     .iter()
                     .all(|request| crate::tools::is_parallel_tool(&request.tool));
+            let mut prepared_attempts: Vec<Option<trit_orch::Attempt>> =
+                Vec::with_capacity(proposal.tool_calls.len());
+            if parallel_batch {
+                // 批次执行前先把每个请求落盘并把效果意图置为 Sending；崩溃后
+                // 恢复器能看到所有可能已经产生副作用的请求。
+                for request in &proposal.tool_calls {
+                    log_session(
+                        &mut session,
+                        SessionEvent::ToolRequested {
+                            step,
+                            request: request.clone(),
+                        },
+                    )?;
+                    if let Some((next_plan, next_snapshot, operation)) =
+                        declare_effect(&plan, &snapshot, &turn.task, request)?
+                    {
+                        plan = next_plan;
+                        snapshot = next_snapshot;
+                        if let Some(observation) = snapshot.observations.get_mut(&turn.task) {
+                            observation.epoch = plan
+                                .task(&turn.task)
+                                .map(|task| task.epoch)
+                                .unwrap_or(observation.epoch);
+                        }
+                        log_session(
+                            &mut session,
+                            SessionEvent::PlanPatched {
+                                revision: plan.revision(),
+                                task: turn.task.clone(),
+                                operation,
+                            },
+                        )?;
+                        brief = brief_for(&plan, &snapshot, &limits, &turn.task)?;
+                    }
+                    let host_call = request.host_call(&turn.task);
+                    let attempt = match host_call.effect_spec() {
+                        Some(effect) => {
+                            let attempt = ledger.prepare(&turn.task, 0, &effect.operation, 1)?;
+                            ledger.mark_sending(&attempt, 1)?;
+                            Some(attempt)
+                        }
+                        None => None,
+                    };
+                    prepared_attempts.push(attempt);
+                }
+            }
             let mut batched = if parallel_batch {
                 self.tools
                     .execute_batch(&proposal.tool_calls)
@@ -1112,42 +1158,48 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                 Vec::new()
             };
             for (index, request) in proposal.tool_calls.iter().enumerate() {
-                log_session(
-                    &mut session,
-                    SessionEvent::ToolRequested {
-                        step,
-                        request: request.clone(),
-                    },
-                )?;
-                if let Some((next_plan, next_snapshot, operation)) =
-                    declare_effect(&plan, &snapshot, &turn.task, request)?
-                {
-                    plan = next_plan;
-                    snapshot = next_snapshot;
-                    if let Some(observation) = snapshot.observations.get_mut(&turn.task) {
-                        observation.epoch = plan
-                            .task(&turn.task)
-                            .map(|task| task.epoch)
-                            .unwrap_or(observation.epoch);
-                    }
+                if !parallel_batch {
                     log_session(
                         &mut session,
-                        SessionEvent::PlanPatched {
-                            revision: plan.revision(),
-                            task: turn.task.clone(),
-                            operation,
+                        SessionEvent::ToolRequested {
+                            step,
+                            request: request.clone(),
                         },
                     )?;
-                    brief = brief_for(&plan, &snapshot, &limits, &turn.task)?;
-                }
-                let host_call = request.host_call(&turn.task);
-                let attempt = match host_call.effect_spec() {
-                    Some(effect) => {
-                        let attempt = ledger.prepare(&turn.task, 0, &effect.operation, 1)?;
-                        ledger.mark_sending(&attempt, 1)?;
-                        Some(attempt)
+                    if let Some((next_plan, next_snapshot, operation)) =
+                        declare_effect(&plan, &snapshot, &turn.task, request)?
+                    {
+                        plan = next_plan;
+                        snapshot = next_snapshot;
+                        if let Some(observation) = snapshot.observations.get_mut(&turn.task) {
+                            observation.epoch = plan
+                                .task(&turn.task)
+                                .map(|task| task.epoch)
+                                .unwrap_or(observation.epoch);
+                        }
+                        log_session(
+                            &mut session,
+                            SessionEvent::PlanPatched {
+                                revision: plan.revision(),
+                                task: turn.task.clone(),
+                                operation,
+                            },
+                        )?;
+                        brief = brief_for(&plan, &snapshot, &limits, &turn.task)?;
                     }
-                    None => None,
+                }
+                let attempt = if parallel_batch {
+                    prepared_attempts.get_mut(index).and_then(Option::take)
+                } else {
+                    let host_call = request.host_call(&turn.task);
+                    match host_call.effect_spec() {
+                        Some(effect) => {
+                            let attempt = ledger.prepare(&turn.task, 0, &effect.operation, 1)?;
+                            ledger.mark_sending(&attempt, 1)?;
+                            Some(attempt)
+                        }
+                        None => None,
+                    }
                 };
                 let outcome = if parallel_batch {
                     match batched.get_mut(index).and_then(Option::take) {

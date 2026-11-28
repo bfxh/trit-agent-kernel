@@ -806,7 +806,17 @@ fn run() -> Result<(), Box<dyn Error>> {
             .with_context(context)
             .with_write_claim(write_claim.clone())
             .with_cache_ledger(Arc::clone(&shared_cache_ledger));
-        let outcome = session.run_turn(&turn)?;
+        let outcome = if resume {
+            let records = session.log().load()?;
+            match trit_host::resume_turn(&records)? {
+                Some(resume) if resume.task == turn.task => {
+                    session.run_turn_resume(&turn, resume)?
+                }
+                _ => session.run_turn(&turn)?,
+            }
+        } else {
+            session.run_turn(&turn)?
+        };
         let ledger = session.cache_ledger();
         (outcome, Some(ledger))
     } else if let Some(shared) = context_agent.as_ref() {
