@@ -297,13 +297,17 @@ fn is_loopback_http(url: &str) -> bool {
         && matches!(authority_host(url), "127.0.0.1" | "localhost" | "::1")
 }
 
-/// 从 `scheme://authority/path` 里取出 host（处理 IPv6 方括号）。
+/// 从 `scheme://authority/path` 里取出 host（处理 IPv6 方括号与 userinfo）。
+///
+/// URL 的 authority 允许 `user:pass@host:port`；必须丢掉最后一个 `@` 之前的
+/// userinfo，否则 `http://localhost:80@evil.example/` 会被误判成 loopback。
 fn authority_host(url: &str) -> &str {
     let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or("");
-    let authority = rest.split('/').next().unwrap_or("");
-    if let Some(rest) = authority.strip_prefix('[') {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(rest) = host_port.strip_prefix('[') {
         rest.split(']').next().unwrap_or("")
     } else {
-        authority.split(':').next().unwrap_or("")
+        host_port.split(':').next().unwrap_or("")
     }
 }

@@ -741,6 +741,16 @@ fn truncate(text: &str, limit: usize) -> String {
 /// fail closed，不能被静默截断。尾段本身能解析时只补一个换行（记录已
 /// 写完，只差换行落盘）；否则截掉这段未提交的写入。
 fn repair_incomplete_tail(path: &Path) -> Result<(), JournalError> {
+    // 账本路径被换成符号链接时，下面的写入会截断链接目标（任意文件）。
+    if std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(JournalError::Io(format!(
+            "refusing symlink journal {}",
+            path.display()
+        )));
+    }
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -867,6 +877,24 @@ mod tests {
             in_doubt: false,
             output: "ok".into(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_refuses_symlinked_journal() {
+        use std::os::unix::fs::symlink;
+        let root = root("symlink-journal");
+        let target = root.join("target.txt");
+        std::fs::write(&target, "keep").unwrap();
+        std::fs::create_dir_all(root.join(".agent")).unwrap();
+        symlink(&target, root.join(".agent/write-journal.jsonl")).unwrap();
+        let error = match MutationJournal::open(&root) {
+            Ok(_) => panic!("symlinked journal must be refused"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("symlink"), "{error}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -11,6 +11,9 @@ use super::types::{
     RuntimeTask, TaskFailure,
 };
 
+/// 单次调度的 worker 线程上限：`--workers` 来自命令行，必须有界。
+const MAX_WORKERS: usize = 64;
+
 struct Shared {
     jobs: Vec<Option<Job>>,
     ready: BinaryHeap<(i32, String, usize)>,
@@ -65,6 +68,8 @@ pub fn run_with_config(
     if workers == 0 {
         return Err(ScheduleError::NoWorkers.into());
     }
+    // 上限防止 `--workers 100000` 直接 spawn 出同样多的线程。
+    let workers = workers.min(MAX_WORKERS);
     if tasks.len() > MAX_TASKS {
         return Err(ScheduleError::TooManyTasks(tasks.len()).into());
     }

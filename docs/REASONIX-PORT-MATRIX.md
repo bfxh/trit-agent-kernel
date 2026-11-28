@@ -237,6 +237,20 @@ B7.5 ─> B7.6 Delegation ─> B7.8 Surfaces / diagnostics
   `failed` 并保留未闭合 `begin`。fleet 续跑改为只读 `classify_session`：文件缺失才新起，
   同任务未收尾 turn 续跑，日志损坏、断点属于别的任务或 turn 已收尾一律拒绝启动，
   不再静默归档后重跑；CLI `--resume` 也走 `run_turn_resume`，不追加第二个 `TurnStarted`。
+- 已落地（第九刀，安全边界加固）：按外部审计逐条收紧 26 处边界——写声明对 shell
+  文本先拒绝变量/命令替换、命令串联、通配与二级解释器（claim 下的 shell 不再是通用
+  执行通道）；远程端点先剥离 URL userinfo 再判定 loopback，`remote-ledger` 非 loopback
+  绑定强制带 token；`move_path` 两端检查祖先符号链接，跨设备回退改走 cap-std 与同一套
+  写守卫；账本打开时拒绝符号链接，避免残尾修复截断任意文件；`read_file` 加 8MiB 上限
+  并检查祖先符号链接，检索基路径同样处理；`download` 只接受 http(s)、用 `--` 终止选项
+  并在 claim 下 fail-closed；浏览器导航拦截 loopback/私网/链路本地/云元数据；MCP stdio
+  单行与 WebSocket 单消息加大小上限；`cmd` / `sh` / `git` 与 `TRIT_*` 程序统一经 PATH
+  解析到绝对路径（规避 Windows 当前目录劫持）；权限 subject 归一化空白与 `./` 前缀；
+  浏览器临时目录改随机并原子创建；appcontainer 清单拒绝符号链接、只接受命名空间内的
+  名字；runtime / fleet 的 workers 封顶 64；端口桥拒绝非 loopback；HTTP MCP 只允许
+  https 或 loopback 明文；lease / journal 开关改用显式「可能写盘」工具集；会话截断
+  fsync 后原子替换；检索增加总文件/字节上限；`remote-serve` / `remote-ledger` 支持
+  token 环境变量。
 - 仍待补：history 归档（跨会话汇总与冷数据搬迁）；Go 宿主 sidecar 的目录/文件布局
   属跨仓项，不在本内核范围。
 - 依赖：B7.3；与 B7.4 联动。

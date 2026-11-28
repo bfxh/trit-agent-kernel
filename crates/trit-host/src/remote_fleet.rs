@@ -471,7 +471,12 @@ where
         )?),
         None => None,
     };
-    let result = execute(plan, FleetConfig::new(config.workers), cancel, runner);
+    let result = execute(
+        plan,
+        FleetConfig::new(config.workers.min(64)),
+        cancel,
+        runner,
+    );
     if let Some(monitor) = monitor {
         monitor.stop();
     }

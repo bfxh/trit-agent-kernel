@@ -48,7 +48,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -287,6 +287,29 @@ impl LedgerServer {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "ledger token is blank",
+            ));
+        }
+        let bind_addrs: Vec<SocketAddr> = config
+            .bind
+            .to_socket_addrs()
+            .map_err(|error| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid bind address {:?}: {error}", config.bind),
+                )
+            })?
+            .collect();
+        if bind_addrs.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("bind address {:?} resolved to nothing", config.bind),
+            ));
+        }
+        // 非 loopback 监听等于把跨机权威账本暴露到网络；没有 token 时直接拒绝启动。
+        if config.token.is_none() && bind_addrs.iter().any(|addr| !addr.ip().is_loopback()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "non-loopback bind requires a bearer token",
             ));
         }
         if config.max_entries == 0 {

@@ -224,12 +224,12 @@ fn claim_fails_closed_when_shell_targets_cannot_be_extracted() {
         );
     }
 
-    // 引号污染的目标仍然落到 `src/` 前缀下：真实写入确实在 claim 内，放行是对的。
-    // 这条断言的作用是钉住"引号不会让 claim 误判到别处"，而不是要求拒绝。
+    // 二级解释器把真实命令藏在字符串里：即使字面目标在 claim 内，也无法证明
+    // 没有第二条写命令，必须 fail closed。
     for command in ["eval 'echo x > src/a.py'", "sh -c \"echo x > src/a.py\""] {
         assert!(
-            claim.allows_request(&shell(command)),
-            "{command} 的目标仍应在 claim 内"
+            !claim.allows_request(&shell(command)),
+            "{command} 含二级解释器，必须被 claim 拒绝"
         );
     }
     cleanup(&root);

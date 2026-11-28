@@ -66,13 +66,14 @@ impl PermissionPolicy {
         let subject = request
             .command
             .as_deref()
-            .or_else(|| request.paths.first().map(String::as_str));
+            .or_else(|| request.paths.first().map(String::as_str))
+            .map(normalize_subject);
         let matches = |rule: &PermissionRule| {
             (rule.tool == "*" || rule.tool == request.tool)
                 && rule
                     .subject
                     .as_deref()
-                    .is_none_or(|expected| Some(expected) == subject)
+                    .is_none_or(|expected| Some(normalize_subject(expected)) == subject)
         };
         // deny 永远优先于 allow/模式回退。
         for decision in [
@@ -267,7 +268,12 @@ impl WriteClaim {
             let Some(command) = request.command.as_deref() else {
                 return false;
             };
-            // 升级：能提取到写入目标时，要求全部落在 claim 内；提取不到仍 fail closed。
+            // 文本判据必须先把「路径可被 shell 改写」的语法挡掉：变量/命令替换、
+            // 命令串联、通配与子 shell 都能让字面目标与真实目标不一致。
+            if !shell_text_is_statically_bounded(command) {
+                return false;
+            }
+            // 能提取到写入目标时，要求全部落在 claim 内；提取不到仍 fail closed。
             let targets = crate::tech_stack::shell_write_targets(command);
             return !targets.is_empty() && targets.iter().all(|path| self.allows_path(path));
         }
@@ -302,6 +308,8 @@ impl WriteClaim {
             "move_path" => {
                 request.paths.len() == 2 && request.paths.iter().all(|path| self.allows_path(path))
             }
+            // 下载器自己决定落盘路径，claim 看不到；claim 模式下 fail closed。
+            "download" => false,
             _ => true,
         }
     }
@@ -432,7 +440,8 @@ impl<T> ClaimingTools<T> {
 
 impl<T: ToolExecutor> ToolExecutor for ClaimingTools<T> {
     fn execute(&mut self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
-        if !request.read_only
+        let may_write = request_may_write(request);
+        if may_write
             && let Some(lease) = self.lease.as_ref()
             && !lease.check()
         {
@@ -444,7 +453,7 @@ impl<T: ToolExecutor> ToolExecutor for ClaimingTools<T> {
                 "write claim does not allow this path or shell command",
             ));
         }
-        let entry = if request.read_only {
+        let entry = if !may_write {
             None
         } else {
             match self.journal.as_mut() {
@@ -491,6 +500,17 @@ impl<T: ToolExecutor> ToolExecutor for ClaimingTools<T> {
     }
 }
 
+/// 可能写盘或产生外部副作用的工具。
+///
+/// lease / journal 的开关必须由宿主工具表决定，不能用模型可控的 `read_only`：
+/// 将来出现「只读但写盘」的工具时，`read_only` 会让它静默跳过租约检查。
+fn request_may_write(request: &ToolRequest) -> bool {
+    matches!(
+        request.tool.as_str(),
+        "write_file" | "move_path" | "bash" | "browser" | "download" | "context_add"
+    )
+}
+
 fn blocked(request: &ToolRequest, reason: &str) -> ToolOutcome {
     ToolOutcome {
         call_id: request.call_id.clone(),
@@ -534,6 +554,53 @@ fn normalize_absolute(path: &Path) -> PathBuf {
 
 fn has_glob(text: &str) -> bool {
     text.contains(['*', '?', '['])
+}
+
+/// 把命令/路径归一化成规则比较键：折叠空白、去掉每个 token 的 `./` 前缀。
+///
+/// 规则按下发文本精确比较时，`rm  -rf build`、`rm -rf ./build` 这类等价变体
+/// 会漏过 deny；归一化让它们命中同一条规则。
+fn normalize_subject(text: &str) -> String {
+    text.split_whitespace()
+        .map(|token| token.strip_prefix("./").unwrap_or(token))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// shell 命令文本是否只由「字面 token + 简单重定向」构成。
+///
+/// 只要出现能让字面路径与真实路径不一致的语法（变量/命令替换、命令串联、
+/// 通配、子 shell、Windows 的 `%VAR%`），claim 就无法静态判定写入范围，
+/// 必须 fail closed。这里宁可误拒：claim 模式下的 shell 不是通用执行通道。
+fn shell_text_is_statically_bounded(command: &str) -> bool {
+    const FORBIDDEN: &[char] = &[
+        '$', '`', '~', '*', '?', '[', ']', '{', '}', ';', '&', '|', '(', ')', '\n', '\r', '\\',
+        '!', '%', '^', '@', '#',
+    ];
+    if command.chars().any(|ch| FORBIDDEN.contains(&ch)) {
+        return false;
+    }
+    // 二级解释器把真正的写入藏进字符串里，静态提取看不到。
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    !tokens.iter().any(|token| {
+        matches!(
+            *token,
+            "sh" | "bash"
+                | "zsh"
+                | "fish"
+                | "cmd"
+                | "powershell"
+                | "pwsh"
+                | "eval"
+                | "exec"
+                | "xargs"
+                | "nohup"
+                | "env"
+                | "sudo"
+                | "su"
+                | "find"
+        )
+    })
 }
 
 /// 把 glob 模式折成 workspace 相对、`/` 分隔的形式；拒绝绝对路径与 `..` 逃逸。
@@ -865,6 +932,57 @@ mod tests {
         assert!(!claim.allows_request(&ToolRequest::move_path("m1", "src/a.txt", "other/b.txt")));
         assert!(!claim.allows_request(&ToolRequest::move_path("m1", "other/a.txt", "src/b.txt")));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bash_claim_rejects_shell_expansion_and_chained_commands() {
+        let root = std::env::temp_dir().join(format!(
+            "trit-claim-bash-expand-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let claim = WriteClaim::new(&root, vec![PathBuf::from("out")]).unwrap();
+        let bash = |command: &str| ToolRequest {
+            call_id: "c".into(),
+            tool: "bash".into(),
+            read_only: false,
+            command: Some(command.into()),
+            ..ToolRequest::default()
+        };
+        // 字面目标在 claim 内、真实目标在 claim 外：全部必须 fail closed。
+        assert!(!claim.allows_request(&bash("P=../../tmp; echo pwn > out/$P/evil")));
+        assert!(!claim.allows_request(&bash("echo pwn > out/$(printf ../..)/evil")));
+        assert!(!claim.allows_request(&bash("echo ok > out/a.txt; sed -i s/a/b/ /etc/hosts")));
+        assert!(!claim.allows_request(&bash("echo ok > out/a.txt && cat /etc/passwd > /tmp/leak")));
+        assert!(!claim.allows_request(&bash("echo ok > out/*/x")));
+        assert!(!claim.allows_request(&bash("echo ok > out/a.txt | sh")));
+        assert!(!claim.allows_request(&bash("echo ok > out/%USERPROFILE%/x")));
+        // 单纯的字面重定向与 cp 仍然放行。
+        assert!(claim.allows_request(&bash("echo x > out/a.txt")));
+        assert!(claim.allows_request(&bash("cp out/a.txt out/b.txt")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deny_rule_normalizes_whitespace_and_relative_prefix() {
+        let policy = PermissionPolicy::new(PermissionMode::Yolo).with_rule(PermissionRule {
+            tool: "bash".into(),
+            subject: Some("rm -rf build".into()),
+            decision: PermissionDecision::Deny,
+        });
+        for command in ["rm -rf build", "rm  -rf  build", "rm -rf ./build"] {
+            assert_eq!(
+                policy.decide(&ToolRequest::shell("c", command)),
+                PermissionDecision::Deny,
+                "{command}"
+            );
+        }
+        assert_eq!(
+            policy.decide(&ToolRequest::shell("c", "rm -rf other")),
+            PermissionDecision::Allow
+        );
     }
 
     #[test]

@@ -225,7 +225,7 @@ pub fn live_mcp_diagnostics(probe: &LiveMcpProbe, workspace: &Path) -> LiveMcpDi
         stderr_truncated: false,
         error: None,
     };
-    let mut command = Command::new(&probe.program);
+    let mut command = Command::new(crate::child_env::resolve_program(&probe.program));
     command
         .args(&probe.args)
         .stdin(Stdio::piped())

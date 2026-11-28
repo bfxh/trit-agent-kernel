@@ -48,6 +48,42 @@ const BASE_ENV: &[&str] = &[
     "PROCESSOR_ARCHITECTURE",
 ];
 
+/// 解析系统程序到绝对路径。
+///
+/// Windows 的 `CreateProcess` 搜索顺序包含当前目录：workspace 里放一个
+/// `git.exe` / `cmd.exe` 就能劫持 checkpoint 或 shell 调用。这里只在 `PATH`
+/// 里按 `PATHEXT` 查找，不碰当前目录；找不到时返回原名，保留原有报错行为。
+pub fn resolve_program(name: &str) -> std::path::PathBuf {
+    find_in_path(name).unwrap_or_else(|| std::path::PathBuf::from(name))
+}
+
+fn find_in_path(name: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let extensions: Vec<String> = if cfg!(windows) {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into())
+            .split(';')
+            .filter(|extension| !extension.is_empty())
+            .map(|extension| extension.to_ascii_lowercase())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for directory in std::env::split_paths(&path) {
+        let direct = directory.join(name);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        for extension in &extensions {
+            let candidate = directory.join(format!("{name}{extension}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 /// 清空继承环境，再按白名单透传。
 pub fn sanitize(command: &mut Command) {
     command.env_clear();

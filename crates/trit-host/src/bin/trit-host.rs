@@ -3007,6 +3007,12 @@ fn run_remote_echo(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
     if let Some(ms) = request_read_timeout_ms {
         config = config.with_request_read_timeout(std::time::Duration::from_millis(ms));
     }
+    // token 走 argv 会出现在进程列表/scrollback；允许用环境变量提供。
+    if config.token.is_none() {
+        config.token = std::env::var("TRIT_REMOTE_TOKEN")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+    }
     let server = trit_host::RemoteServer::bind(config)?;
     let addr = server.addr()?;
     println!("{}", serde_json::json!({ "bind": addr.to_string() }));
@@ -3411,6 +3417,13 @@ fn run_remote_ledger(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
         config = config.with_request_read_timeout(std::time::Duration::from_millis(ms));
     }
     config = config.with_prices(trit_host::cost::PriceTable::from_env().map_err(fail)?);
+    // token 走 argv 会出现在进程列表/scrollback；允许用环境变量提供。
+    if config.token.is_none() {
+        config.token = std::env::var("TRIT_LEDGER_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("TRIT_REMOTE_TOKEN").ok())
+            .filter(|value| !value.trim().is_empty());
+    }
     let server = trit_host::LedgerServer::bind(config)?;
     let addr = server.addr()?;
     println!("{}", serde_json::json!({ "bind": addr.to_string() }));
@@ -3541,6 +3554,12 @@ fn run_remote_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
         config = config.with_request_read_timeout(std::time::Duration::from_millis(ms));
     }
 
+    // token 走 argv 会出现在进程列表/scrollback；允许用环境变量提供。
+    if config.token.is_none() {
+        config.token = std::env::var("TRIT_REMOTE_TOKEN")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+    }
     let server = trit_host::RemoteServer::bind(config)?;
     let addr = server.addr()?;
     println!("{}", serde_json::json!({ "bind": addr.to_string() }));

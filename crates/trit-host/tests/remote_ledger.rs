@@ -1717,3 +1717,19 @@ fn renew_errors_classify_transient_and_lease_loss() {
     ));
     server.join().unwrap();
 }
+
+#[test]
+fn non_loopback_bind_requires_a_token() {
+    let error = match LedgerServer::bind(LedgerServerConfig::new("0.0.0.0:0")) {
+        Ok(_) => panic!("non-loopback bind without a token must fail"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("non-loopback bind requires a bearer token"),
+        "{error}"
+    );
+    // loopback 上不带 token 仍然允许。
+    LedgerServer::bind(LedgerServerConfig::new("127.0.0.1:0")).unwrap();
+}

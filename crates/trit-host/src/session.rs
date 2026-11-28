@@ -227,7 +227,13 @@ impl SessionLog {
         let temporary =
             self.path
                 .with_extension(format!("tmp.{}.{}", std::process::id(), self.seq));
-        std::fs::write(&temporary, text).map_err(|error| self.io(error))?;
+        {
+            // 先落盘并 fsync，再原子替换；崩溃时宁可保留旧文件，也不留半份会话。
+            let mut file = std::fs::File::create(&temporary).map_err(|error| self.io(error))?;
+            file.write_all(text.as_bytes())
+                .map_err(|error| self.io(error))?;
+            file.sync_all().map_err(|error| self.io(error))?;
+        }
         match std::fs::rename(&temporary, &self.path) {
             Ok(()) => {}
             Err(_) => {

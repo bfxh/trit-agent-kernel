@@ -103,11 +103,15 @@ impl CliAgentSpec {
 
     /// 可执行文件：`TRIT_SUBAGENT_<ID>_PROGRAM` 覆盖默认值。
     pub fn program(&self) -> String {
-        std::env::var(self.env_key("PROGRAM"))
+        let program = std::env::var(self.env_key("PROGRAM"))
             .ok()
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| self.program.to_owned())
+            .unwrap_or_else(|| self.program.to_owned());
+        // 环境变量可能给相对名；解析到 PATH 上的绝对路径，避免当前目录劫持。
+        crate::child_env::resolve_program(&program)
+            .to_string_lossy()
+            .into_owned()
     }
 
     /// 固定参数：`TRIT_SUBAGENT_<ID>_ARGS`（空白分隔，允许空串清空）。

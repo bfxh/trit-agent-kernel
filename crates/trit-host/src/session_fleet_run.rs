@@ -366,7 +366,7 @@ fn execute_once(
     };
     let report = execute(
         &plan,
-        FleetConfig::new(options.workers.max(1)),
+        FleetConfig::new(options.workers.clamp(1, 64)),
         cancel,
         runner,
     )
