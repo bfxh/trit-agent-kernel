@@ -7,7 +7,7 @@
 | 角色 | 先读 | 再读 | 要回答的问题 |
 | --- | --- | --- | --- |
 | 用户 / 运维 | [STARTUP-AND-GAME-MODE.md](STARTUP-AND-GAME-MODE.md) | [RESPONSIBILITY.md](RESPONSIBILITY.md) | 开机后程序会动什么？游戏模式保留什么？出问题找谁？ |
-| 前端 / 桌面开发者 | [FRONTEND-CONTRACT.md](FRONTEND-CONTRACT.md) | [STARTUP-AND-GAME-MODE.md](STARTUP-AND-GAME-MODE.md)、[RESPONSIBILITY.md](RESPONSIBILITY.md) | 内核更新而前端没跟上时，功能怎么锁？锁住后通知谁？ |
+| 前端 / 桌面开发者 | [AGENT-TASKS/A-FRONTEND-HANDOFF.md](AGENT-TASKS/A-FRONTEND-HANDOFF.md) | [FRONTEND-CONTRACT.md](FRONTEND-CONTRACT.md)、[STARTUP-AND-GAME-MODE.md](STARTUP-AND-GAME-MODE.md)、[RESPONSIBILITY.md](RESPONSIBILITY.md) | 内核更新而前端没跟上时，功能怎么锁？锁住后通知谁？ |
 | 上层组件开发者 | [LIBRARY-STACK.md](LIBRARY-STACK.md) | [RIGHTS.md](RIGHTS.md) | 引入哪些库？三进制原生库怎么用？哪些 API 不能碰？ |
 | 维护者 / 仓库所有者 | [RESPONSIBILITY.md](RESPONSIBILITY.md) | [RIGHTS.md](RIGHTS.md)、[MERGE-POLICY.md](MERGE-POLICY.md) | 五类问题谁负责？批次怎么合？权益怎么分层？ |
 | 智能体 / 模型 / 插件接入 | [AGENT-MODEL-MANIFEST.md](AGENT-MODEL-MANIFEST.md) | [FRONTEND-CONTRACT.md](FRONTEND-CONTRACT.md) | 谁负责哪一层？哪些是后端、前端、内核各自的义务？人类面板与智能体清单怎么分开？ |
@@ -17,7 +17,7 @@
 ## 最小引入集
 
 - **任何上层组件**：只把 [LIBRARY-STACK.md](LIBRARY-STACK.md) 作为库引入入口。它包含依赖方向、三进制原生库规则、第三方库政策和新库准入模板。
-- **需要做前端 / 桌面**：在最小引入集之外，再加 [FRONTEND-CONTRACT.md](FRONTEND-CONTRACT.md)。前端不得自行猜测内核能力。
+- **需要做前端 / 桌面**：先拿 [AGENT-TASKS/A-FRONTEND-HANDOFF.md](AGENT-TASKS/A-FRONTEND-HANDOFF.md)（自包含任务包、验收命令、golden fixtures），再读 [FRONTEND-CONTRACT.md](FRONTEND-CONTRACT.md)。前端不得自行猜测内核能力，也不得从内核源码反推能力表。
 - **需要发布商业版本**：再加 [RIGHTS.md](RIGHTS.md) 和 [MERGE-POLICY.md](MERGE-POLICY.md)。
 
 ## 文档状态
@@ -25,7 +25,9 @@
 | 文档 | 状态 | 对应实现 |
 | --- | --- | --- |
 | [STARTUP-AND-GAME-MODE.md](STARTUP-AND-GAME-MODE.md) | 设计契约，桌面宿主待接入 | 内核不直接管理桌面进程 |
-| [FRONTEND-CONTRACT.md](FRONTEND-CONTRACT.md) | 门禁库已实现，桌面适配待接入 | `crates/trit-host/src/frontend_compat.rs` |
+| [FRONTEND-CONTRACT.md](FRONTEND-CONTRACT.md) | 门禁库 + 交接包 + golden fixtures 已实现；桌面适配待接入 | `crates/trit-host/src/frontend_compat.rs` |
+| [AGENT-TASKS/A-FRONTEND-HANDOFF.md](AGENT-TASKS/A-FRONTEND-HANDOFF.md) | A 级交接包已就绪；前端未接入 | `examples/frontend_gate.rs`、`tests/frontend_contract.rs` / `frontend_scale.rs` |
+| [fixtures/frontend/](fixtures/frontend/) | golden 能力表 / 请求 / 报告 | `FeatureGate::kernel_defaults()` 实际输出 |
 | [RESPONSIBILITY.md](RESPONSIBILITY.md) | 现行流程 | GitHub 标签 / CODEOWNERS 待逐仓配置 |
 | [LIBRARY-STACK.md](LIBRARY-STACK.md) | 现行规范 | 工作区依赖与公开 API |
 | [RIGHTS.md](RIGHTS.md) | 政策草案，非法律意见 | 各仓库 LICENSE / NOTICE |

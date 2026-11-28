@@ -108,7 +108,10 @@ fn all_lock_reason_codes_and_owners_are_stable() {
     let missing = gate.resolve(&frontend(1, &["base"]), &GateRequest::default());
     assert_eq!(missing.features["child"].state, FeatureState::Locked);
     assert!(!missing.features["child"].visible);
-    assert_eq!(missing.features["child"].reasons[0].code(), "frontend_feature_missing");
+    assert_eq!(
+        missing.features["child"].reasons[0].code(),
+        "frontend_feature_missing"
+    );
 
     let dependency = gate.resolve(&frontend(1, &["child"]), &GateRequest::default());
     assert_eq!(
@@ -128,14 +131,17 @@ fn all_lock_reason_codes_and_owners_are_stable() {
     ]);
     let report = cycle.resolve(&frontend(1, &["a", "b"]), &GateRequest::default());
     assert!(report.notices.iter().any(|notice| {
-        notice.reason.code() == "dependency_cycle" || notice.reason.code() == "dependency_unavailable"
+        notice.reason.code() == "dependency_cycle"
+            || notice.reason.code() == "dependency_unavailable"
     }));
 }
 
 #[test]
 fn group_is_hidden_if_any_member_is_locked_but_user_disable_does_not_block() {
-    let gate = FeatureGate::kernel_defaults()
-        .with_groups([FeatureGroupSpec::new("dock", ["context.catalog", "context.compression"])]);
+    let gate = FeatureGate::kernel_defaults().with_groups([FeatureGroupSpec::new(
+        "dock",
+        ["context.catalog", "context.compression"],
+    )]);
 
     let mut capabilities = frontend(1, &all_kernel_features());
     capabilities.features.remove("context.compression");
@@ -153,7 +159,10 @@ fn group_is_hidden_if_any_member_is_locked_but_user_disable_does_not_block() {
     assert!(dock.available);
     assert!(dock.visible);
     assert!(dock.blocked_by.is_empty());
-    assert_eq!(report.features["context.compression"].state, FeatureState::Disabled);
+    assert_eq!(
+        report.features["context.compression"].state,
+        FeatureState::Disabled
+    );
     assert!(report.visible("context.compression"));
 }
 
@@ -165,7 +174,10 @@ fn explicit_enable_cannot_bypass_a_missing_frontend_entry() {
         &capabilities,
         &GateRequest::default().enabling("shell.persistent"),
     );
-    assert_eq!(report.features["shell.persistent"].state, FeatureState::Locked);
+    assert_eq!(
+        report.features["shell.persistent"].state,
+        FeatureState::Locked
+    );
     assert!(!report.visible("shell.persistent"));
     assert!(report.notices.iter().any(|notice| {
         notice.feature == "shell.persistent"
@@ -188,18 +200,25 @@ fn empty_frontend_locks_everything_and_hides_it() {
     let gate = FeatureGate::kernel_defaults();
     let report = gate.resolve(&FrontendCapabilities::new(0), &GateRequest::default());
     assert_eq!(report.features.len(), KERNEL_FEATURES.len());
-    assert!(report
-        .features
-        .values()
-        .all(|decision| decision.state == FeatureState::Locked && !decision.visible));
+    assert!(
+        report
+            .features
+            .values()
+            .all(|decision| decision.state == FeatureState::Locked && !decision.visible)
+    );
     assert!(!report.notices.is_empty());
 }
 
 #[test]
 fn group_with_unknown_member_fails_closed() {
-    let gate = FeatureGate::kernel_defaults()
-        .with_groups([FeatureGroupSpec::new("dock", ["context.catalog", "missing.feature"])]);
-    let report = gate.resolve(&frontend(1, &all_kernel_features()), &GateRequest::default());
+    let gate = FeatureGate::kernel_defaults().with_groups([FeatureGroupSpec::new(
+        "dock",
+        ["context.catalog", "missing.feature"],
+    )]);
+    let report = gate.resolve(
+        &frontend(1, &all_kernel_features()),
+        &GateRequest::default(),
+    );
     let dock = &report.groups["dock"];
     assert!(!dock.available);
     assert!(!dock.visible);
@@ -215,9 +234,10 @@ fn report_round_trips_json_without_losing_reason_codes() {
     let json = serde_json::to_string(&report).unwrap();
     let back: GateReport = serde_json::from_str(&json).unwrap();
     assert_eq!(report, back);
-    assert!(back
-        .features
-        .values()
-        .filter(|decision| decision.state == FeatureState::Locked)
-        .all(|decision| !decision.visible && !decision.reasons.is_empty()));
+    assert!(
+        back.features
+            .values()
+            .filter(|decision| decision.state == FeatureState::Locked)
+            .all(|decision| !decision.visible && !decision.reasons.is_empty())
+    );
 }

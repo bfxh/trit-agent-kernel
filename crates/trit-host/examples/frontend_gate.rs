@@ -27,8 +27,8 @@ fn usage() -> ExitCode {
 }
 
 fn read_json<T: DeserializeOwned>(path: &str) -> Result<T, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("cannot read {path}: {error}"))?;
+    let text =
+        std::fs::read_to_string(path).map_err(|error| format!("cannot read {path}: {error}"))?;
     serde_json::from_str(&text).map_err(|error| format!("invalid json in {path}: {error}"))
 }
 

@@ -94,7 +94,10 @@ fn assert_invariants(gate: &FeatureGate, report: &GateReport) {
                 .unwrap_or(true)
         });
         assert_eq!(group.visible, !any_locked, "group {group_id} visibility");
-        assert_eq!(group.available, !any_locked, "group {group_id} availability");
+        assert_eq!(
+            group.available, !any_locked,
+            "group {group_id} availability"
+        );
         if any_locked {
             assert!(
                 !group.blocked_by.is_empty(),
@@ -123,12 +126,17 @@ fn large_chain_resolves_deterministically_within_budget() {
     let started = Instant::now();
     let first = gate.resolve(&capabilities, &GateRequest::default());
     let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_secs(10), "resolve took {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "resolve took {elapsed:?}"
+    );
     assert_eq!(first.features.len(), specs.len());
-    assert!(first
-        .features
-        .values()
-        .all(|decision| decision.state == FeatureState::Enabled));
+    assert!(
+        first
+            .features
+            .values()
+            .all(|decision| decision.state == FeatureState::Enabled)
+    );
     let second = gate.resolve(&capabilities, &GateRequest::default());
     assert_eq!(
         serde_json::to_string(&first).unwrap(),
@@ -155,9 +163,7 @@ fn random_dag_preserves_dependency_and_group_invariants() {
     let ids: Vec<String> = specs.iter().map(|spec| spec.id.clone()).collect();
     let groups: Vec<FeatureGroupSpec> = (0..40)
         .map(|index| {
-            let members: Vec<String> = (0..8)
-                .map(|_| ids[rng.below(ids.len())].clone())
-                .collect();
+            let members: Vec<String> = (0..8).map(|_| ids[rng.below(ids.len())].clone()).collect();
             FeatureGroupSpec::new(format!("g{index}"), members)
         })
         .collect();
@@ -166,7 +172,10 @@ fn random_dag_preserves_dependency_and_group_invariants() {
     let started = Instant::now();
     let report = gate.resolve(&capabilities, &GateRequest::default());
     let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_secs(10), "resolve took {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "resolve took {elapsed:?}"
+    );
     assert_invariants(&gate, &report);
 }
 
@@ -185,11 +194,16 @@ fn full_cycle_is_bounded_and_all_locked() {
     let started = Instant::now();
     let report = gate.resolve(&capabilities, &GateRequest::default());
     let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_secs(10), "resolve took {elapsed:?}");
-    assert!(report
-        .features
-        .values()
-        .all(|decision| decision.state == FeatureState::Locked && !decision.visible));
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "resolve took {elapsed:?}"
+    );
+    assert!(
+        report
+            .features
+            .values()
+            .all(|decision| decision.state == FeatureState::Locked && !decision.visible)
+    );
     assert!(!report.notices.is_empty());
 }
 
@@ -198,10 +212,8 @@ fn concurrent_resolution_is_stable() {
     let specs = chain(300);
     let gate = Arc::new(FeatureGate::new(specs.clone()));
     let capabilities = Arc::new(all_frontend(&specs, 1));
-    let expected = serde_json::to_string(
-        &gate.resolve(&capabilities, &GateRequest::default()),
-    )
-    .unwrap();
+    let expected =
+        serde_json::to_string(&gate.resolve(&capabilities, &GateRequest::default())).unwrap();
 
     let mut handles = Vec::new();
     for _ in 0..32 {
@@ -238,9 +250,7 @@ fn random_toggle_matrix_keeps_invariants_and_is_deterministic() {
     let ids: Vec<String> = specs.iter().map(|spec| spec.id.clone()).collect();
     let groups: Vec<FeatureGroupSpec> = (0..20)
         .map(|index| {
-            let members: Vec<String> = (0..6)
-                .map(|_| ids[rng.below(ids.len())].clone())
-                .collect();
+            let members: Vec<String> = (0..6).map(|_| ids[rng.below(ids.len())].clone()).collect();
             FeatureGroupSpec::new(format!("g{index}"), members)
         })
         .collect();
@@ -306,9 +316,11 @@ fn group_scale_hides_only_groups_with_locked_members() {
     let affected = &report.groups["g55"];
     assert!(!affected.visible);
     assert!(affected.blocked_by.contains(&"f555".to_owned()));
-    assert!(report
-        .groups
-        .iter()
-        .filter(|(id, _)| id.as_str() != "g55")
-        .all(|(_, group)| group.visible));
+    assert!(
+        report
+            .groups
+            .iter()
+            .filter(|(id, _)| id.as_str() != "g55")
+            .all(|(_, group)| group.visible)
+    );
 }
