@@ -160,3 +160,15 @@ fn event_store_migrates_legacy_steps_into_a_replayable_log() {
         .unwrap();
     assert_eq!(selection.selected, ["a"]);
 }
+
+#[test]
+fn load_rejects_oversized_trace_file() {
+    let path = temp_path("oversized");
+    std::fs::write(&path, "{}").unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(512 * 1024 * 1024 + 1).unwrap();
+    drop(file);
+    let store = TraceEventStore::new(&path);
+    assert!(store.load().is_err(), "超大轨迹文件必须 fail closed");
+    let _ = std::fs::remove_file(&path);
+}

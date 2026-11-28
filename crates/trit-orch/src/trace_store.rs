@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::trace::{RedactionPolicy, TraceEvent, TraceEventKind, TraceLog, TracePayload};
 use crate::{Error, TraceStep};
 
+/// 轨迹文件读取上限；超过按损坏处理，避免一个巨大 JSONL 把内存吃光。
+const MAX_TRACE_BYTES: u64 = 512 * 1024 * 1024;
+
 /// 一行一个 `TraceEvent` 的追加式存储。
 ///
 /// 同一文件的并发追加由宿主串行化；这里只保证单次 append 的字节完整落盘。
@@ -53,6 +56,11 @@ impl TraceEventStore {
     }
 
     pub fn load(&self) -> Result<Vec<TraceEvent>, Error> {
+        if fs::metadata(&self.path).is_ok_and(|metadata| metadata.len() > MAX_TRACE_BYTES) {
+            return Err(self.io(std::io::Error::other(format!(
+                "trace file exceeds {MAX_TRACE_BYTES} bytes"
+            ))));
+        }
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -155,7 +163,12 @@ impl TraceEventStore {
             fs::create_dir_all(parent).map_err(|error| self.io(error))?;
         }
         {
-            let mut file = fs::File::create(&temporary).map_err(|error| self.io(error))?;
+            // create_new 拒绝已存在的临时文件（包括被预置成符号链接的情况）。
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .map_err(|error| self.io(error))?;
             for event in events {
                 let line = serde_json::to_string(event).map_err(|error| Error::TraceParse {
                     path: self.path.display().to_string(),
