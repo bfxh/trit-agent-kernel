@@ -34,6 +34,9 @@ jobs:
       - run: cargo test --workspace
 
   cross-check:
+    # 显式短名：默认名会带上完整 matrix 参数并被 GitHub 截断成 100 字符（含 `...`），
+    # 既不好读，也不能当稳定的必需检查 key。
+    name: cross-check (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
