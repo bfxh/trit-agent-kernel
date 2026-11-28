@@ -27,9 +27,19 @@ MCP 服务端返回的 `annotations.readOnlyHint` 是**对端自报**，不可�
 
 ## shell 与 claim
 
-`ClaimingTools::allows_request` 对 `bash` 无条件返回 `false`（在 `read_only`
-快路径之前），与 `write_file` / `move_path` 的路径校验分开。没有 claim 时，
-shell 仍受 `allow_shell` / `allow_unsandboxed_shell` / 沙箱约束。
+`ClaimingTools::allows_request` 对 `bash` 走文本判据（在 `read_only` 快路径之前）：
+
+- 含变量/命令替换、命令串联、通配、子 shell、`%VAR%` 等无法静态判定路径的语法，
+  或出现 `sh` / `bash` / `cmd` / `eval` / `exec` / `xargs` / `env` / `find` 等二级
+  解释器时，一律 fail-closed；
+- 否则要求 `shell_write_targets` 提取到的写入目标非空且全部落在 claim 内；提取不到
+  目标同样拒绝。
+
+claim 模式下的 shell 不是通用执行通道。没有 claim 时，shell 仍受 `allow_shell` /
+`allow_unsandboxed_shell` / 沙箱约束。
+
+`download` 由外部下载器决定落盘路径，claim 无法静态校验，因此在 claim 模式下
+直接 fail-closed；没有 claim 时它不写 mutation journal，宿主需要自行审计下载产物。
 
 ## 快照与回滚
 

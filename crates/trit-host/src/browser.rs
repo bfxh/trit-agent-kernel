@@ -55,12 +55,26 @@ fn validate_navigation_url(url: &str) -> Result<(), AgentError> {
     }
     let host = navigation_host(&lower)
         .ok_or_else(|| AgentError::Tool(format!("browser navigation has no host: {url}")))?;
-    if is_blocked_navigation_host(host) {
+    if is_blocked_navigation_host(host) || resolves_to_blocked(host) {
         return Err(AgentError::Tool(format!(
             "browser navigation to a local or private address is not allowed: {url}"
         )));
     }
     Ok(())
+}
+
+/// 域名解析结果是否落在 loopback / 私网 / 链路本地 / 未指定地址。
+///
+/// 字面 IP 已由 [`is_blocked_navigation_host`] 拦住；这里防的是「域名解析到
+/// 127.0.0.1 或 169.254.169.254」的绕过。解析失败时不额外拦截（导航本身会失败）。
+fn resolves_to_blocked(host: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let Ok(addrs) = (host, 0).to_socket_addrs() else {
+        return false;
+    };
+    addrs
+        .into_iter()
+        .any(|addr| is_blocked_navigation_host(&addr.ip().to_string()))
 }
 
 /// 从已小写的 URL 里取 host（处理 IPv6 方括号与 userinfo）。

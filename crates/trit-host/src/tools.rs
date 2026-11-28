@@ -1686,6 +1686,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn read_file_refuses_symlink_ancestor_on_windows() {
+        use std::os::windows::fs::symlink_dir;
+        let root = temp("read-symlink-windows");
+        let outside = root
+            .parent()
+            .unwrap()
+            .join(format!("trit-read-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        if symlink_dir(&outside, root.join("link")).is_err() {
+            // 未开启开发者模式/缺少 SeCreateSymbolicLinkPrivilege：跳过，
+            // 不把环境限制当成失败。
+            let _ = std::fs::remove_dir_all(&outside);
+            let _ = std::fs::remove_dir_all(root);
+            return;
+        }
+        let mut config = WorkspaceConfig::new(&root);
+        config.allow_write = true;
+        let tools = LocalTools::new(config).unwrap();
+        let error = tools
+            .read_file(&ToolRequest::read("r", "link/secret.txt"))
+            .unwrap_err();
+        assert!(error.to_string().contains("symlink ancestor"), "{error}");
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn cross_device_detection_uses_platform_error() {
         #[cfg(windows)]
