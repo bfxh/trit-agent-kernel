@@ -24,6 +24,7 @@ const MAX_STATE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const REWIND_SCHEMA: u32 = 1;
 pub const REWIND_JOURNAL: &str = "rewind-journal.jsonl";
 pub const REWIND_BACKUP_DIR: &str = "rewind-backups";
+pub const REWIND_LOCK: &str = "rewind.lock";
 /// 单个文件快照上限；超过即 fail-closed，避免把大文件读进内存/检查点。
 const MAX_CHECKPOINT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -142,7 +143,7 @@ impl CheckpointStore {
 
     /// 只读检查回退 journal：未完成/回滚失败的 rewind 会让新回退 fail-closed。
     pub fn rewind_status(&self) -> Result<RewindJournalReport, AgentError> {
-        RewindJournal::open(&self.dir)?.report()
+        RewindJournal::open_readonly(&self.dir)?.report()
     }
 
     /// 把未完成的 rewind 恢复到 pre-rewind 状态。
@@ -502,12 +503,37 @@ pub(crate) struct RewindJournal {
     dir: PathBuf,
     path: PathBuf,
     seq: u64,
+    /// 写路径持有的独占锁；只读打开时为 `None`。进程退出（含崩溃）由内核释放。
+    _lock: Option<crate::lease::SingleInstanceLock>,
 }
 
 impl RewindJournal {
+    /// 写路径：持独占锁。两个进程同时回退会共用 `seq`/`op_id`，后一条 `begin` 覆盖前一条，
+    /// 导致 `in_doubt` 漏报；这里直接拒绝而不是静默交错。
     pub(crate) fn open(dir: &Path) -> Result<Self, AgentError> {
         std::fs::create_dir_all(dir)
             .map_err(|error| AgentError::Io(format!("rewind journal dir: {error}")))?;
+        let lock = crate::lease::SingleInstanceLock::acquire(dir.join(REWIND_LOCK))
+            .map_err(|error| AgentError::SessionState(format!("rewind journal lock: {error}")))?
+            .ok_or_else(|| {
+                AgentError::SessionState(
+                    "rewind journal is locked by another rewind/recover operation".into(),
+                )
+            })?;
+        Self::open_locked(dir, Some(lock))
+    }
+
+    /// 只读路径（`rewind_status`）：不持锁，状态查询不会与进行中的回退互斥。
+    pub(crate) fn open_readonly(dir: &Path) -> Result<Self, AgentError> {
+        std::fs::create_dir_all(dir)
+            .map_err(|error| AgentError::Io(format!("rewind journal dir: {error}")))?;
+        Self::open_locked(dir, None)
+    }
+
+    fn open_locked(
+        dir: &Path,
+        lock: Option<crate::lease::SingleInstanceLock>,
+    ) -> Result<Self, AgentError> {
         let path = dir.join(REWIND_JOURNAL);
         repair_rewind_tail(&path)?;
         let records = read_rewind_records(&path)?;
@@ -516,6 +542,7 @@ impl RewindJournal {
             dir: dir.to_path_buf(),
             path,
             seq,
+            _lock: lock,
         })
     }
 
@@ -1477,6 +1504,8 @@ mod tests {
         assert_eq!(status.in_doubt[0].planned, ["a.txt"]);
         assert_eq!(status.in_doubt[0].touched_paths(), ["a.txt"]);
 
+        // 写者退出后再让 rewind 拿锁；in_doubt 仍必须拦住下一次回退。
+        drop(journal);
         let error = store.rewind_code(&root, 0).unwrap_err();
         match error {
             AgentError::SessionState(message) => {
@@ -1541,6 +1570,8 @@ mod tests {
         journal.applying(op_id, 0, "a.txt").unwrap();
         journal.applying(op_id, 0, "b.txt").unwrap();
 
+        // 模拟崩溃后进程退出：释放写锁，再交给恢复入口。
+        drop(journal);
         let store = CheckpointStore::open(&store_dir).unwrap();
         let recovery = store.recover_rewind(&root).unwrap();
         assert_eq!(recovery.attempted, 1);
@@ -1588,6 +1619,8 @@ mod tests {
             );
         std::fs::write(store_dir.join(REWIND_JOURNAL), text).unwrap();
 
+        // 崩溃/退出后写锁释放，恢复入口才是下一个写者。
+        drop(journal);
         let store = CheckpointStore::open(&store_dir).unwrap();
         let recovery = store.recover_rewind(&root).unwrap();
         assert_eq!(recovery.recovered, 0, "{recovery:?}");
@@ -1600,6 +1633,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(store_dir);
         let _ = std::fs::remove_file(secret);
+    }
+
+    #[test]
+    fn second_writer_is_rejected_while_journal_is_held() {
+        let store_dir = temp_root("journal-lock");
+        let _holder = RewindJournal::open(&store_dir).unwrap();
+        // 同一 checkpoint 目录的第二个写者必须被拒绝，而不是共用 seq/op_id。
+        let second = RewindJournal::open(&store_dir);
+        assert!(second.is_err(), "second writer must be rejected");
+        // 只读状态查询不受影响。
+        assert!(
+            RewindJournal::open_readonly(&store_dir)
+                .unwrap()
+                .report()
+                .is_ok()
+        );
+        drop(_holder);
+        // 持有者释放后可再次获得写锁。
+        assert!(RewindJournal::open(&store_dir).is_ok());
+        let _ = std::fs::remove_dir_all(store_dir);
     }
 
     #[test]
@@ -1616,6 +1669,8 @@ mod tests {
         // 备份文件被外部清掉：恢复必须失败并保持 in_doubt，而不是假装好了。
         std::fs::remove_dir_all(store_dir.join(REWIND_BACKUP_DIR)).unwrap();
 
+        // 写者退出后才能让恢复入口拿锁。
+        drop(journal);
         let store = CheckpointStore::open(&store_dir).unwrap();
         let recovery = store.recover_rewind(&root).unwrap();
         assert_eq!(recovery.recovered, 0);
