@@ -14,6 +14,7 @@
 //! 默认不补 `sent/delivered` 账本；显式 `attach` 才补前两态，`read/acted` 仍走
 //! `trit-orch delivery`。
 
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
@@ -366,12 +367,27 @@ pub fn write_report_file(path: &Path, bytes: &[u8]) -> Result<(), Error> {
             .map(|duration| duration.as_nanos())
             .unwrap_or(0)
     ));
-    if let Err(error) = std::fs::write(&temporary, bytes) {
+    // create_new 拒绝已存在的临时文件（包括被预置成符号链接的情况），
+    // 避免把报告写进链接目标。
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            return Err(Error::InputParse {
+                message: format!("write {}: {error}", temporary.display()),
+            });
+        }
+    };
+    if let Err(error) = file.write_all(bytes) {
         let _ = std::fs::remove_file(&temporary);
         return Err(Error::InputParse {
             message: format!("write {}: {error}", temporary.display()),
         });
     }
+    drop(file);
     match std::fs::rename(&temporary, path) {
         Ok(()) => Ok(()),
         Err(_) => {

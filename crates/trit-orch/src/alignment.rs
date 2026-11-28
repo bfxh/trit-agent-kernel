@@ -23,6 +23,12 @@ pub const SCHEMA_V2: &str = "alignment/2";
 pub const SCHEMA_V3: &str = "alignment/3";
 const MAX_ARRAY: usize = 4096;
 const MAX_PATH: usize = 1024;
+/// 对齐清单读取上限；清单是小 JSON，超大文件按坏清单处理。
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+/// artifacts/evidence 做 sha256 时的单文件上限，避免把整个大产物读进内存。
+const MAX_HASH_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// locator 检查读取的文本文件上限。
+const MAX_LOCATOR_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// 一次检查的输入选项。
 #[derive(Debug, Clone)]
@@ -299,6 +305,14 @@ pub fn check(root: &Path, manifest: &Path, options: &AlignmentOptions) -> Alignm
     let mut report = AlignmentReport::new(SCHEMA_V1, &display);
     if let Err(reason) = manifest_inside_root(&root, &manifest_abs) {
         report.fail("manifest-outside-root", reason, None);
+        return report;
+    }
+    if fs::metadata(&manifest_abs).is_ok_and(|metadata| metadata.len() > MAX_MANIFEST_BYTES) {
+        report.fail(
+            "manifest-too-large",
+            format!("对齐清单超过 {MAX_MANIFEST_BYTES} 字节：{display}"),
+            None,
+        );
         return report;
     }
     let bytes = match fs::read(&manifest_abs) {
@@ -1574,6 +1588,12 @@ fn checked_file(
                 format!("sha256 不是 64 位十六进制：{sha:?}"),
             ));
         }
+        if fs::metadata(&canonical).is_ok_and(|metadata| metadata.len() > MAX_HASH_FILE_BYTES) {
+            return Err((
+                "hash-unreadable".to_owned(),
+                format!("{what} 文件超过 {MAX_HASH_FILE_BYTES} 字节：{norm}"),
+            ));
+        }
         let bytes = fs::read(&canonical)
             .map_err(|e| ("hash-unreadable".to_owned(), format!("文件读不出：{e}")))?;
         if digest::hex(&digest::sha256(&bytes)) != sha.to_ascii_lowercase() {
@@ -1618,6 +1638,12 @@ fn check_locator(full: &Path, locator: &str) -> Result<(), (String, String)> {
                 format!("locator 行号非法：{token}"),
             ));
         }
+        if fs::metadata(full).is_ok_and(|metadata| metadata.len() > MAX_LOCATOR_FILE_BYTES) {
+            return Err((
+                "locator-unreadable".to_owned(),
+                "locator 目标文件超过读取上限".to_owned(),
+            ));
+        }
         let text = fs::read_to_string(full)
             .map_err(|e| ("locator-unreadable".to_owned(), format!("文件读不出：{e}")))?;
         let lines = text.lines().count();
@@ -1634,6 +1660,12 @@ fn check_locator(full: &Path, locator: &str) -> Result<(), (String, String)> {
             return Err((
                 "locator-invalid".to_owned(),
                 "text: locator 缺少内容".to_owned(),
+            ));
+        }
+        if fs::metadata(full).is_ok_and(|metadata| metadata.len() > MAX_LOCATOR_FILE_BYTES) {
+            return Err((
+                "locator-unreadable".to_owned(),
+                "locator 目标文件超过读取上限".to_owned(),
             ));
         }
         let text = fs::read_to_string(full)
@@ -1763,6 +1795,24 @@ mod tests {
 
     fn manifest(schema: &str, goal: &str, goals: &str, reqs: &str, extra: &str) -> String {
         format!(r#"{{"schema":"{schema}"{goal}{goals},"requirements":[{reqs}]{extra}}}"#)
+    }
+
+    #[test]
+    fn oversized_manifest_is_reported() {
+        let root = self::root("manifest-big");
+        let manifest = root.join("alignment.json");
+        fs::write(&manifest, "{}").unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&manifest).unwrap();
+        file.set_len(MAX_MANIFEST_BYTES + 1).unwrap();
+        drop(file);
+        let report = check(&root, &manifest, &AlignmentOptions::default());
+        let codes: Vec<&str> = report
+            .failures
+            .iter()
+            .map(|failure| failure.code.as_str())
+            .collect();
+        assert!(codes.contains(&"manifest-too-large"), "{codes:?}");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
