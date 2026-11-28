@@ -84,7 +84,7 @@ where
 {
     fn run(&mut self, task: &TaskSpec, _cancel: &CancelToken) -> Result<FleetOutput, String> {
         std::fs::create_dir_all(&self.dir).map_err(|error| error.to_string())?;
-        let path = self.dir.join(format!("{}.jsonl", task.task.id));
+        let path = session_path(&self.dir, &task.task.id)?;
         let config = HeadlessConfig {
             workspace: self.workspace.clone(),
             max_steps: self.max_steps,
@@ -114,7 +114,76 @@ pub fn turn_spec_from_task(task: &TaskSpec) -> TurnSpec {
     }
 }
 
+/// 任务 ID 会直接变成 session 文件名：只能是一个普通路径组件。
+///
+/// 拒绝空值、`.`/`..`、路径分隔符、Windows 盘符/ADS 冒号、NUL、尾点/尾空格和
+/// Windows 设备名；这些不是“任务命名风格”问题，而是 `dir.join` 越界写文件。
+pub fn validate_session_task_id(task: &str) -> Result<(), String> {
+    if task.is_empty() || task == "." || task == ".." {
+        return Err("task id must be a non-empty path component".into());
+    }
+    if task.contains(['/', '\\', ':', '\0']) {
+        return Err("task id must not contain path separators, ':' or NUL".into());
+    }
+    if task.ends_with('.') || task.ends_with(' ') {
+        return Err("task id must not end with '.' or space".into());
+    }
+    let stem = task
+        .split('.')
+        .next()
+        .unwrap_or(task)
+        .trim()
+        .to_ascii_uppercase();
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if RESERVED.contains(&stem.as_str()) {
+        return Err(format!(
+            "task id uses a reserved Windows device name: {task}"
+        ));
+    }
+    Ok(())
+}
+
 /// 该任务在 `dir` 下的 session 文件路径。
-pub fn session_path(dir: impl AsRef<Path>, task: &str) -> PathBuf {
-    dir.as_ref().join(format!("{task}.jsonl"))
+///
+/// 任务 ID 先经过 [`validate_session_task_id`]；非法 ID 返回错误，绝不拼接路径。
+pub fn session_path(dir: impl AsRef<Path>, task: &str) -> Result<PathBuf, String> {
+    validate_session_task_id(task)?;
+    Ok(dir.as_ref().join(format!("{task}.jsonl")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_path_rejects_directory_escapes_and_device_names() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "C:escape",
+            "/tmp/x",
+            "CON",
+            "con.txt",
+            "NUL",
+            "name.",
+            "name ",
+        ] {
+            assert!(
+                session_path(".", bad).is_err(),
+                "task id {bad:?} must be rejected"
+            );
+        }
+        let path = session_path(".", "worker-1").unwrap();
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("worker-1.jsonl")
+        );
+    }
 }

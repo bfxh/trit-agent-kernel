@@ -399,6 +399,66 @@ impl LocalTools {
         Ok(())
     }
 
+    /// 拒绝路径中间组件的符号链接；最终组件由 open no-follow 再检查一次。
+    fn reject_symlink_ancestors(&self, relative: &Path, raw: &str) -> Result<(), AgentError> {
+        let components: Vec<_> = relative.components().collect();
+        let mut current = PathBuf::new();
+        for component in components.iter().take(components.len().saturating_sub(1)) {
+            current.push(component.as_os_str());
+            let is_symlink = self
+                .dir
+                .symlink_metadata(&current)
+                .map(|metadata| metadata.file_type().is_symlink())
+                .unwrap_or(false);
+            if is_symlink {
+                return Err(AgentError::Tool(format!(
+                    "refusing symlink ancestor: {raw}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// 通过 cap-std 写一段字节；截图等非文本产物也走同一套路径/符号链接/硬链接守卫。
+    fn write_bytes_safe(&self, relative: &Path, raw: &str, bytes: &[u8]) -> Result<(), AgentError> {
+        self.reject_symlink_ancestors(relative, raw)?;
+        self.reject_symlink(relative, raw)?;
+        if let Some(parent) = relative.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            self.dir
+                .create_dir_all(parent)
+                .map_err(|error| AgentError::Io(format!("mkdir {raw}: {error}")))?;
+        }
+        let mut options = OpenOptions::new();
+        options
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .follow(FollowSymlinks::No);
+        let mut file = self
+            .dir
+            .open_with(relative, &options)
+            .map_err(|error| AgentError::Io(format!("write {raw}: {error}")))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| AgentError::Io(format!("stat {raw}: {error}")))?;
+        if metadata.file_type().is_symlink() {
+            return Err(AgentError::Tool(format!("refusing symlink: {raw}")));
+        }
+        if !metadata.is_file() {
+            return Err(AgentError::Tool(format!("not a regular file: {raw}")));
+        }
+        if self.forbid_hardlinks && link_count(&file)? > 1 {
+            return Err(AgentError::Tool(format!("refusing hardlinked file: {raw}")));
+        }
+        file.set_len(0)
+            .map_err(|error| AgentError::Io(format!("truncate {raw}: {error}")))?;
+        file.write_all(bytes)
+            .map_err(|error| AgentError::Io(format!("write {raw}: {error}")))?;
+        Ok(())
+    }
+
     fn first_path<'a>(&self, request: &'a ToolRequest) -> Result<&'a str, AgentError> {
         request
             .paths
@@ -814,6 +874,7 @@ impl LocalTools {
         }
         let raw = self.first_path(request)?;
         let relative = self.resolve_relative(raw)?;
+        self.reject_symlink_ancestors(&relative, raw)?;
         self.reject_symlink(&relative, raw)?;
         // 语言用途硬约束：test-only 语言（默认 Python）只能写测试路径。
         crate::tech_stack::validate_write_path(raw).map_err(AgentError::Tool)?;
@@ -1202,7 +1263,8 @@ impl LocalTools {
                 }
                 let raw = args["path"].as_str().unwrap_or("screenshot.png");
                 let relative = self.resolve_relative(raw)?;
-                browser.screenshot(&self.root.join(&relative))?;
+                let bytes = browser.screenshot_bytes()?;
+                self.write_bytes_safe(&relative, raw, &bytes)?;
                 let written = relative.display().to_string();
                 (format!("screenshot {written}"), vec![written])
             }
@@ -1264,7 +1326,7 @@ impl LocalTools {
             requests.push(ToolRequest {
                 call_id: format!("{}#{index}", request.call_id),
                 tool: tool.into(),
-                read_only: tool != "download",
+                read_only: true,
                 command: call
                     .get("command")
                     .and_then(serde_json::Value::as_str)
@@ -1377,8 +1439,9 @@ pub fn is_parallel_tool(tool: &str) -> bool {
     )
 }
 
-/// 允许进入 `tools_batch` 的工具：只读检索 + 外部下载；写工具与 bash 不走批量，避免绕过 claim。
-const BATCH_ALLOWED: &[&str] = &["read_file", "search_code", "glob", "download"];
+/// 允许进入 `tools_batch` 的工具：只读检索。写工具、bash 与 download 不走批量，
+/// 避免外层只读快路径绕过 claim / lease / journal（download 会产生外部副作用）。
+const BATCH_ALLOWED: &[&str] = &["read_file", "search_code", "glob"];
 
 fn find(parent: &mut [usize], mut index: usize) -> usize {
     while parent[index] != index {
@@ -1716,5 +1779,49 @@ mod tests {
                 .contains("beta")
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tools_batch_rejects_download_because_it_is_not_read_only() {
+        let root = temp("batch-download");
+        let config = WorkspaceConfig::new(&root);
+        let mut tools = LocalTools::new(config).unwrap();
+        let request = ToolRequest {
+            call_id: "batch-download".into(),
+            tool: "tools_batch".into(),
+            read_only: true,
+            command: None,
+            paths: Vec::new(),
+            operation: None,
+            content: None,
+            span: None,
+            arguments: Some(serde_json::json!({"calls": [
+                {"tool": "download", "url": "https://example.com/file.bin"}
+            ]})),
+        };
+        let error = tools.tools_batch(&request).unwrap_err();
+        assert!(
+            error.to_string().contains("does not allow download"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_bytes_refuses_symlink_ancestor() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp("bytes-symlink");
+        let outside = temp("bytes-outside");
+        symlink(&outside, root.join("link")).unwrap();
+        let tools = LocalTools::new(WorkspaceConfig::new(&root)).unwrap();
+        let error = tools
+            .write_bytes_safe(Path::new("link/shot.png"), "link/shot.png", b"x")
+            .unwrap_err();
+        assert!(error.to_string().contains("symlink ancestor"), "{error}");
+        assert!(!outside.join("shot.png").exists());
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(outside);
     }
 }
