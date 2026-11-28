@@ -41,3 +41,20 @@
 - 不为“让 PR 绿”把门改成只对主分支生效，或跳过 `--all-targets` / `-D warnings`。
 - 不把“CI 绿”当成合并充分条件：公开 API、安全边界、许可变更仍按
   [MERGE-POLICY.md](MERGE-POLICY.md) 的矩阵审批。
+
+## 5. main 的必需状态检查
+
+`main` 的 ruleset（`101`）把下面 8 个 job 设为必需状态检查，未全绿不可合并：
+
+- `test (ubuntu-latest, stable)` / `test (windows-latest, stable)` / `test (macos-latest, stable)`
+- `cross-check (aarch64-unknown-linux-gnu)` / `cross-check (loongarch64-unknown-linux-gnu)`
+- `runtime + chaos invariants (repeat)`
+- `bench compile gate`
+- `embedded trit-core K3 specs`（`verified-core`）
+
+同时启用 `strict_required_status_checks_policy`：PR 分支必须与 `main` 同步（up-to-date）
+才能合并，避免“绿在旧 base 上”。
+
+- 合并前用 `gh pr checks <n>` 确认全部 pass；`gh pr merge --auto` 现在会真正等待这些检查。
+- 不要用管理员权限、`--admin` 或直接 push 绕过；绕过一次就等于门不存在。
+- 检查名是稳定契约：改 workflow 的 job 名必须同步更新 ruleset，否则 PR 会一直 BLOCKED。
