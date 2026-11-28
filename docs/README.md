@@ -44,6 +44,7 @@
 | [AGENT-MODEL-MANIFEST.md](AGENT-MODEL-MANIFEST.md) | 契约草案，清单为模板 | [`agent-model-manifest.json`](agent-model-manifest.json)；运行时门禁仍归 `FeatureGate` |
 | [SESSION-ORCHESTRATION.md](SESSION-ORCHESTRATION.md) | 已实现 | `session_scan` / `session_plan` / `session_dispatch` / `session_fleet` / `session_run` / `session_callback` / `session_verify`、`remote_ledger` 预算 |
 | [SESSION-ARCHIVE.md](SESSION-ARCHIVE.md) | 已实现 | `crates/trit-host/src/session_archive.rs`、`trit-host session-archive` |
+| [HALLUCINATION-REDUCTION.md](HALLUCINATION-REDUCTION.md) | 设计文档 + 已实现映射 | 证据 rails / 完成裁决 / trace / cache ledger |
 
 ## 维护规则
 
