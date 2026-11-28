@@ -2,48 +2,42 @@
 
 > 两条硬要求：**构建必须能一键判定红/绿**，**安全门必须默认开、可审计**。
 > 这里写清现状、缺口和逐条可执行的做法；不要把「本机能编过」当成保障。
+>
+> 最后复核：2026-11-29。构建门已落地；安全门仍只落地了一部分，未落地项在 §2 如实标注。
 
-## 1. 构建门（当前缺什么）
+## 1. 构建门（已落地）
 
-| 项 | 现状 | 要求 |
-|---|---|---|
-| 工具链钉版 | 无 `rust-toolchain.toml`，本机实测 1.99.0 | 加 `rust-toolchain.toml`，CI 与本地同版本 |
-| 本地构建门 | 无（只有你自己的 `cargo check`） | `RUSTC_WRAPPER= cargo check --workspace --all-targets`，并写进 `scripts/pre-commit` |
-| 格式 | 无 fmt 门 | `cargo fmt --all -- --check` 进 pre-commit 与 CI |
-| 静态检查 | 无 clippy 门 | `cargo clippy --workspace --all-targets -- -D warnings` |
-| CI | `ci.yml` 存在，11-17 有一次 failure 未归因 | 失败必须查清并留记录；不得用「重跑就好了」关闭 |
-| 构建缓存 | `RUSTC_WRAPPER=sccache` 服务挂掉会让整次构建看似编译失败 | 先 `RUSTC_WRAPPER= cargo check` 排除环境，再判代码 |
+| 项 | 现状 |
+|---|---|
+| 工具链 | 根 `rust-toolchain.toml`：`channel = "stable"` + `rustfmt`/`clippy`；MSRV 1.88；`verified-core` 固定 1.100.0 |
+| 本地构建门 | `RUSTC_WRAPPER= cargo check --workspace --all-targets`；逐条对照见 [docs/BUILD-AND-CI.md](docs/BUILD-AND-CI.md) |
+| 格式 | `cargo fmt --all -- --check`；CI `test` job 在 Ubuntu / Windows / macOS 跑 |
+| 静态检查 | `cargo clippy --workspace --all-targets -- -D warnings`；同一组 CI job |
+| CI | `.github/workflows/ci.yml`：`test`（三平台）、`cross-check`（aarch64 整工作区 / LoongArch 核心 crates）、`stress`（崩溃回放 / 并发不变量 / supervisor + MCP）；`verified-core` 固定 1.100.0 跑 K3 规格。最近一次 `main` push（`6a57794`，2026-11-27）全部 success |
+| 构建缓存 | `RUSTC_WRAPPER=sccache` 服务挂掉会让整次构建看似编译失败；先 `RUSTC_WRAPPER=` 排除环境 |
 
 **判红口径（唯一）**：带 `RUSTC_WRAPPER=` 复跑仍失败 = 代码问题；仅 sccache 报
 `os error 10054` = 环境问题。
 
-## 2. 安全门（必须补上的五条）
+## 2. 安全门（仍未全部落地）
+
+| 面 | 现状 | 怎么判 / 还缺什么 |
+|---|---|---|
+| 密钥 | 本仓库没有 `scripts/secret_scan.py` / `ai_vendor_scan.py` | 可从 `bfxh/trit` 复用；接入前不要宣称“已扫” |
+| 依赖漏洞 | 未接 `cargo audit` | CI 周任务或改 `Cargo.lock` 时跑；当前没有自动证据 |
+| 许可证 / 来源 | 未接 `cargo deny` | 引入新依赖时按 [RIGHTS.md](docs/RIGHTS.md)、[MERGE-POLICY.md](docs/MERGE-POLICY.md) 人工审 |
+| 产物入库 | `.gitignore` 已挡 `target/` 等；没有提交期 admission | 需要时复用 `repo_admission.py` + `docs/ADMISSION.md` |
+| 身份 / 归属 | 本机 `pre-push` 版权护栏；仓库 CI 没有 vendor 扫描 | 只允许用户本人账号；禁止 AI 厂商账号 / trailer / remote |
+| 网络 / 子进程 | 代码评审逐条看；没有统一 hazard gate | 复用 `hazard_gate.py` 的做法 |
 
 ```bash
-# 1) 密钥：提交前与 CI 各扫一次（高置信度前缀，不做 "password=" 猜测）
-python3 scripts/secret_scan.py
-
-# 2) 依赖漏洞：CI 每周 + 每次改 Cargo.lock
+# 可复用的检查（在 bfxh/trit 里）：
+python3 bfxh/trit/scripts/secret_scan.py
 cargo audit
-
-# 3) 许可证与来源：不许引入会改变再许可条件的依赖
 cargo deny check licenses sources
-
-# 4) 构建产物/权重/归档不入库
-#    先靠 .gitignore，再加提交期判定（见 bfxh/trit 的 scripts/repo_admission.py 与 docs/ADMISSION.md）
-
-# 5) 身份与归属：提交者必须是用户本人，禁止 AI 厂商账号/邮箱/trailer/remote
 git log -1 --format='%an <%ae>'
 git remote -v
 ```
-
-| 面 | 规则 | 怎么判 |
-|---|---|---|
-| 密钥 | 仓库内不得出现 token/私钥；合成夹具要显式标注豁免 | `secret_scan.py` 退出码 0，豁免行带理由 |
-| 依赖 | `Cargo.lock` 入库并锁定；升级要写原因 | `cargo audit` 0 漏洞；`cargo deny` 通过 |
-| 产物 | `target/`、`dist/`、`*.zip`、权重、日志一律不入库 | `repo_admission.py`（BLOCK 档） |
-| 身份 | 只允许用户本人账号出现在 author/committer/trailer/remote | `pre-push` 版权护栏 |
-| 网络/子进程 | 新增外连、`Command::new`、`unsafe` 必须有注释与不变量说明 | 评审时逐条看；`hazard_gate` 同类做法可借鉴 |
 
 ## 3. 与 `bfxh/trit` 的分工（避免重复建设）
 
@@ -60,3 +54,11 @@ git remote -v
 - `bfxh/trit-mc`：Minecraft 角色托管（零依赖纯 std，守护进程 + 游戏窗口控制）。
 
 两者**不是同一个项目**；搜索/替换时先确认仓库根。
+
+## 5. 前端交接包
+
+- 自包含任务包：[docs/AGENT-TASKS/A-FRONTEND-HANDOFF.md](docs/AGENT-TASKS/A-FRONTEND-HANDOFF.md)
+- 契约正文：[docs/FRONTEND-CONTRACT.md](docs/FRONTEND-CONTRACT.md)
+- golden fixtures：[docs/fixtures/frontend/](docs/fixtures/frontend/)
+- 可执行入口：`cargo run -q -p trit-host --example frontend_gate -- --matrix`
+- 验收：`cargo test -p trit-host --test frontend_contract --test frontend_scale`

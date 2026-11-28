@@ -2,6 +2,10 @@
 
 状态：内核门禁库已实现；桌面 / Web 前端适配待接入。实现见 [`frontend_compat.rs`](../crates/trit-host/src/frontend_compat.rs)。
 
+> 交接包：[AGENT-TASKS/A-FRONTEND-HANDOFF.md](AGENT-TASKS/A-FRONTEND-HANDOFF.md)（自包含任务包 + 验收）。
+> Golden：[fixtures/frontend/](fixtures/frontend/)（能力表 / 请求 / 报告）。
+> 可执行入口：`cargo run -q -p trit-host --example frontend_gate -- --matrix`。
+
 适用对象：前端 / 桌面开发者、内核维护者。目标只有一个：**内核可以先更新，但前端不认识的新能力绝不能被默认打开或显示成可用。** 缺依赖时 fail-closed，锁住时通知责任方，而不是让用户点到半残按钮。
 
 ## 1. 不变量

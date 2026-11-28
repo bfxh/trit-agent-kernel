@@ -1,0 +1,62 @@
+{
+  "schema": "trit.frontend-matrix/v1",
+  "features": [
+    {
+      "id": "checkpoint.files",
+      "min_api_level": 1,
+      "requires": [],
+      "default_enabled": true,
+      "owner": "kernel.agent"
+    },
+    {
+      "id": "checkpoint.git",
+      "min_api_level": 1,
+      "requires": [],
+      "default_enabled": true,
+      "owner": "kernel.agent"
+    },
+    {
+      "id": "context.cache_ledger",
+      "min_api_level": 1,
+      "requires": ["context.catalog"],
+      "default_enabled": true,
+      "owner": "kernel.agent"
+    },
+    {
+      "id": "context.catalog",
+      "min_api_level": 1,
+      "requires": [],
+      "default_enabled": true,
+      "owner": "kernel.agent"
+    },
+    {
+      "id": "context.compression",
+      "min_api_level": 1,
+      "requires": ["context.catalog"],
+      "default_enabled": true,
+      "owner": "kernel.agent"
+    },
+    {
+      "id": "mcp.tools",
+      "min_api_level": 1,
+      "requires": [],
+      "default_enabled": true,
+      "owner": "kernel.agent"
+    },
+    {
+      "id": "session.migration",
+      "min_api_level": 1,
+      "requires": [],
+      "default_enabled": true,
+      "owner": "kernel.agent"
+    },
+    {
+      "id": "shell.persistent",
+      "min_api_level": 1,
+      "requires": [],
+      "default_enabled": false,
+      "owner": "kernel.agent"
+    }
+  ],
+  "groups": []
+}

@@ -17,6 +17,7 @@ Rust 三值（ternary）**智能体内核（Agent Kernel，含编排）**。**�
 - **名字**：Trit Agent Kernel（仓库 `trit-agent-kernel`）。
 - **是干嘛的**：给智能体提供三值决策、义务/证据、预算、影子学习和编排；`trit-host` 是无头宿主，不是具体桌面或游戏界面。
 - **怎么用**：先 `cargo test --workspace`；再 `cargo run -p trit-host -- --help`；上层组件从 [`docs/LIBRARY-STACK.md`](docs/LIBRARY-STACK.md) 的库引入入口开始。
+- **前端接入**：先拿 [A 级交接包](docs/AGENT-TASKS/A-FRONTEND-HANDOFF.md)，再读 [FRONTEND-CONTRACT.md](docs/FRONTEND-CONTRACT.md)；不要从内核源码反推能力表。
 - **人类面 / 智能体面**：README、面板和论文式看板给人看；模型/插件清单在 [`docs/agent-model-manifest.json`](docs/agent-model-manifest.json)，不要拿 README 当机器契约。
 
 ## Crates
@@ -137,6 +138,7 @@ cargo run -p trit-host -- rewind \
 - [TRACE-AND-TIME.md](docs/TRACE-AND-TIME.md)：轨迹、重放与时间语义。
 - [STARTUP-AND-GAME-MODE.md](docs/STARTUP-AND-GAME-MODE.md)：开机调度、桌面清理、游戏模式与外部关闭方式。
 - [FRONTEND-CONTRACT.md](docs/FRONTEND-CONTRACT.md)：内核 / 前端能力协商、锁住 / 隐藏规则、扩展坞 fail-closed 与通知。
+- [A-FRONTEND-HANDOFF.md](docs/AGENT-TASKS/A-FRONTEND-HANDOFF.md)：前端接入交接包（自包含起点、验收命令、golden、禁区与回退）。
 - [RESPONSIBILITY.md](docs/RESPONSIBILITY.md)：五类问题的责任分层、通知渠道、升级时限与原始库移交。
 - [LIBRARY-STACK.md](docs/LIBRARY-STACK.md)：依赖方向、三进制原生库使用规则、新库准入与第三方库政策。
 - [RIGHTS.md](docs/RIGHTS.md)：分层许可、商业使用、贡献授权、Reasonix 移植与全仓权益清单。

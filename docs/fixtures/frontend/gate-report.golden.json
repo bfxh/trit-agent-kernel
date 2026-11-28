@@ -1,0 +1,69 @@
+{
+  "features": {
+    "checkpoint.files": {
+      "id": "checkpoint.files",
+      "state": "enabled",
+      "visible": true,
+      "reasons": []
+    },
+    "checkpoint.git": {
+      "id": "checkpoint.git",
+      "state": "disabled",
+      "visible": true,
+      "reasons": []
+    },
+    "context.cache_ledger": {
+      "id": "context.cache_ledger",
+      "state": "enabled",
+      "visible": true,
+      "reasons": []
+    },
+    "context.catalog": {
+      "id": "context.catalog",
+      "state": "enabled",
+      "visible": true,
+      "reasons": []
+    },
+    "context.compression": {
+      "id": "context.compression",
+      "state": "locked",
+      "visible": false,
+      "reasons": [
+        {
+          "code": "frontend_feature_missing",
+          "feature": "context.compression"
+        }
+      ]
+    },
+    "mcp.tools": {
+      "id": "mcp.tools",
+      "state": "enabled",
+      "visible": true,
+      "reasons": []
+    },
+    "session.migration": {
+      "id": "session.migration",
+      "state": "enabled",
+      "visible": true,
+      "reasons": []
+    },
+    "shell.persistent": {
+      "id": "shell.persistent",
+      "state": "enabled",
+      "visible": true,
+      "reasons": []
+    }
+  },
+  "groups": {},
+  "notices": [
+    {
+      "feature": "context.compression",
+      "owner": "frontend",
+      "reason": {
+        "code": "frontend_feature_missing",
+        "feature": "context.compression"
+      },
+      "message": "前端没有实现能力入口 context.compression"
+    }
+  ]
+}
