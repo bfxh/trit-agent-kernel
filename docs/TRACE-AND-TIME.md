@@ -39,7 +39,7 @@
 | 事件模型 | `crates/trit-orch/src/trace.rs` `TraceEvent` | schema、双时间、逻辑时间、actor、因果字段 |
 | 单 trace 事件日志 | `TraceLog` | 按 seq 排序、id 去重、seq 冲突判红、迟到标记、缺口可见 |
 | 事件折叠 | `TraceLog::fold` / `latest_step` | 完整状态事件按 seq 折叠成 `TraceStep`；缺 plan/snapshot/limits 失败关闭 |
-| 事件持久化 | `crates/trit-orch/src/trace_store.rs` `TraceEventStore` | JSONL 追加/加载、schema 校验、坏行报行号、写入后同步 |
+| 事件持久化 | `crates/trit-orch/src/trace_store.rs` `TraceEventStore` | JSONL 追加/加载、schema 校验、坏行报行号、写入后同步、`<trace>.lock` 目录锁串行化同机多进程 |
 | 旧轨迹迁移 | `events_from_step` / `append_step` | `TraceStep` 拆成 plan/snapshot/limits/ledger 四条事件，可折叠回同一 step |
 | 协调事件记录 | `TraceRecorder` | claim / receipt / handoff / compaction / obligation / effect 生成带 kind、correlation、seq 的事件 |
 | 协调审计折叠 | `TraceLog::coordination` | 按 seq 收集 claims / receipts / handoffs / compactions / obligations / effects |
@@ -466,11 +466,20 @@ T1 是最小分水岭。没有 `seq` / 因果边 / 两种时间，后面的回�
 | T1.1 事件模型 | 已完成 | `TraceEvent` / `LogicalTime` / `Actor` / `TraceEventKind`；`event_time` 可为 `None`，`observed_at` 必有 | 双时间不互相覆盖；逻辑时间可序列化 |
 | T1.2 事件日志 | 已完成 | `TraceLog`：按 `seq` 排序、按 event id 去重、同 seq 不同事件判红、迟到标记、缺口计算、schema/trace 校验 | 乱序追加后仍按 seq 输出；重复不翻倍；冲突不静默合并 |
 | T1.3 选批折叠 | 已完成 | `TracePayload` 完整状态事件；`TraceLog::fold` / `latest_step` 折叠出 `TraceStep` 所需的 plan/snapshot/limits/ledger | 同一 trace 的选批结果可复算；缺输入或 revision 不一致失败关闭 |
-| T1.4 文件持久化 | 已完成 | `TraceEventStore`：事件 JSONL 追加/加载；schema 版本；坏行报行号；`events_from_step` / `append_step` 迁移旧 `TraceStep` | 写入后 `sync_data`；旧轨迹可迁移并折叠回同一 step |
+| T1.4 文件持久化 | 已完成 | `TraceEventStore`：事件 JSONL 追加/加载；schema 版本；坏行报行号；`events_from_step` / `append_step` 迁移旧 `TraceStep`；`<trace>.lock` 目录锁串行化同机多进程的 append/load/rewrite | 写入后 `sync_data`；旧轨迹可迁移并折叠回同一 step；并发 append 不丢事件 |
 
 T1.2 是当前最小可测切片：先把“按 seq 排序、重复幂等、冲突判红、晚到标记、缺口可见”钉死，再谈折叠与持久化。
 
-测试：`crates/trit-orch/tests/trace_time.rs`（9 条）+ `crates/trit-orch/tests/trace_event_store.rs`（5 条），均已通过。
+测试：`crates/trit-orch/tests/trace_time.rs`（9 条）+ `crates/trit-orch/tests/trace_event_store.rs`（7 条），均已通过。
+
+### 跨进程锁与跨主机边界
+
+- `TraceEventStore` 对同一 trace 文件的 `append` / `load` / `rewrite` 使用
+  `<trace>.lock` 目录锁（复用 `trit-schedule` 的目录原子抢占 + `owner.json` +
+  陈旧恢复），锁等待上限 5 秒；`rewrite` 持锁后用无锁读取，避免重入。
+- 锁只覆盖**同机多进程**。共享目录上的其它主机：`owner.host` 不同即视为占有，
+  不自动回收（pid 跨主机无意义）；跨主机协调应使用 `remote-ledger` / `ClaimStore`
+  的租约；残留锁目录需人工清理（`owner.json` 记录 pid/host/获取时间）。
 
 ### 10.2 T2 切片
 

@@ -16,7 +16,13 @@ const MAX_TRACE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// 一行一个 `TraceEvent` 的追加式存储。
 ///
-/// 同一文件的并发追加由宿主串行化；这里只保证单次 append 的字节完整落盘。
+/// 同一文件的并发读写由 `<trace>.lock` 目录锁串行化：`append` / `load` /
+/// `rewrite` 都会先抢锁（5 秒超时），锁实现复用 `trit-schedule` 的目录抢占 +
+/// owner 记录 + 陈旧恢复。
+///
+/// 锁只覆盖**本机多进程**：共享目录上其它主机的锁按 `owner.host` 视为占有，
+/// 不做自动回收（pid 跨主机无意义）；跨主机协调请使用 `remote-ledger` /
+/// `ClaimStore` 的租约，残留锁目录需人工清理。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceEventStore {
     path: PathBuf,
