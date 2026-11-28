@@ -1,0 +1,424 @@
+//! 跨会话汇总与冷数据搬迁（B7.7 收尾）。
+//!
+//! JSONL 仍是唯一权威；归档只做两件事：
+//!
+//! 1. **汇总**：扫描一个或多个根目录下的会话，输出会话数、字节数、任务数、
+//!    未收尾 turn、`in_doubt`、坏行数与按项目分组；
+//! 2. **冷数据搬迁**：把早于 `keep_days` 的会话移动到 `archive_dir`，保留相对
+//!    目录结构，逐条写 `<archive_dir>/manifest.jsonl`。
+//!
+//! 默认只做汇总/演练（`apply=false`）；真正移动必须显式 `apply`。目标已存在时
+//! 一律拒绝覆盖，符号链接一律拒绝，失败逐条记录而不是静默跳过。
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+
+use crate::AgentError;
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+const MANIFEST: &str = "manifest.jsonl";
+
+/// 归档/汇总选项。
+#[derive(Debug, Clone)]
+pub struct ArchiveOptions {
+    /// 会话根目录；至少要有一个。
+    pub roots: Vec<PathBuf>,
+    /// 归档目录；`None` 表示只汇总，不移动。
+    pub archive_dir: Option<PathBuf>,
+    /// 只搬移早于这么多天没有修改的会话；0 表示全部。
+    pub keep_days: u64,
+    /// 真正执行移动；`false` 时只列候选。
+    pub apply: bool,
+    /// 扫描缓存路径（可选）。
+    pub cache: Option<PathBuf>,
+}
+
+/// 跨会话汇总。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ArchiveSummary {
+    pub roots: Vec<String>,
+    pub scanned: usize,
+    pub sessions: usize,
+    pub bytes: u64,
+    pub tasks: usize,
+    pub open_turns: usize,
+    pub in_doubt: usize,
+    pub corrupt_lines: usize,
+    pub by_project: BTreeMap<String, usize>,
+    pub oldest_ms: Option<u64>,
+    pub newest_ms: Option<u64>,
+}
+
+/// 一个待归档会话。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ArchiveCandidate {
+    pub path: String,
+    pub target: String,
+    pub bytes: u64,
+    pub modified_ms: u64,
+}
+
+/// 一次归档/汇总的完整结果。
+#[derive(Debug, Clone, Serialize)]
+pub struct ArchiveReport {
+    pub summary: ArchiveSummary,
+    pub archive_dir: Option<String>,
+    pub candidates: Vec<ArchiveCandidate>,
+    pub moved: Vec<String>,
+    pub failures: Vec<String>,
+}
+
+/// 扫描、汇总，并在 `apply` 时搬移冷数据。
+pub fn run_archive(options: ArchiveOptions) -> Result<ArchiveReport, AgentError> {
+    if options.roots.is_empty() {
+        return Err(AgentError::SessionState(
+            "session archive requires at least one root".into(),
+        ));
+    }
+    let roots: Vec<PathBuf> = options
+        .roots
+        .iter()
+        .map(|root| {
+            std::fs::canonicalize(root).map_err(|error| {
+                AgentError::Io(format!("archive root {}: {error}", root.display()))
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let scanned = match options.cache.as_deref() {
+        Some(cache) => crate::session_scan::scan_sessions_roots_cached(&roots, cache)?,
+        None => crate::session_scan::scan_sessions_roots(&roots)?,
+    };
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0);
+    let cutoff = now_ms.saturating_sub(options.keep_days.saturating_mul(DAY_MS));
+
+    let mut summary = ArchiveSummary {
+        roots: roots
+            .iter()
+            .map(|root| root.display().to_string())
+            .collect(),
+        scanned: scanned.scanned,
+        ..ArchiveSummary::default()
+    };
+    for entry in &scanned.sessions {
+        summary.sessions += 1;
+        summary.bytes = summary.bytes.saturating_add(entry.bytes);
+        summary.tasks += entry.tasks.len();
+        summary.open_turns += usize::from(entry.open_turn);
+        summary.in_doubt += entry.in_doubt;
+        summary.corrupt_lines += entry.corrupt_lines;
+        let project = entry
+            .project
+            .clone()
+            .or_else(|| entry.meta.as_ref().and_then(|meta| meta.project.clone()))
+            .unwrap_or_else(|| "unknown".into());
+        *summary.by_project.entry(project).or_insert(0) += 1;
+        summary.oldest_ms = Some(
+            summary
+                .oldest_ms
+                .map_or(entry.modified_ms, |old| old.min(entry.modified_ms)),
+        );
+        summary.newest_ms = Some(
+            summary
+                .newest_ms
+                .map_or(entry.modified_ms, |old| old.max(entry.modified_ms)),
+        );
+    }
+
+    let archive_dir = options.archive_dir.as_deref().map(Path::to_path_buf);
+    let mut candidates = Vec::new();
+    if let Some(dir) = archive_dir.as_deref() {
+        for entry in &scanned.sessions {
+            if entry.modified_ms >= cutoff {
+                continue;
+            }
+            let source = PathBuf::from(&entry.path);
+            if !is_session_log(&source) {
+                continue;
+            }
+            let relative = relative_to_any_root(&source, &roots);
+            candidates.push(ArchiveCandidate {
+                path: source.display().to_string(),
+                target: dir.join(relative).display().to_string(),
+                bytes: entry.bytes,
+                modified_ms: entry.modified_ms,
+            });
+        }
+    }
+
+    let mut report = ArchiveReport {
+        summary,
+        archive_dir: archive_dir.as_deref().map(|dir| dir.display().to_string()),
+        candidates,
+        moved: Vec::new(),
+        failures: Vec::new(),
+    };
+    if options.apply
+        && let Some(dir) = archive_dir.as_deref()
+    {
+        apply_moves(dir, &mut report);
+    }
+    Ok(report)
+}
+
+fn apply_moves(dir: &Path, report: &mut ArchiveReport) {
+    if let Err(error) = std::fs::create_dir_all(dir) {
+        report
+            .failures
+            .push(format!("create archive dir {}: {error}", dir.display()));
+        return;
+    }
+    let manifest = dir.join(MANIFEST);
+    for candidate in &report.candidates {
+        let source = PathBuf::from(&candidate.path);
+        let target = PathBuf::from(&candidate.target);
+        if std::fs::symlink_metadata(&source)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            report
+                .failures
+                .push(format!("refusing symlink session {}", source.display()));
+            continue;
+        }
+        if target.exists() {
+            report.failures.push(format!(
+                "refusing to overwrite existing {}",
+                target.display()
+            ));
+            continue;
+        }
+        if let Some(parent) = target.parent()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            report
+                .failures
+                .push(format!("create {}: {error}", parent.display()));
+            continue;
+        }
+        match std::fs::rename(&source, &target) {
+            Ok(()) => {
+                let line = serde_json::json!({
+                    "source": candidate.path,
+                    "target": candidate.target,
+                    "bytes": candidate.bytes,
+                    "modified_ms": candidate.modified_ms,
+                    "archived_at_ms": SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|elapsed| elapsed.as_millis() as u64)
+                        .unwrap_or(0),
+                });
+                if let Err(error) = append_manifest(&manifest, &line.to_string()) {
+                    report
+                        .failures
+                        .push(format!("write manifest {}: {error}", manifest.display()));
+                }
+                report.moved.push(candidate.path.clone());
+            }
+            Err(error) => report.failures.push(format!(
+                "move {} -> {}: {error}",
+                source.display(),
+                target.display()
+            )),
+        }
+    }
+}
+
+fn append_manifest(path: &Path, line: &str) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(file, "{line}")?;
+    file.sync_all()
+}
+
+fn is_session_log(path: &Path) -> bool {
+    path.extension().and_then(|extension| extension.to_str()) == Some("jsonl")
+}
+
+/// 目标相对路径：优先保留相对扫描根的结构；不在任何根下时退回文件名。
+fn relative_to_any_root(path: &Path, roots: &[PathBuf]) -> PathBuf {
+    roots
+        .iter()
+        .find_map(|root| path.strip_prefix(root).ok().map(Path::to_path_buf))
+        .or_else(|| path.file_name().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("session.jsonl"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{SessionEvent, SessionLog};
+
+    fn root(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "trit-archive-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn write_session(root: &Path, name: &str, task: &str, project: Option<&str>) {
+        let path = root.join(name);
+        let mut log = SessionLog::open(&path).unwrap();
+        log.append(SessionEvent::TurnStarted {
+            task: task.into(),
+            objective: "o".into(),
+            max_steps: 2,
+        })
+        .unwrap();
+        log.append(SessionEvent::TurnFinished {
+            steps: 1,
+            complete: true,
+            metrics: None,
+        })
+        .unwrap();
+        if let Some(project) = project {
+            std::fs::write(
+                path.with_extension("jsonl.meta"),
+                serde_json::json!({"project": project}).to_string(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn summary_counts_sessions_tasks_and_projects() {
+        let base = root("summary");
+        let sessions = base.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        write_session(&sessions, "a.jsonl", "alpha", Some("proj-a"));
+        write_session(&sessions, "b.jsonl", "beta", Some("proj-b"));
+        std::fs::write(sessions.join("notes.txt"), "not a session").unwrap();
+
+        let report = run_archive(ArchiveOptions {
+            roots: vec![sessions.clone()],
+            archive_dir: None,
+            keep_days: 30,
+            apply: false,
+            cache: None,
+        })
+        .unwrap();
+        assert_eq!(report.summary.sessions, 2);
+        assert_eq!(report.summary.tasks, 2);
+        assert_eq!(report.summary.by_project.len(), 2);
+        assert!(report.summary.bytes > 0);
+        assert!(report.candidates.is_empty());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn dry_run_lists_candidates_without_moving() {
+        let base = root("dry-run");
+        let sessions = base.join("sessions");
+        let archive = base.join("archive");
+        std::fs::create_dir_all(&sessions).unwrap();
+        write_session(&sessions, "a.jsonl", "alpha", None);
+
+        let report = run_archive(ArchiveOptions {
+            roots: vec![sessions.clone()],
+            archive_dir: Some(archive.clone()),
+            keep_days: 0,
+            apply: false,
+            cache: None,
+        })
+        .unwrap();
+        assert_eq!(report.candidates.len(), 1);
+        assert!(report.moved.is_empty());
+        assert!(sessions.join("a.jsonl").exists());
+        assert!(!archive.join("a.jsonl").exists());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn apply_moves_and_writes_manifest() {
+        let base = root("apply");
+        let sessions = base.join("sessions");
+        let archive = base.join("archive");
+        std::fs::create_dir_all(&sessions).unwrap();
+        write_session(&sessions, "a.jsonl", "alpha", None);
+
+        let report = run_archive(ArchiveOptions {
+            roots: vec![sessions.clone()],
+            archive_dir: Some(archive.clone()),
+            keep_days: 0,
+            apply: true,
+            cache: None,
+        })
+        .unwrap();
+        assert_eq!(report.moved.len(), 1, "{report:?}");
+        assert!(report.failures.is_empty(), "{report:?}");
+        assert!(!sessions.join("a.jsonl").exists());
+        assert!(archive.join("a.jsonl").exists());
+        let manifest = std::fs::read_to_string(archive.join(MANIFEST)).unwrap();
+        assert_eq!(manifest.lines().count(), 1);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn refuses_to_overwrite_existing_target() {
+        let base = root("overwrite");
+        let sessions = base.join("sessions");
+        let archive = base.join("archive");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
+        write_session(&sessions, "a.jsonl", "alpha", None);
+        std::fs::write(archive.join("a.jsonl"), "occupied").unwrap();
+
+        let report = run_archive(ArchiveOptions {
+            roots: vec![sessions.clone()],
+            archive_dir: Some(archive.clone()),
+            keep_days: 0,
+            apply: true,
+            cache: None,
+        })
+        .unwrap();
+        assert!(report.moved.is_empty());
+        assert_eq!(report.failures.len(), 1);
+        assert!(sessions.join("a.jsonl").exists());
+        assert_eq!(
+            std::fs::read_to_string(archive.join("a.jsonl")).unwrap(),
+            "occupied"
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlinked_session() {
+        use std::os::unix::fs::symlink;
+        let base = root("symlink");
+        let sessions = base.join("sessions");
+        let archive = base.join("archive");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let real = base.join("real.jsonl");
+        std::fs::write(&real, "{}\n").unwrap();
+        symlink(&real, sessions.join("link.jsonl")).unwrap();
+
+        let report = run_archive(ArchiveOptions {
+            roots: vec![sessions.clone()],
+            archive_dir: Some(archive.clone()),
+            keep_days: 0,
+            apply: true,
+            cache: None,
+        })
+        .unwrap();
+        assert!(
+            report.candidates.is_empty(),
+            "symlink must not be a candidate"
+        );
+        assert!(real.exists());
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
