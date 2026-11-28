@@ -13,9 +13,11 @@
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
+
+use super::CheckpointError;
 
 /// 锁目录里的持有者记录文件名。
 pub(crate) const OWNER_FILE: &str = "owner.json";
@@ -68,6 +70,109 @@ impl Drop for CheckpointLock {
             let _ = fs::remove_dir_all(&self.path);
         }
     }
+}
+
+/// 尝试用 `path` 作为锁目录抢占；已被占用时返回 `None`。
+///
+/// 这是按任意路径加锁的入口，`FileCheckpointStore` 与 trace store 共用同一套
+/// 目录抢占 / owner 记录 / 陈旧恢复语义。
+pub fn try_lock_dir(path: &Path) -> Result<Option<CheckpointLock>, CheckpointError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(io_error)?;
+    }
+    match fs::create_dir(path) {
+        Ok(()) => {
+            let owner = local_owner();
+            match write_owner(path, &owner) {
+                Ok(()) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => {
+                    let _ = fs::remove_dir_all(path);
+                    return Err(io_error(error));
+                }
+            }
+            if read_owner(path).as_ref() != Some(&owner) {
+                return Ok(None);
+            }
+            Ok(Some(CheckpointLock {
+                path: path.to_path_buf(),
+                owner,
+            }))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Err(error) => Err(io_error(error)),
+    }
+}
+
+/// 带超时抢占 `path`；等待期间每秒探测一次陈旧锁。
+pub fn lock_dir(path: &Path, timeout: Duration) -> Result<CheckpointLock, CheckpointError> {
+    let start = Instant::now();
+    let mut probed: Option<Instant> = None;
+    loop {
+        if let Some(lock) = try_lock_dir(path)? {
+            return Ok(lock);
+        }
+        if probed.is_none_or(|last| last.elapsed() >= Duration::from_secs(1)) {
+            probed = Some(Instant::now());
+            if break_stale_dir(path)? {
+                continue;
+            }
+        }
+        if start.elapsed() >= timeout {
+            return Err(CheckpointError::LockBusy);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// 清理确定已死的持有者留下的锁目录；返回是否清掉了。
+pub fn break_stale_dir(path: &Path) -> Result<bool, CheckpointError> {
+    if !path.is_dir() {
+        return Ok(false);
+    }
+    let owner = read_owner(path);
+    let stale = match &owner {
+        Some(owner) => {
+            owner.host == local_owner().host && matches!(process_alive(owner.pid), Some(false))
+        }
+        None => dir_age(path).is_some_and(|age| age >= OWNERLESS_STALE_AFTER),
+    };
+    if !stale {
+        return Ok(false);
+    }
+    let quarantine = path.with_file_name(format!(
+        "{}.reap-{}-{}",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("lock"),
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    if fs::rename(path, &quarantine).is_err() {
+        return Ok(false);
+    }
+    if read_owner(&quarantine) != owner {
+        if !path.exists() {
+            let _ = fs::rename(&quarantine, path);
+        }
+        return Ok(false);
+    }
+    fs::remove_dir_all(&quarantine).map_err(io_error)?;
+    Ok(true)
+}
+
+fn io_error(error: std::io::Error) -> CheckpointError {
+    CheckpointError::Io(error.to_string())
 }
 
 /// 当前进程的持有者记录。

@@ -4,6 +4,9 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use trit_schedule::checkpoint::{CheckpointLock, lock_dir};
 
 use crate::trace::{RedactionPolicy, TraceEvent, TraceEventKind, TraceLog, TracePayload};
 use crate::{Error, TraceStep};
@@ -28,6 +31,16 @@ impl TraceEventStore {
         &self.path
     }
 
+    /// 跨进程锁目录：与 trace 文件同目录的 `.lock`。
+    fn lock_path(&self) -> PathBuf {
+        self.path.with_extension("lock")
+    }
+
+    fn lock(&self) -> Result<CheckpointLock, Error> {
+        lock_dir(&self.lock_path(), Duration::from_secs(5))
+            .map_err(|error| self.io(std::io::Error::other(error.to_string())))
+    }
+
     pub fn append(&self, event: &TraceEvent) -> Result<(), Error> {
         if event.schema != TraceEvent::CURRENT_SCHEMA {
             return Err(Error::TraceSchema {
@@ -35,6 +48,7 @@ impl TraceEventStore {
                 expected: TraceEvent::CURRENT_SCHEMA,
             });
         }
+        let _lock = self.lock()?;
         let line = serde_json::to_string(event).map_err(|error| Error::TraceParse {
             path: self.path.display().to_string(),
             line: 0,
@@ -56,6 +70,11 @@ impl TraceEventStore {
     }
 
     pub fn load(&self) -> Result<Vec<TraceEvent>, Error> {
+        let _lock = self.lock()?;
+        self.load_unlocked()
+    }
+
+    fn load_unlocked(&self) -> Result<Vec<TraceEvent>, Error> {
         if fs::metadata(&self.path).is_ok_and(|metadata| metadata.len() > MAX_TRACE_BYTES) {
             return Err(self.io(std::io::Error::other(format!(
                 "trace file exceeds {MAX_TRACE_BYTES} bytes"
@@ -133,7 +152,9 @@ impl TraceEventStore {
         &self,
         transform: impl Fn(&TraceEvent) -> Option<TraceEvent>,
     ) -> Result<usize, Error> {
-        let events = self.load()?;
+        // 重写与 append 共用同一把跨进程锁：否则 load 后的 rename 会吞掉并发 append。
+        let _lock = self.lock()?;
+        let events = self.load_unlocked()?;
         let mut rewritten = Vec::with_capacity(events.len());
         let mut changed = 0;
         for event in events {

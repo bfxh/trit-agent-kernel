@@ -1,10 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::lock::{
-    OWNERLESS_STALE_AFTER, dir_age, local_owner, process_alive, read_owner, write_owner,
-};
 use super::{
     CHECKPOINT_VERSION, Checkpoint, CheckpointEntry, CheckpointError, CheckpointIndex,
     CheckpointLock, CheckpointSource,
@@ -120,37 +117,7 @@ impl FileCheckpointStore {
 
     /// 尝试获取跨进程锁；已被占用时返回 `None`。
     pub fn try_lock(&self) -> Result<Option<CheckpointLock>, CheckpointError> {
-        fs::create_dir_all(self.version_dir()).map_err(io_error)?;
-        let path = self.lock_path();
-        match fs::create_dir(&path) {
-            Ok(()) => {
-                let owner = local_owner();
-                // `create_new` 保证记录只有一份：建目录与写记录之间停顿过久、目录被
-                // 当成无主锁回收后，这里会失败而不是覆盖新持有者的记录。
-                match write_owner(&path, &owner) {
-                    Ok(()) => {}
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound
-                        ) =>
-                    {
-                        return Ok(None);
-                    }
-                    Err(error) => {
-                        let _ = fs::remove_dir_all(&path);
-                        return Err(io_error(error));
-                    }
-                }
-                // 写完记录后目录若已被隔离走，owner 就不在原位——那不是我们的锁。
-                if read_owner(&path).as_ref() != Some(&owner) {
-                    return Ok(None);
-                }
-                Ok(Some(CheckpointLock { path, owner }))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
-            Err(error) => Err(io_error(error)),
-        }
+        super::lock::try_lock_dir(&self.lock_path())
     }
 
     /// 带超时获取跨进程锁；默认 `lock()` 等 5 秒。
@@ -158,23 +125,7 @@ impl FileCheckpointStore {
     /// 等待期间每秒探测一次残留锁：只有持有进程**确定已死**（或锁目录无 `owner.json`
     /// 且已超过 `OWNERLESS_STALE_AFTER`）才清理并重试——崩溃/kill 不会再永久卡住后续进程。
     pub fn lock_timeout(&self, timeout: Duration) -> Result<CheckpointLock, CheckpointError> {
-        let start = Instant::now();
-        let mut probed: Option<Instant> = None;
-        loop {
-            if let Some(lock) = self.try_lock()? {
-                return Ok(lock);
-            }
-            if probed.is_none_or(|last| last.elapsed() >= Duration::from_secs(1)) {
-                probed = Some(Instant::now());
-                if self.break_stale_lock()? {
-                    continue;
-                }
-            }
-            if start.elapsed() >= timeout {
-                return Err(CheckpointError::LockBusy);
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        super::lock::lock_dir(&self.lock_path(), timeout)
     }
 
     /// 获取跨进程锁（最多等 5 秒）。
@@ -191,37 +142,7 @@ impl FileCheckpointStore {
     /// 清理走「先原子改名隔离、再复核 owner 记录」：如果拿到锁的进程刚建目录还没写
     /// 记录，复核会发现内容变了并原样还回去，绝不删活锁。
     pub fn break_stale_lock(&self) -> Result<bool, CheckpointError> {
-        let path = self.lock_path();
-        if !path.is_dir() {
-            return Ok(false);
-        }
-        let owner = read_owner(&path);
-        let stale = match &owner {
-            Some(owner) => {
-                owner.host == local_owner().host && matches!(process_alive(owner.pid), Some(false))
-            }
-            None => dir_age(&path).is_some_and(|age| age >= OWNERLESS_STALE_AFTER),
-        };
-        if !stale {
-            return Ok(false);
-        }
-        let quarantine =
-            self.version_dir()
-                .join(format!(".lock.reap-{}-{}", std::process::id(), nanos()));
-        if fs::rename(&path, &quarantine).is_err() {
-            return Ok(false);
-        }
-        if read_owner(&quarantine) != owner {
-            // 记录变了（新锁刚写完 owner）⇒ 还回去；但绝不覆盖已存在的目录：
-            // POSIX 的 rename 能把「已 create_dir、记录未落盘」的空目录顶掉，
-            // 那就把别人的锁弄丢了。还不了就留着隔离目录，宁可不删。
-            if !path.exists() {
-                let _ = fs::rename(&quarantine, &path);
-            }
-            return Ok(false);
-        }
-        fs::remove_dir_all(&quarantine).map_err(io_error)?;
-        Ok(true)
+        super::lock::break_stale_dir(&self.lock_path())
     }
 
     /// 扫描版本目录，生成按 task id 排序的多任务索引。

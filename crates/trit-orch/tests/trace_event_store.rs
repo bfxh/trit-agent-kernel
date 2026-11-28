@@ -172,3 +172,26 @@ fn load_rejects_oversized_trace_file() {
     assert!(store.load().is_err(), "超大轨迹文件必须 fail closed");
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn concurrent_appends_are_serialized() {
+    let path = temp_path("concurrent");
+    let store = TraceEventStore::new(&path);
+    let mut handles = Vec::new();
+    for base in [0u64, 1000u64] {
+        let store = store.clone();
+        handles.push(std::thread::spawn(move || {
+            for index in 0..20u64 {
+                let event =
+                    TraceEvent::new("t1", base + index, TraceEventKind::TaskSelected, "c", 1);
+                store.append(&event).unwrap();
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let loaded = TraceEventStore::new(&path).load().unwrap();
+    assert_eq!(loaded.len(), 40, "并发 append 不能丢事件");
+    let _ = std::fs::remove_file(&path);
+}

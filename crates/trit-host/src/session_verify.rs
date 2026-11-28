@@ -143,6 +143,12 @@ pub fn verify_callbacks(scan: &SessionScanReport) -> Result<CallbackVerifyReport
 }
 
 fn verify_chain(path: &Path) -> Option<String> {
+    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Some(format!(
+            "delegations target is a symlink: {}",
+            path.display()
+        ));
+    }
     if fs::metadata(path).is_ok_and(|metadata| metadata.len() > MAX_DELEGATIONS_BYTES) {
         return Some(format!("delegations file too large: {}", path.display()));
     }
@@ -174,6 +180,12 @@ fn last_record(
     parent: &str,
     child: &str,
 ) -> Result<Option<DelegationResult>, AgentError> {
+    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(AgentError::Io(format!(
+            "refusing symlink delegation target {}",
+            path.display()
+        )));
+    }
     if fs::metadata(path).is_ok_and(|metadata| metadata.len() > MAX_DELEGATIONS_BYTES) {
         return Err(AgentError::Io(format!(
             "delegations file too large: {}",
@@ -274,6 +286,20 @@ mod tests {
         let mut line = serde_json::to_string(&record).unwrap();
         line.push('\n');
         fs::write(root.join(DELEGATIONS_FILE), line).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_delegations_are_refused() {
+        use std::os::unix::fs::symlink;
+        let root = temp("symlink");
+        let target = root.join("target.jsonl");
+        fs::write(&target, "").unwrap();
+        symlink(&target, root.join(DELEGATIONS_FILE)).unwrap();
+        let path = root.join(DELEGATIONS_FILE);
+        assert!(verify_chain(&path).is_some(), "符号链接必须报失败");
+        assert!(last_record(&path, "p", "c").is_err());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
