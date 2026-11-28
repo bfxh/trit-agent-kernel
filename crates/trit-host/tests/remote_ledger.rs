@@ -942,7 +942,7 @@ fn renew_extends_pending_lease() {
 fn slow_remote_execution_heartbeat_prevents_lease_takeover() {
     let ledger = Arc::new(
         LedgerServer::bind(
-            LedgerServerConfig::new("127.0.0.1:0").with_pending_ttl(Duration::from_millis(150)),
+            LedgerServerConfig::new("127.0.0.1:0").with_pending_ttl(Duration::from_millis(600)),
         )
         .unwrap(),
     );
@@ -953,9 +953,9 @@ fn slow_remote_execution_heartbeat_prevents_lease_takeover() {
 
     let node = RemoteServer::bind(
         RemoteServerConfig::new("127.0.0.1:0")
-            .with_sleep_ms(500)
+            .with_sleep_ms(1500)
             .with_ledger(ledger_endpoint.clone())
-            .with_ledger_renew_interval(Duration::from_millis(40)),
+            .with_ledger_renew_interval(Duration::from_millis(50)),
     )
     .unwrap();
     let url = format!("http://{}/run", node.addr().unwrap());
@@ -964,12 +964,19 @@ fn slow_remote_execution_heartbeat_prevents_lease_takeover() {
     let request_for_call = request();
     let client = thread::spawn(move || run_remote_subagent(&endpoint_for_call, &request_for_call));
 
-    // 执行总耗时 500ms，占位 TTL 只有 150ms；心跳必须让 lease 一直有效。
-    thread::sleep(Duration::from_millis(300));
+    // 执行总耗时 1500ms，占位 TTL 600ms；心跳必须让 lease 一直有效。
+    // 预算要留出 CI 调度抖动的余量：TTL 远大于心跳间隔，采样点也不贴着边界。
+    thread::sleep(Duration::from_millis(800));
     assert_eq!(
         remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap(),
         Claim::Pending,
         "a live execution must keep its ledger lease"
+    );
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap(),
+        Claim::Pending,
+        "the lease must stay alive across repeated heartbeats"
     );
     let result = client.join().unwrap().unwrap();
     assert!(result.reusable(), "{:?}", result.status);

@@ -421,8 +421,13 @@ fn start_ledger_heartbeat(
     std::thread::Builder::new()
         .name("trit-ledger-heartbeat".into())
         .spawn(move || {
+            // 首次续租不能等一个 interval：租约从 prepare 起就计时，慢调度下
+            // 等满 interval 才发第一次续租会把 TTL 窗口整段吃掉。
+            let mut first = true;
             loop {
-                match receiver.recv_timeout(interval) {
+                let wait = if first { Duration::ZERO } else { interval };
+                first = false;
+                match receiver.recv_timeout(wait) {
                     Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         match remote_ledger::renew_checked(&endpoint, &key, &lease) {
