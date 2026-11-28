@@ -271,6 +271,26 @@ impl WriteClaim {
             let targets = crate::tech_stack::shell_write_targets(command);
             return !targets.is_empty() && targets.iter().all(|path| self.allows_path(path));
         }
+        // browser 的 screenshot 会写宿主文件；路径在 arguments.path 里，不能走
+        // read_only 快路径，也不能只看 request.paths。
+        if request.tool == "browser" {
+            let action = request
+                .arguments
+                .as_ref()
+                .and_then(|args| args.get("action"))
+                .and_then(|value| value.as_str())
+                .unwrap_or("open");
+            if action == "screenshot" {
+                let raw = request
+                    .arguments
+                    .as_ref()
+                    .and_then(|args| args.get("path"))
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("screenshot.png");
+                return self.allows_path(raw);
+            }
+            return true;
+        }
         if request.read_only {
             return true;
         }
@@ -586,6 +606,36 @@ mod tests {
 
     fn write_request() -> ToolRequest {
         ToolRequest::write("call-1", "write_file", "src/a.txt", "x")
+    }
+
+    #[test]
+    fn browser_screenshot_path_must_be_in_claim() {
+        let root = std::env::temp_dir().join(format!(
+            "trit-perm-browser-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("allowed")).unwrap();
+        let claim = WriteClaim::new(&root, vec![PathBuf::from("allowed")]).unwrap();
+        let mut request = ToolRequest::write("call-browser", "browser", "ignored", "");
+        request.read_only = true;
+        request.arguments = Some(serde_json::json!({
+            "action": "screenshot",
+            "path": "allowed/shot.png"
+        }));
+        assert!(claim.allows_request(&request));
+        request.arguments = Some(serde_json::json!({
+            "action": "screenshot",
+            "path": "../escape.png"
+        }));
+        assert!(!claim.allows_request(&request));
+        request.arguments = Some(serde_json::json!({
+            "action": "open",
+            "url": "https://example.com"
+        }));
+        assert!(claim.allows_request(&request));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

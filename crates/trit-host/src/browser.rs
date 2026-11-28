@@ -39,6 +39,22 @@ impl Default for BrowserConfig {
     }
 }
 
+/// 浏览器导航只允许 http/https；`about:blank` 是启动空页的例外。
+/// 禁止 `file:` / `data:` / `javascript:` 等能读取宿主文件或执行宿主侧脚本的来源。
+fn validate_navigation_url(url: &str) -> Result<(), AgentError> {
+    let trimmed = url.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok(());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Ok(());
+    }
+    Err(AgentError::Tool(format!(
+        "browser navigation scheme is not allowed: {url}"
+    )))
+}
+
 /// 一个标签页（CDP target + flatten session）。
 #[derive(Debug, Clone)]
 pub struct BrowserTab {
@@ -110,6 +126,7 @@ impl Browser {
 
     /// 新建标签页并导航；返回标签下标（0 起）。不关闭已有标签。
     pub fn open(&mut self, url: &str) -> Result<usize, AgentError> {
+        validate_navigation_url(url)?;
         let created =
             self.command_with(None, "Target.createTarget", json!({"url": "about:blank"}))?;
         let target_id = created["targetId"]
@@ -174,6 +191,7 @@ impl Browser {
 
     /// 导航并等待 `Page.loadEventFired`；超时 fail closed，避免在未加载页面上 eval。
     fn navigate_and_wait(&mut self, session: &str, url: &str) -> Result<(), AgentError> {
+        validate_navigation_url(url)?;
         self.next_id += 1;
         let id = self.next_id;
         let mut message = json!({"id": id, "method": "Page.navigate", "params": {"url": url}});
@@ -222,23 +240,13 @@ impl Browser {
             .unwrap_or(Value::Null))
     }
 
-    /// 截图到 `path`（PNG）。
-    pub fn screenshot(&mut self, path: &Path) -> Result<(), AgentError> {
+    /// 截图 PNG 字节。宿主写入文件必须走 claim/cap-std，不在浏览器层直接落盘。
+    pub fn screenshot_bytes(&mut self) -> Result<Vec<u8>, AgentError> {
         let result = self.command("Page.captureScreenshot", json!({"format": "png"}))?;
         let data = result["data"]
             .as_str()
             .ok_or_else(|| AgentError::Tool("CDP screenshot returned no data".into()))?;
-        let bytes = base64_decode(data)
-            .ok_or_else(|| AgentError::Tool("invalid base64 screenshot".into()))?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| AgentError::Io(format!("screenshot dir: {error}")))?;
-        }
-        std::fs::write(path, bytes)
-            .map_err(|error| AgentError::Io(format!("write {}: {error}", path.display())))?;
-        Ok(())
+        base64_decode(data).ok_or_else(|| AgentError::Tool("invalid base64 screenshot".into()))
     }
 
     fn command(&mut self, method: &str, params: Value) -> Result<Value, AgentError> {
@@ -579,6 +587,26 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigation_schemes_are_limited_to_http_https() {
+        for allowed in [
+            "https://example.com",
+            "http://127.0.0.1:8080",
+            "about:blank",
+        ] {
+            assert!(validate_navigation_url(allowed).is_ok(), "{allowed}");
+        }
+        for denied in [
+            "file:///etc/passwd",
+            "file:///C:/Users/rikka/.ssh/id_rsa",
+            "data:text/html,<script>1</script>",
+            "javascript:alert(1)",
+            "ftp://example.com/x",
+        ] {
+            assert!(validate_navigation_url(denied).is_err(), "{denied}");
+        }
+    }
 
     #[test]
     fn base64_round_trips() {

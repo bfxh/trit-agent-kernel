@@ -9,7 +9,8 @@
 //!
 //! stdin 收一个 `SubagentRequest` 帧，stdout 回一个 `SubagentResponse` 帧。
 //! 权限映射：`ReadOnly` → `ReadOnlyTools` + `allow_write = false`；
-//! `ReadWrite` → `LocalTools` + `allow_write = true`。只有
+//! `ReadWrite` → `LocalTools` + `allow_write = true` + `write_roots` 的
+//! `WriteClaim`。两种模式都强制 `profile.tools` 白名单；只有
 //! `judgment.is_complete()` 为 true 时状态才是 `Completed`。
 
 use std::error::Error;
@@ -17,7 +18,10 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 
 use trit_host::tools::{LocalTools, WorkspaceConfig};
-use trit_host::{AgentHost, Proposal, ReadOnlyTools, ScriptedModel, ToolExecutor};
+use trit_host::{
+    AgentHost, Proposal, ReadOnlyTools, ScriptedModel, ToolExecutor, ToolWhitelist, WriteClaim,
+    WriteGuard, wrap_claim,
+};
 use trit_reasonix::TurnSpec;
 
 fn main() {
@@ -55,6 +59,31 @@ fn run() -> Result<(), Box<dyn Error>> {
     } else {
         Box::new(local)
     };
+    // profile 的工具白名单与 write_roots 必须在执行侧真正生效；只在元数据里
+    // 校验会让独立二进制成为绕过宿主权限矩阵的旁路。
+    let tools: Box<dyn ToolExecutor> =
+        Box::new(ToolWhitelist::new(tools, request.profile.tools.clone()));
+    let write_guard = if request.profile.access == trit_orch::AccessMode::ReadWrite {
+        let claim = WriteClaim::new(
+            &workspace,
+            request
+                .profile
+                .write_roots
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
+        )
+        .map_err(|error| fail(format!("subagent write roots: {error}")))?;
+        Some(WriteGuard {
+            claim,
+            lease: None,
+            journal: None,
+        })
+    } else {
+        None
+    };
+    let claim_for_host = write_guard.as_ref().map(|guard| guard.claim.clone());
+    let tools = wrap_claim(tools, write_guard);
 
     let script_path = script.ok_or_else(|| fail("requires --script <proposals.json>"))?;
     let text = std::fs::read_to_string(&script_path)?;
@@ -74,7 +103,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         min_assertions: 0,
         max_tokens: request.profile.max_tokens,
     };
-    let mut host = AgentHost::new(model, tools).with_max_steps(max_steps);
+    let mut host = AgentHost::new(model, tools)
+        .with_max_steps(max_steps)
+        .with_write_claim(claim_for_host);
     let outcome = host.run_turn(&turn)?;
     let status = if outcome.judgment.is_complete() {
         trit_orch::DelegationStatus::Completed
