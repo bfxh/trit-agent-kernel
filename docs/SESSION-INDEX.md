@@ -47,4 +47,4 @@ trit-host session-index --session <session.jsonl> --db <session.index.db> --veri
 - `meta` 里的 `source` / `last_seq` 是构建快照，不参与逐行比较；比较只看 `records`
   与 `turns`。
 - 单写者假设：同一投影同时被多个进程重建没有加锁保护，由调用方串行化。
-- `history 归档`（跨会话汇总、冷数据搬迁）仍不在本切片范围。
+- `history 归档`（跨会话汇总、冷数据搬迁）见 [SESSION-ARCHIVE.md](SESSION-ARCHIVE.md)。

@@ -251,8 +251,12 @@ B7.5 ─> B7.6 Delegation ─> B7.8 Surfaces / diagnostics
   https 或 loopback 明文；lease / journal 开关改用显式「可能写盘」工具集；会话截断
   fsync 后原子替换；检索增加总文件/字节上限；`remote-serve` / `remote-ledger` 支持
   token 环境变量。
-- 仍待补：history 归档（跨会话汇总与冷数据搬迁）；Go 宿主 sidecar 的目录/文件布局
-  属跨仓项，不在本内核范围。
+- 已落地（第十刀，history 汇总与冷数据搬迁）：`trit-host session-archive` 扫描多个根，
+  输出会话数/字节/任务数/未收尾 turn/`in_doubt`/坏行与按项目分组；`--archive` +
+  `--apply` 把早于 `--keep-days` 的会话移动到归档目录（保留相对路径），逐条写
+  `<archive>/manifest.jsonl`，目标已存在或源为符号链接时拒绝并计入失败（退出 2）。
+  默认只演练。见 `docs/SESSION-ARCHIVE.md`。
+- 仍待补：Go 宿主 sidecar 的目录/文件布局属跨仓项，不在本内核范围。
 - 依赖：B7.3；与 B7.4 联动。
 
 ### B7.8 宿主表面与诊断（P2）

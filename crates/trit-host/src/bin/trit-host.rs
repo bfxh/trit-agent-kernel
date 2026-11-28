@@ -45,6 +45,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     if command == "session-status" {
         return run_session_status(args);
     }
+    if command == "session-archive" {
+        return run_session_archive(args);
+    }
     if command == "session-index" {
         return run_session_index(args);
     }
@@ -1454,6 +1457,12 @@ fn usage() {
          report (root = first, roots[] = all).\n\n\
          session-status: trit-host session-status --session <jsonl>\n\
          prints turn count and the latest gate-chain verdict; exits 1 when blocked.\n\
+         session-archive: trit-host session-archive --root <dir> [--root ...]\n\
+         [--archive <dir>] [--keep-days N] [--cache <path>] [--apply] [--compact]\n\
+         summarizes sessions (counts, bytes, tasks, open turns, in-doubt, corrupt lines)\n\
+         and, with --apply, moves sessions older than --keep-days into --archive while\n\
+         preserving relative paths; refuses to overwrite existing targets or follow\n\
+         symlinks and exits 2 on partial failures.\n\
          session-index: trit-host session-index --session <jsonl> --db <path>\n\
          [--rebuild|--verify]\n\
          maintains the SQLite projection of a session log; --rebuild deletes the old\n\
@@ -2399,6 +2408,57 @@ fn run_session_index(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
         }))
         .map_err(|error| fail(error.to_string()))?
     );
+    Ok(())
+}
+
+/// `session-archive --root <dir> [--root ...] [--archive <dir>] [--keep-days N]
+/// [--cache <path>] [--apply] [--compact]`：
+/// 汇总会话；给了 `--archive` 时列出冷数据候选，`--apply` 才真正搬移。
+fn run_session_archive(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut archive_dir: Option<PathBuf> = None;
+    let mut keep_days = 30u64;
+    let mut cache: Option<PathBuf> = None;
+    let mut apply = false;
+    let mut compact = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--root" => roots.push(PathBuf::from(next(&mut args, "--root")?)),
+            "--archive" => archive_dir = Some(PathBuf::from(next(&mut args, "--archive")?)),
+            "--keep-days" => {
+                keep_days = next(&mut args, "--keep-days")?
+                    .parse()
+                    .map_err(|_| fail("--keep-days must be a non-negative integer"))?
+            }
+            "--cache" => cache = Some(PathBuf::from(next(&mut args, "--cache")?)),
+            "--apply" => apply = true,
+            "--compact" => compact = true,
+            other => return Err(fail(format!("unknown session-archive argument: {other}"))),
+        }
+    }
+    if roots.is_empty() {
+        return Err(fail("session-archive requires at least one --root"));
+    }
+    if archive_dir.is_none() && apply {
+        return Err(fail("--apply requires --archive <dir>"));
+    }
+    let report = trit_host::run_archive(trit_host::ArchiveOptions {
+        roots,
+        archive_dir,
+        keep_days,
+        apply,
+        cache,
+    })?;
+    let output = if compact {
+        serde_json::to_string(&report)
+    } else {
+        serde_json::to_string_pretty(&report)
+    }
+    .map_err(|error| fail(error.to_string()))?;
+    println!("{output}");
+    if !report.failures.is_empty() {
+        std::process::exit(2);
+    }
     Ok(())
 }
 

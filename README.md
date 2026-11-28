@@ -61,6 +61,7 @@ Rust 三值（ternary）**智能体内核（Agent Kernel，含编排）**。**�
 - 静态能力诊断（B7.8 首刀）：`trit-host diagnostics --workspace <dir> [--session <jsonl>] [--db <path>]` 输出只读 JSON（kernel schema 版本、内置工具目录、write journal 对账、可选会话/投影摘要与 warnings）；不启动 MCP/gateway/子进程，也不创建目录或账本。见 [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md)。
 - 无头 agent：多协议 provider（OpenAI Chat / DeepSeek / Anthropic Messages / Gemini generateContent）、scripted replay、session JSONL、崩溃续跑。协议差异、环境变量与边界见 [docs/PROTOCOLS.md](docs/PROTOCOLS.md)。
 - 会话投影索引（B7.7）：`SessionIndex` 把 session JSONL 投影成 SQLite（`meta` / `records` / `turns`），JSONL 仍是唯一权威、投影可随时删除重建；`trit-host session-index --session <jsonl> --db <path> --rebuild` 先写暂存库再原子替换，`--verify` 在暂存库重建后逐行比对，投影缺失或被篡改时退出 1。见 [docs/SESSION-INDEX.md](docs/SESSION-INDEX.md)。
+- 会话归档（B7.7）：`trit-host session-archive --root <dir> [--archive <dir>] [--keep-days N] [--apply]` 汇总会话（任务数、未收尾 turn、`in_doubt`、坏行、按项目分组），并把冷会话移动到归档目录、逐条写 `manifest.jsonl`；默认只演练，拒绝覆盖与符号链接。见 [docs/SESSION-ARCHIVE.md](docs/SESSION-ARCHIVE.md)。
 - 单轮产出与效率报告：`TurnOutcome.metrics` 记录本轮实际观测（步数 / `max_steps`、模型调用、工具调用、成功 / 失败 / 不确定数、token 总量与每步 token、缓存命中、墙钟耗时、是否完成）；比率统一用 basis point，分母为 0 时输出 `null`，不伪造 0% 或 100%。`trit-host run` 默认输出 Markdown 报告（状态、步数预算、指标表、工具回执表、待补证义务），需要机器消费时用 `--output-format json`；`subagent-run` / `trit-subagent` / fleet 的 `content` 同样承载 Markdown，`session-status` 输出 `latest_metrics`。指标只做观测与复盘，不参与完成裁决。
 - 文件级 checkpoint/rewind：预检、symlink/类型拒绝、应用失败逆序回滚。
 - Git 影子仓库 checkpoint：每 turn 独立快照，`read-tree` 回退，忽略路径/嵌套仓库/路径碰撞 fail-closed。
