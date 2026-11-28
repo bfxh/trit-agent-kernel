@@ -1,0 +1,43 @@
+# 本地门与 CI 门对照
+
+状态：现行。目标不是“本地跑过就算”，也不是“CI 绿就合并”；两边必须跑同一组门，
+差异只允许出现在“CI 有额外平台 / 压力覆盖”这一侧。环境排查见
+[BUILD-ISSUES.md](../BUILD-ISSUES.md)。
+
+## 1. 工具链
+
+- MSRV：`Cargo.toml` 的 `workspace.package.rust-version = "1.88"`。
+- 本地默认：根 `rust-toolchain.toml` 的 `channel = "stable"`，带 `rustfmt` / `clippy`。
+- CI：`.github/workflows/ci.yml` 用 `dtolnay/rust-toolchain@stable`。
+- `verified-core`：固定 `1.100.0`（Verus / Trit 验证锚点要求），与日常构建分开；
+  它证明的是 `trit-core` 的 K3 规格，不代替 workspace 测试。
+
+## 2. 对照表
+
+| 本地命令 | CI job | 覆盖 |
+| --- | --- | --- |
+| `cargo fmt --all -- --check` | `test`（ubuntu / windows / macos） | 格式 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | `test`（三平台） | lint |
+| `cargo test --workspace` | `test`（三平台） | 单测 + 集成 |
+| `cargo check --workspace --all-targets --target aarch64-unknown-linux-gnu` | `cross-check` | ARM64 整工作区编译 |
+| `cargo check --workspace --exclude trit-host --exclude trit-subagent --all-targets --target loongarch64-unknown-linux-gnu` | `cross-check` | LoongArch 核心 crates 编译 |
+| `cargo test --locked -p trit-orch --test recovery --test durable --test trace_replay -- --test-threads=1` | `stress` | 崩溃点回放 |
+| `cargo test --locked -p trit-orch --test tick --test coordination --test claim_gate_parity --test budgets -- --test-threads=1`（再跑一次默认并行度） | `stress` | 并发 / 预算不变量 |
+| `cargo test --locked -p trit-host --test supervisor_cli -- --test-threads=1`（重复 5 轮） | `stress` | supervisor / MCP 握手竞态 |
+| `cargo-verus verify`（在 `bfxh/trit` 验证锚点内替换本仓 `trit-core`） | `verified-core` | K3 形式验证 |
+
+## 3. 本地环境注意
+
+- 本机 `RUSTC_WRAPPER=sccache` 服务死掉时，cargo 会在探测 `rustc -vV` 阶段失败；
+  先 `RUSTC_WRAPPER=` 复跑，仍失败才算代码问题。CI 没有本机 sccache。
+- 本地没跑 cross-check 时，至少跑 `cargo check --workspace --all-targets`；
+  LoongArch 的 `trit-host` 仍受 TLS 依赖限制，不在编译门内。
+- 国产系统的运行时验证不在 CI 覆盖内，见 [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md)。
+
+## 4. 不允许的绕法
+
+- 不用 `#[ignore]`、重试、调大超时掩盖失败；失败要么修，要么在 `BUILD-ISSUES.md` 记成
+  带复现的环境问题。
+- 不为“让 PR 绿”把门改成只对主分支生效，或跳过 `--all-targets` / `-D warnings`。
+- 不把“CI 绿”当成合并充分条件：公开 API、安全边界、许可变更仍按
+  [MERGE-POLICY.md](MERGE-POLICY.md) 的矩阵审批。

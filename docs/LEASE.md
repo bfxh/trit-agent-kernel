@@ -129,4 +129,6 @@ trit-host journal-status --workspace . --rollback
 - 只约束经过 `ClaimingTools` 的写入；绕过包装器直接写文件不在保护范围内。
 - `Unix` 上租约文件内容可以被外部改写（advisory lock），`check()` 能发现但不会
   自动回滚已经发生的写入。
-- 不包含：move 双端校验、跨机器租约、内置 OS 沙箱。这些仍是显式未落地的能力。
+- 不包含：move 双端校验、跨机器文件租约。内置 OS 沙箱不是本层能力：Windows AppContainer /
+  Linux bwrap / macOS sandbox-exec 由 `SandboxCommand::builtin` 提供（见 `docs/SANDBOX.md`）；
+  租约层不替沙箱做策略，沙箱也不能替代写租约。

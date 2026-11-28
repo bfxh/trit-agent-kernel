@@ -149,7 +149,9 @@ cargo run -p trit-host -- rewind \
 - CI 在 Ubuntu、Windows、macOS 跑 fmt / clippy / 全量测试。
 - CI 额外做 ARM64 整工作区 `cargo check`，以及 LoongArch64 核心 crates（`trit-core` / `trit-schedule` / `trit-orch` / `trit-reasonix`）的 `cargo check`；`trit-host` 的 LoongArch 构建仍受 TLS 依赖限制，未宣称支持。
 - Linux 使用 inotify、macOS 使用 FSEvents、Windows 使用 ReadDirectoryChangesW 做 roots 监听；持久 shell 优先 bash，Windows 显式走 Git Bash。
-- 国产系统（麒麟 / 统信 UOS、ARM64 / LoongArch 等）尚未完成运行时验证。后续适配重点是 bash 路径探测、文件通知后端、OS 沙箱封装、TLS 依赖和 Git/其他 VCS 的可用性；在完成前不宣称支持。
+- 国产系统（麒麟 / 统信 UOS、ARM64 / LoongArch 等）尚未完成运行时验证；当前只有编译门，
+  不宣称支持。平台矩阵、验证步骤与未完成项见 [docs/PLATFORM-SUPPORT.md](docs/PLATFORM-SUPPORT.md)；
+  在目标机器实测通过前保持“未验证”。
 
 ## 来源与状态
 

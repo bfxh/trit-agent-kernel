@@ -47,8 +47,8 @@
 | 9 | per-call 权限（ask/auto/yolo） | `SPEC §3.7`、`TOOL_APPROVAL_MODES.md` | 部分（首版） | `PermissionGate` 已有 ask/auto/yolo、deny 优先、无 approver fail-closed；缺交互审批 UI 与 MCP 策略映射 | B7.4 |
 | 10 | Write claim / 路径范围强制 | `SPEC §3.12`、`OPAQUE_WRITE_ADMISSION_SECURITY.md` | 部分（首版） | `WriteClaim` + `ClaimingTools` 限制 write_file 路径子树，shell 写入 fail-closed；缺 move 双端、mutation journal 对账 | B7.4 |
 | 11 | Mutation journal / OS lease | `MUTATION_COORDINATOR_SECURITY.md`、`ISOLATION_OPERATION_LEASE_SECURITY.md` | 部分（对账 + 租约恢复边界） | mutation journal 记录 begin/finish/rollback 与 pre-image，`journal-status` 对账并回滚；begin 记录 lease 锁，回滚前重取锁，活租约持有者会 blocked；内核不复制文件锁 | B7.7 |
-| 12 | 沙箱 / isolation runner | `ISOLATION_*`、`SPEC §3.7` | 部分 | 已有外部 sandbox wrapper；缺 runner 生命周期、fail-closed 矩阵 | B7.4 |
-| 13 | 宿主裁决完成声明 | `SPEC §3.11`、`complete_subtask` | 已有 | 已有 EvidenceRails/义务；需补齐“criterion → 回执”逐条降级与 write scope | B7.5 |
+| 12 | 沙箱 / isolation runner | `ISOLATION_*`、`SPEC §3.7` | 已有内置后端（bwrap / sandbox-exec / AppContainer） | 缺 runner 生命周期、fail-closed 矩阵 | B7.4 |
+| 13 | 宿主裁决完成声明 | `SPEC §3.11`、`complete_subtask` | 已有（PR #11–#20） | EvidenceRails / 义务已接入；write scope 与 mutation journal in_doubt 已联动；剩余“criterion → 回执”逐条降级与更多证据类型 | B7.5 |
 | 14 | 双模型 planner / executor | `SPEC §3.5`、`COORDINATOR_ROOT_BUDGET.md` | 部分（原语 + 协议） | `ReadOnlyTools` + `ReadOnlyCatalog` + `SessionPaths` + 独立 `CacheLedger` + `PlanHandoff` + `submit_plan` 协议解析已实现；缺 provider 侧真实模型调用接线 | B7.6 |
 | 15 | 子 agent / context capsule | `SUBAGENT_PROFILES.md`、`SPEC §3.10/3.13` | 部分（契约 + IPC + 进程 + 远程传输） | `SubagentProfile` 权限单调、`ContextCapsule` 显式继承、`DelegationResult` 稳定引用、IPC 帧契约（半包/粘包、引用校验、结局映射）、真实 spawn/超时 kill（`subagent_process` + `subagent-echo` + `subagent-run`）已实现；跨机器已有 `RemoteEndpoint` 准入 + 宿主侧 ureq 单帧 POST（`run_remote_subagent`，携带 `X-Trit-Idempotency: [<scope>|]<task>@<epoch>`）与参考服务端（`remote_serve` + `remote-echo`，按完整键（可带 scope 前缀）去重（缓存 1024 条 / 64 MiB / 默认 1h，FIFO 淘汰、同键并发端点内串行回放）、`/cancel` 取消同键全部在途请求（含并发）、Bearer 校验走 SHA-256 摘要 + 常量时间比较、请求行/头有界（单行 8 KiB、总计 64 KiB、最多 64 个，超限 431）、请求读取总时限默认 60s（`--request-read-timeout-ms`，慢速滴流 408））及真实执行端点（`remote-exec`，spawn `subagent-run`，`--workspace-root` 按 `<scope>/<task>` 隔离目录，子进程 stdout 有界读取、超 8 MiB + 4 即 kill）；节点发现仍不在范围，跨机调度与有界失败恢复见第 16 行 | B7.6 |
 | 16 | Fleet 小依赖图 | `SPEC §3.14`、`fleet` | 部分（执行层 + CLI + 宿主接线 + 跨机派发） | `fleet::execute` 接 `trit-schedule` runtime：并发上限、失败传播、Aborted/Deferred 归类、稳定引用；`fleet-run` CLI 导出 JSON + Prometheus；`HeadlessFleetRunner` 每任务独立 headless session 已实现；跨机派发已有 `NodeTable`（静态节点、最轻负载、容量准入、故障隔离、排除集合）+ `run_remote_plan`（每任务节点归属、每次尝试记录、精确状态）；节点级失败可按 `retry_limit`（默认 0）换节点重试并复用同一 scope 的幂等键，用户取消会传播到远端并以 `Aborted` 结束且不误判节点故障，`remote-plan` CLI 可跑跨机演练、用 `--health` 跨运行保存节点健康并导出 JSON，`remote-ledger` 提供跨节点、按 scope 隔离的 claim/complete 严格去重，落盘状态有键数与字节双重上限并会压缩、同一状态文件由 `<path>.lock` 限制为单进程，连接并发也有上限（默认 64，超额 503）、Bearer 校验走 SHA-256 摘要 + 常量时间比较、另有无状态的 `GET /health` 只读探针，两个服务端请求读取总时限默认 60s（`--request-read-timeout-ms`，行/头 8 KiB/64 KiB/64 个，慢速滴流 408），占位租约连同持有者令牌和到期时间一起落盘、重启后未过期租约仍有效，执行期间 `/renew` 续租避免长任务被接管，claim 返回的 `X-Trit-Lease` 令牌使过期接管后的旧持有者无法续租或写完成，完成帧记录写入者令牌、异主 complete 返回 403 并转为带 `X-Trit-Lease-Lost` 的 `Aborted`，心跳收到 403/404 或已完成标记会中止在途执行，调度层以 `Superseded` 记账且不隔离该节点、重试等待新持有者回放完成帧，服务端 `exec_timeout` 从请求体解码后限制执行墙钟（头/体上传由请求读取总时限、30s socket 超时与长度上限约束）并以 `X-Trit-Deadline-Exceeded` 标记超时，调度层记 `OverBudget`（不隔离节点、可换机重试），服务端 `GET /health`、`remote-plan --probe` 与 `--probe-interval-ms` 可显式或在本轮演练期间探测并重新放行已隔离节点，`--probe-concurrency`（默认串行、上限 64，需配探测模式）让一次扫描并行 `GET /health` 且事件按 id 升序，库级 `RemotePlanConfig::with_health_probe_on_start` / `with_health_probe_interval` / `with_health_probe_concurrency` 与报告 `probes` 已对齐，独立 `remote-health` 守护每轮重读节点表、持 `<health>.lock` 单实例并跨运行恢复隔离节点，支持有界并发探测（`--probe-concurrency` 默认 4、上限 64，事件与快照按 id 升序），健康文件写回在 `<health>.write.lock` 下合并节点表外条目并保留节点级 `updated_at_ms`，旧时间戳不能覆盖更新鲜的外部状态，`remote-plan` 运行期间按 `--health-flush-ms`（默认 30s、0 关闭）由后台线程周期写回快照并清零 `in_flight`；动态节点发现、跨机抢占与无限自动重试仍缺 | B7.6 |
@@ -285,6 +285,10 @@ B7.5 ─> B7.6 Delegation ─> B7.8 Surfaces / diagnostics
 
 ## 7. 当前进度与下一步
 
+状态更新（2026-11-28）：B7.5 的 #11–#20、B7.6 的 #16–#21、B7.7 的 #22–#28、B7.8 的 #29
+与 #30–#34 安全修复均已合入 main。以下“首版”描述保留作验收记录；当前缺口以“剩余与下一步”
+为准，已合并项不再重复列。
+
 B7.1 已落地：
 
 - `reasonix_wire`：`WireUsage` / `WireEvent` / `WireTool` 版本化兼容子集；
@@ -325,5 +329,9 @@ B7.3 首版已落地：
 2. 补模型别名、超时分级、可重试错误分类，以及可选的 provider 健康接线。
 3. B7.3 剩余：跨设备/跨存储实际落盘、多任务 Plan 的批量 rebase。
 4. B7.4 继续：交互审批 UI、MCP 工具策略映射、move 双端与 mutation journal 对账。
-5. B7.5 首版（`fix(host): 完成声明背书 fail-closed`）：同一 criterion 的全部回执聚合裁决，任一次真实失败即否证，零断言 / 存疑（超时、断流）不再背书，空 `Diff` 路径清单不能自证；`Manual` 仍只进 `Inconclusive`。写作用域（write claim / path claim）与完成裁决的联动尚未接入，留作下一刀。
+5. B7.5 首版与后续 write scope / journal 对账已合并（#11–#20）：同一 criterion 的全部回执
+   聚合裁决，任一次真实失败即否证，零断言 / 存疑（超时、断流）不再背书，空 `Diff` 路径
+   清单不能自证；`Manual` 仍只进 `Inconclusive`。write claim / path claim 已与完成裁决
+   联动，mutation journal 的 in_doubt 已对账。剩余：criterion 级逐条降级、更多证据类型的
+   覆盖。
 6. 每批合并后更新本文状态列和 [MERGE-POLICY.md](MERGE-POLICY.md) 队列。
