@@ -1832,6 +1832,7 @@ pub mod protocol;
 pub mod provider;
 pub mod provider_health;
 pub mod provider_stream;
+pub mod reasoning;
 pub mod reasonix_wire;
 pub mod remote_fleet;
 pub mod remote_ledger;
@@ -1945,6 +1946,9 @@ pub use provider_health::{
 };
 pub use provider_stream::{
     OpenAiStreamAssembler, ProviderStreamEvent, SseEvent, StreamingProvider, read_sse_events,
+};
+pub use reasoning::{
+    DEFAULT_REASONING_POLICY, ReasoningPolicy, TaskSignals, TaskWeight, select_reasoning, weigh,
 };
 pub use reasonix_wire::{
     REASONIX_EVENT_KINDS, REASONIX_WIRE_VERSION, WireCacheDiagnostics, WireContractError,
