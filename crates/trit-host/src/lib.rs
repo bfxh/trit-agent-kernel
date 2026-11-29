@@ -1860,6 +1860,7 @@ pub mod subagent_cli;
 pub mod subagent_process;
 pub mod supervisor;
 pub mod tech_stack;
+pub mod temp_cleanup;
 pub mod tools;
 pub use trit_orch::{RemoteNode, SelectionPressure};
 

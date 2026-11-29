@@ -17,7 +17,8 @@ Rust 三值（ternary）**智能体内核（Agent Kernel，含编排）**。**�
 - **名字**：Trit Agent Kernel（仓库 `trit-agent-kernel`）。
 - **是干嘛的**：给智能体提供三值决策、义务/证据、预算、影子学习和编排；`trit-host` 是无头宿主，不是具体桌面或游戏界面。
 - **怎么用**：先 `cargo test --workspace`；再 `cargo run -p trit-host -- --help`；上层组件从 [`docs/LIBRARY-STACK.md`](docs/LIBRARY-STACK.md) 的库引入入口开始。
-- **前端接入**：先拿 [A 级交接包](docs/AGENT-TASKS/A-FRONTEND-HANDOFF.md)，再读 [FRONTEND-CONTRACT.md](docs/FRONTEND-CONTRACT.md)；不要从内核源码反推能力表。
+- **前端接入**：先拿 [A 级交接包](docs/AGENT-TASKS/A-FRONTEND-HANDOFF.md)，再读 [FRONTEND-CONTRACT.md](docs/FRONTEND-CONTRACT.md)；不要从内核源码反推能力表。一键验收用 `bash scripts/frontend-contract-check.sh`。
+- **本地测试**：测试产物写在 `%TEMP%`，会累积 `trit-*` 目录；定期跑 `cargo run -q -p trit-host --example clean_temp_dirs`，说明见 [docs/LOCAL-TESTING.md](docs/LOCAL-TESTING.md)。
 - **人类面 / 智能体面**：README、面板和论文式看板给人看；模型/插件清单在 [`docs/agent-model-manifest.json`](docs/agent-model-manifest.json)，不要拿 README 当机器契约。
 
 ## Crates
