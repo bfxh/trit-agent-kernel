@@ -209,6 +209,16 @@
 驱动失败返回 502 `chat_failed`，用户消息保留；未注入驱动时只执行第 1 步。
 收尾注入由后端在对话链路自动触发，前端不参与。
 
+**双模型（工具回合）**：需要工具时，驱动由 `SupervisorChatDriver` 组合两部分——
+
+1. 干活模型：`ToolTurnRunner::run_turn(objective)` 执行一轮带工具的会话
+   （`SessionToolTurnRunner<M,T>` 包装 `Session::run_turn`），只产出事实
+   （`ToolTurnReport { text, steps, completed, tool_calls }`）；
+2. 交互模型：`ChatDriver` 收到 `ChatTurnRequest.facts`，在 system 提示后追加一条
+   「只可解释、不可改写」的事实消息，再生成回复并跑检测。
+
+工具回合失败按 `chat_failed` 502 处理，不生成回复；交互话术不写进干活模型的回合上下文。
+
 响应 202，正文：
 
 ```json
@@ -264,13 +274,14 @@
 | HTTP/SSE 服务端（最小 HTTP/1.1、一连接一线程、CORS 预检、Bearer） | 已实现：`session_api.rs`，六条路由 + `/api/chat` 全部可访问 |
 | 语义遗漏检测 | 已实现：`session_detector.rs`（提示词、宽容解析、ID/状态/理由校验、降级不覆盖旧结果） |
 | 检测器的模型调用 | 已实现：`session_detector::run`（`build_body` → provider → `parse_body`），provider 由调用方注入 |
-| 会话驱动层（交互模型） | 已实现：`session_chat.rs`；`ProviderChatDriver` 跑 history + 一次 completion + 检测 + 回看注入，工具回合仍归 supervisor |
+| 会话驱动层（交互模型） | 已实现：`session_chat.rs`；`ProviderChatDriver` 跑 history + 一次 completion + 检测 + 回看注入 |
+| 工具回合（干活模型） | 已实现：`session_tool_turn.rs`（`SessionToolTurnRunner` 包装 `Session::run_turn`）+ `SupervisorChatDriver` 组合双模型 |
 | 上下文条目来源 | 已实现：`SessionLibraryState::set_context_sources`（检测输入），判定结果仍写 `context_miss_list` |
+| 会话持久化（落盘 / 恢复） | 已实现：`session_library_store.rs`（每会话一个文件、`.tmp` 原子替换、schema 校验、不安全文件名哈希防碰撞） |
 
 传输层使用说明：`SessionApiServer::bind(ServeConfig, Arc<Mutex<SessionLibraryHub>>, LibraryResolver)`
 之后 `serve_forever()`；`LibraryResolver` 决定 `target_library_id` 能否解析为真实库（默认全部未命中，
 返回 `library_not_found`）。`POST /api/chat` 在传输层只落用户消息并推送 `message_new`，
 模型回合与检测排在会话驱动层，不属于本服务端。
-| 会话持久化（落盘 / 恢复） | 已实现：`session_library_store.rs`（每会话一个文件、`.tmp` 原子替换、schema 校验、不安全文件名哈希防碰撞） |
 
 前端可先按本契约做静态渲染与 SSE 客户端，后端按上表补齐后联调。
