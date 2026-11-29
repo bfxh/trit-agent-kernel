@@ -588,7 +588,12 @@ impl OpenAiProvider {
         }
         request = request.set("Content-Type", "application/json");
         if stream {
-            request = request.set("Accept", "text/event-stream");
+            let accept = if self.config.protocol == Protocol::BedrockConverse {
+                "application/vnd.amazon.eventstream"
+            } else {
+                "text/event-stream"
+            };
+            request = request.set("Accept", accept);
         }
         match request.send_string(&payload) {
             Ok(response) => {
@@ -668,13 +673,22 @@ impl StreamingProvider for OpenAiProvider {
         request: &ProviderRequest,
         on_event: &mut dyn FnMut(ProviderStreamEvent) -> Result<(), AgentError>,
     ) -> Result<ProviderResponse, AgentError> {
-        // Bedrock 的流式是另一套二进制 event stream（/converse-stream），
-        // 本轮不支持：直接失败，不要把 SSE 请求发出去再报错。
+        // Bedrock 的流式是 `/converse-stream` 的二进制 event stream，不是 SSE：
+        // 单独读帧，且不要走下面的 SSE 分支。
         if self.config.protocol == Protocol::BedrockConverse {
-            return Err(AgentError::Provider(
-                "bedrock-converse streaming is not supported; use the synchronous complete path"
-                    .into(),
-            ));
+            let body = self.config.protocol.build_body(&self.config, request);
+            let response = self.post_raw(&body, true)?;
+            let mut assembler = crate::bedrock_stream::BedrockStreamAssembler::new();
+            crate::bedrock_stream::read_event_stream(response.into_reader(), |frame| {
+                for delta in assembler.push_frame(&frame)? {
+                    on_event(delta)?;
+                }
+                Ok(())
+            })?;
+            let mut response = assembler.finish(&request.tools)?;
+            on_event(ProviderStreamEvent::Done)?;
+            attach_context_receipt(&mut response, request);
+            return Ok(response);
         }
         let mut body = self.config.protocol.build_body(&self.config, request);
         match self.config.protocol {
@@ -689,7 +703,7 @@ impl StreamingProvider for OpenAiProvider {
             // Responses 用同一个 stream 字段，但没有 stream_options。
             Protocol::OpenAiResponses => body["stream"] = json!(true),
             // Anthropic 需要显式 stream；Gemini / Vertex 由端点 `:streamGenerateContent`
-            // 表达；Bedrock 的流式本轮不支持，前面已提前返回。
+            // 表达；Bedrock 的二进制流上面已单独返回。
             Protocol::AnthropicMessages => body["stream"] = json!(true),
             Protocol::GeminiGenerateContent
             | Protocol::VertexGenerateContent
