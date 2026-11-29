@@ -277,11 +277,13 @@
 | 会话驱动层（交互模型） | 已实现：`session_chat.rs`；`ProviderChatDriver` 跑 history + 一次 completion + 检测 + 回看注入 |
 | 工具回合（干活模型） | 已实现：`session_tool_turn.rs`（`SessionToolTurnRunner` 包装 `Session::run_turn`）+ `SupervisorChatDriver` 组合双模型 |
 | 上下文条目来源 | 已实现：`SessionLibraryState::set_context_sources`（检测输入），判定结果仍写 `context_miss_list` |
-| 会话持久化（落盘 / 恢复） | 已实现：`session_library_store.rs`（每会话一个文件、`.tmp` 原子替换、schema 校验、不安全文件名哈希防碰撞） |
+| 会话持久化（落盘 / 恢复） | 已实现：`session_library_store.rs`（每会话一个文件、`.tmp` 原子替换、schema 校验、不安全文件名哈希防碰撞）；服务端经 `SessionApiServer::enable_store` 启动时恢复、每次状态变更后写回 |
 
 传输层使用说明：`SessionApiServer::bind(ServeConfig, Arc<Mutex<SessionLibraryHub>>, LibraryResolver)`
 之后 `serve_forever()`；`LibraryResolver` 决定 `target_library_id` 能否解析为真实库（默认全部未命中，
 返回 `library_not_found`）。`POST /api/chat` 在传输层只落用户消息并推送 `message_new`，
 模型回合与检测排在会话驱动层，不属于本服务端。
+持久化：`enable_store(dir)` 先恢复目录里的快照（只补内存中没有的会话），之后切库、回看开关、
+消息与遗漏变更都会原子写回；写盘失败只记录，不改变已返回的响应。
 
 前端可先按本契约做静态渲染与 SSE 客户端，后端按上表补齐后联调。
