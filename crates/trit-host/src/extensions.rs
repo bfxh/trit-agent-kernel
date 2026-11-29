@@ -1,6 +1,6 @@
 //! 技能 / 命令 / hook 的静态注册表（B7.9）。
 //!
-//! 三块都是**纯数据 + 确定性匹配**，不做 I/O、不发请求：
+//! 注册表是**纯数据 + 确定性匹配**，不做 I/O、不发请求：
 //!
 //! 1. [`SkillIndex`]：技能索引。名字唯一；触发词匹配按“最长触发词优先、平局按名字”
 //!    排序，保证同一输入得到同一结果。
@@ -9,8 +9,10 @@
 //! 3. [`HookRegistry`]：按事件 + 工具名匹配 hook；`matcher` 支持 `*` 通配，
 //!    空 pattern 表示全部；`invalidate_on` 与检查点/失效联动——被失效的 hook
 //!    不再出现在匹配结果里。
+//! 4. [`HookExecutor`]：执行匹配到的**声明式**动作——`noop` / `warn` / `deny`；
+//!    `deny` 只在 `pre_tool` 生效，按注册顺序求值，首个 deny 短路。
 //!
-//! 这一层只回答“有哪些、匹配谁、是否失效”，不执行 hook 动作；执行由宿主完成。
+//! 这一层不启动进程、不执行 shell；动作语法与失败边界见 `docs/EXTENSIONS.md`。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -206,6 +208,32 @@ pub enum HookEvent {
     PostTool,
 }
 
+impl HookEvent {
+    /// 稳定的 snake_case 名字，用于 CLI / 报告。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TurnStart => "turn_start",
+            Self::TurnEnd => "turn_end",
+            Self::PreTool => "pre_tool",
+            Self::PostTool => "post_tool",
+        }
+    }
+
+    /// 解析事件名：大小写不敏感，`-` 与 `_` 等价。
+    pub fn parse(value: &str) -> Result<Self, AgentError> {
+        let normalized = value.trim().to_ascii_lowercase().replace('-', "_");
+        match normalized.as_str() {
+            "turn_start" => Ok(Self::TurnStart),
+            "turn_end" => Ok(Self::TurnEnd),
+            "pre_tool" => Ok(Self::PreTool),
+            "post_tool" => Ok(Self::PostTool),
+            _ => Err(extension(format!(
+                "unknown hook event {value:?}; expected turn_start, turn_end, pre_tool or post_tool"
+            ))),
+        }
+    }
+}
+
 /// 一个 hook 定义。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookSpec {
@@ -219,9 +247,35 @@ pub struct HookSpec {
     /// 这些事件发生时不匹配该 hook。
     #[serde(default)]
     pub invalidate_on: Vec<HookEvent>,
-    /// hook 动作描述（由宿主执行）。
+    /// hook 动作描述（由 [`HookExecutor`] 执行）。
+    ///
+    /// 语法：空串 / `noop`、`warn` 或 `warn: message`、`deny` 或 `deny: reason`。
     #[serde(default)]
     pub action: String,
+}
+
+impl HookSpec {
+    fn validate(&self) -> Result<(), AgentError> {
+        if self.name.trim().is_empty() {
+            return Err(extension("hook name is blank"));
+        }
+        let matcher = self.matcher.trim();
+        if !matcher.is_empty() && globset::Glob::new(matcher).is_err() {
+            return Err(extension(format!(
+                "hook {} has an invalid matcher {:?}",
+                self.name, self.matcher
+            )));
+        }
+        let action = HookAction::parse(&self.action)?;
+        if matches!(action, HookAction::Deny { .. }) && self.event != HookEvent::PreTool {
+            return Err(extension(format!(
+                "hook {} uses deny on {}; only pre_tool can deny",
+                self.name,
+                self.event.as_str()
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// hook 注册表：按事件 + 工具名匹配，支持失效联动。
@@ -237,12 +291,10 @@ impl HookRegistry {
     }
 
     pub fn register(&mut self, hook: HookSpec) -> Result<(), AgentError> {
-        if hook.name.trim().is_empty() {
-            return Err(extension("hook name is blank"));
-        }
         if self.hooks.iter().any(|existing| existing.name == hook.name) {
             return Err(extension(format!("duplicate hook {}", hook.name)));
         }
+        hook.validate()?;
         self.hooks.push(hook);
         Ok(())
     }
@@ -280,6 +332,140 @@ impl HookRegistry {
 
     pub fn is_empty(&self) -> bool {
         self.hooks.is_empty()
+    }
+}
+
+/// 一个声明式 hook 动作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookAction {
+    /// 只记录匹配，不产生效果。
+    Noop,
+    /// 产生一条警告，继续执行。`None` 表示用默认文案。
+    Warn { message: Option<String> },
+    /// 拒绝 `pre_tool` 调用。`None` 表示用默认文案。
+    Deny { reason: Option<String> },
+}
+
+impl HookAction {
+    /// 解析动作字符串；未知动作 fail-closed。
+    pub fn parse(raw: &str) -> Result<Self, AgentError> {
+        let raw = raw.trim();
+        if raw.is_empty() || raw.eq_ignore_ascii_case("noop") {
+            return Ok(Self::Noop);
+        }
+        let (verb, argument) = match raw.split_once(':') {
+            Some((verb, argument)) => (verb.trim(), Some(argument.trim())),
+            None => (raw, None),
+        };
+        match verb.to_ascii_lowercase().as_str() {
+            "warn" => Ok(Self::Warn {
+                message: argument.map(str::to_owned),
+            }),
+            "deny" => Ok(Self::Deny {
+                reason: argument.map(str::to_owned),
+            }),
+            _ => Err(extension(format!(
+                "unknown hook action {raw:?}; expected noop, warn[: message] or deny[: reason]"
+            ))),
+        }
+    }
+}
+
+/// 一次 deny 的归因。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookDenial {
+    pub hook: String,
+    pub reason: String,
+}
+
+/// 一次 hook 求值结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookExecution {
+    /// 已求值的 hook 名字，按注册顺序；deny 之后的 hook 不再求值。
+    pub matched: Vec<String>,
+    /// `warn` 动作产生的提示。
+    pub warnings: Vec<String>,
+    /// 首个 deny；`None` 表示放行。
+    pub denial: Option<HookDenial>,
+}
+
+impl HookExecution {
+    pub fn is_denied(&self) -> bool {
+        self.denial.is_some()
+    }
+}
+
+/// 执行 hook 匹配结果：纯计算，不启动进程、不做 I/O。
+#[derive(Debug, Clone, Copy)]
+pub struct HookExecutor<'a> {
+    registry: &'a HookRegistry,
+}
+
+impl<'a> HookExecutor<'a> {
+    pub fn new(registry: &'a HookRegistry) -> Self {
+        Self { registry }
+    }
+
+    /// 对指定事件求值匹配到的 hook。
+    ///
+    /// - `pre_tool` / `post_tool` 必须给工具名；`turn_start` / `turn_end` 不能给。
+    /// - 按注册顺序求值；`noop` 计入 `matched`，`warn` 收集提示，
+    ///   首个 `deny` 立即返回，后续 hook 不再求值。
+    pub fn run(&self, event: HookEvent, tool: Option<&str>) -> Result<HookExecution, AgentError> {
+        let tool = normalize_tool(event, tool)?;
+        let mut execution = HookExecution::default();
+        for hook in self.registry.matching(event, tool) {
+            let action = HookAction::parse(&hook.action)?;
+            execution.matched.push(hook.name.clone());
+            match action {
+                HookAction::Noop => {}
+                HookAction::Warn { message } => {
+                    let message = message.filter(|message| !message.is_empty());
+                    execution.warnings.push(format!(
+                        "hook {}: {}",
+                        hook.name,
+                        message.unwrap_or_else(|| default_message(event, tool))
+                    ));
+                }
+                HookAction::Deny { reason } => {
+                    let reason = reason.filter(|reason| !reason.is_empty());
+                    execution.denial = Some(HookDenial {
+                        hook: hook.name.clone(),
+                        reason: reason
+                            .unwrap_or_else(|| format!("denied {}", default_message(event, tool))),
+                    });
+                    break;
+                }
+            }
+        }
+        Ok(execution)
+    }
+}
+
+fn normalize_tool(event: HookEvent, tool: Option<&str>) -> Result<Option<&str>, AgentError> {
+    match event {
+        HookEvent::PreTool | HookEvent::PostTool => match tool.map(str::trim) {
+            Some(tool) if !tool.is_empty() => Ok(Some(tool)),
+            _ => Err(extension(format!(
+                "{} hook execution requires a tool name",
+                event.as_str()
+            ))),
+        },
+        HookEvent::TurnStart | HookEvent::TurnEnd => match tool.map(str::trim) {
+            None => Ok(None),
+            Some("") => Ok(None),
+            Some(tool) => Err(extension(format!(
+                "{} hook execution does not take a tool name, got {tool:?}",
+                event.as_str()
+            ))),
+        },
+    }
+}
+
+fn default_message(event: HookEvent, tool: Option<&str>) -> String {
+    match tool {
+        Some(tool) => format!("{} for {tool}", event.as_str()),
+        None => event.as_str().to_owned(),
     }
 }
 

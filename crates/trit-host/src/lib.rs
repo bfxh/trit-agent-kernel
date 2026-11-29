@@ -1910,8 +1910,8 @@ pub use diagnostics::{
     diagnose, live_mcp_diagnostics, redact_line,
 };
 pub use extensions::{
-    CommandRegistry, CommandSpec, HookEvent, HookRegistry, HookSpec, ParsedCommand, SkillIndex,
-    SkillSpec,
+    CommandRegistry, CommandSpec, HookAction, HookDenial, HookEvent, HookExecution, HookExecutor,
+    HookRegistry, HookSpec, ParsedCommand, SkillIndex, SkillSpec,
 };
 pub use fleet_runner::{
     FleetJob, HeadlessFleetRunner, run_fleet, session_path, turn_spec_from_task,

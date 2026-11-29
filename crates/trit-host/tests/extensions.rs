@@ -1,8 +1,8 @@
 //! 技能 / 命令 / hook 注册表：确定性匹配与 fail-closed。
 
 use trit_host::{
-    AgentError, CommandRegistry, CommandSpec, HookEvent, HookRegistry, HookSpec, SkillIndex,
-    SkillSpec,
+    AgentError, CommandRegistry, CommandSpec, HookEvent, HookExecutor, HookRegistry, HookSpec,
+    SkillIndex, SkillSpec,
 };
 
 fn skill(name: &str, triggers: &[&str]) -> SkillSpec {
@@ -35,6 +35,12 @@ fn hook(name: &str, event: HookEvent, matcher: &str) -> HookSpec {
         invalidate_on: Vec::new(),
         action: String::new(),
     }
+}
+
+fn hook_with_action(name: &str, event: HookEvent, matcher: &str, action: &str) -> HookSpec {
+    let mut spec = hook(name, event, matcher);
+    spec.action = action.into();
+    spec
 }
 
 fn is_extension(error: &AgentError) -> bool {
@@ -161,4 +167,156 @@ fn hooks_invalidate_on_checkpoint_events() {
     assert_eq!(remaining, vec!["audit"]);
     assert!(registry.is_invalidated("lint"));
     assert!(!registry.is_invalidated("audit"));
+}
+
+#[test]
+fn hook_executor_allows_with_noop_and_warn() {
+    let mut registry = HookRegistry::new();
+    registry
+        .register(hook_with_action("audit", HookEvent::PreTool, "", "noop"))
+        .unwrap();
+    registry
+        .register(hook_with_action(
+            "lint",
+            HookEvent::PreTool,
+            "write_*",
+            "warn: prefer smaller patches",
+        ))
+        .unwrap();
+    registry
+        .register(hook_with_action("bare", HookEvent::PreTool, "", "warn"))
+        .unwrap();
+
+    let execution = HookExecutor::new(&registry)
+        .run(HookEvent::PreTool, Some("write_file"))
+        .unwrap();
+    assert_eq!(execution.matched, vec!["audit", "lint", "bare"]);
+    assert_eq!(
+        execution.warnings,
+        vec![
+            "hook lint: prefer smaller patches",
+            "hook bare: pre_tool for write_file",
+        ]
+    );
+    assert!(!execution.is_denied());
+
+    // 非工具事件只匹配空 matcher，且不需要工具名。
+    let turn = HookExecutor::new(&registry)
+        .run(HookEvent::TurnStart, None)
+        .unwrap();
+    assert!(turn.matched.is_empty());
+}
+
+#[test]
+fn hook_executor_denies_at_first_deny_and_stops() {
+    let mut registry = HookRegistry::new();
+    registry
+        .register(hook_with_action(
+            "guard",
+            HookEvent::PreTool,
+            "write_*",
+            "deny: protected path",
+        ))
+        .unwrap();
+    registry
+        .register(hook_with_action("later", HookEvent::PreTool, "", "warn"))
+        .unwrap();
+
+    let execution = HookExecutor::new(&registry)
+        .run(HookEvent::PreTool, Some("write_file"))
+        .unwrap();
+    assert_eq!(execution.matched, vec!["guard"]);
+    assert!(execution.warnings.is_empty());
+    let denial = execution.denial.unwrap();
+    assert_eq!(denial.hook, "guard");
+    assert_eq!(denial.reason, "protected path");
+
+    // 默认 reason 带事件与工具名。
+    let mut registry = HookRegistry::new();
+    registry
+        .register(hook_with_action(
+            "guard",
+            HookEvent::PreTool,
+            "shell",
+            "deny",
+        ))
+        .unwrap();
+    let denial = HookExecutor::new(&registry)
+        .run(HookEvent::PreTool, Some("shell"))
+        .unwrap()
+        .denial
+        .unwrap();
+    assert_eq!(denial.reason, "denied pre_tool for shell");
+
+    // 匹配不上时放行。
+    let execution = HookExecutor::new(&registry)
+        .run(HookEvent::PreTool, Some("read_file"))
+        .unwrap();
+    assert!(execution.matched.is_empty());
+}
+
+#[test]
+fn hook_registration_rejects_unknown_actions_and_bad_shapes() {
+    let mut registry = HookRegistry::new();
+    assert!(is_extension(
+        &registry
+            .register(hook_with_action(
+                "shell",
+                HookEvent::PreTool,
+                "",
+                "shell: rm -rf /"
+            ))
+            .unwrap_err()
+    ));
+    assert!(is_extension(
+        &registry
+            .register(hook_with_action("late", HookEvent::PostTool, "", "deny"))
+            .unwrap_err()
+    ));
+    assert!(is_extension(
+        &registry
+            .register(hook_with_action("bad", HookEvent::PreTool, "foo[", "noop"))
+            .unwrap_err()
+    ));
+    assert_eq!(registry.len(), 0);
+}
+
+#[test]
+fn hook_executor_requires_event_tool_shape() {
+    let registry = HookRegistry::new();
+    assert!(is_extension(
+        &HookExecutor::new(&registry)
+            .run(HookEvent::PreTool, None)
+            .unwrap_err()
+    ));
+    assert!(is_extension(
+        &HookExecutor::new(&registry)
+            .run(HookEvent::TurnEnd, Some("write_file"))
+            .unwrap_err()
+    ));
+    assert!(
+        HookExecutor::new(&registry)
+            .run(HookEvent::TurnEnd, None)
+            .unwrap()
+            .matched
+            .is_empty()
+    );
+}
+
+#[test]
+fn hook_executor_skips_invalidated_hooks() {
+    let mut registry = HookRegistry::new();
+    let mut lint = hook_with_action("lint", HookEvent::PostTool, "write_*", "warn");
+    lint.invalidate_on = vec![HookEvent::TurnEnd];
+    registry.register(lint).unwrap();
+    registry
+        .register(hook_with_action("audit", HookEvent::PostTool, "", "noop"))
+        .unwrap();
+
+    registry.invalidate(HookEvent::TurnEnd);
+    let execution = HookExecutor::new(&registry)
+        .run(HookEvent::PostTool, Some("write_file"))
+        .unwrap();
+    assert_eq!(execution.matched, vec!["audit"]);
+    assert!(execution.warnings.is_empty());
 }

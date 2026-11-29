@@ -85,5 +85,5 @@ read_only: true
 
 - 不授予工具：`tools` 只是清单字段，没有和 `default_tools` / 权限门联动。
 - 不注入 prompt：正文只保存、截断，尚未进入 system prompt 或 `ProviderRequest`。
-- 不执行、不调用：没有“显式调用技能”的入口，也没有 hook 动作执行。
+- 不执行、不调用：没有“显式调用技能”的入口；hook 动作执行是独立能力，见 [EXTENSIONS.md](EXTENSIONS.md)。
 - 不做市场分发、远程技能、主题包；不解析完整 YAML（锚点、多文档、嵌套映射都不支持）。
