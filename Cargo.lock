@@ -1160,6 +1160,7 @@ dependencies = [
  "thiserror",
  "trit-core",
  "trit-schedule",
+ "trit-test-support",
 ]
 
 [[package]]
@@ -1179,6 +1180,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "trit-core",
+ "trit-test-support",
 ]
 
 [[package]]
@@ -1190,6 +1192,10 @@ dependencies = [
  "trit-orch",
  "trit-reasonix",
 ]
+
+[[package]]
+name = "trit-test-support"
+version = "0.1.0"
 
 [[package]]
 name = "unarray"

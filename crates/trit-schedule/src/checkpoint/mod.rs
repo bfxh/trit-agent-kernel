@@ -18,8 +18,6 @@ mod lock;
 mod memory;
 
 pub use file::FileCheckpointStore;
-#[cfg(test)]
-pub(crate) use file::nanos;
 pub use index::{CheckpointEntry, CheckpointIndex};
 pub use lock::{CheckpointLock, break_stale_dir, lock_dir, try_lock_dir};
 pub use memory::CheckpointStore;

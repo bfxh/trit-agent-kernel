@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -193,17 +193,9 @@ mod checkpointed_task_tests {
 #[cfg(test)]
 mod file_store_tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_root() -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "trit-checkpoints-{}-{}-{}",
-            std::process::id(),
-            nanos(),
-            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ))
+    fn temp_root() -> trit_test_support::TempDir {
+        trit_test_support::TempDir::new("checkpoints").unwrap()
     }
 
     fn cleanup(root: &Path) {
@@ -213,7 +205,7 @@ mod file_store_tests {
     #[test]
     fn file_store_round_trips_versions_and_escapes_ids() {
         let root = temp_root();
-        let store = FileCheckpointStore::new(&root);
+        let store = FileCheckpointStore::new(root.path());
         let id = "../任务/a";
         let first = store.save(&Checkpoint::new(id, vec![1])).unwrap();
         let second = store.save(&Checkpoint::new(id, vec![2])).unwrap();
@@ -228,7 +220,7 @@ mod file_store_tests {
     #[test]
     fn file_store_prunes_and_removes() {
         let root = temp_root();
-        let store = FileCheckpointStore::new(&root);
+        let store = FileCheckpointStore::new(root.path());
         for state in 0..3 {
             store.save(&Checkpoint::new("a", vec![state])).unwrap();
         }
@@ -243,7 +235,7 @@ mod file_store_tests {
     #[test]
     fn file_store_rejects_bad_version_without_writing() {
         let root = temp_root();
-        let store = FileCheckpointStore::new(&root);
+        let store = FileCheckpointStore::new(root.path());
         let mut bad = Checkpoint::new("a", vec![]);
         bad.version = CHECKPOINT_VERSION + 1;
         assert!(matches!(
@@ -258,23 +250,15 @@ mod file_store_tests {
 #[cfg(test)]
 mod index_tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_root() -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "trit-index-{}-{}-{}",
-            std::process::id(),
-            nanos(),
-            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ))
+    fn temp_root() -> trit_test_support::TempDir {
+        trit_test_support::TempDir::new("checkpoint-index").unwrap()
     }
 
     #[test]
     fn index_lists_latest_generations_sorted() {
         let root = temp_root();
-        let store = FileCheckpointStore::new(&root);
+        let store = FileCheckpointStore::new(root.path());
         assert!(store.index().unwrap().is_empty());
         store.save(&Checkpoint::new("b", vec![1, 2, 3])).unwrap();
         store.save(&Checkpoint::new("a/任务", vec![4])).unwrap();
@@ -303,7 +287,7 @@ mod index_tests {
     fn index_ignores_the_lock_directory_while_held() {
         // 复审 M04：持锁时 `.lock/` 曾被当成任务目录，`hex_decode(".lock")` 让 index 报错。
         let root = temp_root();
-        let store = FileCheckpointStore::new(&root);
+        let store = FileCheckpointStore::new(root.path());
         store.save(&Checkpoint::new("t1", vec![9])).unwrap();
         let lock = store.lock().unwrap();
         let index = store.index().unwrap();
@@ -319,7 +303,7 @@ mod index_tests {
     fn empty_task_id_is_rejected_by_every_entry() {
         // 空 id 的十六进制是空串 ⇒ `task_dir("")` 就是版本目录，`remove("")` 会删掉全部任务。
         let root = temp_root();
-        let store = FileCheckpointStore::new(&root);
+        let store = FileCheckpointStore::new(root.path());
         store.save(&Checkpoint::new("keep", vec![1])).unwrap();
         assert!(matches!(
             store.save(&Checkpoint::new("", vec![2])),
@@ -346,24 +330,16 @@ mod index_tests {
 mod lock_tests {
     use super::super::lock::{LockOwner, local_owner, write_owner};
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_root() -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "trit-lock-{}-{}-{}",
-            std::process::id(),
-            nanos(),
-            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ))
+    fn temp_root() -> trit_test_support::TempDir {
+        trit_test_support::TempDir::new("checkpoint-lock").unwrap()
     }
 
     #[test]
     fn cross_process_lock_excludes_and_releases() {
         let root = temp_root();
-        let first = FileCheckpointStore::new(&root);
-        let second = FileCheckpointStore::new(&root);
+        let first = FileCheckpointStore::new(root.path());
+        let second = FileCheckpointStore::new(root.path());
         let lock = first.try_lock().unwrap().unwrap();
         assert_eq!(lock.path(), first.lock_path());
         assert!(second.try_lock().unwrap().is_none());
@@ -396,7 +372,7 @@ mod lock_tests {
     fn stale_lock_from_a_dead_process_is_recovered() {
         // 复审 M05：崩溃/kill 之后 `.lock/` 永久残留，后续进程只能一直超时。
         let root = temp_root();
-        let store = FileCheckpointStore::new(&root);
+        let store = FileCheckpointStore::new(root.path());
         let path = store.lock_path();
         fs::create_dir_all(&path).unwrap();
         let owner = LockOwner {
@@ -417,7 +393,7 @@ mod lock_tests {
     fn fresh_ownerless_lock_is_not_stolen() {
         // `create_dir` 成功、`owner.json` 未落盘的窗口里，绝不能把新锁当残骸删掉。
         let root = temp_root();
-        let store = FileCheckpointStore::new(&root);
+        let store = FileCheckpointStore::new(root.path());
         fs::create_dir_all(store.lock_path()).unwrap();
         assert!(!store.break_stale_lock().unwrap(), "刚建的无主锁不能回收");
         assert!(store.try_lock().unwrap().is_none());
@@ -428,7 +404,7 @@ mod lock_tests {
     fn drop_does_not_delete_a_taken_over_lock() {
         // 锁目录被别人重建后，旧持有者的 Drop 不能把新锁删掉。
         let root = temp_root();
-        let store = FileCheckpointStore::new(&root);
+        let store = FileCheckpointStore::new(root.path());
         let lock = store.try_lock().unwrap().unwrap();
         let other = LockOwner {
             pid: lock.owner_pid().wrapping_add(1),
@@ -447,9 +423,6 @@ mod lock_tests {
 mod restore_tests {
     use super::*;
     use crate::{CancelToken, RuntimeConfig, run_resumable};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     struct Counter {
         done: usize,
@@ -539,13 +512,8 @@ mod restore_tests {
 
     #[test]
     fn file_source_resumes_mid_task() {
-        let root = std::env::temp_dir().join(format!(
-            "trit-restore-{}-{}-{}",
-            std::process::id(),
-            nanos(),
-            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let store = FileCheckpointStore::new(&root);
+        let root = trit_test_support::TempDir::new("restore").unwrap();
+        let store = FileCheckpointStore::new(root.path());
         store
             .save(
                 &save_checkpoint(

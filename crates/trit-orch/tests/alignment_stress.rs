@@ -2,7 +2,7 @@
 //! 必然拒绝的变异，验证 gate 没有把“有效”误拒或把“变异”误放。
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::{Value, json};
 use trit_orch::alignment::{AlignmentOptions, check};
@@ -23,18 +23,8 @@ impl Rng {
     }
 }
 
-fn base(tag: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "trit-alignment-stress-{tag}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).unwrap();
-    path
+fn base(tag: &str) -> trit_test_support::TempDir {
+    trit_test_support::TempDir::new(&format!("alignment-stress-{tag}")).unwrap()
 }
 
 fn write(root: &Path, rel: &str, text: &str) {

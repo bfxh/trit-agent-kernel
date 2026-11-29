@@ -7,6 +7,7 @@ members = [
     "crates/trit-reasonix",
     "crates/trit-host",
     "crates/trit-subagent",
+    "crates/trit-test-support",
 ]
 
 [workspace.package]
@@ -22,3 +23,4 @@ trit-schedule = { path = "crates/trit-schedule", version = "0.1.0" }
 trit-orch = { path = "crates/trit-orch", version = "0.1.0" }
 trit-reasonix = { path = "crates/trit-reasonix", version = "0.1.0" }
 trit-host = { path = "crates/trit-host", version = "0.1.0" }
+trit-test-support = { path = "crates/trit-test-support", version = "0.1.0" }

@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use trit_orch::{
     Error, Ledger, Limits, Observation, Plan, Resources, Snapshot, Task, TaskSpec, Ternary,
@@ -7,14 +6,8 @@ use trit_orch::{
     events_from_step,
 };
 
-fn temp_path(tag: &str) -> PathBuf {
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "trit-orch-event-store-{tag}-{}.jsonl",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
-    path
+fn temp_path(tag: &str) -> trit_test_support::TempFile {
+    trit_test_support::TempFile::new(&format!("orch-event-store-{tag}"), "jsonl").unwrap()
 }
 
 fn replay_step() -> TraceStep {
@@ -58,7 +51,7 @@ fn replay_step() -> TraceStep {
 #[test]
 fn event_store_roundtrips_payloads_in_order() {
     let path = temp_path("roundtrip");
-    let store = TraceEventStore::new(&path);
+    let store = TraceEventStore::new(path.path());
     assert!(
         store.load().expect("missing file is empty").is_empty(),
         "缺文件应为空"
@@ -85,22 +78,22 @@ fn event_store_reports_bad_line_numbers_and_accepts_crlf() {
     let path = temp_path("bad-line");
     let event = TraceEvent::new("t1", 1, TraceEventKind::TaskSelected, "task", 100);
     let line = serde_json::to_string(&event).unwrap();
-    std::fs::write(&path, format!("{line}\r\nnot-json\r\n")).unwrap();
+    std::fs::write(path.path(), format!("{line}\r\nnot-json\r\n")).unwrap();
 
-    let store = TraceEventStore::new(&path);
+    let store = TraceEventStore::new(path.path());
     assert!(matches!(
         store.load(),
         Err(Error::TraceParse { line: 2, .. })
     ));
 
-    std::fs::write(&path, format!("{line}\r\n")).unwrap();
+    std::fs::write(path.path(), format!("{line}\r\n")).unwrap();
     assert_eq!(store.load().unwrap(), vec![event], "CRLF 不能被当成坏行");
 }
 
 #[test]
 fn event_store_rejects_schema_drift_on_append_and_load() {
     let path = temp_path("schema");
-    let store = TraceEventStore::new(&path);
+    let store = TraceEventStore::new(path.path());
     let mut drifted = TraceEvent::new("t1", 1, TraceEventKind::TaskSelected, "task", 100);
     drifted.schema = 999;
     assert!(matches!(
@@ -113,7 +106,7 @@ fn event_store_rejects_schema_drift_on_append_and_load() {
     assert!(store.load().unwrap().is_empty(), "被拒事件不能落盘");
 
     std::fs::write(
-        &path,
+        path.path(),
         format!("{}\n", serde_json::to_string(&drifted).unwrap()),
     )
     .unwrap();
@@ -146,7 +139,7 @@ fn legacy_step_migration_produces_four_events_and_folds_back() {
 #[test]
 fn event_store_migrates_legacy_steps_into_a_replayable_log() {
     let path = temp_path("migrate");
-    let store = TraceEventStore::new(&path);
+    let store = TraceEventStore::new(path.path());
     let step = replay_step();
     store.append_step("t1", 1, &step, 100).unwrap();
 
@@ -164,19 +157,21 @@ fn event_store_migrates_legacy_steps_into_a_replayable_log() {
 #[test]
 fn load_rejects_oversized_trace_file() {
     let path = temp_path("oversized");
-    std::fs::write(&path, "{}").unwrap();
-    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    std::fs::write(path.path(), "{}").unwrap();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path.path())
+        .unwrap();
     file.set_len(512 * 1024 * 1024 + 1).unwrap();
     drop(file);
-    let store = TraceEventStore::new(&path);
+    let store = TraceEventStore::new(path.path());
     assert!(store.load().is_err(), "超大轨迹文件必须 fail closed");
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn concurrent_appends_are_serialized() {
     let path = temp_path("concurrent");
-    let store = TraceEventStore::new(&path);
+    let store = TraceEventStore::new(path.path());
     let mut handles = Vec::new();
     for base in [0u64, 1000u64] {
         let store = store.clone();
@@ -191,7 +186,6 @@ fn concurrent_appends_are_serialized() {
     for handle in handles {
         handle.join().unwrap();
     }
-    let loaded = TraceEventStore::new(&path).load().unwrap();
+    let loaded = TraceEventStore::new(path.path()).load().unwrap();
     assert_eq!(loaded.len(), 40, "并发 append 不能丢事件");
-    let _ = std::fs::remove_file(&path);
 }

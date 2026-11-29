@@ -1825,18 +1825,8 @@ fn round3(value: f64) -> f64 {
 mod tests {
     use super::*;
 
-    fn root(tag: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "trit-alignment-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        path
+    fn root(tag: &str) -> trit_test_support::TempDir {
+        trit_test_support::TempDir::new(&format!("alignment-{tag}")).unwrap()
     }
 
     fn write(root: &Path, rel: &str, text: &str) {

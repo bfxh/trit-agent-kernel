@@ -1,18 +1,9 @@
 //! effect ledger 持久化：符号链接/超大文件必须 fail closed。
 
-use std::path::PathBuf;
-
 use trit_orch::{Ledger, LedgerStore};
 
-fn temp(tag: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "trit-ledger-store-{tag}-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).unwrap();
-    path
+fn temp(tag: &str) -> trit_test_support::TempDir {
+    trit_test_support::TempDir::new(&format!("ledger-store-{tag}")).unwrap()
 }
 
 #[test]
