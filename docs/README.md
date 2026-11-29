@@ -28,7 +28,7 @@
 | [STARTUP-AND-GAME-MODE.md](STARTUP-AND-GAME-MODE.md) | 设计契约，桌面宿主待接入 | 内核不直接管理桌面进程 |
 | [FRONTEND-CONTRACT.md](FRONTEND-CONTRACT.md) | 门禁库 + 交接包 + golden fixtures 已实现；桌面适配待接入 | `crates/trit-host/src/frontend_compat.rs` |
 | [AGENT-TASKS/A-FRONTEND-HANDOFF.md](AGENT-TASKS/A-FRONTEND-HANDOFF.md) | A 级交接包已就绪；前端未接入 | `examples/frontend_gate.rs`、`tests/frontend_contract.rs` / `frontend_scale.rs` |
-| [AGENT-TASKS/B-INTERACTION-MODEL-HANDOFF.md](AGENT-TASKS/B-INTERACTION-MODEL-HANDOFF.md) | B 级交接包：会话主库与库状态；状态机、路由、检测器、持久化、SSE 编码已实现，socket 传输待接 | `crates/trit-host/src/session_library.rs` |
+| [AGENT-TASKS/B-INTERACTION-MODEL-HANDOFF.md](AGENT-TASKS/B-INTERACTION-MODEL-HANDOFF.md) | B 级交接包：会话主库与库状态；状态机、路由、检测器、SSE 编码、HTTP/SSE 服务端、会话驱动、工具回合、落盘恢复均已实现 | `crates/trit-host/src/session_library.rs` |
 | [API-SESSION-LIBRARY.md](API-SESSION-LIBRARY.md) | 接口契约与实现状态；仅 socket 传输与检测器模型调用待接 | `SessionLibraryState::status_full`、`encode_event` |
 | [fixtures/frontend/](fixtures/frontend/) | golden 能力表 / 请求 / 报告 | `FeatureGate::kernel_defaults()` 实际输出 |
 | [RESPONSIBILITY.md](RESPONSIBILITY.md) | 现行流程 | GitHub 标签 / CODEOWNERS 待逐仓配置 |
