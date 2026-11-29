@@ -153,6 +153,38 @@ fn endpoint_and_headers_per_protocol() {
         Protocol::GeminiGenerateContent.headers("g-key")[0].0,
         "x-goog-api-key"
     );
+
+    assert_eq!(
+        Protocol::OpenAiResponses.endpoint("https://api.openai.com/v1", "gpt-5", false),
+        "https://api.openai.com/v1/responses"
+    );
+    let headers = Protocol::OpenAiResponses.headers("sk-r");
+    assert_eq!(headers[0].0, "Authorization");
+    assert_eq!(Protocol::OpenAiResponses.api_key_env(), "OPENAI_API_KEY");
+    assert_eq!(Protocol::OpenAiResponses.as_str(), "openai-responses");
+
+    assert_eq!(
+        Protocol::AzureOpenAi.endpoint("https://res.openai.azure.com", "my-deploy", false),
+        "https://res.openai.azure.com/openai/deployments/my-deploy/chat/completions\
+         ?api-version=2024-10-21"
+    );
+    // base 自带 api-version 时沿用，不重复追加。
+    assert_eq!(
+        Protocol::AzureOpenAi.endpoint(
+            "https://res.openai.azure.com?api-version=2025-01-01-preview",
+            "my-deploy",
+            true
+        ),
+        "https://res.openai.azure.com/openai/deployments/my-deploy/chat/completions\
+         ?api-version=2025-01-01-preview"
+    );
+    let headers = Protocol::AzureOpenAi.headers("az-key");
+    assert_eq!(headers[0].0, "api-key");
+    assert!(!headers.iter().any(|(name, _)| *name == "Authorization"));
+    assert_eq!(Protocol::AzureOpenAi.api_key_env(), "AZURE_OPENAI_API_KEY");
+    assert_eq!(Protocol::AzureOpenAi.as_str(), "azure-openai");
+    assert!(!Protocol::AzureOpenAi.supports_reasoning_control());
+    assert!(Protocol::OpenAiResponses.supports_reasoning_control());
 }
 
 #[test]
@@ -193,6 +225,140 @@ fn chat_body_converts_to_native_shapes() {
 }
 
 #[test]
+fn responses_parse_handles_reasoning_text_and_function_calls() {
+    let body = json!({
+        "status": "completed",
+        "output": [
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "need a file"}]},
+            {"type": "message", "role": "assistant",
+             "content": [{"type": "output_text", "text": "looking", "annotations": []}]},
+            {"type": "function_call", "id": "fc_1", "call_id": "call_1",
+             "name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}"}
+        ],
+        "usage": {
+            "input_tokens": 120,
+            "output_tokens": 30,
+            "total_tokens": 150,
+            "input_tokens_details": {"cached_tokens": 20}
+        }
+    })
+    .to_string();
+    let tools = request().tools;
+    let response = Protocol::OpenAiResponses.parse_body(&body, &tools).unwrap();
+    assert_eq!(response.text.as_deref(), Some("looking"));
+    assert_eq!(response.reasoning.as_deref(), Some("need a file"));
+    assert_eq!(response.tool_calls.len(), 1);
+    assert_eq!(response.tool_calls[0].call_id, "call_1");
+    assert_eq!(response.tool_calls[0].tool, "read_file");
+    assert_eq!(response.tool_calls[0].paths, ["src/lib.rs"]);
+    assert_eq!(response.usage.prompt_tokens, 120);
+    assert_eq!(response.usage.completion_tokens, 30);
+    assert_eq!(response.usage.cache_hit_tokens, 20);
+    assert_eq!(response.usage.cache_miss_tokens, 100);
+    assert!(!response.usage.estimated);
+}
+
+#[test]
+fn responses_parse_fails_closed_on_error_status() {
+    let body = json!({
+        "status": "failed",
+        "error": {"code": "server_error", "message": "boom"},
+        "output": []
+    })
+    .to_string();
+    let error = Protocol::OpenAiResponses
+        .parse_body(&body, &request().tools)
+        .unwrap_err();
+    assert!(error.to_string().contains("boom"), "{error}");
+}
+
+#[test]
+fn responses_stream_assembles_text_and_tool_call() {
+    let mut decoder = Protocol::OpenAiResponses.stream_decoder();
+    for data in [
+        json!({"type": "response.output_text.delta", "delta": "lo"}).to_string(),
+        json!({"type": "response.output_text.delta", "delta": "ok"}).to_string(),
+        json!({
+            "type": "response.output_item.added",
+            "item": {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_1",
+                "name": "read_file",
+                "arguments": ""
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "fc_1",
+            "delta": "{\"path\":"
+        })
+        .to_string(),
+        json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "fc_1",
+            "delta": "\"src/main.rs\"}"
+        })
+        .to_string(),
+        json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "usage": {"input_tokens": 40, "output_tokens": 12, "total_tokens": 52}
+            }
+        })
+        .to_string(),
+    ] {
+        decoder.push(&sse(&data)).unwrap();
+    }
+    let response = decoder.finish(&request().tools).unwrap();
+    assert_eq!(response.text.as_deref(), Some("look"));
+    assert_eq!(response.tool_calls.len(), 1);
+    assert_eq!(response.tool_calls[0].call_id, "call_1");
+    assert_eq!(response.tool_calls[0].paths, ["src/main.rs"]);
+    assert_eq!(response.usage.prompt_tokens, 40);
+    assert_eq!(response.usage.completion_tokens, 12);
+}
+
+#[test]
+fn chat_body_converts_to_responses_shape() {
+    let chat = json!({
+        "model": "m",
+        "max_tokens": 256,
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hi"}
+        ]
+    });
+    let responses = convert_chat_body(Protocol::OpenAiResponses, &chat);
+    assert_eq!(responses["model"], "m");
+    assert_eq!(responses["instructions"], "sys");
+    assert_eq!(responses["max_output_tokens"], 256);
+    assert_eq!(responses["input"][0]["role"], "user");
+    assert_eq!(responses["input"][0]["content"][0]["type"], "input_text");
+    assert_eq!(responses["input"][0]["content"][0]["text"], "hi");
+    assert!(responses.get("messages").is_none());
+}
+
+#[test]
+fn responses_body_flattens_tools_and_uses_instructions() {
+    let body = Protocol::OpenAiResponses.build_body(&config(Protocol::OpenAiResponses), &request());
+    let system = body["instructions"]
+        .as_str()
+        .expect("instructions 是顶层字符串");
+    assert!(system.contains("headless coding agent"), "{system}");
+    assert_eq!(body["input"][0]["role"], "user");
+    assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
+    let tools = body["tools"].as_array().expect("tools 是数组");
+    assert_eq!(tools.len(), 2);
+    // Responses 的工具定义是摊平的，没有 function 包一层。
+    assert_eq!(tools[0]["type"], "function");
+    assert_eq!(tools[0]["name"], "bash");
+    assert!(tools[0].get("function").is_none());
+}
+
+#[test]
 fn protocol_names_parse_and_unknown_fails_closed() {
     assert_eq!(Protocol::parse("openai").unwrap(), Protocol::OpenAiChat);
     assert_eq!(
@@ -225,7 +391,13 @@ fn protocol_names_parse_and_unknown_fails_closed() {
     for alias in ["dashscope", "bailian", "aliyun", "qwen"] {
         assert_eq!(Protocol::parse(alias).unwrap(), Protocol::DashScopeChat);
     }
-    assert_eq!(Protocol::ALL.len(), 5);
+    for alias in ["openai-responses", "responses", "v1-responses"] {
+        assert_eq!(Protocol::parse(alias).unwrap(), Protocol::OpenAiResponses);
+    }
+    for alias in ["azure", "azure-openai", "azure-chat"] {
+        assert_eq!(Protocol::parse(alias).unwrap(), Protocol::AzureOpenAi);
+    }
+    assert_eq!(Protocol::ALL.len(), 7);
 }
 
 #[test]
@@ -253,6 +425,15 @@ fn base_url_inference_picks_known_hosts() {
     assert_eq!(
         Protocol::from_base_url("https://bailian.console.aliyun.com/api/v1"),
         Protocol::DashScopeChat
+    );
+    assert_eq!(
+        Protocol::from_base_url("https://myres.openai.azure.com"),
+        Protocol::AzureOpenAi
+    );
+    // api.openai.com 既能走 Chat 也能走 Responses，不能靠主机推断。
+    assert_eq!(
+        Protocol::from_base_url("https://api.openai.com/v1"),
+        Protocol::OpenAiChat
     );
 }
 

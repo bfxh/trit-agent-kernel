@@ -14,11 +14,12 @@ use trit_orch::{Limits, Observation, Plan, Resources, Snapshot, Ternary, TokenUs
 use trit_reasonix::TurnSpec;
 
 const ROUNDS: usize = 5;
-const PROTOCOLS: [Protocol; 4] = [
+const PROTOCOLS: [Protocol; 5] = [
     Protocol::OpenAiChat,
     Protocol::AnthropicMessages,
     Protocol::GeminiGenerateContent,
     Protocol::DeepSeekChat,
+    Protocol::OpenAiResponses,
 ];
 
 fn brief() -> trit_orch::TaskBrief {
@@ -186,9 +187,32 @@ fn gemini_body(n: usize) -> String {
     .to_string()
 }
 
+fn responses_body(n: usize) -> String {
+    let calls: Vec<Value> = (0..n)
+        .map(|index| {
+            json!({
+                "type": "function_call",
+                "call_id": format!("call-{index}"),
+                "name": "read_file",
+                "arguments": "{\"path\":\"src/main.rs\"}"
+            })
+        })
+        .collect();
+    json!({
+        "status": "completed",
+        "output": calls,
+        "usage": {"input_tokens": 1_000, "output_tokens": 200, "total_tokens": 1_200}
+    })
+    .to_string()
+}
+
 fn body_for(protocol: Protocol, n: usize) -> String {
     match protocol {
-        Protocol::OpenAiChat | Protocol::DeepSeekChat | Protocol::DashScopeChat => openai_body(n),
+        Protocol::OpenAiChat
+        | Protocol::DeepSeekChat
+        | Protocol::DashScopeChat
+        | Protocol::AzureOpenAi => openai_body(n),
+        Protocol::OpenAiResponses => responses_body(n),
         Protocol::AnthropicMessages => anthropic_body(n),
         Protocol::GeminiGenerateContent => gemini_body(n),
     }

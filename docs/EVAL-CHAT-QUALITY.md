@@ -68,8 +68,8 @@ L3 判的是**真实生成的回复**（`chat_only` 那一次调用），不是�
 | --- | --- |
 | `task`（默认） | 按任务结构自动选档：轻活 `off`、常规 `low`、重活 `high` |
 | `auto` | 完全不注入，按厂商默认 |
-| `off` | 按协议写各自的关闭字段：DeepSeek/Anthropic `thinking.type=disabled`、百炼 `enable_thinking=false`、Gemini `thinkingBudget=0`、OpenAI Chat 无字段不注入 |
-| `low` / `high` / `max` | OpenAI/DeepSeek/百炼写 `reasoning_effort`；Anthropic 写 `thinking.budget_tokens`（1024/4096/16384）；Gemini 写 `thinkingBudget` 同值 |
+| `off` | 按协议写各自的关闭字段：DeepSeek/Anthropic `thinking.type=disabled`、百炼 `enable_thinking=false`、Gemini `thinkingBudget=0`；OpenAI Chat 与 Azure 无字段不注入；Responses 无关闭字段不注入 |
+| `low` / `high` / `max` | OpenAI/DeepSeek/百炼/Azure 写 `reasoning_effort`；Responses 写 `reasoning.effort`（`max` 归一成 `high`）；Anthropic 写 `thinking.budget_tokens`（1024/4096/16384）；Gemini 写 `thinkingBudget` 同值 |
 
 协议字段对照表见 [PROTOCOLS.md](PROTOCOLS.md#6-推理强度)。
 
@@ -82,9 +82,9 @@ L3 判的是**真实生成的回复**（`chat_only` 那一次调用），不是�
 - 工具回合（`Provider::complete`）走任务打分；
 - 交互回复、检测、判官（`complete_chat`）没有任务上下文，固定落到 `off`。
 
-自动选档只在 `supports_reasoning_control()` 为真的协议生效。OpenAI 官方没有
-等价的关闭字段，自动往里塞 `reasoning_effort` 会被严格网关 400，所以
-`openai-chat` 一律退回 `auto`（不注入）；其余四个协议都按各自字段注入。
+自动选档只在 `supports_reasoning_control()` 为真的协议生效。`openai-chat` 与
+`azure-openai` 没有等价的关闭字段，自动往里塞 `reasoning_effort` 会被严格网关 400，
+所以一律退回 `auto`（不注入）；其余协议都按各自字段注入。
 
 即便如此，`reply_content` 现在会把「空 content + finish_reason/reasoning_tokens」
 报成可诊断错误，而不是静默返回空回复。
@@ -105,6 +105,12 @@ L3 判的是**真实生成的回复**（`chat_only` 那一次调用），不是�
 已知边界：`five-items-mixed` 的 i3「迁移前先做备份」原文是 `partial`（只说了
 备份、没说快照），模型判成 `attended`，全量准确率因此从 10000 掉到 9800。
 这是 `partial`/`attended` 的真实边界，不是缺陷，但值得在场景集里维持这条样本。
+
+检测器输出本身也有波动：同一份场景集连跑两次，`long-history` 的 i1
+（「加锁顺序」标 `partial`）偶尔被判成 `missed`，聚合准确率会从 9800 掉到 8800，
+判官分在 3.6–3.95 之间浮动。这条不是回归，是 `deepseek-v4-pro` 在
+`TRIT_REASONING=task` 下的采样波动；判断改动是否破坏基线要看多次运行的中位数，
+单次掉 10 个点不能直接归因到代码。
 
 L3 低分主要来自 `coverage`：交互模型的实际回复几乎不引用上下文条目
 （十条里八条 coverage=1）。这是产品层问题（交互模型的 system prompt 没要求
