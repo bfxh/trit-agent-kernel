@@ -81,6 +81,75 @@ fn authorize_requires_bearer_token_when_configured() {
 }
 
 #[test]
+fn authorize_rejects_host_with_smuggled_port_suffix() {
+    let config = config();
+    // 端口后面夹带域名，不能被当成 loopback。
+    assert_eq!(
+        authorize(&config, &headers("127.0.0.1:8787.evil.com"))
+            .unwrap_err()
+            .status,
+        403
+    );
+    assert_eq!(
+        authorize(&config, &headers("127.0.0.1:abc"))
+            .unwrap_err()
+            .status,
+        403
+    );
+    // IPv6 loopback 正常放行。
+    assert!(authorize(&config, &headers("[::1]:8080")).is_ok());
+    assert!(authorize(&config, &headers("[::1]")).is_ok());
+}
+
+#[test]
+fn authorize_rejects_cross_port_scheme_and_dirty_origins() {
+    let config = config();
+
+    // 同 host 不同端口不是同源。
+    let mut cross_port = headers("127.0.0.1:8080");
+    cross_port.origin = Some("http://127.0.0.1:5173".into());
+    assert_eq!(authorize(&config, &cross_port).unwrap_err().status, 403);
+
+    // 本服务只跑明文 HTTP，https 来源必须进白名单。
+    let mut https_origin = headers("127.0.0.1:8080");
+    https_origin.origin = Some("https://127.0.0.1:8080".into());
+    assert_eq!(authorize(&config, &https_origin).unwrap_err().status, 403);
+
+    // 裸 CR 混进 Origin 会被拒绝，避免回显进响应头。
+    let mut control = headers("127.0.0.1:8080");
+    control.origin = Some("http://127.0.0.1:8080\rX-Injected: 1".into());
+    assert_eq!(authorize(&config, &control).unwrap_err().status, 403);
+
+    // userinfo 伪装成 loopback。
+    let mut userinfo = headers("127.0.0.1:8080");
+    userinfo.origin = Some("http://evil@127.0.0.1:8080".into());
+    assert_eq!(authorize(&config, &userinfo).unwrap_err().status, 403);
+
+    // 非 http(s) scheme。
+    let mut file_origin = headers("127.0.0.1:8080");
+    file_origin.origin = Some("file://127.0.0.1".into());
+    assert_eq!(authorize(&config, &file_origin).unwrap_err().status, 403);
+}
+
+#[test]
+fn bearer_scheme_is_case_insensitive_and_value_exact() {
+    let mut config = config();
+    config.auth_token = Some("secret".into());
+
+    let mut lower = headers("127.0.0.1:8080");
+    lower.authorization = Some("bearer secret".into());
+    assert!(authorize(&config, &lower).is_ok());
+
+    let mut padded = headers("127.0.0.1:8080");
+    padded.authorization = Some("Bearer  secret  ".into());
+    assert!(authorize(&config, &padded).is_ok());
+
+    let mut extra = headers("127.0.0.1:8080");
+    extra.authorization = Some("Bearer secret extra".into());
+    assert_eq!(authorize(&config, &extra).unwrap_err().status, 401);
+}
+
+#[test]
 fn route_matches_golden_table() {
     assert_eq!(route("GET", "/health").unwrap(), Route::Health);
     assert_eq!(

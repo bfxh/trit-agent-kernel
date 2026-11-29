@@ -646,6 +646,11 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
+/// 只回显通过准入校验的 Origin；非法来源连响应头都不回写。
+fn safe_origin(origin: Option<&str>) -> Option<&str> {
+    origin.filter(|origin| crate::serve::is_safe_origin(origin))
+}
+
 fn respond_json(
     stream: &mut TcpStream,
     status: u16,
@@ -655,10 +660,10 @@ fn respond_json(
 ) -> io::Result<()> {
     let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
     let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
-    if let Some(origin) = origin {
+    if let Some(origin) = safe_origin(origin) {
         head.push_str(&format!(
             "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"
         ));
@@ -687,9 +692,9 @@ fn respond_error(
 
 fn respond_preflight(stream: &mut TcpStream, origin: Option<&str>) -> io::Result<()> {
     let mut head = String::from(
-        "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Max-Age: 600\r\nContent-Length: 0\r\nConnection: close\r\n",
+        "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Max-Age: 600\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\nConnection: close\r\n",
     );
-    if let Some(origin) = origin {
+    if let Some(origin) = safe_origin(origin) {
         head.push_str(&format!(
             "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"
         ));
@@ -729,9 +734,9 @@ fn stream_sse(
         hub.subscribe()
     };
     let mut head = String::from(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\n",
     );
-    if let Some(origin) = origin {
+    if let Some(origin) = safe_origin(origin) {
         head.push_str(&format!(
             "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"
         ));
