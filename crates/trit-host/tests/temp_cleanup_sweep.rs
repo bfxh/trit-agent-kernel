@@ -154,12 +154,20 @@ fn scanned_counts_every_direct_child() {
     assert_eq!(report.matched, 1);
 }
 
-/// 大小写敏感文件系统上两个名字才是两个条目；Windows 上二者指向同一文件，
-/// 该语义由 `name_shorter_than_prefix_is_not_matched` 之类的字符串比较用例覆盖。
-#[cfg(unix)]
+/// 大小写敏感文件系统上两个名字才是两个条目；APFS/NTFS 默认不敏感，
+/// 这种平台探测后跳过（前缀是字符串比较，语义已由
+/// `name_shorter_than_prefix_is_not_matched` 等用例覆盖）。
 #[test]
-fn prefix_match_is_case_sensitive() {
+fn prefix_match_is_case_sensitive_on_case_sensitive_filesystems() {
     let root = scratch();
+    let probe = root.path().join("probe-case");
+    fs::write(&probe, "probe").unwrap();
+    let case_insensitive = root.path().join("PROBE-CASE").exists();
+    fs::remove_file(&probe).unwrap();
+    if case_insensitive {
+        return;
+    }
+
     write_file(&root.path().join("TRIT-old"), "upper");
     write_file(&root.path().join("trit-old"), "lower");
 
