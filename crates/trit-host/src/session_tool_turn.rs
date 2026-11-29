@@ -67,3 +67,82 @@ where
         Ok(report_from_outcome(&outcome))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::{LocalTools, WorkspaceConfig};
+    use crate::{Proposal, ScriptedModel, Session, ToolRequest};
+    use trit_reasonix::{ClaimRequest, CriterionKind, CriterionRequest, HostUsage};
+    use trit_test_support::TempDir;
+
+    fn proposal(content: &str, text: Option<&str>) -> Proposal {
+        Proposal {
+            tool_calls: vec![ToolRequest::write("w1", "write_file", "a.txt", content)],
+            completion: Some(ClaimRequest {
+                criteria: vec![CriterionRequest {
+                    id: "c1".into(),
+                    kind: CriterionKind::Diff {
+                        paths: vec!["a.txt".into()],
+                    },
+                }],
+            }),
+            usage: HostUsage::default(),
+            text: text.map(str::to_string),
+            ..Proposal::default()
+        }
+    }
+
+    fn runner(
+        proposals: Vec<Proposal>,
+    ) -> (SessionToolTurnRunner<ScriptedModel, LocalTools>, TempDir) {
+        let root = TempDir::new("session-tool-turn").unwrap();
+        let mut config = WorkspaceConfig::new(root.path());
+        config.allow_write = true;
+        let tools = LocalTools::new(config).unwrap();
+        let session = Session::open(
+            ScriptedModel::new(proposals),
+            tools,
+            root.path().join("session.jsonl"),
+        )
+        .unwrap();
+        (SessionToolTurnRunner::new(session), root)
+    }
+
+    #[test]
+    fn completed_turn_reports_text_and_tool_calls() {
+        let (runner, root) = runner(vec![proposal("v1", Some("已改完 a.txt"))]);
+        let report = runner.run_turn("write a.txt").unwrap();
+
+        assert_eq!(report.text, "已改完 a.txt");
+        assert_eq!(report.steps, 1);
+        assert!(report.completed);
+        assert_eq!(report.tool_calls, 1);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("a.txt")).unwrap(),
+            "v1"
+        );
+    }
+
+    #[test]
+    fn turn_without_text_keeps_empty_text() {
+        let (runner, _root) = runner(vec![proposal("v1", None)]);
+        let report = runner.run_turn("write a.txt").unwrap();
+
+        assert!(report.text.is_empty());
+        assert!(report.completed);
+        assert_eq!(report.facts(), "完成=true；步数=1；工具调用=1");
+    }
+
+    #[test]
+    fn exhausted_model_surfaces_error() {
+        let (runner, _root) = runner(Vec::new());
+        assert!(runner.run_turn("write a.txt").is_err());
+    }
+
+    #[test]
+    fn max_tokens_is_clamped_to_at_least_one() {
+        let (runner, _root) = runner(vec![proposal("v1", None)]);
+        assert_eq!(runner.with_max_tokens(0).max_tokens, 1);
+    }
+}
