@@ -303,6 +303,14 @@ impl FeatureGate {
             FeatureSpec::new("context.compression", 1)
                 .requires(["context.catalog"])
                 .owner("kernel.agent"),
+            // 交互宿主（api_level 3）：文本入账、流式增量、协作式取消、交互权限应答。
+            FeatureSpec::new("turn.assistant_text", 3).owner("kernel.agent"),
+            FeatureSpec::new("turn.stream", 3)
+                .requires(["turn.assistant_text"])
+                .default_enabled(false)
+                .owner("kernel.agent"),
+            FeatureSpec::new("turn.cancel", 3).owner("kernel.agent"),
+            FeatureSpec::new("permission.interactive", 3).owner("kernel.agent"),
         ])
     }
 
@@ -568,7 +576,7 @@ mod tests {
     fn default_kernel_manifest_is_internally_consistent() {
         let gate = FeatureGate::kernel_defaults();
         let features: Vec<_> = gate.specs.keys().cloned().collect();
-        let mut frontend = FrontendCapabilities::new(1);
+        let mut frontend = FrontendCapabilities::new(3);
         frontend.features.extend(features.iter().cloned());
         let report = gate.resolve(&frontend, &GateRequest::default());
         for (id, spec) in &gate.specs {

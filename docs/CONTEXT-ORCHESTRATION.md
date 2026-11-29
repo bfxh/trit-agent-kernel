@@ -403,6 +403,7 @@ TokUI（JBoltAI，MIT）提供了“后端 DSL → SSE/WebSocket → 前端增�
 | `OrchestrationMetrics` | token/cache/concurrency 指标 | model/role/tool 调用数、handoffs、stitch 向量 |
 | `ToolOutcome` / `ToolRequest` | 工具回执与写入路径 | `context_search` / `context_add` / `context_read`、`Resource` 状态机、进度/等待事件 |
 | `ProviderRequest` / OpenAI provider | brief、tools、receipts | `ContextPlan`、prefix/tail 消息、cache receipt |
+| `AssistantText` / `ProviderRequest.assistant_history` | 最近 8 步、单条 4096 字符的助手文本，渲染进 user JSON 而不进 system 前缀 | 前端展示 `Proposal.text`；压缩时按 `ContextPolicy` 截断并保留省略标记 |
 | `InterventionPolicy` / 义务 | 隔离、升级、补证 | loop signal → intervention 的统一映射 |
 | `checkpoint/rewind` | 工作区快照与回退 | 与 session/address 的关联（回退后 epoch/freshness） |
 

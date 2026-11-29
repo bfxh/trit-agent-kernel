@@ -16,15 +16,19 @@ const CAPABILITIES: &str = include_str!("../../../docs/fixtures/frontend/capabil
 const REQUEST: &str = include_str!("../../../docs/fixtures/frontend/gate-request.json");
 const GOLDEN: &str = include_str!("../../../docs/fixtures/frontend/gate-report.golden.json");
 
-const KERNEL_FEATURES: [&str; 8] = [
+const KERNEL_FEATURES: [&str; 12] = [
     "checkpoint.files",
     "checkpoint.git",
     "context.cache_ledger",
     "context.catalog",
     "context.compression",
     "mcp.tools",
+    "permission.interactive",
     "session.migration",
     "shell.persistent",
+    "turn.assistant_text",
+    "turn.cancel",
+    "turn.stream",
 ];
 
 fn frontend(api_level: u32, features: &[&str]) -> FrontendCapabilities {
@@ -240,4 +244,47 @@ fn report_round_trips_json_without_losing_reason_codes() {
             .filter(|decision| decision.state == FeatureState::Locked)
             .all(|decision| !decision.visible && !decision.reasons.is_empty())
     );
+}
+
+#[test]
+fn interactive_features_follow_api_level_three() {
+    let gate = FeatureGate::kernel_defaults();
+
+    // api_level 3 且入口齐全：交互能力按默认开关启用，stream 默认关闭。
+    let report = gate.resolve(
+        &frontend(3, &all_kernel_features()),
+        &GateRequest::default(),
+    );
+    assert_eq!(
+        report.features["turn.assistant_text"].state,
+        FeatureState::Enabled
+    );
+    assert!(report.visible("turn.assistant_text"));
+    assert_eq!(report.features["turn.stream"].state, FeatureState::Disabled);
+    assert!(report.visible("turn.stream"));
+    assert_eq!(report.features["turn.cancel"].state, FeatureState::Enabled);
+    assert_eq!(
+        report.features["permission.interactive"].state,
+        FeatureState::Enabled
+    );
+
+    // api_level 2 的前端锁住全部交互能力，并给出 API 过旧的原因。
+    let old = gate.resolve(
+        &frontend(2, &all_kernel_features()),
+        &GateRequest::default(),
+    );
+    for id in [
+        "turn.assistant_text",
+        "turn.stream",
+        "turn.cancel",
+        "permission.interactive",
+    ] {
+        assert_eq!(old.features[id].state, FeatureState::Locked, "{id}");
+        assert!(!old.visible(id), "{id}");
+        assert_eq!(
+            old.features[id].reasons[0].code(),
+            "frontend_api_too_old",
+            "{id}"
+        );
+    }
 }

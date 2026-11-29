@@ -1,62 +1,96 @@
 {
-  "schema": "trit.frontend-matrix/v1",
   "features": [
     {
+      "default_enabled": true,
       "id": "checkpoint.files",
       "min_api_level": 1,
-      "requires": [],
-      "default_enabled": true,
-      "owner": "kernel.agent"
+      "owner": "kernel.agent",
+      "requires": []
     },
     {
+      "default_enabled": true,
       "id": "checkpoint.git",
       "min_api_level": 1,
-      "requires": [],
-      "default_enabled": true,
-      "owner": "kernel.agent"
+      "owner": "kernel.agent",
+      "requires": []
     },
     {
+      "default_enabled": true,
       "id": "context.cache_ledger",
       "min_api_level": 1,
-      "requires": ["context.catalog"],
-      "default_enabled": true,
-      "owner": "kernel.agent"
+      "owner": "kernel.agent",
+      "requires": [
+        "context.catalog"
+      ]
     },
     {
+      "default_enabled": true,
       "id": "context.catalog",
       "min_api_level": 1,
-      "requires": [],
-      "default_enabled": true,
-      "owner": "kernel.agent"
+      "owner": "kernel.agent",
+      "requires": []
     },
     {
+      "default_enabled": true,
       "id": "context.compression",
       "min_api_level": 1,
-      "requires": ["context.catalog"],
-      "default_enabled": true,
-      "owner": "kernel.agent"
+      "owner": "kernel.agent",
+      "requires": [
+        "context.catalog"
+      ]
     },
     {
+      "default_enabled": true,
       "id": "mcp.tools",
       "min_api_level": 1,
-      "requires": [],
-      "default_enabled": true,
-      "owner": "kernel.agent"
+      "owner": "kernel.agent",
+      "requires": []
     },
     {
+      "default_enabled": true,
+      "id": "permission.interactive",
+      "min_api_level": 3,
+      "owner": "kernel.agent",
+      "requires": []
+    },
+    {
+      "default_enabled": true,
       "id": "session.migration",
       "min_api_level": 1,
-      "requires": [],
-      "default_enabled": true,
-      "owner": "kernel.agent"
+      "owner": "kernel.agent",
+      "requires": []
     },
     {
+      "default_enabled": false,
       "id": "shell.persistent",
       "min_api_level": 1,
-      "requires": [],
+      "owner": "kernel.agent",
+      "requires": []
+    },
+    {
+      "default_enabled": true,
+      "id": "turn.assistant_text",
+      "min_api_level": 3,
+      "owner": "kernel.agent",
+      "requires": []
+    },
+    {
+      "default_enabled": true,
+      "id": "turn.cancel",
+      "min_api_level": 3,
+      "owner": "kernel.agent",
+      "requires": []
+    },
+    {
       "default_enabled": false,
-      "owner": "kernel.agent"
+      "id": "turn.stream",
+      "min_api_level": 3,
+      "owner": "kernel.agent",
+      "requires": [
+        "turn.assistant_text"
+      ]
     }
   ],
-  "groups": []
+  "groups": [],
+  "schema": "trit.frontend-matrix/v1"
 }
