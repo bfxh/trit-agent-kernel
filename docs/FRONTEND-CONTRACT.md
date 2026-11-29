@@ -224,3 +224,16 @@ FeatureGroupSpec { id, members[] }
 - 设置变化只影响下一次调用，不允许热改正在运行的任务。
 - 每个开关都要有一句“为什么默认关闭”的说明；两个自启动必须默认关闭。
 - 设置项 id 与本文一致；新增项走第 7 节的版本规则。
+
+## 11. 交互宿主能力登记
+
+以下能力由 `crates/trit-host` 提供，`min_api_level` 从 3 起（交互宿主批次 1 / 2 落地）：
+
+| feature_id | min_api_level | requires | default_enabled | owner |
+| --- | --- | --- | --- | --- |
+| `turn.assistant_text` | 3 | — | `true` | `kernel.agent` |
+| `turn.stream` | 3 | `turn.assistant_text` | `false` | `kernel.agent` |
+
+- `turn.assistant_text`：`Proposal.text` / `reasoning` 与 `SessionEvent::proposal.text` / `reasoning` 落盘，前端可展示模型自然语言回复；`api_level < 3` 的前端锁住该能力。
+- `turn.stream`：`ProviderModel::with_stream_sink` 把 `TextDelta*` → `ToolCallDelta*` → `Usage` → `Finish` → `Done` 转发给宿主；增量不写 JSONL，回放以 `Proposal.text` 为准。默认关闭，由宿主显式开启。
+- 两项能力只影响展示与观察，不参与完成裁决；`TurnOutcome.text` 是最后一步文本，供无头报告使用。

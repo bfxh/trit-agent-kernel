@@ -7,6 +7,10 @@ use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
+use crate::provider_stream::ProviderStreamEvent;
+
+/// 流式事件 sink：把 provider 增量推给宿主。
+pub type ProviderStreamSink = Arc<dyn Fn(&ProviderStreamEvent) + Send + Sync>;
 use crate::{
     AgentError, ContextPlan, ContextReceipt, Model, PrefixSignal, Proposal, ToolOutcome,
     ToolRequest, TurnContext, VerificationSignal,
@@ -80,6 +84,18 @@ pub struct ProviderResponse {
 
 pub trait Provider {
     fn complete(&mut self, request: &ProviderRequest) -> Result<ProviderResponse, AgentError>;
+
+    /// 支持流式的 provider 覆盖此方法；默认回退到完整调用，不产生增量。
+    ///
+    /// 用默认方法而不是运行时特化：`ProviderModel<P>` 的 `Model` 实现只约束
+    /// `P: Provider`，Rust 无法在其中判断 `P: StreamingProvider`。
+    fn complete_streaming(
+        &mut self,
+        request: &ProviderRequest,
+        _on_event: &mut dyn FnMut(ProviderStreamEvent) -> Result<(), AgentError>,
+    ) -> Result<ProviderResponse, AgentError> {
+        self.complete(request)
+    }
 }
 
 pub struct ProviderModel<P> {
@@ -89,6 +105,8 @@ pub struct ProviderModel<P> {
     context_planner: Option<Box<dyn ContextPlanner>>,
     /// 是否把校验摘要注入模型请求；关闭时既不统计也不提示。
     verification_signals: bool,
+    /// 流式事件 sink；配置后 proposal 走 complete_streaming 并转发增量。
+    stream_sink: Option<ProviderStreamSink>,
 }
 
 impl<P: Provider> ProviderModel<P> {
@@ -99,6 +117,7 @@ impl<P: Provider> ProviderModel<P> {
             tool_catalog: None,
             context_planner: None,
             verification_signals: true,
+            stream_sink: None,
         }
     }
 
@@ -109,6 +128,7 @@ impl<P: Provider> ProviderModel<P> {
             tool_catalog: None,
             context_planner: None,
             verification_signals: true,
+            stream_sink: None,
         }
     }
 
@@ -125,6 +145,14 @@ impl<P: Provider> ProviderModel<P> {
 
     pub fn with_context_planner(mut self, planner: Box<dyn ContextPlanner>) -> Self {
         self.context_planner = Some(planner);
+        self
+    }
+
+    /// 配置流式 sink：proposal 走 complete_streaming，增量事件转发给 sink。
+    ///
+    /// 增量只用于观察，不写入 JSONL；回放以 `Proposal.text` 为准。
+    pub fn with_stream_sink(mut self, sink: ProviderStreamSink) -> Self {
+        self.stream_sink = Some(sink);
         self
     }
 
@@ -167,7 +195,7 @@ impl<P: Provider> Model for ProviderModel<P> {
                 })
             })
             .collect();
-        let response = self.provider.complete(&ProviderRequest {
+        let request = ProviderRequest {
             brief: brief.clone(),
             tools,
             receipts: context.receipts.clone(),
@@ -181,7 +209,14 @@ impl<P: Provider> Model for ProviderModel<P> {
                 .then(|| VerificationSignal::from_receipts(&context.receipts))
                 .flatten(),
             assistant_history,
-        })?;
+        };
+        let response = match self.stream_sink.clone() {
+            Some(sink) => self.provider.complete_streaming(&request, &mut |event| {
+                sink(&event);
+                Ok(())
+            })?,
+            None => self.provider.complete(&request)?,
+        };
         Ok(Proposal {
             tool_calls: response.tool_calls,
             completion: response.completion,

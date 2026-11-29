@@ -1,8 +1,9 @@
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use trit_host::tools::{LocalTools, SandboxCommand, WorkspaceConfig};
 use trit_host::{
-    AgentError, HeadlessConfig, Proposal, ScriptedModel, ToolExecutor, ToolRequest,
+    AgentError, AgentHost, HeadlessConfig, Proposal, ScriptedModel, ToolExecutor, ToolRequest,
     effect_confirmed, run_headless,
 };
 use trit_orch::EvidenceVerdict;
@@ -727,4 +728,52 @@ fn text_only_turn_is_not_an_empty_proposal() {
     assert_eq!(outcome.text.as_deref(), Some("完成"));
     assert_eq!(outcome.steps, 2, "文本回合应继续而不是被当成空提案");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn observer_receives_events_even_without_a_session() {
+    let root = temp_workspace("observer");
+    let seen: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let collected = Arc::clone(&seen);
+    let observer: Arc<dyn Fn(&trit_host::session::SessionEvent) + Send + Sync> =
+        Arc::new(move |event| {
+            collected.lock().unwrap().push(event_kind(event));
+        });
+    let model = ScriptedModel::new(vec![Proposal {
+        tool_calls: vec![ToolRequest::write("w1", "write_file", "a.txt", "hello")],
+        completion: Some(ClaimRequest {
+            criteria: vec![CriterionRequest {
+                id: "c1".into(),
+                kind: CriterionKind::Diff {
+                    paths: vec!["a.txt".into()],
+                },
+            }],
+        }),
+        usage: HostUsage::default(),
+        ..Proposal::default()
+    }]);
+    let tools = make_tools(&root, true, false);
+    let mut host = AgentHost::new(model, tools).with_observer(Some(observer));
+    let outcome = host.run_turn(&turn()).unwrap();
+    assert_eq!(outcome.judgment.verdict, EvidenceVerdict::Proved);
+    let seen = seen.lock().unwrap();
+    assert!(seen.contains(&"turn_started"), "{seen:?}");
+    assert!(seen.contains(&"proposal"), "{seen:?}");
+    assert!(seen.contains(&"tool_requested"), "{seen:?}");
+    assert!(seen.contains(&"tool_completed"), "{seen:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn event_kind(event: &trit_host::session::SessionEvent) -> &'static str {
+    use trit_host::session::SessionEvent;
+    match event {
+        SessionEvent::TurnStarted { .. } => "turn_started",
+        SessionEvent::Proposal { .. } => "proposal",
+        SessionEvent::ToolRequested { .. } => "tool_requested",
+        SessionEvent::ToolCompleted { .. } => "tool_completed",
+        SessionEvent::CompletionClaimed { .. } => "completion_claimed",
+        SessionEvent::Judgment { .. } => "judgment",
+        SessionEvent::TurnFinished { .. } => "turn_finished",
+        _ => "other",
+    }
 }
