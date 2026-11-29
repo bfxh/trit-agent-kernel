@@ -1865,6 +1865,7 @@ pub mod session_tool_turn;
 pub mod session_verify;
 pub mod settings;
 mod signing;
+pub mod skills;
 pub mod state_layer;
 pub mod subagent_cli;
 pub mod subagent_process;
@@ -2046,6 +2047,11 @@ pub use session_stream::{encode_event, heartbeat, reconnect_hint};
 pub use session_tool_turn::{SessionToolTurnRunner, report_from_outcome};
 pub use session_verify::{
     CallbackVerifyReport, CheckVerdict, DelegationCheck, SESSION_VERIFY_SCHEMA, verify_callbacks,
+};
+pub use skills::{
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_PROMPT_CHARS, DisabledSkill, ParsedSkillFile, ShadowedSkill,
+    SkillScan, SkillScanError, SkillScanOptions, SkillSource, discover_skills,
+    discover_skills_with, parse_skill_file,
 };
 pub use state_layer::{
     AgentState, CompactionState, InProgressState, StateIssue, StateIssueCode, StateIssueSeverity,
