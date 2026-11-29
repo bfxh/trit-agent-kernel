@@ -251,7 +251,10 @@ impl ChatDriver for SupervisorChatDriver {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+    use crate::openai::OpenAiConfig;
     use crate::session_library::{MessageLabel, MessageRole};
 
     fn library() -> LibraryRef {
@@ -460,5 +463,141 @@ mod tests {
             driver.respond(request(0)).unwrap_err(),
             ChatDriverError::Provider(detail) if detail == "openai 502"
         ));
+    }
+
+    // ---- provider 故障注入：用本地假网关，不打真实模型 ----
+
+    fn http_response(status: u16, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    /// 接受 `accept` 个连接、读完请求后交给 `responder` 决定响应。
+    fn fake_gateway<F>(accept: usize, responder: F) -> (String, std::thread::JoinHandle<()>)
+    where
+        F: Fn(&str) -> Vec<u8> + Send + 'static,
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..accept {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                let _ = std::io::Read::read_exact(&mut reader, &mut body);
+                let response = responder(&String::from_utf8_lossy(&body));
+                let _ = std::io::Write::write_all(&mut stream, &response);
+            }
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    fn driver_against(base_url: &str) -> ProviderChatDriver {
+        let provider = Arc::new(OpenAiProvider::new(OpenAiConfig::new(
+            base_url,
+            "test-key",
+            "chat-model",
+        )));
+        ProviderChatDriver::new(provider, DetectorConfig::new("detector-model"))
+    }
+
+    #[test]
+    fn provider_500_becomes_driver_error() {
+        let (base, handle) = fake_gateway(1, |_body| http_response(500, "gateway down"));
+        let error = driver_against(&base).respond(request(0)).unwrap_err();
+        assert!(
+            matches!(error, ChatDriverError::Provider(ref detail) if detail.contains("HTTP 500")),
+            "got: {error}"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn non_json_reply_becomes_driver_error() {
+        let (base, handle) = fake_gateway(1, |_body| http_response(200, "not json at all"));
+        let error = driver_against(&base).respond(request(0)).unwrap_err();
+        assert!(
+            matches!(error, ChatDriverError::Provider(ref detail) if detail.contains("bad json")),
+            "got: {error}"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn empty_choices_becomes_driver_error() {
+        let (base, handle) = fake_gateway(1, |_body| http_response(200, r#"{"choices":[]}"#));
+        let error = driver_against(&base).respond(request(0)).unwrap_err();
+        assert!(
+            matches!(error, ChatDriverError::Provider(ref detail) if detail.contains("choices")),
+            "got: {error}"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn provider_driver_keeps_both_usages_and_sends_output_caps() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let (base, handle) = fake_gateway(2, {
+            let calls = Arc::clone(&calls);
+            let bodies = Arc::clone(&bodies);
+            move |body| {
+                bodies.lock().unwrap().push(body.to_string());
+                if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    let reply = json!({
+                        "choices": [{ "message": { "content": "好的" } }],
+                        "usage": { "prompt_tokens": 100, "completion_tokens": 10 }
+                    });
+                    http_response(200, &reply.to_string())
+                } else {
+                    let reply = json!({
+                        "choices": [{ "message": { "content":
+                            r#"[{"item_id":"i1","attend_status":"attended","reason":"已覆盖"}]"# } }],
+                        "usage": { "prompt_tokens": 20, "completion_tokens": 8 }
+                    });
+                    http_response(200, &reply.to_string())
+                }
+            }
+        });
+
+        let response = driver_against(&base).respond(request(1)).unwrap();
+        assert_eq!(response.content, "好的");
+        assert_eq!(response.chat_usage.as_ref().unwrap()["prompt_tokens"], 100);
+        assert_eq!(response.usage.as_ref().unwrap()["prompt_tokens"], 20);
+        assert_eq!(response.verdicts.len(), 1);
+
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "一轮对话应有两次模型调用");
+        assert!(
+            bodies[0].contains(&format!("\"max_tokens\":{DEFAULT_CHAT_MAX_TOKENS}")),
+            "对话请求要带输出上限: {}",
+            bodies[0]
+        );
+        assert!(
+            bodies[1].contains("\"max_tokens\":512"),
+            "检测请求要带输出上限: {}",
+            bodies[1]
+        );
+        handle.join().unwrap();
     }
 }
