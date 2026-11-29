@@ -211,6 +211,26 @@ pub enum LibraryError {
     Forbidden(String),
 }
 
+impl LibraryError {
+    /// HTTP 状态码，供传输层直接构造错误响应。
+    pub fn status(&self) -> u16 {
+        match self {
+            Self::SameLibrary(_) => 409,
+            Self::NotFound(_) => 404,
+            Self::Forbidden(_) => 403,
+        }
+    }
+
+    /// 机器可判的错误码，与 API 文档一致。
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::SameLibrary(_) => "same_library",
+            Self::NotFound(_) => "library_not_found",
+            Self::Forbidden(_) => "library_switch_forbidden",
+        }
+    }
+}
+
 impl std::fmt::Display for LibraryError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -514,6 +534,93 @@ fn rank(status: AttendStatus) -> u8 {
     }
 }
 
+/// 多会话库状态注册表 + 事件广播。
+///
+/// 传输层为每个 SSE 连接 `subscribe()` 一次，按事件里的 `session_id` 过滤；
+/// 事件只在这里产生，状态机方法返回的事件由调用方交给 [`SessionLibraryHub::publish`]。
+pub struct SessionLibraryHub {
+    sessions: std::collections::HashMap<String, SessionLibraryState>,
+    subscribers: Vec<std::sync::mpsc::Sender<LibraryEvent>>,
+}
+
+impl Default for SessionLibraryHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SessionLibraryHub {
+    pub fn new() -> Self {
+        Self {
+            sessions: std::collections::HashMap::new(),
+            subscribers: Vec::new(),
+        }
+    }
+
+    /// 会话不存在则创建；已存在时保留原状态（重复调用安全）。
+    pub fn ensure_session(
+        &mut self,
+        session_id: impl Into<String>,
+        library: LibraryRef,
+        now: u64,
+    ) -> &mut SessionLibraryState {
+        let session_id = session_id.into();
+        if !self.sessions.contains_key(&session_id) {
+            let state = SessionLibraryState::new(session_id.clone(), library, now);
+            self.sessions.insert(session_id.clone(), state);
+        }
+        self.sessions
+            .get_mut(&session_id)
+            .expect("session was just ensured")
+    }
+
+    pub fn state(&self, session_id: &str) -> Option<&SessionLibraryState> {
+        self.sessions.get(session_id)
+    }
+
+    pub fn state_mut(&mut self, session_id: &str) -> Option<&mut SessionLibraryState> {
+        self.sessions.get_mut(session_id)
+    }
+
+    /// 移除会话并返回原状态（用于归档或测试）。
+    pub fn remove(&mut self, session_id: &str) -> Option<SessionLibraryState> {
+        self.sessions.remove(session_id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+
+    /// 新增一个订阅者；断开后的发送端在下次发布时自动清理。
+    pub fn subscribe(&mut self) -> std::sync::mpsc::Receiver<LibraryEvent> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.subscribers.push(sender);
+        receiver
+    }
+
+    /// 广播事件，返回实际送达的订阅者数；没有订阅者时返回 0。
+    pub fn publish(&mut self, events: impl IntoIterator<Item = LibraryEvent>) -> usize {
+        let mut delivered = 0;
+        for event in events {
+            self.subscribers
+                .retain(|sender| sender.send(event.clone()).is_ok());
+            delivered = delivered.max(self.subscribers.len());
+        }
+        delivered
+    }
+
+    /// 全量状态；会话不存在返回 `None`。
+    pub fn status_full(&self, session_id: &str) -> Option<serde_json::Value> {
+        self.sessions
+            .get(session_id)
+            .map(SessionLibraryState::status_full)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,5 +865,78 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
         assert_eq!(state.messages.len(), 1);
+    }
+
+    #[test]
+    fn library_error_maps_to_contract_codes() {
+        assert_eq!(LibraryError::SameLibrary("x".into()).status(), 409);
+        assert_eq!(LibraryError::SameLibrary("x".into()).code(), "same_library");
+        assert_eq!(LibraryError::NotFound("x".into()).status(), 404);
+        assert_eq!(
+            LibraryError::NotFound("x".into()).code(),
+            "library_not_found"
+        );
+        assert_eq!(LibraryError::Forbidden("x".into()).status(), 403);
+        assert_eq!(
+            LibraryError::Forbidden("x".into()).code(),
+            "library_switch_forbidden"
+        );
+    }
+
+    #[test]
+    fn hub_ensure_session_is_idempotent() {
+        let mut hub = SessionLibraryHub::new();
+        hub.ensure_session("s1", library("lib-a"), 100)
+            .set_review_enabled(true, 110);
+        let again = hub.ensure_session("s1", library("lib-b"), 120);
+        assert_eq!(again.primary_library.id, "lib-a", "已存在的会话不被覆盖");
+        assert!(again.review_enabled, "状态保留");
+        assert_eq!(hub.len(), 1);
+    }
+
+    #[test]
+    fn hub_publish_reaches_every_subscriber() {
+        let mut hub = SessionLibraryHub::new();
+        let first = hub.subscribe();
+        let second = hub.subscribe();
+        let delivered = hub.publish(vec![LibraryEvent::StateUpdate {
+            session_id: "s1".into(),
+            tasks: Vec::new(),
+        }]);
+        assert_eq!(delivered, 2);
+        assert!(matches!(
+            first.try_recv().unwrap(),
+            LibraryEvent::StateUpdate { .. }
+        ));
+        assert!(matches!(
+            second.try_recv().unwrap(),
+            LibraryEvent::StateUpdate { .. }
+        ));
+    }
+
+    #[test]
+    fn hub_publish_without_subscribers_is_not_an_error() {
+        let mut hub = SessionLibraryHub::new();
+        assert_eq!(
+            hub.publish(vec![LibraryEvent::ConflictChange {
+                session_id: "s1".into(),
+                conflicts: Vec::new(),
+            }]),
+            0
+        );
+    }
+
+    #[test]
+    fn hub_remove_and_status_full() {
+        let mut hub = SessionLibraryHub::new();
+        hub.ensure_session("s1", library("lib-a"), 100)
+            .add_conflict(conflict("c1", ConflictLevel::Error), 110);
+        let json = hub.status_full("s1").unwrap();
+        assert_eq!(json["conflicts"].as_array().unwrap().len(), 1);
+        assert!(hub.status_full("missing").is_none());
+
+        assert!(hub.remove("s1").is_some());
+        assert!(hub.state("s1").is_none());
+        assert!(hub.is_empty());
     }
 }

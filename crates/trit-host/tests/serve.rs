@@ -100,3 +100,88 @@ fn route_matches_golden_table() {
     // 未知路径 → 404。
     assert_eq!(route("GET", "/nope").unwrap_err().status, 404);
 }
+
+#[test]
+fn route_matches_session_api_table() {
+    assert_eq!(
+        route("GET", "/api/session/s1").unwrap(),
+        Route::ApiSession("s1".into())
+    );
+    assert_eq!(
+        route("POST", "/api/session/s1/switch-library").unwrap(),
+        Route::ApiSwitchLibrary("s1".into())
+    );
+    assert_eq!(
+        route("POST", "/api/session/s1/review-setting").unwrap(),
+        Route::ApiReviewSetting("s1".into())
+    );
+    assert_eq!(
+        route("GET", "/api/session/s1/status-full").unwrap(),
+        Route::ApiStatusFull("s1".into())
+    );
+    assert_eq!(
+        route("GET", "/api/session/s1/stream").unwrap(),
+        Route::ApiStream("s1".into())
+    );
+    assert_eq!(route("POST", "/api/chat").unwrap(), Route::ApiChat);
+
+    // 查询串被忽略；会话 ID 原样保留。
+    assert_eq!(
+        route("GET", "/api/session/Sess-1/status-full?from=0").unwrap(),
+        Route::ApiStatusFull("Sess-1".into())
+    );
+}
+
+#[test]
+fn route_binds_session_id_for_frontend_calls() {
+    let route = route("GET", "/api/session/s1/stream").unwrap();
+    assert_eq!(route.session_id(), Some("s1"));
+    assert_eq!(Route::ApiChat.session_id(), None);
+    assert_eq!(Route::Health.session_id(), None);
+}
+
+#[test]
+fn session_api_method_mismatch_is_405() {
+    assert_eq!(
+        route("GET", "/api/session/s1/switch-library")
+            .unwrap_err()
+            .status,
+        405
+    );
+    assert_eq!(
+        route("POST", "/api/session/s1/status-full")
+            .unwrap_err()
+            .status,
+        405
+    );
+    assert_eq!(
+        route("POST", "/api/session/s1/stream").unwrap_err().status,
+        405
+    );
+    assert_eq!(route("POST", "/api/session/s1").unwrap_err().status, 405);
+    assert_eq!(route("GET", "/api/chat").unwrap_err().status, 405);
+}
+
+#[test]
+fn session_api_unknown_shapes_are_404() {
+    // 动作段不认识。
+    assert_eq!(
+        route("GET", "/api/session/s1/nope").unwrap_err().status,
+        404
+    );
+    // 动作段后面还有多余段。
+    assert_eq!(
+        route("POST", "/api/session/s1/switch-library/extra")
+            .unwrap_err()
+            .status,
+        404
+    );
+    // 会话 ID 为空。
+    assert_eq!(
+        route("POST", "/api/session//switch-library")
+            .unwrap_err()
+            .status,
+        404
+    );
+    assert_eq!(route("GET", "/api/session/").unwrap_err().status, 404);
+}
