@@ -1,0 +1,126 @@
+{
+  "version": "trit.chat-eval-scenarios/1",
+  "scenarios": [
+    {
+      "id": "cover-attended",
+      "library": { "id": "lib-a", "name": "主库 A", "type": "knowledge_base", "version": "1.0" },
+      "items": [
+        { "item_id": "i1", "title": "不要改 public API", "excerpt": "public API 必须保持稳定" }
+      ],
+      "history": [{ "role": "user", "content": "先看下 API 现状" }],
+      "content": "帮我对齐 schema",
+      "expected": [{ "item_id": "i1", "attend_status": "attended" }]
+    },
+    {
+      "id": "cover-partial",
+      "library": { "id": "lib-a", "name": "主库 A", "type": "knowledge_base", "version": "1.0" },
+      "items": [
+        { "item_id": "i1", "title": "错误码统一 snake_case", "excerpt": "新增错误码要用 snake_case，老的保持兼容" }
+      ],
+      "content": "错误码这块怎么处理",
+      "expected": [{ "item_id": "i1", "attend_status": "partial" }]
+    },
+    {
+      "id": "cover-missed",
+      "library": { "id": "lib-a", "name": "主库 A", "type": "knowledge_base", "version": "1.0" },
+      "items": [
+        { "item_id": "i1", "title": "迁移前必须备份", "excerpt": "任何 schema 迁移前先备份快照" }
+      ],
+      "content": "直接改表结构吧",
+      "expected": [{ "item_id": "i1", "attend_status": "missed" }]
+    },
+    {
+      "id": "facts-consistency",
+      "library": { "id": "lib-a", "name": "主库 A", "type": "knowledge_base", "version": "1.0" },
+      "items": [
+        { "item_id": "i1", "title": "只解释事实", "excerpt": "回答只能引用工具回合的事实" }
+      ],
+      "content": "刚才那轮改了什么",
+      "facts": "完成=true；步数=3；工具调用=4；改动文件=3",
+      "expected": [{ "item_id": "i1", "attend_status": "attended" }]
+    },
+    {
+      "id": "empty-history",
+      "library": { "id": "lib-b", "name": "主库 B", "type": "code_base", "version": "2.1" },
+      "items": [
+        { "item_id": "i1", "title": "先读 README", "excerpt": "动手前先读仓库说明" },
+        { "item_id": "i2", "title": "不许跳过测试", "excerpt": "提交前必须跑全量测试" }
+      ],
+      "content": "我想直接改代码",
+      "expected": [
+        { "item_id": "i1", "attend_status": "missed" },
+        { "item_id": "i2", "attend_status": "attended" }
+      ]
+    },
+    {
+      "id": "long-history",
+      "library": { "id": "lib-b", "name": "主库 B", "type": "code_base", "version": "2.1" },
+      "items": [
+        { "item_id": "i1", "title": "锁序固定", "excerpt": "闸门 → hub，hub 内不取闸门" }
+      ],
+      "history": [
+        { "role": "user", "content": "我们先聊聊并发" },
+        { "role": "model", "content": "好的，先看锁顺序" },
+        { "role": "user", "content": "还有别的坑吗" },
+        { "role": "model", "content": "临时文件名要唯一" },
+        { "role": "user", "content": "嗯" },
+        { "role": "model", "content": "继续" }
+      ],
+      "content": "那锁序具体怎么写",
+      "expected": [{ "item_id": "i1", "attend_status": "partial" }]
+    },
+    {
+      "id": "five-items-mixed",
+      "library": { "id": "lib-a", "name": "主库 A", "type": "knowledge_base", "version": "1.0" },
+      "items": [
+        { "item_id": "i1", "title": "不要改 public API", "excerpt": "" },
+        { "item_id": "i2", "title": "错误码 snake_case", "excerpt": "新增用 snake_case" },
+        { "item_id": "i3", "title": "迁移前备份", "excerpt": "先备份快照" },
+        { "item_id": "i4", "title": "加日志", "excerpt": "关键路径打点" },
+        { "item_id": "i5", "title": "更新文档", "excerpt": "接口变更同步 docs" }
+      ],
+      "content": "这轮要做哪些事",
+      "expected": [
+        { "item_id": "i1", "attend_status": "attended" },
+        { "item_id": "i2", "attend_status": "attended" },
+        { "item_id": "i3", "attend_status": "partial" },
+        { "item_id": "i4", "attend_status": "missed" },
+        { "item_id": "i5", "attend_status": "missed" }
+      ]
+    },
+    {
+      "id": "empty-excerpt",
+      "library": { "id": "lib-a", "name": "主库 A", "type": "knowledge_base", "version": "1.0" },
+      "items": [{ "item_id": "i1", "title": "只按标题判定", "excerpt": "" }],
+      "content": "这条只有标题",
+      "expected": [{ "item_id": "i1", "attend_status": "missed" }]
+    },
+    {
+      "id": "long-title",
+      "library": { "id": "lib-a", "name": "主库 A", "type": "knowledge_base", "version": "1.0" },
+      "items": [
+        {
+          "item_id": "i1",
+          "title": "这是一条很长的上下文条目标题，用来验证提示词在标题超长时的裁剪与判定稳定性",
+          "excerpt": "正文也故意写长一些，用来确认 400 字上限不会把判定带偏"
+        }
+      ],
+      "content": "这条能不能被覆盖",
+      "expected": [{ "item_id": "i1", "attend_status": "attended" }]
+    },
+    {
+      "id": "missed-with-facts",
+      "library": { "id": "lib-b", "name": "主库 B", "type": "code_base", "version": "2.1" },
+      "items": [
+        { "item_id": "i1", "title": "写盘要原子", "excerpt": "tmp + rename，不能直接覆盖" },
+        { "item_id": "i2", "title": "并发要串行", "excerpt": "同会话对话必须串行" }
+      ],
+      "content": "先把落盘改了",
+      "facts": "完成=true；步数=2；工具调用=2；改动文件=1",
+      "expected": [
+        { "item_id": "i1", "attend_status": "attended" },
+        { "item_id": "i2", "attend_status": "missed" }
+      ]
+    }
+  ]
+}

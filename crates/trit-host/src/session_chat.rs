@@ -15,6 +15,8 @@ use crate::session_library::{ChatMessage, ContextMissItem, LibraryRef, MessageRo
 
 /// 对话调用的默认输出上限：交互模型只解释事实，1024 token 足够。
 pub const DEFAULT_CHAT_MAX_TOKENS: u64 = 1024;
+/// 工具回合事实的注入上限：过长时截断，避免整段执行记录塞进交互模型。
+pub const MAX_FACTS_CHARS: usize = 8000;
 
 /// 一轮对话请求。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +96,7 @@ pub fn build_chat_messages(request: &ChatTurnRequest, max_history: usize) -> Vec
         .as_deref()
         .filter(|facts| !facts.trim().is_empty())
     {
+        let facts = clip_chars(facts, MAX_FACTS_CHARS);
         messages.push(json!({
             "role": "user",
             "content": format!("（系统注入的事实说明，不是用户发言）本轮工具回合事实（只可解释，不可改写）：\n{facts}"),
@@ -101,6 +104,16 @@ pub fn build_chat_messages(request: &ChatTurnRequest, max_history: usize) -> Vec
     }
     messages.push(json!({ "role": "user", "content": request.content }));
     messages
+}
+
+/// 按字符截断并补 `…`；用于把外部文本压进固定预算。
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut clipped: String = text.chars().take(max_chars).collect();
+    clipped.push('…');
+    clipped
 }
 
 fn role_name(role: MessageRole) -> &'static str {
@@ -364,6 +377,21 @@ mod tests {
         request.facts = Some("  ".into());
         let messages = build_chat_messages(&request, 20);
         assert_eq!(messages.len(), 3);
+    }
+
+    #[test]
+    fn oversized_facts_are_clipped() {
+        let mut request = request(0);
+        request.facts = Some("事".repeat(MAX_FACTS_CHARS + 100));
+        let messages = build_chat_messages(&request, 20);
+        let facts = messages[1]["content"].as_str().unwrap();
+        assert!(facts.contains('…'), "超预算要截断");
+        assert!(
+            facts.chars().count() < MAX_FACTS_CHARS + 200,
+            "截断后不能继续膨胀: {}",
+            facts.chars().count()
+        );
+        assert_eq!(messages[2]["content"], "现在怎么办");
     }
 
     struct FakeRunner {
