@@ -100,8 +100,11 @@ L3 判的是**真实生成的回复**（`chat_only` 那一次调用），不是�
 | `mean_verdict_accuracy_bp` | **9800**（98%） |
 | `mean_missed_false_negative_bp` | **0** |
 | `mean_judge` | **3.9** / 5 |
-| 总 token | 4929（10 场景 × chat + detector + judge） |
-| 前缀缓存命中 | 1408 / 3921 prompt token（35.9%） |
+| 总 token | 5347（10 场景 × chat + detector + judge；prompt 4133 / completion 1214） |
+| 前缀缓存命中 | 1664 / 4133 prompt token（40.3%） |
+
+这条基线在协议扩到 9 种（Bedrock / Vertex 接入）后重跑，判定准确率与漏报率不变，
+token 与命中率随生成长度在 4900–5400 / 36–40% 区间波动，属采样噪声。
 
 已知边界：`five-items-mixed` 的 i3「迁移前先做备份」原文是 `partial`（只说了
 备份、没说快照），模型判成 `attended`，全量准确率因此从 10000 掉到 9800。
