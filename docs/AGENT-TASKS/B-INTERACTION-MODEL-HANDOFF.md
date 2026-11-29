@@ -18,7 +18,7 @@ B 包解决“会话固定主库（可中途切换）、左侧库名与实时状
 - `crates/trit-host/src/serve.rs`：六条 `/api/session` 路由与 `/api/chat` 的路由决策
 - `crates/trit-host/src/session_api.rs`：HTTP/SSE 服务端（最小 HTTP/1.1、一连接一线程、CORS 预检）
 - `crates/trit-host/src/session_detector.rs`：检测请求、提示词、宽容解析、校验与模型调用（`run`）
-- `crates/trit-host/src/session_library_store.rs`：按会话落盘与恢复（原子写、schema 校验）
+- `crates/trit-host/src/session_library_store.rs`：按会话落盘与恢复（原子写、schema 校验）；服务端 `enable_store(dir)` 启动恢复 + 变更后写回
 - `crates/trit-host/src/session_stream.rs`：SSE 帧编码（id / event / data、心跳、重连提示）
 
 - `crates/trit-host/src/session_chat.rs`：会话驱动（交互模型）；`ProviderChatDriver` = system + 最近历史 + 本轮输入 → 一次 completion → 语义检测

@@ -6,6 +6,7 @@
 
 use std::io::{self, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ use crate::session_library::{
     AttendStatus, ChatMessage, LibraryEvent, LibraryRef, MessageLabel, MessageRole,
     SessionLibraryHub,
 };
+use crate::session_library_store::{StoreError, load_hub, save_hub};
 use crate::session_stream::{encode_event, heartbeat, reconnect_hint};
 
 const MAX_BODY_BYTES: usize = 256 * 1024;
@@ -37,6 +39,7 @@ pub struct SessionApiServer {
     hub: Arc<Mutex<SessionLibraryHub>>,
     resolver: LibraryResolver,
     driver: Option<Arc<dyn ChatDriver>>,
+    store: Option<PathBuf>,
 }
 
 impl SessionApiServer {
@@ -71,7 +74,28 @@ impl SessionApiServer {
             hub,
             resolver,
             driver,
+            store: None,
         })
+    }
+
+    /// 挂上会话落盘目录：先恢复已有快照（只插入当前 hub 里没有的会话），
+    /// 之后每次状态变更都原子写回。返回恢复的会话数。
+    pub fn enable_store(&mut self, dir: impl Into<PathBuf>) -> Result<usize, StoreError> {
+        let dir = dir.into();
+        let loaded = load_hub(&dir)?;
+        let restored = {
+            let mut hub = lock_hub(&self.hub);
+            let mut restored = 0;
+            for state in loaded.sessions() {
+                if hub.state(&state.session_id).is_none() {
+                    hub.insert(state.clone());
+                    restored += 1;
+                }
+            }
+            restored
+        };
+        self.store = Some(dir);
+        Ok(restored)
     }
 
     /// 实际监听地址（`--bind 127.0.0.1:0` 时用它对外公布）。
@@ -88,6 +112,7 @@ impl SessionApiServer {
             &self.hub,
             &self.resolver,
             &self.driver,
+            &self.store,
         )
     }
 
@@ -99,9 +124,10 @@ impl SessionApiServer {
             let hub = Arc::clone(&self.hub);
             let resolver = Arc::clone(&self.resolver);
             let driver = self.driver.clone();
+            let store = self.store.clone();
             std::thread::spawn(move || {
                 let _task = crate::background::register("session-api-conn");
-                let _ = handle_connection(stream, &config, &hub, &resolver, &driver);
+                let _ = handle_connection(stream, &config, &hub, &resolver, &driver, &store);
             });
         }
     }
@@ -113,6 +139,7 @@ fn handle_connection(
     hub: &Arc<Mutex<SessionLibraryHub>>,
     resolver: &LibraryResolver,
     driver: &Option<Arc<dyn ChatDriver>>,
+    store: &Option<PathBuf>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -240,9 +267,13 @@ fn handle_connection(
         hub,
         resolver,
         driver,
+        store,
     )
 }
 
+// 请求上下文（路由、体、来源、hub、解析器、驱动、落盘目录）本就是分发入口的全部输入，
+// 拆成结构体只会把同一组引用搬两次。
+#[allow(clippy::too_many_arguments)]
 fn dispatch(
     stream: &mut TcpStream,
     route: Route,
@@ -251,6 +282,7 @@ fn dispatch(
     hub: &Arc<Mutex<SessionLibraryHub>>,
     resolver: &LibraryResolver,
     driver: &Option<Arc<dyn ChatDriver>>,
+    store: &Option<PathBuf>,
 ) -> io::Result<()> {
     match route {
         Route::Health => respond_json(stream, 200, "OK", &json!({ "ok": true }), origin),
@@ -320,6 +352,7 @@ fn dispatch(
                 Some(library_state) => match library_state.switch_library(target, now_millis()) {
                     Ok(events) => {
                         state.publish(events);
+                        persist(store, &state);
                         let value = session_json(&state, &session_id).unwrap_or(Value::Null);
                         respond_json(stream, 200, "OK", &value, origin)
                     }
@@ -355,6 +388,7 @@ fn dispatch(
                 Some(library_state) => {
                     let event = library_state.set_review_enabled(enabled, now_millis());
                     state.publish(vec![event]);
+                    persist(store, &state);
                     let value = session_json(&state, &session_id).unwrap_or(Value::Null);
                     respond_json(stream, 200, "OK", &value, origin)
                 }
@@ -409,6 +443,7 @@ fn dispatch(
                             now_millis(),
                         );
                         state.publish(vec![event]);
+                        persist(store, &state);
                         respond_json(
                             stream,
                             202,
@@ -475,6 +510,7 @@ fn dispatch(
                     now_millis(),
                 );
                 state.publish(vec![event]);
+                persist(store, &state);
             }
 
             let reply = match driver.respond(turn) {
@@ -545,6 +581,7 @@ fn dispatch(
                 (model_msg_id, events)
             };
             state.publish(events);
+            persist(store, &state);
             respond_json(
                 stream,
                 202,
@@ -590,6 +627,16 @@ fn read_payload(
 
 fn lock_hub(hub: &Arc<Mutex<SessionLibraryHub>>) -> std::sync::MutexGuard<'_, SessionLibraryHub> {
     hub.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 状态变更后落盘；写盘失败只记录，不影响已完成的请求。
+fn persist(store: &Option<PathBuf>, hub: &SessionLibraryHub) {
+    let Some(dir) = store else {
+        return;
+    };
+    if let Err(error) = save_hub(hub, dir, now_millis()) {
+        eprintln!("session-library persist failed: {error}");
+    }
 }
 
 fn now_millis() -> u64 {
@@ -1096,5 +1143,62 @@ mod tests {
         assert_eq!(session.messages[2].label, MessageLabel::ReviewInject);
         assert!(session.messages[2].content.contains("约束-i1"));
         assert_eq!(session.messages[2].ref_item_ids, vec!["i1"]);
+    }
+
+    #[test]
+    fn store_restores_sessions_and_persists_switch() {
+        use crate::session_library::SessionLibraryState;
+        use crate::session_library_store::{load_hub as reload_hub, save_hub as write_hub};
+        use trit_test_support::TempDir;
+
+        let root = TempDir::new("session-api-store").unwrap();
+        let mut seed = SessionLibraryHub::new();
+        seed.insert(SessionLibraryState::new("s9", library("lib-a"), 100));
+        write_hub(&seed, root.path(), 100).unwrap();
+
+        let hub = Arc::new(Mutex::new(SessionLibraryHub::new()));
+        let mut server = SessionApiServer::bind(config(), Arc::clone(&hub), resolver()).unwrap();
+        assert_eq!(server.enable_store(root.path()).unwrap(), 1);
+        let addr = server.addr().unwrap();
+        std::thread::spawn(move || {
+            let _ = server.serve_forever();
+        });
+
+        let (code, value) = get(addr, "/api/session/s9");
+        assert_eq!(code, 200);
+        assert_eq!(value["primary_library"]["id"], "lib-a");
+
+        let (code, _) = post(
+            addr,
+            "/api/session/s9/switch-library",
+            json!({ "target_library_id": "lib-b" }),
+        );
+        assert_eq!(code, 200);
+
+        let saved = reload_hub(root.path()).unwrap();
+        let state = saved.state("s9").unwrap();
+        assert_eq!(state.primary_library.id, "lib-b");
+        assert_eq!(state.library_switch_history.len(), 1);
+    }
+
+    #[test]
+    fn store_keeps_sessions_already_in_memory() {
+        use crate::session_library::SessionLibraryState;
+        use crate::session_library_store::save_hub as write_hub;
+        use trit_test_support::TempDir;
+
+        let root = TempDir::new("session-api-store-merge").unwrap();
+        let mut disk = SessionLibraryHub::new();
+        disk.insert(SessionLibraryState::new("s1", library("lib-b"), 100));
+        disk.insert(SessionLibraryState::new("s2", library("lib-b"), 100));
+        write_hub(&disk, root.path(), 100).unwrap();
+
+        let mut server = SessionApiServer::bind(config(), hub_with_session(), resolver()).unwrap();
+        assert_eq!(server.enable_store(root.path()).unwrap(), 1, "s1 已在内存");
+
+        let hub = Arc::clone(&server.hub);
+        let state = lock_hub(&hub);
+        assert_eq!(state.state("s1").unwrap().primary_library.id, "lib-a");
+        assert!(state.state("s2").is_some());
     }
 }
