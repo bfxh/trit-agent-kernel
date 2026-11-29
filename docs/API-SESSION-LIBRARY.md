@@ -22,6 +22,7 @@
 | 404 | `library_not_found` | 目标库不存在 |
 | 404 | `session_not_found` | 会话不存在或未注册 |
 | 409 | `same_library` | 目标库就是当前主库 |
+| 502 | `chat_failed` | 会话驱动调用模型失败（用户消息已落库，不回滚） |
 | 503 | `detector_unavailable` | 语义遗漏检测暂不可用（不阻塞对话） |
 
 ## 1. 枚举（前后端必须一致）
@@ -197,8 +198,16 @@
 { "session_id": "s-1", "content": "帮我把主库的 schema 对齐" }
 ```
 
-后端流程：调用模型 → 写消息（`label=model`）→ 每轮检测上下文遗漏 → 推送 `message_new` 与 `miss_detect_update`。
-收尾阶段若 `review_enabled=true`，先做回看注入再生成收尾回复，并推 `message_new(label=review_inject)`。
+后端流程（注入 `ChatDriver` 时）：
+
+1. 落用户消息（`label=user`）并推 `message_new`；
+2. 调驱动：system 提示（含主库身份）+ 最近历史 + 本轮输入 → 回复文本；
+3. 用 `context_sources` 的条目做语义检测 → 落 `label=model` 消息与遗漏清单，推 `message_new`、`miss_detect_update`；
+4. 若 `review_enabled=true`，按回看计划注入一条 `label=review_inject` 消息并推 `message_new`；
+5. 返回 202。
+
+驱动失败返回 502 `chat_failed`，用户消息保留；未注入驱动时只执行第 1 步。
+收尾注入由后端在对话链路自动触发，前端不参与。
 
 响应 202，正文：
 
@@ -255,6 +264,8 @@
 | HTTP/SSE 服务端（最小 HTTP/1.1、一连接一线程、CORS 预检、Bearer） | 已实现：`session_api.rs`，六条路由 + `/api/chat` 全部可访问 |
 | 语义遗漏检测 | 已实现：`session_detector.rs`（提示词、宽容解析、ID/状态/理由校验、降级不覆盖旧结果） |
 | 检测器的模型调用 | 已实现：`session_detector::run`（`build_body` → provider → `parse_body`），provider 由调用方注入 |
+| 会话驱动层（交互模型） | 已实现：`session_chat.rs`；`ProviderChatDriver` 跑 history + 一次 completion + 检测 + 回看注入，工具回合仍归 supervisor |
+| 上下文条目来源 | 已实现：`SessionLibraryState::set_context_sources`（检测输入），判定结果仍写 `context_miss_list` |
 
 传输层使用说明：`SessionApiServer::bind(ServeConfig, Arc<Mutex<SessionLibraryHub>>, LibraryResolver)`
 之后 `serve_forever()`；`LibraryResolver` 决定 `target_library_id` 能否解析为真实库（默认全部未命中，
