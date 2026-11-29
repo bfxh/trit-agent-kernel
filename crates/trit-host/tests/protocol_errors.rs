@@ -263,7 +263,7 @@ fn context_read_span_requires_both_bounds() {
 fn missing_usage_is_marked_estimated_per_protocol() {
     for protocol in ALL {
         let body = match protocol {
-            Protocol::OpenAiChat | Protocol::DeepSeekChat => {
+            Protocol::OpenAiChat | Protocol::DeepSeekChat | Protocol::DashScopeChat => {
                 r#"{"choices":[{"message":{"content":"done"}}]}"#
             }
             Protocol::AnthropicMessages => r#"{"content":[{"type":"text","text":"done"}]}"#,

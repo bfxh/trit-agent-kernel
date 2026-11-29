@@ -68,8 +68,10 @@ L3 判的是**真实生成的回复**（`chat_only` 那一次调用），不是�
 | --- | --- |
 | `task`（默认） | 按任务结构自动选档：轻活 `off`、常规 `low`、重活 `high` |
 | `auto` | 完全不注入，按厂商默认 |
-| `off` | DeepSeek 协议写 `thinking.type=disabled` |
-| `low` / `high` / `max` | 写 `reasoning_effort` |
+| `off` | 按协议写各自的关闭字段：DeepSeek/Anthropic `thinking.type=disabled`、百炼 `enable_thinking=false`、Gemini `thinkingBudget=0`、OpenAI Chat 无字段不注入 |
+| `low` / `high` / `max` | OpenAI/DeepSeek/百炼写 `reasoning_effort`；Anthropic 写 `thinking.budget_tokens`（1024/4096/16384）；Gemini 写 `thinkingBudget` 同值 |
+
+协议字段对照表见 [PROTOCOLS.md](PROTOCOLS.md#6-推理强度)。
 
 自动选档只读请求结构，不额外调模型：objective 字数、工具数量、步数、
 历史步数、约束数量、动词关键词（重构/迁移/排查/诊断/设计/并发/性能…）。
@@ -80,9 +82,9 @@ L3 判的是**真实生成的回复**（`chat_only` 那一次调用），不是�
 - 工具回合（`Provider::complete`）走任务打分；
 - 交互回复、检测、判官（`complete_chat`）没有任务上下文，固定落到 `off`。
 
-自动选档只在 `deepseek-chat` 协议生效。OpenAI 官方没有等价的关闭字段，
-自动往里塞 `reasoning_effort` 会被严格网关 400，所以其他协议一律退回
-`auto`（不注入）。
+自动选档只在 `supports_reasoning_control()` 为真的协议生效。OpenAI 官方没有
+等价的关闭字段，自动往里塞 `reasoning_effort` 会被严格网关 400，所以
+`openai-chat` 一律退回 `auto`（不注入）；其余四个协议都按各自字段注入。
 
 即便如此，`reply_content` 现在会把「空 content + finish_reason/reasoning_tokens」
 报成可诊断错误，而不是静默返回空回复。

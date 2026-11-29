@@ -417,6 +417,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             "anthropic" => Protocol::AnthropicMessages,
             "gemini" => Protocol::GeminiGenerateContent,
             "deepseek" => Protocol::DeepSeekChat,
+            "dashscope" => Protocol::DashScopeChat,
             _ => Protocol::OpenAiChat,
         },
     };
@@ -643,7 +644,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .map_err(|error| fail(format!("parse script: {error}")))?,
             )
         }
-        "openai" | "anthropic" | "gemini" | "deepseek" => {
+        "openai" | "anthropic" | "gemini" | "deepseek" | "dashscope" => {
             if script.is_some() {
                 return Err(fail(format!(
                     "--script is not used with --provider {provider}"
@@ -1397,7 +1398,7 @@ fn usage() {
          [--alignment-changed <path>] [--alignment-changed-set] \\\n    \
          [--alignment-no-git-changed] [--gate-chain-post] \\\n    \
          [--gate-chain-report <path>] [--gate-chain-post-report <path>]] \\\n    \
-         [--provider scripted|openai|anthropic|gemini|deepseek] [--protocol <name>] [--script <proposals.json>] \\\n    \
+         [--provider scripted|openai|anthropic|gemini|deepseek|dashscope] [--protocol <name>] [--script <proposals.json>] \\\n    \
          [--max-steps N] [--allow-write] [--session <jsonl>] [--resume] \\\n    \
          [--checkpoint-dir <dir> [--checkpoint-backend files|git] [--checkpoint-retain N]] \\\n    \
          [--allow-shell (--sandbox <program> [--sandbox-arg <arg>...] | --allow-unsandboxed-shell)] \\\n    \
@@ -1429,6 +1430,8 @@ fn usage() {
          (optionally GEMINI_BASE_URL).\n\
          deepseek: DeepSeek OpenAI-compatible API; set DEEPSEEK_API_KEY / DEEPSEEK_MODEL\n\
          (optionally DEEPSEEK_BASE_URL).\n\
+         dashscope: Alibaba Bailian (DashScope) OpenAI-compatible API; set\n\
+         DASHSCOPE_API_KEY / DASHSCOPE_MODEL (optionally DASHSCOPE_BASE_URL).\n\
          --protocol overrides the protocol otherwise inferred from --provider;\n\
          TRIT_PROTOCOL / TRIT_API_KEY / TRIT_MODEL / TRIT_BASE_URL work for any protocol.\n\
          Writes are disabled unless --allow-write; links are rejected unless --allow-hardlinks.\n\
@@ -3726,6 +3729,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         && provider != "anthropic"
         && provider != "gemini"
         && provider != "deepseek"
+        && provider != "dashscope"
     {
         return Err(fail(format!("plan-exec: bad --provider {provider}")));
     }
@@ -3740,6 +3744,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             "anthropic" => Protocol::AnthropicMessages,
             "gemini" => Protocol::GeminiGenerateContent,
             "deepseek" => Protocol::DeepSeekChat,
+            "dashscope" => Protocol::DashScopeChat,
             _ => Protocol::OpenAiChat,
         },
     };

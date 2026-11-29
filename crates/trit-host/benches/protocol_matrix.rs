@@ -188,7 +188,7 @@ fn gemini_body(n: usize) -> String {
 
 fn body_for(protocol: Protocol, n: usize) -> String {
     match protocol {
-        Protocol::OpenAiChat | Protocol::DeepSeekChat => openai_body(n),
+        Protocol::OpenAiChat | Protocol::DeepSeekChat | Protocol::DashScopeChat => openai_body(n),
         Protocol::AnthropicMessages => anthropic_body(n),
         Protocol::GeminiGenerateContent => gemini_body(n),
     }

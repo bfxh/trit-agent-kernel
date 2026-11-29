@@ -56,32 +56,21 @@ impl ReasoningMode {
         }
     }
 
-    /// 把推理控制写进 OpenAI 兼容请求体；返回是否真的改动。
+    /// 把推理控制写进请求体；返回是否真的改动。
     ///
     /// `auto` / `task` 在这一层不动（`task` 需要请求上下文才能选档，
     /// 由调用方先 `select_reasoning` 解析成具体档位）。
-    /// `off` 只对 DeepSeek 生效（其他厂商没有等价的关闭字段，
-    /// 乱塞未知字段会被严格网关 400）。
+    ///
+    /// 关推理的字段因协议而异：DeepSeek 与 Anthropic 都是 `thinking.type`，
+    /// 百炼是顶层 `enable_thinking`，Gemini 是 `generationConfig.thinkingConfig`。
+    /// `openai-chat` 没有等价字段，直接不动。
     pub(crate) fn apply(self, body: &mut Value, protocol: Protocol) -> bool {
-        match (self, protocol) {
-            (Self::Auto | Self::TaskAuto, _) => false,
-            (Self::Disabled, Protocol::DeepSeekChat) => {
-                body["thinking"] = json!({ "type": "disabled" });
-                true
-            }
-            (Self::Disabled, _) => false,
-            (Self::Low, _) => {
-                body["reasoning_effort"] = json!("low");
-                true
-            }
-            (Self::High, _) => {
-                body["reasoning_effort"] = json!("high");
-                true
-            }
-            (Self::Max, _) => {
-                body["reasoning_effort"] = json!("max");
-                true
-            }
+        match self {
+            Self::Auto | Self::TaskAuto => false,
+            Self::Disabled => disable_reasoning(body, protocol),
+            Self::Low => set_reasoning_level(body, protocol, 1024, "low"),
+            Self::High => set_reasoning_level(body, protocol, 4096, "high"),
+            Self::Max => set_reasoning_level(body, protocol, 16384, "max"),
         }
     }
 
@@ -103,6 +92,45 @@ impl ReasoningMode {
         match self {
             Self::TaskAuto => Self::Disabled,
             other => other,
+        }
+    }
+}
+
+fn disable_reasoning(body: &mut Value, protocol: Protocol) -> bool {
+    match protocol {
+        // DeepSeek 与 Anthropic 都用顶层 thinking 对象。
+        Protocol::DeepSeekChat | Protocol::AnthropicMessages => {
+            body["thinking"] = json!({ "type": "disabled" });
+            true
+        }
+        // 百炼把开关放在顶层，且优先级高于 reasoning_effort。
+        Protocol::DashScopeChat => {
+            body["enable_thinking"] = json!(false);
+            true
+        }
+        // Gemini 的 0 表示关闭思考预算。
+        Protocol::GeminiGenerateContent => {
+            body["generationConfig"]["thinkingConfig"]["thinkingBudget"] = json!(0);
+            true
+        }
+        // 官方 Chat Completions 没有关闭字段，不注入。
+        Protocol::OpenAiChat => false,
+    }
+}
+
+fn set_reasoning_level(body: &mut Value, protocol: Protocol, budget: u64, effort: &str) -> bool {
+    match protocol {
+        Protocol::OpenAiChat | Protocol::DeepSeekChat | Protocol::DashScopeChat => {
+            body["reasoning_effort"] = json!(effort);
+            true
+        }
+        Protocol::AnthropicMessages => {
+            body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+            true
+        }
+        Protocol::GeminiGenerateContent => {
+            body["generationConfig"]["thinkingConfig"]["thinkingBudget"] = json!(budget);
+            true
         }
     }
 }
@@ -211,6 +239,12 @@ impl OpenAiConfig {
                 "DEEPSEEK_API_KEY",
                 "DEEPSEEK_MODEL",
                 "https://api.deepseek.com",
+            ),
+            Protocol::DashScopeChat => (
+                "DASHSCOPE_BASE_URL",
+                "DASHSCOPE_API_KEY",
+                "DASHSCOPE_MODEL",
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
             ),
             Protocol::AnthropicMessages => (
                 "ANTHROPIC_BASE_URL",
@@ -405,15 +439,18 @@ impl OpenAiProvider {
     /// 配置了推理档位时在这里统一注入；`task` 模式没有任务上下文，
     /// 按 `without_task_context` 落到关推理（交互/检测/判官都不需要推理）。
     pub fn complete_chat(&self, body: &Value) -> Result<Value, AgentError> {
+        // 先把 OpenAI Chat 结构转成协议原生结构：Anthropic/Gemini 的原生请求体
+        // 与 Chat 完全不同，直接发必然 400。
+        let converted = crate::protocol::convert_chat_body(self.config.protocol, body);
         let mode = self.config.reasoning.without_task_context();
         let text = if mode == ReasoningMode::Auto {
-            self.post_chat(body)?
+            self.post_chat(&converted)?
         } else {
-            let mut controlled = body.clone();
+            let mut controlled = converted.clone();
             if mode.apply(&mut controlled, self.config.protocol) {
                 self.post_chat(&controlled)?
             } else {
-                self.post_chat(body)?
+                self.post_chat(&converted)?
             }
         };
         serde_json::from_str(&text)
@@ -1563,19 +1600,54 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_disabled_only_touches_deepseek_bodies() {
+    fn reasoning_disabled_uses_the_protocol_native_field() {
         let mut deepseek = json!({ "model": "m" });
         assert!(ReasoningMode::Disabled.apply(&mut deepseek, Protocol::DeepSeekChat));
         assert_eq!(deepseek["thinking"]["type"], "disabled");
+
+        let mut anthropic = json!({ "model": "m", "max_tokens": 8 });
+        assert!(ReasoningMode::Disabled.apply(&mut anthropic, Protocol::AnthropicMessages));
+        assert_eq!(anthropic["thinking"]["type"], "disabled");
+
+        let mut dashscope = json!({ "model": "m" });
+        assert!(ReasoningMode::Disabled.apply(&mut dashscope, Protocol::DashScopeChat));
+        assert_eq!(dashscope["enable_thinking"], json!(false));
+
+        let mut gemini = json!({ "contents": [] });
+        assert!(ReasoningMode::Disabled.apply(&mut gemini, Protocol::GeminiGenerateContent));
+        assert_eq!(
+            gemini["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            json!(0)
+        );
 
         // OpenAI 官方没有等价的关闭字段，乱塞会被严格网关 400：必须保持原样。
         let mut openai = json!({ "model": "m" });
         assert!(!ReasoningMode::Disabled.apply(&mut openai, Protocol::OpenAiChat));
         assert!(openai.get("thinking").is_none());
+        assert!(openai.get("enable_thinking").is_none());
 
         let mut auto = json!({ "model": "m" });
         assert!(!ReasoningMode::Auto.apply(&mut auto, Protocol::DeepSeekChat));
         assert!(auto.get("thinking").is_none());
+    }
+
+    #[test]
+    fn reasoning_levels_follow_protocol_native_fields() {
+        let mut anthropic = json!({ "model": "m" });
+        assert!(ReasoningMode::High.apply(&mut anthropic, Protocol::AnthropicMessages));
+        assert_eq!(anthropic["thinking"]["type"], "enabled");
+        assert_eq!(anthropic["thinking"]["budget_tokens"], json!(4096));
+
+        let mut gemini = json!({});
+        assert!(ReasoningMode::Low.apply(&mut gemini, Protocol::GeminiGenerateContent));
+        assert_eq!(
+            gemini["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            json!(1024)
+        );
+
+        let mut dashscope = json!({});
+        assert!(ReasoningMode::Max.apply(&mut dashscope, Protocol::DashScopeChat));
+        assert_eq!(dashscope["reasoning_effort"], "max");
     }
 
     #[test]

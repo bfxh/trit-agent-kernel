@@ -145,9 +145,9 @@ pub fn weigh(signals: TaskSignals<'_>, policy: &ReasoningPolicy) -> TaskWeight {
     }
 }
 
-/// 按任务自动选档；不支持的协议返回 `Auto`（不注入）。
+/// 按任务自动选档；没有推理开关的协议返回 `Auto`（不注入）。
 pub fn select_reasoning(request: &ProviderRequest, protocol: Protocol) -> ReasoningMode {
-    if protocol != Protocol::DeepSeekChat {
+    if !protocol.supports_reasoning_control() {
         return ReasoningMode::Auto;
     }
     match weigh(
