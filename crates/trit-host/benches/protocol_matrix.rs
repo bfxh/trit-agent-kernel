@@ -74,6 +74,7 @@ fn request(tool_count: usize) -> ProviderRequest {
         context: None,
         projection: None,
         verification: None,
+        assistant_history: Vec::new(),
     }
 }
 

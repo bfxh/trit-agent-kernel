@@ -52,6 +52,15 @@ pub struct ProviderRequest {
     pub projection: Option<crate::context_projection::ProjectionView>,
     /// 校验摘要（训练信号）；`None` 表示不注入。
     pub verification: Option<VerificationSignal>,
+    /// 之前步骤的助手文本；只做多轮上下文回填，不参与裁决。
+    pub assistant_history: Vec<AssistantText>,
+}
+
+/// 一步助手文本，用于把「模型之前说过什么」带回下一轮请求。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssistantText {
+    pub step: usize,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +72,10 @@ pub struct ProviderResponse {
     pub prefix: Option<PrefixSignal>,
     /// 可选：本轮 inclusion receipt 与实际 cache hit/miss 对照。
     pub context: Option<ContextReceipt>,
+    /// 模型本步的自然语言回复；只做展示与多轮上下文。
+    pub text: Option<String>,
+    /// 模型的推理内容（部分 provider 提供）；同样只做展示与上下文。
+    pub reasoning: Option<String>,
 }
 
 pub trait Provider {
@@ -143,6 +156,17 @@ impl<P: Provider> Model for ProviderModel<P> {
                 .filter(|tool| !tool.name.starts_with("context_"))
                 .collect()
         };
+        // 只回填有文本的历史步；纯工具步不进 assistant_history。
+        let assistant_history: Vec<AssistantText> = context
+            .history
+            .iter()
+            .filter_map(|record| {
+                record.text.as_ref().map(|text| AssistantText {
+                    step: record.step,
+                    text: text.clone(),
+                })
+            })
+            .collect();
         let response = self.provider.complete(&ProviderRequest {
             brief: brief.clone(),
             tools,
@@ -156,6 +180,7 @@ impl<P: Provider> Model for ProviderModel<P> {
                 .verification_signals
                 .then(|| VerificationSignal::from_receipts(&context.receipts))
                 .flatten(),
+            assistant_history,
         })?;
         Ok(Proposal {
             tool_calls: response.tool_calls,
@@ -163,6 +188,8 @@ impl<P: Provider> Model for ProviderModel<P> {
             usage: response.usage,
             prefix: response.prefix,
             context_receipt: response.context,
+            text: response.text,
+            reasoning: response.reasoning,
         })
     }
 }
@@ -357,6 +384,8 @@ mod tests {
                 usage: HostUsage::default(),
                 prefix: None,
                 context: None,
+                text: None,
+                reasoning: None,
             })
         }
     }

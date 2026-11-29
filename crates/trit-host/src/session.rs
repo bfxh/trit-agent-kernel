@@ -38,6 +38,12 @@ pub enum SessionEvent {
         tool_calls: usize,
         completion: bool,
         usage: HostUsage,
+        /// 模型本步的自然语言回复；只做回放与展示。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        /// 模型本步的推理内容；只做回放与展示。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning: Option<String>,
         #[serde(default)]
         context: Option<crate::context_layers::ContextReceipt>,
     },
@@ -490,9 +496,22 @@ pub fn resume_turn(records: &[SessionRecord]) -> Result<Option<TurnResume>, Agen
     let mut history: Vec<crate::TurnStepRecord> = Vec::new();
     for record in tail {
         match &record.event {
-            SessionEvent::Proposal { step, usage, .. } => {
+            SessionEvent::Proposal {
+                step, usage, text, ..
+            } => {
                 last_step = *step;
                 add_usage(&mut resume.usage, usage.into_token_usage());
+                if let Some(text) = text {
+                    match history.iter_mut().find(|record| record.step == *step) {
+                        Some(record) => record.text = Some(text.clone()),
+                        None => history.push(crate::TurnStepRecord {
+                            step: *step,
+                            requests: Vec::new(),
+                            claimed: false,
+                            text: Some(text.clone()),
+                        }),
+                    }
+                }
             }
             SessionEvent::ToolRequested { step, request } => {
                 last_step = *step;
@@ -503,6 +522,7 @@ pub fn resume_turn(records: &[SessionRecord]) -> Result<Option<TurnResume>, Agen
                         step: *step,
                         requests: vec![request.clone()],
                         claimed: false,
+                        text: None,
                     }),
                 }
             }
@@ -514,6 +534,7 @@ pub fn resume_turn(records: &[SessionRecord]) -> Result<Option<TurnResume>, Agen
                         step: *step,
                         requests: Vec::new(),
                         claimed: true,
+                        text: None,
                     }),
                 }
             }

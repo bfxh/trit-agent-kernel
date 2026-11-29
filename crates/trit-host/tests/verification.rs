@@ -60,6 +60,7 @@ fn request(verification: Option<VerificationSignal>) -> ProviderRequest {
         context: None,
         projection: None,
         verification,
+        assistant_history: Vec::new(),
     }
 }
 

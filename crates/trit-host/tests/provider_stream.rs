@@ -69,6 +69,7 @@ fn provider_request() -> ProviderRequest {
         context: None,
         projection: None,
         verification: None,
+        assistant_history: Vec::new(),
     }
 }
 
@@ -89,6 +90,15 @@ fn assemble(fixture: &str, tools: &[trit_host::ToolSpec]) -> (String, Vec<Provid
     let response = assembler.finish(tools).unwrap();
     assert!(response.tool_calls.is_empty());
     assert!(response.prefix.is_none());
+    assert_eq!(
+        response.text.as_deref(),
+        if text.is_empty() {
+            None
+        } else {
+            Some(text.as_str())
+        },
+        "流式响应必须带回累积文本"
+    );
     (text, events)
 }
 

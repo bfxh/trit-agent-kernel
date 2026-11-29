@@ -34,6 +34,8 @@ fn provider_model_receives_brief_tools_and_receipts() {
             },
             prefix: None,
             context: None,
+            text: None,
+            reasoning: None,
         },
         ProviderResponse {
             tool_calls: vec![],
@@ -54,6 +56,8 @@ fn provider_model_receives_brief_tools_and_receipts() {
             },
             prefix: None,
             context: None,
+            text: None,
+            reasoning: None,
         },
     ]);
     let tools = ScriptedTools::new(vec![ToolOutcome {
@@ -117,6 +121,8 @@ fn prefix_change_emits_rebasis_obligation() {
             reasons: vec!["compaction".into()],
         }),
         context: None,
+        text: None,
+        reasoning: None,
     }]);
     let mut host = AgentHost::new(ProviderModel::new(provider), ScriptedTools::new(vec![]));
     let outcome = host.run_turn(&turn()).unwrap();
@@ -154,6 +160,8 @@ fn local_prefix_fingerprint_change_emits_rebasis_without_provider_signal() {
             usage: HostUsage::default(),
             prefix: None,
             context: Some(inclusion_receipt("fnv1a64:first")),
+            text: None,
+            reasoning: None,
         },
         ProviderResponse {
             tool_calls: vec![],
@@ -166,6 +174,8 @@ fn local_prefix_fingerprint_change_emits_rebasis_without_provider_signal() {
             usage: HostUsage::default(),
             prefix: None,
             context: Some(inclusion_receipt("fnv1a64:second")),
+            text: None,
+            reasoning: None,
         },
     ]);
     let mut host = AgentHost::new(ProviderModel::new(provider), ScriptedTools::new(vec![]));
@@ -203,6 +213,8 @@ fn compacts_old_receipts_before_the_next_provider_call() {
             usage: HostUsage::default(),
             prefix: None,
             context: None,
+            text: None,
+            reasoning: None,
         },
         ProviderResponse {
             tool_calls: vec![ToolRequest::verification("call-3", "test3")],
@@ -217,6 +229,8 @@ fn compacts_old_receipts_before_the_next_provider_call() {
             usage: HostUsage::default(),
             prefix: None,
             context: None,
+            text: None,
+            reasoning: None,
         },
     ]);
     let tools = ScriptedTools::new(vec![
@@ -265,6 +279,8 @@ fn compaction_epoch_invalidates_old_evidence() {
             usage: HostUsage::default(),
             prefix: None,
             context: None,
+            text: None,
+            reasoning: None,
         },
         ProviderResponse {
             tool_calls: vec![],
@@ -279,6 +295,8 @@ fn compaction_epoch_invalidates_old_evidence() {
             usage: HostUsage::default(),
             prefix: None,
             context: None,
+            text: None,
+            reasoning: None,
         },
     ]);
     let tools = ScriptedTools::new(vec![
@@ -319,6 +337,8 @@ fn manual_freshness_recovery_keeps_completion_blocked() {
             usage: HostUsage::default(),
             prefix: None,
             context: None,
+            text: None,
+            reasoning: None,
         },
         ProviderResponse {
             tool_calls: vec![ToolRequest::verification("call-3", "test3")],
@@ -333,6 +353,8 @@ fn manual_freshness_recovery_keeps_completion_blocked() {
             usage: HostUsage::default(),
             prefix: None,
             context: None,
+            text: None,
+            reasoning: None,
         },
     ]);
     let tools = ScriptedTools::new(vec![
@@ -365,6 +387,8 @@ fn context_projection_replays_from_session_log() {
             usage: HostUsage::default(),
             prefix: None,
             context: None,
+            text: None,
+            reasoning: None,
         },
         ProviderResponse {
             tool_calls: vec![ToolRequest::verification("call-3", "test3")],
@@ -379,6 +403,8 @@ fn context_projection_replays_from_session_log() {
             usage: HostUsage::default(),
             prefix: None,
             context: None,
+            text: None,
+            reasoning: None,
         },
     ]);
     let tools = ScriptedTools::new(vec![
@@ -448,6 +474,8 @@ fn provider_model_passes_context_plan_to_provider() {
         usage: HostUsage::default(),
         prefix: None,
         context: None,
+        text: None,
+        reasoning: None,
     }]);
     let plan = ContextPlan {
         project: "p1".into(),
@@ -500,6 +528,8 @@ fn context_receipt_is_logged_to_session() {
         usage: HostUsage::default(),
         prefix: None,
         context: Some(receipt),
+        text: None,
+        reasoning: None,
     }]);
     let path = std::env::temp_dir().join(format!(
         "trit-context-receipt-{}-{:?}.jsonl",

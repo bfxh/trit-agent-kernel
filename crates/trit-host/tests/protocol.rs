@@ -62,6 +62,7 @@ fn request() -> ProviderRequest {
         context: None,
         projection: None,
         verification: None,
+        assistant_history: Vec::new(),
     }
 }
 
@@ -265,6 +266,7 @@ fn anthropic_parse_maps_tool_use_and_usage() {
     assert_eq!(response.usage.cache_miss_tokens, 12);
     assert_eq!(response.usage.completion_tokens, 5);
     assert!(!response.usage.estimated);
+    assert_eq!(response.text.as_deref(), Some("working"));
 }
 
 #[test]
@@ -313,6 +315,7 @@ fn gemini_parse_maps_function_call_and_usage() {
     assert_eq!(response.usage.cache_hit_tokens, 5);
     assert_eq!(response.usage.cache_miss_tokens, 15);
     assert_eq!(response.usage.completion_tokens, 7);
+    assert_eq!(response.text.as_deref(), Some("ok"));
 }
 
 #[test]

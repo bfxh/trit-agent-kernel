@@ -680,6 +680,8 @@ mod tests {
             tool_calls: 1,
             completion: false,
             usage: trit_reasonix::HostUsage::default(),
+            text: None,
+            reasoning: None,
             context: None,
         })
         .unwrap();

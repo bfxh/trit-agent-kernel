@@ -411,6 +411,8 @@ fn resume_turn_extracts_crashed_turn_state() {
             estimated: false,
         },
         context: None,
+        text: Some("crashed step text".into()),
+        reasoning: None,
     })
     .unwrap();
     log.append(SessionEvent::ToolRequested {
@@ -435,6 +437,11 @@ fn resume_turn_extracts_crashed_turn_state() {
     assert_eq!(resume.receipts().len(), 1);
     assert_eq!(resume.receipts()[0].call_id, "w1");
     assert!(resume.unsettled().is_empty());
+    assert_eq!(
+        resume.history[0].text.as_deref(),
+        Some("crashed step text"),
+        "resume 必须从 Proposal 事件重建步骤文本"
+    );
     assert_eq!(
         resume.usage,
         TokenUsage {
@@ -463,6 +470,8 @@ fn resume_turn_reruns_the_step_of_an_unsettled_request() {
         completion: false,
         usage: HostUsage::default(),
         context: None,
+        text: None,
+        reasoning: None,
     })
     .unwrap();
     log.append(SessionEvent::ToolRequested {
@@ -527,6 +536,8 @@ fn headless_resume_continues_without_a_new_turn_start() {
             estimated: false,
         },
         context: None,
+        text: None,
+        reasoning: None,
     })
     .unwrap();
     log.append(SessionEvent::ToolRequested {
@@ -643,6 +654,8 @@ fn resume_from_every_truncation_never_replays_settled_tools() {
             completion: false,
             usage: HostUsage::default(),
             context: None,
+            text: None,
+            reasoning: None,
         },
         SessionEvent::ToolRequested {
             step: 0,
@@ -658,6 +671,8 @@ fn resume_from_every_truncation_never_replays_settled_tools() {
             completion: false,
             usage: HostUsage::default(),
             context: None,
+            text: None,
+            reasoning: None,
         },
         SessionEvent::ToolRequested {
             step: 1,
@@ -747,6 +762,8 @@ fn resumed_in_doubt_write_conflicts_with_open_journal_entry() {
         completion: false,
         usage: HostUsage::default(),
         context: None,
+        text: None,
+        reasoning: None,
     })
     .unwrap();
     log.append(SessionEvent::ToolRequested {

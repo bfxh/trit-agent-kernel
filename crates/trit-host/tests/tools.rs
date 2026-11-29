@@ -690,3 +690,41 @@ fn duplicate_call_id_cannot_reuse_an_old_receipt() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn text_only_turn_is_not_an_empty_proposal() {
+    let root = temp_workspace("text-only");
+    let model = ScriptedModel::new(vec![
+        Proposal {
+            text: Some("我先看一下上下文".into()),
+            ..Proposal::default()
+        },
+        Proposal {
+            completion: Some(ClaimRequest {
+                criteria: vec![CriterionRequest {
+                    id: "m1".into(),
+                    kind: CriterionKind::Manual,
+                }],
+            }),
+            text: Some("完成".into()),
+            ..Proposal::default()
+        },
+    ]);
+    let outcome = run_headless(
+        turn(),
+        model,
+        HeadlessConfig {
+            workspace: WorkspaceConfig::new(&root),
+            max_steps: 3,
+            session: None,
+            context: trit_host::ContextPolicy::default(),
+            write_guard: None,
+            resume: false,
+            cancel: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome.text.as_deref(), Some("完成"));
+    assert_eq!(outcome.steps, 2, "文本回合应继续而不是被当成空提案");
+    let _ = std::fs::remove_dir_all(&root);
+}

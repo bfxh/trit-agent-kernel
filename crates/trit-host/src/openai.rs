@@ -344,6 +344,19 @@ impl StreamingProvider for OpenAiProvider {
     }
 }
 
+/// assistant_history 只带最近 N 步，单条上限字符数；超出加标记。
+const ASSISTANT_HISTORY_MAX_STEPS: usize = 8;
+const ASSISTANT_HISTORY_MAX_CHARS: usize = 4096;
+
+fn truncate_text(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut truncated: String = text.chars().take(max).collect();
+    truncated.push_str("…[truncated]");
+    truncated
+}
+
 pub(crate) fn build_request_body(config: &OpenAiConfig, request: &ProviderRequest) -> Value {
     let mut system = format!(
         "{}\n\nYou are a headless coding agent. Use the provided tools. \
@@ -386,6 +399,23 @@ pub(crate) fn build_request_body(config: &OpenAiConfig, request: &ProviderReques
         "context_fingerprint": context_fingerprint,
         "instruction": "Continue the task. Call tools as needed. When finished, call complete_subtask."
     });
+    if !request.assistant_history.is_empty() {
+        // 只带最近若干步，单条截断：多轮上下文不能无界增长。
+        let history: Vec<Value> = request
+            .assistant_history
+            .iter()
+            .rev()
+            .take(ASSISTANT_HISTORY_MAX_STEPS)
+            .rev()
+            .map(|entry| {
+                json!({
+                    "step": entry.step,
+                    "text": truncate_text(&entry.text, ASSISTANT_HISTORY_MAX_CHARS),
+                })
+            })
+            .collect();
+        user["assistant_history"] = Value::Array(history);
+    }
     if let Some(projection) = &request.projection {
         user["projection"] = serde_json::to_value(projection).unwrap_or(serde_json::Value::Null);
     }
@@ -517,7 +547,29 @@ pub(crate) fn parse_response(
         usage: parse_usage(value.get("usage")),
         prefix: parse_prefix(&value),
         context: None,
+        text: message_text(message),
+        reasoning: message_reasoning(message),
     })
+}
+
+/// 空串归一为 `None`：模型经常返回 `""` 表示「这一步没有说话」。
+pub(crate) fn non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned)
+}
+
+pub(crate) fn message_text(message: &Value) -> Option<String> {
+    non_empty(message.get("content").and_then(Value::as_str))
+}
+
+pub(crate) fn message_reasoning(message: &Value) -> Option<String> {
+    non_empty(
+        message
+            .get("reasoning_content")
+            .or_else(|| message.get("reasoning"))
+            .and_then(Value::as_str),
+    )
 }
 
 pub(crate) fn parse_message(
@@ -923,6 +975,7 @@ mod tests {
             context: None,
             projection: None,
             verification: None,
+            assistant_history: Vec::new(),
         }
     }
 
@@ -985,6 +1038,8 @@ mod tests {
             },
             prefix: None,
             context: None,
+            text: None,
+            reasoning: None,
         };
         attach_context_receipt(&mut response, &request);
         let receipt = response.context.unwrap();
@@ -1279,5 +1334,57 @@ mod tests {
         ]);
         assert_eq!(apply_model_alias(&aliases, "fast"), "gpt-4o-mini");
         assert_eq!(apply_model_alias(&aliases, "gpt-4o"), "gpt-4o");
+    }
+
+    #[test]
+    fn parse_response_keeps_assistant_text_and_reasoning() {
+        let body = r#"{
+            "choices": [{"message": {
+                "content": "hello",
+                "reasoning_content": "thinking"
+            }}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+        }"#;
+        let response = parse_response(body, &[]).unwrap();
+        assert_eq!(response.text.as_deref(), Some("hello"));
+        assert_eq!(response.reasoning.as_deref(), Some("thinking"));
+
+        // 空串表示「这一步没有说话」，必须归一为 None。
+        let empty = parse_response(
+            r#"{"choices":[{"message":{"content":"  "}}],"usage":{}}"#,
+            &[],
+        )
+        .unwrap();
+        assert!(empty.text.is_none());
+    }
+
+    #[test]
+    fn build_request_body_bounds_assistant_history() {
+        let mut request = provider_request();
+        request.assistant_history = vec![
+            crate::provider::AssistantText {
+                step: 0,
+                text: "first".into(),
+            },
+            crate::provider::AssistantText {
+                step: 1,
+                text: "x".repeat(ASSISTANT_HISTORY_MAX_CHARS + 10),
+            },
+        ];
+        let body = build_request_body(
+            &OpenAiConfig::new("https://example.test/v1", "sk-test", "model-x"),
+            &request,
+        );
+        let user: serde_json::Value =
+            serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let history = user["assistant_history"].as_array().unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0]["text"], "first");
+        assert!(
+            history[1]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with("…[truncated]")
+        );
     }
 }
