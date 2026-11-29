@@ -62,13 +62,27 @@ L3 判的是**真实生成的回复**（`chat_only` 那一次调用），不是�
 
 推理模型默认开高推理，会把 `max_tokens` 优先花在 `reasoning_content` 上。
 预算小时 `content` 直接为空、`finish_reason=length`——判官 JSON 解析失败，
-交互回复也会是空消息。两个开关：
+交互回复也会是空消息。`TRIT_REASONING` 有六个值：
 
-- `TRIT_REASONING=off`：DeepSeek 协议下写入 `thinking.type=disabled`，推理 token 归零；
-- `TRIT_REASONING=low|high|max`：写入 `reasoning_effort`，只调档不关闭。
+| 值 | 行为 |
+| --- | --- |
+| `task`（默认） | 按任务结构自动选档：轻活 `off`、常规 `low`、重活 `high` |
+| `auto` | 完全不注入，按厂商默认 |
+| `off` | DeepSeek 协议写 `thinking.type=disabled` |
+| `low` / `high` / `max` | 写 `reasoning_effort` |
 
-`auto`（默认）不注入任何字段。OpenAI 官方协议没有等价的关闭字段，
-`off` 对其不生效（乱塞未知字段会被严格网关 400）。
+自动选档只读请求结构，不额外调模型：objective 字数、工具数量、步数、
+历史步数、约束数量、动词关键词（重构/迁移/排查/诊断/设计/并发/性能…）。
+打分是确定性的，`reasoning` 模块有单测覆盖各档位边界。
+
+同一进程里不同调用点用不同档位：
+
+- 工具回合（`Provider::complete`）走任务打分；
+- 交互回复、检测、判官（`complete_chat`）没有任务上下文，固定落到 `off`。
+
+自动选档只在 `deepseek-chat` 协议生效。OpenAI 官方没有等价的关闭字段，
+自动往里塞 `reasoning_effort` 会被严格网关 400，所以其他协议一律退回
+`auto`（不注入）。
 
 即便如此，`reply_content` 现在会把「空 content + finish_reason/reasoning_tokens」
 报成可诊断错误，而不是静默返回空回复。

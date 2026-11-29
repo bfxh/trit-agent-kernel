@@ -28,8 +28,11 @@ use trit_reasonix::{ClaimRequest, CriterionKind, CriterionRequest, HostUsage};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ReasoningMode {
     /// 不干预，按厂商默认。
-    #[default]
     Auto,
+    /// 按任务复杂度自动选档：轻活关推理、常规低档、重活高档。
+    /// 只有 `deepseek-chat` 协议会真正注入，其他协议等价于 `auto`。
+    #[default]
+    TaskAuto,
     /// 关闭推理；仅 `deepseek-chat` 协议支持（写入 `thinking.type=disabled`）。
     Disabled,
     Low,
@@ -42,23 +45,26 @@ impl ReasoningMode {
         let normalized = name.trim().to_ascii_lowercase();
         match normalized.as_str() {
             "" | "auto" | "default" => Ok(Self::Auto),
+            "task" | "by-task" | "auto-task" | "dynamic" => Ok(Self::TaskAuto),
             "off" | "disabled" | "none" => Ok(Self::Disabled),
             "low" => Ok(Self::Low),
             "high" => Ok(Self::High),
             "max" => Ok(Self::Max),
             other => Err(AgentError::Provider(format!(
-                "unknown reasoning mode {other:?}; supported: auto, off, low, high, max"
+                "unknown reasoning mode {other:?}; supported: auto, task, off, low, high, max"
             ))),
         }
     }
 
     /// 把推理控制写进 OpenAI 兼容请求体；返回是否真的改动。
     ///
-    /// `auto` 不动；`off` 只对 DeepSeek 生效（其他厂商没有等价的关闭字段，
+    /// `auto` / `task` 在这一层不动（`task` 需要请求上下文才能选档，
+    /// 由调用方先 `select_reasoning` 解析成具体档位）。
+    /// `off` 只对 DeepSeek 生效（其他厂商没有等价的关闭字段，
     /// 乱塞未知字段会被严格网关 400）。
     pub(crate) fn apply(self, body: &mut Value, protocol: Protocol) -> bool {
         match (self, protocol) {
-            (Self::Auto, _) => false,
+            (Self::Auto | Self::TaskAuto, _) => false,
             (Self::Disabled, Protocol::DeepSeekChat) => {
                 body["thinking"] = json!({ "type": "disabled" });
                 true
@@ -82,10 +88,21 @@ impl ReasoningMode {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::TaskAuto => "task",
             Self::Disabled => "off",
             Self::Low => "low",
             Self::High => "high",
             Self::Max => "max",
+        }
+    }
+
+    /// 没有任务上下文时（交互回复、检测、判官）的默认档位。
+    ///
+    /// 这几类调用都不需要推理：交互模型只解释事实，检测只输出 JSON。
+    pub(crate) fn without_task_context(self) -> Self {
+        match self {
+            Self::TaskAuto => Self::Disabled,
+            other => other,
         }
     }
 }
@@ -134,7 +151,7 @@ impl OpenAiConfig {
             api_key: api_key.into(),
             model: model.into(),
             protocol: Protocol::default(),
-            reasoning: ReasoningMode::Auto,
+            reasoning: ReasoningMode::TaskAuto,
             timeout: Duration::from_secs(120),
             connect_timeout: Duration::from_secs(10),
             max_output_tokens: None,
@@ -224,7 +241,7 @@ impl OpenAiConfig {
             env_first(&["TRIT_BASE_URL", base_env]).unwrap_or_else(|| default_base.to_owned());
         let reasoning = match std::env::var("TRIT_REASONING") {
             Ok(name) => ReasoningMode::parse(&name)?,
-            Err(_) => ReasoningMode::Auto,
+            Err(_) => ReasoningMode::TaskAuto,
         };
         let connect_timeout = std::env::var("TRIT_OPENAI_CONNECT_TIMEOUT_SECS")
             .ok()
@@ -385,17 +402,15 @@ impl OpenAiProvider {
 
     /// 原始 chat completion：供 MCP sampling 等非工具循环调用。
     ///
-    /// 配置了推理档位时在这里统一注入；`auto` 原样发送。
+    /// 配置了推理档位时在这里统一注入；`task` 模式没有任务上下文，
+    /// 按 `without_task_context` 落到关推理（交互/检测/判官都不需要推理）。
     pub fn complete_chat(&self, body: &Value) -> Result<Value, AgentError> {
-        let text = if self.config.reasoning == ReasoningMode::Auto {
+        let mode = self.config.reasoning.without_task_context();
+        let text = if mode == ReasoningMode::Auto {
             self.post_chat(body)?
         } else {
             let mut controlled = body.clone();
-            if self
-                .config
-                .reasoning
-                .apply(&mut controlled, self.config.protocol)
-            {
+            if mode.apply(&mut controlled, self.config.protocol) {
                 self.post_chat(&controlled)?
             } else {
                 self.post_chat(body)?
@@ -408,7 +423,15 @@ impl OpenAiProvider {
 
 impl Provider for OpenAiProvider {
     fn complete(&mut self, request: &ProviderRequest) -> Result<ProviderResponse, AgentError> {
-        let body = self.config.protocol.build_body(&self.config, request);
+        let mut body = self.config.protocol.build_body(&self.config, request);
+        // `task` 模式按请求结构现算档位；其他模式原样下发。
+        let mode = match self.config.reasoning {
+            ReasoningMode::TaskAuto => {
+                crate::reasoning::select_reasoning(request, self.config.protocol)
+            }
+            other => other,
+        };
+        mode.apply(&mut body, self.config.protocol);
         let text = self.post_chat(&body)?;
         let mut response = self.config.protocol.parse_body(&text, &request.tools)?;
         attach_context_receipt(&mut response, request);
@@ -1501,6 +1524,14 @@ mod tests {
         assert_eq!(ReasoningMode::parse("").unwrap(), ReasoningMode::Auto);
         assert_eq!(ReasoningMode::parse("AUTO").unwrap(), ReasoningMode::Auto);
         assert_eq!(
+            ReasoningMode::parse("task").unwrap(),
+            ReasoningMode::TaskAuto
+        );
+        assert_eq!(
+            ReasoningMode::parse("by-task").unwrap(),
+            ReasoningMode::TaskAuto
+        );
+        assert_eq!(
             ReasoningMode::parse("off").unwrap(),
             ReasoningMode::Disabled
         );
@@ -1510,6 +1541,25 @@ mod tests {
         );
         assert_eq!(ReasoningMode::parse("low").unwrap(), ReasoningMode::Low);
         assert!(ReasoningMode::parse("turbo").is_err());
+    }
+
+    #[test]
+    fn task_mode_defers_and_chat_falls_back_to_off() {
+        // `task` 本身不写请求体：它需要请求上下文才能选档。
+        let mut body = json!({ "model": "m" });
+        assert!(!ReasoningMode::TaskAuto.apply(&mut body, Protocol::DeepSeekChat));
+        assert!(body.get("thinking").is_none());
+
+        // 没有任务上下文的调用（交互/检测/判官）落到关推理。
+        assert_eq!(
+            ReasoningMode::TaskAuto.without_task_context(),
+            ReasoningMode::Disabled
+        );
+        // 显式档位不被改写。
+        assert_eq!(
+            ReasoningMode::High.without_task_context(),
+            ReasoningMode::High
+        );
     }
 
     #[test]
