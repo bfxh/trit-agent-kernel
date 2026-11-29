@@ -8,24 +8,13 @@ mod cli_support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use trit_orch::alignment::AlignmentOptions;
 use trit_orch::gate_chain::{self, AlignmentStep, DeliveryStep, GateChainOptions};
 
-fn root(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "trit-gate-chain-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).unwrap();
-    path
+fn root(tag: &str) -> trit_test_support::TempDir {
+    trit_test_support::TempDir::new(&format!("gate-chain-{tag}")).unwrap()
 }
 
 fn write(root: &Path, rel: &str, text: &str) {

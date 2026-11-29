@@ -118,15 +118,11 @@ fn blank_lines_are_skipped_but_do_not_shift_numbers() {
 
 #[test]
 fn append_creates_missing_directories() {
-    let mut path = std::env::temp_dir();
-    path.push(format!("trit-orch-trace-dir-{}", std::process::id()));
-    path.push("nested");
-    path.push("traces.jsonl");
-    let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    let dir = trit_test_support::TempDir::new("orch-trace-dir").unwrap();
+    let path = dir.join("nested").join("traces.jsonl");
     let store = TraceStore::new(&path);
     store.append(&step("a", 1)).unwrap();
     assert_eq!(store.load().unwrap().len(), 1);
-    let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
 }
 
 #[test]

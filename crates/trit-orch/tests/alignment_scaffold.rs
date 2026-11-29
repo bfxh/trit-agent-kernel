@@ -3,23 +3,13 @@
 mod cli_support;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::{Value, json};
 use trit_orch::alignment::{AlignmentOptions, ScaffoldOptions, check, scaffold};
 
-fn root(tag: &str) -> PathBuf {
-    let base = std::env::temp_dir().join(format!(
-        "trit-alignment-scaffold-{tag}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&base);
-    fs::create_dir_all(&base).unwrap();
-    base
+fn root(tag: &str) -> trit_test_support::TempDir {
+    trit_test_support::TempDir::new(&format!("alignment-scaffold-{tag}")).unwrap()
 }
 
 fn options(goal: &str, requirements: &[&str]) -> ScaffoldOptions {

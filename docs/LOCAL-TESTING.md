@@ -37,6 +37,26 @@ cargo run -q -p trit-host --example clean_temp_dirs -- --older-than-hours 0
 只处理根目录的直接子项：不递归匹配、不跟随符号链接、不动其它程序的数据。
 退出码：`0` 全部成功 / `1` 有删除失败 / `2` 参数或根目录错误。
 
+## 测试代码约定
+
+新写的测试不要再手拼 `std::env::temp_dir().join(...)`：
+
+- **目录**用 `trit_test_support::TempDir::new("prefix")`；它实现 `Deref<Target = Path>`，
+  可以直接 `dir.join(...)` / 传给 `&Path` 参数，离开作用域递归删除。
+- **单文件**（trace / JSONL）用 `TempFile::new("prefix", "jsonl")`；`Drop` 删除文件。
+- 需要保留失败现场：`TempDir::keep()` / `TempFile::keep()`，或整个进程设置
+  `TRIT_KEEP_TEMP=1`。
+- 传给 `impl Into<PathBuf>` 的 API（如 `FileCheckpointStore::new`）时显式用
+  `.path()`：Deref 不参与泛型转换。
+
+迁移状态（2026-11-29）：
+
+- `trit-orch`、`trit-schedule` 的目录型临时根已全部改用 `TempDir`；
+  `trace_event_store` 的 512 MiB 稀疏文件改用 `TempFile`（实测跑完 0 残留）。
+- 剩余手写路径：`trit-orch/tests/{trace,trace_coordination,trace_redaction,durable,recovery,cli}.rs`
+  与 `trit-host` 下部分测试的文件型临时路径。它们多数已在测试末尾 `remove_file`，
+  失败时才残留；后续批次继续迁移，新代码一律用上面的工具。
+
 ## 建议
 
 - 连续跑多轮测试后，先 `--dry-run` 看规模，再真删。

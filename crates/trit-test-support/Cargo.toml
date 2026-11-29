@@ -1,0 +1,9 @@
+[package]
+name = "trit-test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "测试临时目录 RAII（只作为 dev-dependency 使用）"

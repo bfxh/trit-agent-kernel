@@ -179,12 +179,7 @@ mod tests {
 
     #[test]
     fn oversized_identity_is_rejected() {
-        let root = std::env::temp_dir().join(format!(
-            "trit-repo-big-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = fs::remove_dir_all(&root);
+        let root = trit_test_support::TempDir::new("repo-big").unwrap();
         fs::create_dir_all(root.join(".agent")).unwrap();
         let path = root.join(DEFAULT_PATH);
         fs::write(&path, "{}").unwrap();
@@ -192,34 +187,24 @@ mod tests {
         file.set_len(MAX_REPO_BYTES + 1).unwrap();
         drop(file);
         assert!(RepoIdentity::load(&root).is_err());
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
     #[test]
     fn symlinked_identity_is_rejected() {
         use std::os::unix::fs::symlink;
-        let root = std::env::temp_dir().join(format!(
-            "trit-repo-link-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = fs::remove_dir_all(&root);
+        let root = trit_test_support::TempDir::new("repo-link").unwrap();
         fs::create_dir_all(root.join(".agent")).unwrap();
         let target = root.join("target.json");
         fs::write(&target, "{}").unwrap();
         symlink(&target, root.join(DEFAULT_PATH)).unwrap();
         assert!(RepoIdentity::load(&root).is_err());
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn missing_identity_is_false() {
-        let root = std::env::temp_dir().join(format!("trit-repo-gate-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
+        let root = trit_test_support::TempDir::new("repo-gate").unwrap();
         let decision = gate(&root, "", "agent");
         assert_eq!(decision.gate, Ternary::False);
-        let _ = fs::remove_dir_all(&root);
     }
 }

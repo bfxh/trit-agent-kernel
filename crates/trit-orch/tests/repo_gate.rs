@@ -36,9 +36,7 @@ fn repo_gate_accepts_agent_kernel_and_rejects_ternary_main() {
 
 #[test]
 fn repo_gate_rejects_missing_identity() {
-    let root = std::env::temp_dir().join(format!("trit-repo-gate-cli-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let root = trit_test_support::TempDir::new("repo-gate-cli").unwrap();
     let (code, value) = cli_support::run(
         "repo-gate",
         &json!({
@@ -49,5 +47,4 @@ fn repo_gate_rejects_missing_identity() {
     );
     assert_eq!(code, 1, "{value}");
     assert_eq!(value["kind"], "repo_scope_rejected", "{value}");
-    let _ = std::fs::remove_dir_all(root);
 }
