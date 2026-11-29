@@ -20,6 +20,7 @@
 | 400 | `invalid_request` | 参数缺失或类型错误 |
 | 403 | `library_switch_forbidden` | 无权限或策略禁止切库 |
 | 404 | `library_not_found` | 目标库不存在 |
+| 404 | `session_not_found` | 会话不存在或未注册 |
 | 409 | `same_library` | 目标库就是当前主库 |
 | 503 | `detector_unavailable` | 语义遗漏检测暂不可用（不阻塞对话） |
 
@@ -251,9 +252,14 @@
 | 多会话注册与事件广播 | 已实现，`SessionLibraryHub`（订阅 + 发布 + 断开的订阅者自动清理） |
 | 错误映射（`LibraryError` → HTTP 状态 + code） | 已实现（`status()` / `code()`） |
 | SSE 帧编码（id / event / data、心跳、重连提示） | 已实现：`session_stream.rs` |
-| HTTP socket 传输 | 待接：由宿主传输实现消费 `Route`、订阅通道与上面的帧编码 |
-| 语义遗漏检测 | 已实现契约层：`session_detector.rs`（提示词、宽容解析、ID/状态/理由校验、降级不覆盖旧结果） |
-| 语义检测的模型调用 | 待接：把 `DetectorRequest` 交给模型执行，失败按 §3.7 降级 |
+| HTTP/SSE 服务端（最小 HTTP/1.1、一连接一线程、CORS 预检、Bearer） | 已实现：`session_api.rs`，六条路由 + `/api/chat` 全部可访问 |
+| 语义遗漏检测 | 已实现：`session_detector.rs`（提示词、宽容解析、ID/状态/理由校验、降级不覆盖旧结果） |
+| 检测器的模型调用 | 已实现：`session_detector::run`（`build_body` → provider → `parse_body`），provider 由调用方注入 |
+
+传输层使用说明：`SessionApiServer::bind(ServeConfig, Arc<Mutex<SessionLibraryHub>>, LibraryResolver)`
+之后 `serve_forever()`；`LibraryResolver` 决定 `target_library_id` 能否解析为真实库（默认全部未命中，
+返回 `library_not_found`）。`POST /api/chat` 在传输层只落用户消息并推送 `message_new`，
+模型回合与检测排在会话驱动层，不属于本服务端。
 | 会话持久化（落盘 / 恢复） | 已实现：`session_library_store.rs`（每会话一个文件、`.tmp` 原子替换、schema 校验、不安全文件名哈希防碰撞） |
 
 前端可先按本契约做静态渲染与 SSE 客户端，后端按上表补齐后联调。
