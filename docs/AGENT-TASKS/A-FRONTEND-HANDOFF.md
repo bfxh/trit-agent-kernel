@@ -29,6 +29,20 @@
   - [docs/fixtures/frontend/](../fixtures/frontend/)：能力表、请求、golden 报告。
   - `crates/trit-host/tests/frontend_contract.rs`、`frontend_scale.rs`：契约与高压基线。
 
+## 交互宿主入口（api_level 3）
+
+本包同时覆盖 [INTERACTIVE-HOSTING.md](../INTERACTIVE-HOSTING.md) 的宿主侧接入。四项能力
+（`turn.assistant_text`、`turn.stream`、`turn.cancel`、`permission.interactive`）全部
+`min_api_level=3`，是否渲染一律以 `GateReport` 为准：
+
+- `turn.assistant_text` 开启才显示模型自然语言回复；`turn.stream` 开启才做增量打字机，
+  关闭时等 `Proposal.text` 一次性渲染。两者都不参与完成裁决。
+- `turn.cancel` 开启才显示"停止"；宿主必须把停止接到 `AgentHost::with_cancel` 的令牌上，
+  并保证令牌真的能被触发——没有可靠入口就不要开这个能力。
+- `permission.interactive` 开启才显示审批卡片；前端需常驻应答线程消费 `PendingApproval`
+  （`call_id` / `tool` / `command` / `paths` / `read_only`）并回 `answer(bool)`，超时按
+  `on_timeout`（默认拒绝）。没有审批通道时不得把 `Ask` 渲染成自动放行。
+
 ## 目标（每条可被命令判真假）
 
 - **G1 真实上报**：启动时上报真实的 `api_level` 与已实现入口集合（`FrontendCapabilities`）；
@@ -49,6 +63,8 @@
 # 1) 内核契约 + 高压/交叉/混沌基线
 cargo test -p trit-host --test frontend_contract
 cargo test -p trit-host --test frontend_scale
+cargo test -p trit-host --test turn        # 取消收口
+cargo test -p trit-host permissions        # 交互权限应答通道
 
 # 2) 当前内核能力矩阵（前端据此生成能力表）
 cargo run -q -p trit-host --example frontend_gate -- --matrix
