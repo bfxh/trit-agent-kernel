@@ -1,6 +1,6 @@
 # trit-agent-kernel 外部交互界面完善方案（修订版）
 
-状态：设计定稿 · 按当前代码修订
+状态：四批已全部落地（2026-11-29）；能力门禁登记与运行手册见 `docs/INTERACTIVE-HOSTING.md` / `docs/FRONTEND-CONTRACT.md` §11
 基准：`main` @ `1e506bb`（2026-11-29）
 范围：仅 `crates/trit-host`；零新增第三方依赖，遵守 `docs/LIBRARY-STACK.md` 的依赖方向（内核不依赖任何 UI crate）
 实施方式：四个批次，每批满足 `docs/MERGE-POLICY.md` §1 的六件套（契约 / 实现 / 测试 / 文档 / 迁移 / 回退）才可合；顺序 1 → 2 → 3 → 4，每批一个中文 commit、一个 PR

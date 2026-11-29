@@ -41,6 +41,22 @@
       "visible": true,
       "reasons": []
     },
+    "permission.interactive": {
+      "id": "permission.interactive",
+      "state": "locked",
+      "visible": false,
+      "reasons": [
+        {
+          "code": "frontend_api_too_old",
+          "required": 3,
+          "actual": 1
+        },
+        {
+          "code": "frontend_feature_missing",
+          "feature": "permission.interactive"
+        }
+      ]
+    },
     "session.migration": {
       "id": "session.migration",
       "state": "enabled",
@@ -52,6 +68,54 @@
       "state": "enabled",
       "visible": true,
       "reasons": []
+    },
+    "turn.assistant_text": {
+      "id": "turn.assistant_text",
+      "state": "locked",
+      "visible": false,
+      "reasons": [
+        {
+          "code": "frontend_api_too_old",
+          "required": 3,
+          "actual": 1
+        },
+        {
+          "code": "frontend_feature_missing",
+          "feature": "turn.assistant_text"
+        }
+      ]
+    },
+    "turn.cancel": {
+      "id": "turn.cancel",
+      "state": "locked",
+      "visible": false,
+      "reasons": [
+        {
+          "code": "frontend_api_too_old",
+          "required": 3,
+          "actual": 1
+        },
+        {
+          "code": "frontend_feature_missing",
+          "feature": "turn.cancel"
+        }
+      ]
+    },
+    "turn.stream": {
+      "id": "turn.stream",
+      "state": "locked",
+      "visible": false,
+      "reasons": [
+        {
+          "code": "frontend_api_too_old",
+          "required": 3,
+          "actual": 1
+        },
+        {
+          "code": "frontend_feature_missing",
+          "feature": "turn.stream"
+        }
+      ]
     }
   },
   "groups": {},
@@ -64,6 +128,82 @@
         "feature": "context.compression"
       },
       "message": "前端没有实现能力入口 context.compression"
+    },
+    {
+      "feature": "permission.interactive",
+      "owner": "frontend",
+      "reason": {
+        "code": "frontend_api_too_old",
+        "required": 3,
+        "actual": 1
+      },
+      "message": "前端接口层级 1 低于要求的 3"
+    },
+    {
+      "feature": "permission.interactive",
+      "owner": "frontend",
+      "reason": {
+        "code": "frontend_feature_missing",
+        "feature": "permission.interactive"
+      },
+      "message": "前端没有实现能力入口 permission.interactive"
+    },
+    {
+      "feature": "turn.assistant_text",
+      "owner": "frontend",
+      "reason": {
+        "code": "frontend_api_too_old",
+        "required": 3,
+        "actual": 1
+      },
+      "message": "前端接口层级 1 低于要求的 3"
+    },
+    {
+      "feature": "turn.assistant_text",
+      "owner": "frontend",
+      "reason": {
+        "code": "frontend_feature_missing",
+        "feature": "turn.assistant_text"
+      },
+      "message": "前端没有实现能力入口 turn.assistant_text"
+    },
+    {
+      "feature": "turn.cancel",
+      "owner": "frontend",
+      "reason": {
+        "code": "frontend_api_too_old",
+        "required": 3,
+        "actual": 1
+      },
+      "message": "前端接口层级 1 低于要求的 3"
+    },
+    {
+      "feature": "turn.cancel",
+      "owner": "frontend",
+      "reason": {
+        "code": "frontend_feature_missing",
+        "feature": "turn.cancel"
+      },
+      "message": "前端没有实现能力入口 turn.cancel"
+    },
+    {
+      "feature": "turn.stream",
+      "owner": "frontend",
+      "reason": {
+        "code": "frontend_api_too_old",
+        "required": 3,
+        "actual": 1
+      },
+      "message": "前端接口层级 1 低于要求的 3"
+    },
+    {
+      "feature": "turn.stream",
+      "owner": "frontend",
+      "reason": {
+        "code": "frontend_feature_missing",
+        "feature": "turn.stream"
+      },
+      "message": "前端没有实现能力入口 turn.stream"
     }
   ]
 }
