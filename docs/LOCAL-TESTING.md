@@ -53,9 +53,11 @@ cargo run -q -p trit-host --example clean_temp_dirs -- --older-than-hours 0
 
 - `trit-orch`、`trit-schedule` 的目录型临时根已全部改用 `TempDir`；
   `trace_event_store` 的 512 MiB 稀疏文件改用 `TempFile`（实测跑完 0 残留）。
+- `trit-host` 的第二批：`src/supervisor.rs`（12 处）、`src/permissions.rs`（9 处）、
+  `src/settings.rs`（4 处）的目录型临时根已改用 `TempDir`，跑完库测试后无残留。
 - 剩余手写路径：`trit-orch/tests/{trace,trace_coordination,trace_redaction,durable,recovery,cli}.rs`
-  与 `trit-host` 下部分测试的文件型临时路径。它们多数已在测试末尾 `remove_file`，
-  失败时才残留；后续批次继续迁移，新代码一律用上面的工具。
+  与 `trit-host` 的集成测试（`tests/*.rs`）及 benches 中的文件型临时路径。它们多数已在
+  测试末尾 `remove_file`，失败时才残留；后续批次继续迁移，新代码一律用上面的工具。
 
 ## 建议
 

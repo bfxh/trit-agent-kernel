@@ -1146,6 +1146,7 @@ dependencies = [
  "trit-core",
  "trit-orch",
  "trit-reasonix",
+ "trit-test-support",
  "ureq",
  "windows-sys 0.61.2",
 ]

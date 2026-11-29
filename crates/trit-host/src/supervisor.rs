@@ -2465,14 +2465,10 @@ mod tests {
 
     #[test]
     fn roots_watch_detects_directory_changes() {
-        let base = std::env::temp_dir().join(format!(
-            "trit-roots-watch-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("ws1")).unwrap();
-        let initial = scan_watch_roots(std::slice::from_ref(&base));
+        let base = trit_test_support::TempDir::new("roots-watch").unwrap();
+        let base_path = base.path().to_path_buf();
+        std::fs::create_dir_all(base.path().join("ws1")).unwrap();
+        let initial = scan_watch_roots(std::slice::from_ref(&base_path));
         assert_eq!(initial.len(), 1);
         assert!(initial[0].uri.starts_with("file:///"));
         assert!(!initial[0].uri.contains("?/"));
@@ -2480,7 +2476,7 @@ mod tests {
 
         let (sender, updates) = mpsc::channel();
         let mut handle = RootsWatchHandle::start_with(
-            vec![base.clone()],
+            vec![base_path.clone()],
             Vec::new(),
             Duration::from_millis(20),
             initial,
@@ -2490,7 +2486,7 @@ mod tests {
         )
         .unwrap();
 
-        std::fs::create_dir_all(base.join("ws2")).unwrap();
+        std::fs::create_dir_all(base.path().join("ws2")).unwrap();
         let roots = updates.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(roots.iter().any(|root| root.uri.ends_with("ws2")));
 
@@ -2578,13 +2574,7 @@ mod tests {
     #[test]
     fn mcp_supervisor_rejects_unsupported_protocol_version() {
         let _guard = serialize_mcp_test();
-        let dir = std::env::temp_dir().join(format!(
-            "trit-mcp-protocol-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = trit_test_support::TempDir::new("mcp-protocol").unwrap();
         let log = dir.join("mcp-stub.log");
         let spec = mcp_stub_spec(&dir, &log).with_env("TRIT_MCP_STUB_PROTOCOL", "9999-01-01");
         let mut supervisor = McpSupervisor::new(
@@ -2609,13 +2599,7 @@ mod tests {
     #[test]
     fn mcp_supervisor_rejects_log_level_without_capability() {
         let _guard = serialize_mcp_test();
-        let dir = std::env::temp_dir().join(format!(
-            "trit-mcp-logging-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = trit_test_support::TempDir::new("mcp-logging").unwrap();
         let log = dir.join("mcp-stub.log");
         let mut supervisor = McpSupervisor::new(
             mcp_stub_spec(&dir, &log),
@@ -2863,13 +2847,7 @@ done
     #[test]
     fn mcp_supervisor_negotiates_capabilities_and_calls_tools() {
         let _guard = serialize_mcp_test();
-        let dir = std::env::temp_dir().join(format!(
-            "trit-mcp-tools-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = trit_test_support::TempDir::new("mcp-tools").unwrap();
         let log = dir.join("mcp-tool-stub.log");
         let sampled_requests = Arc::new(Mutex::new(Vec::new()));
         let sampled = Arc::clone(&sampled_requests);
@@ -3109,13 +3087,7 @@ done
     #[test]
     fn supervisor_loop_auto_refreshes_list_changed() {
         let _guard = serialize_mcp_test();
-        let dir = std::env::temp_dir().join(format!(
-            "trit-mcp-auto-refresh-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = trit_test_support::TempDir::new("mcp-auto-refresh").unwrap();
         let log = dir.join("mcp-tool-stub.log");
         let supervisor = Arc::new(Mutex::new(
             McpSupervisor::new(
@@ -3241,13 +3213,7 @@ done
         use crate::{ScriptedTools, ToolExecutor, ToolRequest};
 
         let _guard = serialize_mcp_test();
-        let dir = std::env::temp_dir().join(format!(
-            "trit-mcp-dynamic-tools-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = trit_test_support::TempDir::new("mcp-dynamic-tools").unwrap();
         let mut spec = mcp_dynamic_stub_spec(&dir);
         spec.name = "dyn".into();
         let config = SupervisorConfig {
@@ -3344,13 +3310,7 @@ done
     #[test]
     fn mcp_handshake_accepts_response_before_request() {
         let _guard = serialize_mcp_test();
-        let dir = std::env::temp_dir().join(format!(
-            "trit-mcp-early-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = trit_test_support::TempDir::new("mcp-early").unwrap();
         let log = dir.join("mcp-stub.log");
         let mut supervisor = McpSupervisor::new(
             mcp_stub_spec(&dir, &log),
@@ -3380,13 +3340,7 @@ done
         use crate::{ScriptedTools, ToolExecutor, ToolOutcome, ToolRequest};
 
         let _guard = serialize_mcp_test();
-        let dir = std::env::temp_dir().join(format!(
-            "trit-mcp-tool-bridge-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = trit_test_support::TempDir::new("mcp-tool-bridge").unwrap();
         let log = dir.join("mcp-tool-stub.log");
         let mut spec = mcp_tool_stub_spec(&dir, &log);
         spec.name = "stub".into();
@@ -3446,13 +3400,7 @@ done
     #[test]
     fn mcp_supervisor_handshakes_reconnects_and_sends_recovery() {
         let _guard = serialize_mcp_test();
-        let dir = std::env::temp_dir().join(format!(
-            "trit-mcp-supervisor-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = trit_test_support::TempDir::new("mcp-supervisor").unwrap();
         let log = dir.join("mcp-stub.log");
         let spec = mcp_stub_spec(&dir, &log);
         let mut supervisor = McpSupervisor::new(
@@ -3505,13 +3453,7 @@ done
     #[test]
     fn mcp_supervisor_gives_up_until_explicit_reset() {
         let _guard = serialize_mcp_test();
-        let dir = std::env::temp_dir().join(format!(
-            "trit-mcp-giveup-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = trit_test_support::TempDir::new("mcp-giveup").unwrap();
         let log = dir.join("mcp-stub.log");
         let mut supervisor = McpSupervisor::new(
             mcp_stub_spec(&dir, &log),
@@ -3549,13 +3491,7 @@ done
     #[test]
     fn supervisor_loop_reconnects_with_latest_recovery_snapshot() {
         let _guard = serialize_mcp_test();
-        let dir = std::env::temp_dir().join(format!(
-            "trit-mcp-latest-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = trit_test_support::TempDir::new("mcp-latest").unwrap();
         let log = dir.join("mcp-stub.log");
         let supervisor = Arc::new(Mutex::new(
             McpSupervisor::new(
@@ -3688,13 +3624,7 @@ done
     #[test]
     fn supervisor_runtime_starts_sidecars_and_refreshes_recovery() {
         let _guard = serialize_mcp_test();
-        let dir = std::env::temp_dir().join(format!(
-            "trit-supervisor-runtime-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = trit_test_support::TempDir::new("supervisor-runtime").unwrap();
         let log = dir.join("mcp-stub.log");
         let config = SupervisorConfig {
             gateway: vec![exit_spec()],
