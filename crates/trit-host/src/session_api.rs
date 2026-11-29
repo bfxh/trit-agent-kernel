@@ -39,6 +39,8 @@ const DEFAULT_MAX_CONNECTIONS: usize = 128;
 /// 默认每会话聊天配额：60 秒 30 次。
 const DEFAULT_CHAT_LIMIT: usize = 30;
 const DEFAULT_CHAT_WINDOW: Duration = Duration::from_secs(60);
+/// 单条用户消息上限：超出直接 400，不送模型，控制 prompt 成本与上下文污染面。
+const MAX_CHAT_CONTENT_CHARS: usize = 8000;
 
 /// `/api/chat` 的每会话滑窗限流；`limit == 0` 表示关闭。
 struct ChatRateLimiter {
@@ -86,6 +88,9 @@ impl Drop for ConnectionGuard {
     }
 }
 
+/// 每会话聊天闸表：`session_id → 该会话的互斥锁`。
+pub type ChatGates = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
+
 /// 会话库 API 服务端。
 pub struct SessionApiServer {
     listener: TcpListener,
@@ -95,6 +100,9 @@ pub struct SessionApiServer {
     driver: Option<Arc<dyn ChatDriver>>,
     store: Option<PathBuf>,
     chat_rate: Arc<Mutex<ChatRateLimiter>>,
+    /// 每个会话一把聊天闸：同一 `session_id` 的对话串行进出模型，
+    /// 避免两条并发请求的回复按完成顺序交错落库（问 A、问 B、答 B、答 A）。
+    chat_gates: ChatGates,
     active: Arc<AtomicUsize>,
     max_connections: usize,
 }
@@ -136,6 +144,7 @@ impl SessionApiServer {
                 DEFAULT_CHAT_LIMIT,
                 DEFAULT_CHAT_WINDOW,
             ))),
+            chat_gates: Arc::new(Mutex::new(HashMap::new())),
             active: Arc::new(AtomicUsize::new(0)),
             max_connections: DEFAULT_MAX_CONNECTIONS,
         })
@@ -199,6 +208,7 @@ impl SessionApiServer {
             &self.driver,
             &self.store,
             &self.chat_rate,
+            &self.chat_gates,
         );
         self.active.fetch_sub(1, Ordering::SeqCst);
         result
@@ -226,15 +236,19 @@ impl SessionApiServer {
             let driver = self.driver.clone();
             let store = self.store.clone();
             let rate = Arc::clone(&self.chat_rate);
+            let gates = Arc::clone(&self.chat_gates);
             std::thread::spawn(move || {
                 let _guard = guard;
                 let _task = crate::background::register("session-api-conn");
-                let _ = handle_connection(stream, &config, &hub, &resolver, &driver, &store, &rate);
+                let _ = handle_connection(
+                    stream, &config, &hub, &resolver, &driver, &store, &rate, &gates,
+                );
             });
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_connection(
     mut stream: TcpStream,
     config: &ServeConfig,
@@ -243,6 +257,7 @@ fn handle_connection(
     driver: &Option<Arc<dyn ChatDriver>>,
     store: &Option<PathBuf>,
     rate: &Arc<Mutex<ChatRateLimiter>>,
+    gates: &ChatGates,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -372,6 +387,7 @@ fn handle_connection(
         driver,
         store,
         rate,
+        gates,
     )
 }
 
@@ -386,6 +402,7 @@ fn dispatch(
     driver: &Option<Arc<dyn ChatDriver>>,
     store: &Option<PathBuf>,
     rate: &Arc<Mutex<ChatRateLimiter>>,
+    gates: &ChatGates,
 ) -> io::Result<()> {
     match route {
         Route::Health => respond_json(stream, 200, "OK", &json!({ "ok": true }), origin),
@@ -525,6 +542,15 @@ fn dispatch(
                     origin,
                 );
             }
+            if content.chars().count() > MAX_CHAT_CONTENT_CHARS {
+                return respond_error(
+                    stream,
+                    400,
+                    "invalid_request",
+                    "content exceeds 8000 characters",
+                    origin,
+                );
+            }
             if !rate
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -538,6 +564,10 @@ fn dispatch(
                     origin,
                 );
             }
+
+            // 同会话串行：闸门覆盖「落用户消息 → 调模型 → 落回复」，锁序固定 闸门 → hub。
+            let gate = chat_gate(gates, session_id);
+            let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
             let Some(driver) = driver else {
                 // 未注入驱动：只落用户消息，保持传输层可单独使用。
@@ -732,6 +762,18 @@ fn session_json(hub: &SessionLibraryHub, session_id: &str) -> Option<Value> {
 
 /// 审计里 token 明细的最大字符数：够看清 prompt/completion/cached，又不挤掉别的条目。
 const MAX_USAGE_DETAIL_CHARS: usize = 240;
+
+/// 取某个会话的聊天闸；没有就建一把。锁表只在取锁时短暂持有。
+fn chat_gate(gates: &ChatGates, session_id: &str) -> Arc<Mutex<()>> {
+    let mut table = gates
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        table
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
 
 /// 把一轮的两次 usage 压成一行审计明细；两次都没有时返回 `None`，不写空条目。
 fn usage_detail(usage: &Value) -> Option<String> {
@@ -953,7 +995,8 @@ mod tests {
     use crate::session_chat::{ChatDriverError, ChatTurnReply};
     use crate::session_library::{ContextMissItem, LibraryRef, SessionLibraryState};
     use serde_json::json;
-    use std::io::BufRead;
+    use std::io::{BufRead, Write};
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
     fn library(id: &str) -> LibraryRef {
         LibraryRef::new(id, format!("{id}-name"), "knowledge_base", "1.0")
@@ -1499,5 +1542,195 @@ mod tests {
         assert!(limiter.allow("s2"), "限流按会话隔离");
         std::thread::sleep(Duration::from_millis(30));
         assert!(limiter.allow("s1"), "窗口滑过后重新放行");
+    }
+
+    #[test]
+    fn chat_content_over_limit_is_400() {
+        let (addr, _, _) = spawn_server(hub_with_session(), config());
+        let (code, value) = post(
+            addr,
+            "/api/chat",
+            json!({ "session_id": "s1", "content": "x".repeat(MAX_CHAT_CONTENT_CHARS + 1) }),
+        );
+        assert_eq!(code, 400);
+        assert_eq!(value["code"], "invalid_request");
+    }
+
+    #[test]
+    fn oversized_body_is_rejected_before_it_is_read() {
+        let (addr, _, _) = spawn_server(hub_with_session(), config());
+        let request = format!(
+            "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES + 1
+        );
+        assert_eq!(raw_status(addr, &request), 413);
+    }
+
+    #[test]
+    fn connection_limit_returns_503() {
+        let hub = hub_with_session();
+        let entered = Arc::new(AtomicBool::new(false));
+        let server = SessionApiServer::bind_with_driver(
+            config(),
+            Arc::clone(&hub),
+            resolver(),
+            Some(Arc::new(SlowDriver {
+                delay: Duration::from_millis(400),
+                entered: Arc::clone(&entered),
+            })),
+        )
+        .unwrap()
+        .with_max_connections(1);
+        let addr = server.addr().unwrap();
+        std::thread::spawn(move || {
+            let _ = server.serve_forever();
+        });
+
+        // 第一个连接占住唯一的槽位：请求已进入模型调用（慢驱动还没返回）。
+        let body = json!({ "session_id": "s1", "content": "hold" }).to_string();
+        let mut first = TcpStream::connect(addr).unwrap();
+        first
+            .write_all(
+                format!(
+                    "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        for _ in 0..100 {
+            if entered.load(AtomicOrdering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            entered.load(AtomicOrdering::SeqCst),
+            "第一个请求没有进入模型调用"
+        );
+
+        let status = raw_status(addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert_eq!(status, 503, "超过连接上限要 503 server_busy");
+    }
+
+    #[test]
+    fn concurrent_chats_in_one_session_are_serialized() {
+        let hub = hub_with_session();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let driver = Arc::new(OrderDriver {
+            log: Arc::clone(&log),
+            delay: Duration::from_millis(60),
+        });
+        let addr = spawn_server_with_driver(Arc::clone(&hub), config(), driver);
+
+        let handles: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|content| {
+                std::thread::spawn(move || {
+                    let (code, _) = post(
+                        addr,
+                        "/api/chat",
+                        json!({ "session_id": "s1", "content": content }),
+                    );
+                    assert_eq!(code, 202);
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 4, "两次调用应各产生 start/end: {log:?}");
+        assert_eq!(
+            log[0].trim_start_matches("start:"),
+            log[1].trim_start_matches("end:"),
+            "同一请求的 start/end 必须相邻，不能交错: {log:?}"
+        );
+        assert_ne!(
+            log[0].trim_start_matches("start:"),
+            log[2].trim_start_matches("start:"),
+            "两次请求都到了模型: {log:?}"
+        );
+    }
+
+    #[test]
+    fn store_with_corrupted_snapshot_is_rejected() {
+        use trit_test_support::TempDir;
+
+        let root = TempDir::new("session-api-corrupt").unwrap();
+        std::fs::write(root.path().join("bad.session-library.json"), b"{not json").unwrap();
+        let mut server = SessionApiServer::bind(config(), hub_with_session(), resolver()).unwrap();
+        assert!(matches!(
+            server.enable_store(root.path()).unwrap_err(),
+            StoreError::InvalidJson(_)
+        ));
+
+        // 拒绝坏快照后服务照常起，内存里的会话不受影响。
+        let addr = server.addr().unwrap();
+        std::thread::spawn(move || {
+            let _ = server.serve_forever();
+        });
+        let (code, _) = get(addr, "/api/session/s1");
+        assert_eq!(code, 200);
+    }
+
+    struct SlowDriver {
+        delay: Duration,
+        entered: Arc<AtomicBool>,
+    }
+
+    impl ChatDriver for SlowDriver {
+        fn respond(&self, _request: ChatTurnRequest) -> Result<ChatTurnReply, ChatDriverError> {
+            self.entered.store(true, AtomicOrdering::SeqCst);
+            std::thread::sleep(self.delay);
+            Ok(ChatTurnReply {
+                content: "慢回复".into(),
+                verdicts: Vec::new(),
+                usage: None,
+                chat_usage: None,
+            })
+        }
+    }
+
+    struct OrderDriver {
+        log: Arc<Mutex<Vec<String>>>,
+        delay: Duration,
+    }
+
+    impl ChatDriver for OrderDriver {
+        fn respond(&self, request: ChatTurnRequest) -> Result<ChatTurnReply, ChatDriverError> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("start:{}", request.content));
+            std::thread::sleep(self.delay);
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("end:{}", request.content));
+            Ok(ChatTurnReply {
+                content: format!("reply:{}", request.content),
+                verdicts: Vec::new(),
+                usage: None,
+                chat_usage: None,
+            })
+        }
+    }
+
+    fn raw_status(addr: SocketAddr, request: &str) -> u16 {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(stream)
+            .read_line(&mut line)
+            .unwrap();
+        line.split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0)
     }
 }

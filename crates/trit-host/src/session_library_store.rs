@@ -6,10 +6,14 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::session_library::{SessionLibraryHub, SessionLibraryState};
+
+/// 临时文件名序号；同一进程内单调递增。
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 快照格式版本；不匹配即拒绝。
 pub const SESSION_LIBRARY_SCHEMA: &str = "trit.session-library/1";
@@ -89,10 +93,23 @@ pub fn save_session(state: &SessionLibraryState, path: &Path, now: u64) -> Resul
     };
     let json = serde_json::to_string_pretty(&snapshot)
         .map_err(|error| StoreError::InvalidJson(error.to_string()))?;
-    let tmp = path.with_extension("json.tmp");
+    let tmp = temp_path(path);
     fs::write(&tmp, json.as_bytes())?;
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// 本次写入独占的临时路径：`.{name}.{pid}.{seq}.tmp`。
+///
+/// 固定 `.json.tmp` 会让并发写同一会话的两个线程互抢同一个文件：
+/// 一个 rename 成功、另一个拿到 `NotFound`，甚至写出对方的半份状态。
+fn temp_path(path: &Path) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("session-library");
+    path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()))
 }
 
 /// 读取单个会话；schema 不符或 JSON 损坏都返回错误。
@@ -259,6 +276,36 @@ mod tests {
             .collect();
         assert_eq!(names.len(), 1, "临时文件被 rename 掉: {names:?}");
         assert!(names[0].ends_with(".session-library.json"));
+    }
+
+    #[test]
+    fn concurrent_saves_use_private_tmp_files() {
+        let dir = TempDir::new("session-store-race").unwrap();
+        let path = library_file_path(dir.path(), "s1");
+        let handles: Vec<_> = (0..8)
+            .map(|index| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for round in 0..10u64 {
+                        let mut state = SessionLibraryState::new("s1", library("lib-a"), 100);
+                        state.review_enabled = index % 2 == 0;
+                        save_session(&state, &path, index * 10 + round).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let loaded = load_session(&path).unwrap();
+        assert_eq!(loaded.session_id, "s1");
+        let leftovers: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "临时文件残留: {leftovers:?}");
     }
 
     #[test]
