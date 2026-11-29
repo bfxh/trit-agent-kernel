@@ -9,7 +9,7 @@ use std::io::BufRead;
 
 use serde_json::{Value, json};
 
-use crate::openai::parse_message;
+use crate::openai::{non_empty, parse_message};
 use crate::{AgentError, PrefixSignal, Provider, ProviderRequest, ProviderResponse, ToolSpec};
 use trit_reasonix::HostUsage;
 
@@ -323,6 +323,8 @@ impl OpenAiStreamAssembler {
         }
         let message = json!({"tool_calls": calls});
         let (tool_calls, completion) = parse_message(&message, tools)?;
+        let text = non_empty(Some(self.text.as_str()));
+        let reasoning = non_empty(Some(self.reasoning.as_str()));
         Ok(ProviderResponse {
             tool_calls,
             completion,
@@ -332,6 +334,8 @@ impl OpenAiStreamAssembler {
             }),
             prefix: self.prefix,
             context: None,
+            text,
+            reasoning,
         })
     }
 }

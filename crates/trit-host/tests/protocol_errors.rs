@@ -66,6 +66,7 @@ fn request() -> ProviderRequest {
         context: None,
         projection: None,
         verification: None,
+        assistant_history: Vec::new(),
     }
 }
 

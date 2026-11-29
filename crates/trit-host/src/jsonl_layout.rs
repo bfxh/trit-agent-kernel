@@ -61,6 +61,8 @@ pub const SESSION_LOG_LAYOUT: JsonlLayout = JsonlLayout {
     required: &["schema", "seq", "event"],
     optional: &[
         "event.proposal.context",
+        "event.proposal.text",
+        "event.proposal.reasoning",
         "event.context_compacted.retained",
         "event.context_compacted.dropped_chars",
         "event.context_compacted.truncated_chars",

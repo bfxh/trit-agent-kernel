@@ -201,6 +201,7 @@ struct ToolBlock {
 #[derive(Debug, Default)]
 pub struct AnthropicProtocolStream {
     text: String,
+    reasoning: String,
     blocks: BTreeMap<usize, ToolBlock>,
     usage: Option<HostUsage>,
     stop_reason: Option<String>,
@@ -276,6 +277,7 @@ impl ProtocolStream for AnthropicProtocolStream {
                             .unwrap_or_default()
                             .to_owned();
                         if !text.is_empty() {
+                            self.reasoning.push_str(&text);
                             out.push(ProviderStreamEvent::ReasoningDelta(text));
                         }
                     }
@@ -354,12 +356,16 @@ impl ProtocolStream for AnthropicProtocolStream {
         }
         let (tool_calls, completion) =
             openai::parse_message(&json!({ "tool_calls": calls }), tools)?;
+        let text = openai::non_empty(Some(self.text.as_str()));
+        let reasoning = openai::non_empty(Some(self.reasoning.as_str()));
         Ok(ProviderResponse {
             tool_calls,
             completion,
             usage: self.usage.unwrap_or_else(host_usage_unknown),
             prefix: None,
             context: None,
+            text,
+            reasoning,
         })
     }
 }
@@ -465,12 +471,15 @@ impl ProtocolStream for GeminiProtocolStream {
             .collect::<Vec<_>>();
         let (tool_calls, completion) =
             openai::parse_message(&json!({ "tool_calls": calls }), tools)?;
+        let text = openai::non_empty(Some(self.text.as_str()));
         Ok(ProviderResponse {
             tool_calls,
             completion,
             usage: self.usage.unwrap_or_else(host_usage_unknown),
             prefix: None,
             context: None,
+            text,
+            reasoning: None,
         })
     }
 }
@@ -560,9 +569,20 @@ fn anthropic_parse(body: &str, tools: &[ToolSpec]) -> Result<ProviderResponse, A
         return Err(AgentError::Provider(format!("provider error: {error}")));
     }
     let mut calls = Vec::new();
+    let mut text = String::new();
     if let Some(blocks) = value.get("content").and_then(Value::as_array) {
         for block in blocks {
-            if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(value) = block.get("text").and_then(Value::as_str) {
+                        text.push_str(value);
+                    }
+                    continue;
+                }
+                Some("tool_use") => {}
+                _ => continue,
+            }
+            {
                 let id = block
                     .get("id")
                     .and_then(Value::as_str)
@@ -586,6 +606,8 @@ fn anthropic_parse(body: &str, tools: &[ToolSpec]) -> Result<ProviderResponse, A
         usage: anthropic_usage(value.get("usage")),
         prefix: None,
         context: None,
+        text: openai::non_empty(Some(text.as_str())),
+        reasoning: None,
     })
 }
 
@@ -627,12 +649,16 @@ fn gemini_parse(body: &str, tools: &[ToolSpec]) -> Result<ProviderResponse, Agen
         return Err(AgentError::Provider(format!("provider error: {error}")));
     }
     let mut calls = Vec::new();
+    let mut text = String::new();
     let mut index = 0usize;
     if let Some(parts) = value
         .pointer("/candidates/0/content/parts")
         .and_then(Value::as_array)
     {
         for part in parts {
+            if let Some(value) = part.get("text").and_then(Value::as_str) {
+                text.push_str(value);
+            }
             let Some(call) = part.get("functionCall") else {
                 continue;
             };
@@ -656,6 +682,8 @@ fn gemini_parse(body: &str, tools: &[ToolSpec]) -> Result<ProviderResponse, Agen
         usage: gemini_usage(value.get("usageMetadata")),
         prefix: None,
         context: None,
+        text: openai::non_empty(Some(text.as_str())),
+        reasoning: None,
     })
 }
 

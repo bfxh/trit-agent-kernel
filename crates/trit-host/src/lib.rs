@@ -257,6 +257,12 @@ pub struct Proposal {
     /// 本轮上下文 inclusion receipt + 实际 cache 观察。
     #[serde(default)]
     pub context_receipt: Option<crate::context_layers::ContextReceipt>,
+    /// 模型本步的自然语言回复；只做展示与多轮上下文，不参与完成裁决。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// 模型的推理内容（部分 provider 提供）；同样只做展示与上下文。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
 }
 
 /// Provider 报告的 prompt prefix 变化；用于产生 Rebasis 义务。
@@ -274,6 +280,8 @@ pub struct TurnStepRecord {
     pub requests: Vec<ToolRequest>,
     /// 该步是否已声明完成（`CompletionClaimed`）。
     pub claimed: bool,
+    /// 该步模型的自然语言回复；只做回放与展示。
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -558,6 +566,9 @@ pub struct TurnOutcome {
     pub judgment: CompletionJudgment,
     pub effects: Ledger,
     pub rebasis: Vec<AdmissionObligation>,
+    /// 本轮最后一步的自然语言回复；无文本时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
     /// 本轮效率指标；随 outcome 一起落到 CLI / session / 子 agent 响应。
     pub metrics: TurnMetrics,
 }
@@ -625,6 +636,12 @@ impl TurnOutcome {
             percent_bp_opt(self.metrics.cache_hit_bp)
         );
         let _ = writeln!(out, "| 墙钟耗时 | {} ms |", self.metrics.elapsed_ms);
+        if let Some(text) = &self.text {
+            let _ = writeln!(out);
+            let _ = writeln!(out, "## 回复");
+            let _ = writeln!(out);
+            let _ = writeln!(out, "{}", markdown_cell(text, 2000));
+        }
         let _ = writeln!(out);
         let _ = writeln!(out, "## 工具回执");
         let _ = writeln!(out);
@@ -1057,6 +1074,8 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                     tool_calls: proposal.tool_calls.len(),
                     completion: proposal.completion.is_some(),
                     usage: proposal.usage,
+                    text: proposal.text.clone(),
+                    reasoning: proposal.reasoning.clone(),
                     context: proposal.context_receipt.clone(),
                 },
             )?;
@@ -1125,7 +1144,11 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                 }
             }
             merge_usage(&mut usage, proposal.usage.into_token_usage());
-            if proposal.tool_calls.is_empty() && proposal.completion.is_none() {
+            if proposal.tool_calls.is_empty()
+                && proposal.completion.is_none()
+                && proposal.text.is_none()
+                && proposal.reasoning.is_none()
+            {
                 return Err(AgentError::EmptyProposal);
             }
 
@@ -1377,6 +1400,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                     judgment,
                     effects: ledger,
                     rebasis,
+                    text: proposal.text.clone(),
                     metrics,
                 });
             }
