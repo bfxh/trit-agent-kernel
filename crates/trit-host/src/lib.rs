@@ -724,6 +724,9 @@ fn markdown_cell(value: &str, max_chars: usize) -> String {
     truncated
 }
 
+/// 会话事件观察者：把内核事件实时推给宿主前端。
+pub type SessionObserver = Arc<dyn Fn(&SessionEvent) + Send + Sync>;
+
 pub struct AgentHost<M, T> {
     model: M,
     tools: T,
@@ -737,6 +740,8 @@ pub struct AgentHost<M, T> {
     write_claim: Option<crate::permissions::WriteClaim>,
     /// 宿主取消令牌：在步骤与工具边界检查，已取消的 turn 不再产生新副作用。
     cancel: Option<trit_orch::CancelToken>,
+    /// 事件观察者：每条 SessionEvent 先通知 observer，再（可选）落盘。
+    observer: Option<SessionObserver>,
 }
 
 impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
@@ -753,6 +758,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             freshness_recovery: crate::context_projection::FreshnessRecovery::default(),
             write_claim: None,
             cancel: None,
+            observer: None,
         }
     }
 
@@ -760,6 +766,26 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
     pub fn with_cancel(mut self, cancel: Option<trit_orch::CancelToken>) -> Self {
         self.cancel = cancel;
         self
+    }
+
+    /// 绑定事件观察者：每条事件在落盘前通知，便于宿主做流式前端。
+    ///
+    /// 回调无返回值：观察方阻塞或失败不改变内核行为，背压由宿主自己处理。
+    pub fn with_observer(mut self, observer: Option<SessionObserver>) -> Self {
+        self.observer = observer;
+        self
+    }
+
+    /// 落盘统一入口：先通知 observer，再写 session；无 session 时 observer 仍收到。
+    fn log(
+        &self,
+        session: &mut Option<&mut SessionLog>,
+        event: SessionEvent,
+    ) -> Result<(), AgentError> {
+        if let Some(observer) = &self.observer {
+            observer(&event);
+        }
+        log_session(session, event)
     }
 
     fn cancelled(&self) -> bool {
@@ -898,7 +924,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                         in_doubt: true,
                         output: "resumed after crash: outcome unknown".into(),
                     };
-                    log_session(
+                    self.log(
                         &mut session,
                         SessionEvent::ToolCompleted {
                             step: resume.step,
@@ -969,7 +995,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             })?;
 
         if !resumed {
-            log_session(
+            self.log(
                 &mut session,
                 SessionEvent::TurnStarted {
                     task: turn.task.clone(),
@@ -1016,7 +1042,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                 } else {
                     None
                 };
-                log_session(
+                self.log(
                     &mut session,
                     SessionEvent::ContextCompacted {
                         step,
@@ -1067,7 +1093,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             if self.cancelled() {
                 return Err(AgentError::Cancelled);
             }
-            log_session(
+            self.log(
                 &mut session,
                 SessionEvent::Proposal {
                     step,
@@ -1124,7 +1150,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                 }
                 prefix_reasons.sort();
                 prefix_reasons.dedup();
-                log_session(
+                self.log(
                     &mut session,
                     SessionEvent::PrefixChanged {
                         step,
@@ -1174,7 +1200,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                 // 批次执行前先把每个请求落盘并把效果意图置为 Sending；崩溃后
                 // 恢复器能看到所有可能已经产生副作用的请求。
                 for request in &proposal.tool_calls {
-                    log_session(
+                    self.log(
                         &mut session,
                         SessionEvent::ToolRequested {
                             step,
@@ -1192,7 +1218,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                                 .map(|task| task.epoch)
                                 .unwrap_or(observation.epoch);
                         }
-                        log_session(
+                        self.log(
                             &mut session,
                             SessionEvent::PlanPatched {
                                 revision: plan.revision(),
@@ -1228,7 +1254,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             };
             for (index, request) in proposal.tool_calls.iter().enumerate() {
                 if !parallel_batch {
-                    log_session(
+                    self.log(
                         &mut session,
                         SessionEvent::ToolRequested {
                             step,
@@ -1246,7 +1272,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                                 .map(|task| task.epoch)
                                 .unwrap_or(observation.epoch);
                         }
-                        log_session(
+                        self.log(
                             &mut session,
                             SessionEvent::PlanPatched {
                                 revision: plan.revision(),
@@ -1291,7 +1317,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                         ledger.record_result(&attempt, outcome.passed)?;
                     }
                 }
-                log_session(
+                self.log(
                     &mut session,
                     SessionEvent::ToolCompleted {
                         step,
@@ -1312,7 +1338,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                     })
                 {
                     self.context_projection.mark_freshness(Ternary::True);
-                    log_session(
+                    self.log(
                         &mut session,
                         SessionEvent::ContextFreshnessRecovered {
                             step,
@@ -1328,7 +1354,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             }
 
             if let Some(claim) = &proposal.completion {
-                log_session(
+                self.log(
                     &mut session,
                     SessionEvent::CompletionClaimed {
                         step,
@@ -1374,7 +1400,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                     complete,
                     started.elapsed(),
                 );
-                log_session(
+                self.log(
                     &mut session,
                     SessionEvent::Judgment {
                         verdict: judgment.verdict,
@@ -1383,7 +1409,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                         complete,
                     },
                 )?;
-                log_session(
+                self.log(
                     &mut session,
                     SessionEvent::TurnFinished {
                         steps: step + 1,
@@ -1414,7 +1440,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             false,
             started.elapsed(),
         );
-        log_session(
+        self.log(
             &mut session,
             SessionEvent::TurnFinished {
                 steps: self.max_steps,
@@ -1648,7 +1674,6 @@ fn log_session(
 }
 
 /// 无头运行配置：工作区权限与步数上限。
-#[derive(Debug)]
 pub struct HeadlessConfig {
     pub workspace: crate::tools::WorkspaceConfig,
     pub max_steps: usize,

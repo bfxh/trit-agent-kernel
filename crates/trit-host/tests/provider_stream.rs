@@ -1,10 +1,11 @@
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use trit_host::{
-    OpenAiConfig, OpenAiProvider, OpenAiStreamAssembler, ProviderRequest, ProviderStreamEvent,
-    StreamingProvider, read_sse_events,
+    Model, OpenAiConfig, OpenAiProvider, OpenAiStreamAssembler, ProviderModel, ProviderRequest,
+    ProviderStreamEvent, StreamingProvider, TurnContext, read_sse_events,
 };
 use trit_orch::{TaskBrief, Ternary, TokenUsage};
 
@@ -214,4 +215,38 @@ fn stream_without_finish_or_done_fails_closed() {
     })
     .unwrap();
     assert!(assembler.finish(&[]).is_err());
+}
+
+#[test]
+fn provider_model_stream_sink_receives_deltas() {
+    let (base_url, server) = serve_sse(STOP_FIXTURE);
+    let provider = OpenAiProvider::new(OpenAiConfig::new(base_url, "sk-test", "model-x"));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let collected = Arc::clone(&events);
+    let sink: Arc<dyn Fn(&ProviderStreamEvent) + Send + Sync> = Arc::new(move |event| {
+        collected.lock().unwrap().push(format!("{event:?}"));
+    });
+    let mut model = ProviderModel::new(provider).with_stream_sink(sink);
+    let request = provider_request();
+    let context = TurnContext {
+        task: "stream-test".into(),
+        step: 0,
+        usage: TokenUsage::default(),
+        receipts: Vec::new(),
+        digest: None,
+        projection: None,
+        history: Vec::new(),
+    };
+    let proposal = model.proposal(&request.brief, &context).unwrap();
+    server.join().unwrap();
+    assert_eq!(proposal.text.as_deref(), Some("Hello there, how are you?"));
+    let events = events.lock().unwrap();
+    assert!(
+        events.iter().any(|event| event.contains("TextDelta")),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|event| event.contains("Done")),
+        "{events:?}"
+    );
 }

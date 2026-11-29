@@ -315,6 +315,15 @@ impl Provider for OpenAiProvider {
         attach_context_receipt(&mut response, request);
         Ok(response)
     }
+
+    /// 覆盖默认回退：把 `StreamingProvider::complete_stream` 接到 `Provider` 契约上。
+    fn complete_streaming(
+        &mut self,
+        request: &ProviderRequest,
+        on_event: &mut dyn FnMut(ProviderStreamEvent) -> Result<(), AgentError>,
+    ) -> Result<ProviderResponse, AgentError> {
+        self.complete_stream(request, on_event)
+    }
 }
 
 impl StreamingProvider for OpenAiProvider {
