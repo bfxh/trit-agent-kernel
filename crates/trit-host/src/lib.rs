@@ -1859,6 +1859,7 @@ pub mod session_plan;
 pub mod session_run;
 pub mod session_scan;
 pub mod session_stream;
+pub mod session_tool_turn;
 pub mod session_verify;
 pub mod settings;
 pub mod state_layer;
@@ -1990,7 +1991,8 @@ pub use session_callback::{
 };
 pub use session_chat::{
     ChatDriver, ChatDriverError, ChatTurnReply, ChatTurnRequest, ProviderChatDriver,
-    build_chat_messages, reply_content, system_prompt,
+    SupervisorChatDriver, ToolTurnReport, ToolTurnRunner, build_chat_messages, reply_content,
+    system_prompt,
 };
 pub use session_detector::{
     DetectorConfig, DetectorError, DetectorItem, DetectorOutcome, DetectorRequest,
@@ -2034,6 +2036,7 @@ pub use session_scan::{
     scan_sessions_roots, scan_sessions_roots_cached,
 };
 pub use session_stream::{encode_event, heartbeat, reconnect_hint};
+pub use session_tool_turn::{SessionToolTurnRunner, report_from_outcome};
 pub use session_verify::{
     CallbackVerifyReport, CheckVerdict, DelegationCheck, SESSION_VERIFY_SCHEMA, verify_callbacks,
 };

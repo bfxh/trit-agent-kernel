@@ -446,6 +446,7 @@ fn dispatch(
                             })
                             .collect(),
                         content: content.to_string(),
+                        facts: None,
                     },
                 }
             };

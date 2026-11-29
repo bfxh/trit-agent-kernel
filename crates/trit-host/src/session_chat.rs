@@ -23,6 +23,8 @@ pub struct ChatTurnRequest {
     /// 本轮可用于判定的上下文条目。
     pub items: Vec<DetectorItem>,
     pub content: String,
+    /// 干活模型的工具回合事实；交互模型只解释这些事实。
+    pub facts: Option<String>,
 }
 
 /// 一轮对话产物。
@@ -71,6 +73,16 @@ pub fn build_chat_messages(request: &ChatTurnRequest, max_history: usize) -> Vec
         "role": "system",
         "content": system_prompt(&request.library),
     })];
+    if let Some(facts) = request
+        .facts
+        .as_deref()
+        .filter(|facts| !facts.trim().is_empty())
+    {
+        messages.push(json!({
+            "role": "system",
+            "content": format!("本轮工具回合事实（只可解释，不可改写）：\n{facts}"),
+        }));
+    }
     let start = request.history.len().saturating_sub(max_history);
     for message in &request.history[start..] {
         messages.push(json!({
@@ -161,6 +173,60 @@ impl ChatDriver for ProviderChatDriver {
     }
 }
 
+/// 干活模型的工具回合执行器；产物是可解释的事实，不是最终话术。
+pub trait ToolTurnRunner: Send + Sync {
+    fn run_turn(&self, objective: &str) -> Result<ToolTurnReport, String>;
+}
+
+/// 一轮工具回合的事实摘要。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolTurnReport {
+    /// 模型最后一步的自然语言回复；为空时用状态兜底。
+    pub text: String,
+    pub steps: usize,
+    pub completed: bool,
+    pub tool_calls: usize,
+}
+
+impl ToolTurnReport {
+    /// 没有文本时给交互模型一句可解释的状态。
+    pub fn facts(&self) -> String {
+        if !self.text.trim().is_empty() {
+            return self.text.clone();
+        }
+        format!(
+            "完成={}；步数={}；工具调用={}",
+            self.completed, self.steps, self.tool_calls
+        )
+    }
+}
+
+/// 双模型组合：先跑工具回合拿事实，再让交互模型解释事实并做检测。
+///
+/// 工具回合归干活模型，话术与遗漏判定归交互模型；两边只看同一份事实。
+pub struct SupervisorChatDriver {
+    runner: Arc<dyn ToolTurnRunner>,
+    chat: Arc<dyn ChatDriver>,
+}
+
+impl SupervisorChatDriver {
+    pub fn new(runner: Arc<dyn ToolTurnRunner>, chat: Arc<dyn ChatDriver>) -> Self {
+        Self { runner, chat }
+    }
+}
+
+impl ChatDriver for SupervisorChatDriver {
+    fn respond(&self, request: ChatTurnRequest) -> Result<ChatTurnReply, ChatDriverError> {
+        let report = self
+            .runner
+            .run_turn(&request.content)
+            .map_err(ChatDriverError::Provider)?;
+        let mut inner = request;
+        inner.facts = Some(report.facts());
+        self.chat.respond(inner)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,6 +265,7 @@ mod tests {
                 excerpt: String::new(),
             }],
             content: "现在怎么办".into(),
+            facts: None,
         }
     }
 
@@ -236,6 +303,128 @@ mod tests {
         assert!(matches!(
             reply_content(&json!({})).unwrap_err(),
             ChatDriverError::Provider(_)
+        ));
+    }
+
+    #[test]
+    fn facts_are_injected_after_system_prompt() {
+        let mut request = request(2);
+        request.facts = Some("检查结果：12 处通过".into());
+        let messages = build_chat_messages(&request, 20);
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[1]["role"], "system");
+        assert!(
+            messages[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("检查结果：12 处通过")
+        );
+        assert_eq!(messages[4]["content"], "现在怎么办");
+    }
+
+    #[test]
+    fn blank_facts_are_skipped() {
+        let mut request = request(1);
+        request.facts = Some("  ".into());
+        let messages = build_chat_messages(&request, 20);
+        assert_eq!(messages.len(), 3);
+    }
+
+    struct FakeRunner {
+        report: Result<ToolTurnReport, String>,
+        objectives: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl ToolTurnRunner for FakeRunner {
+        fn run_turn(&self, objective: &str) -> Result<ToolTurnReport, String> {
+            self.objectives.lock().unwrap().push(objective.to_string());
+            self.report.clone()
+        }
+    }
+
+    struct CaptureChat {
+        facts: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    }
+
+    impl ChatDriver for CaptureChat {
+        fn respond(&self, request: ChatTurnRequest) -> Result<ChatTurnReply, ChatDriverError> {
+            self.facts.lock().unwrap().push(request.facts);
+            Ok(ChatTurnReply {
+                content: "话术".into(),
+                verdicts: Vec::new(),
+                usage: None,
+            })
+        }
+    }
+
+    #[test]
+    fn supervisor_runs_tool_turn_then_explains_facts() {
+        let objectives = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let facts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let driver = SupervisorChatDriver::new(
+            Arc::new(FakeRunner {
+                report: Ok(ToolTurnReport {
+                    text: "已改 3 个文件".into(),
+                    steps: 2,
+                    completed: true,
+                    tool_calls: 3,
+                }),
+                objectives: Arc::clone(&objectives),
+            }),
+            Arc::new(CaptureChat {
+                facts: Arc::clone(&facts),
+            }),
+        );
+
+        let reply = driver.respond(request(1)).unwrap();
+        assert_eq!(reply.content, "话术");
+        assert_eq!(*objectives.lock().unwrap(), vec!["现在怎么办"]);
+        assert_eq!(
+            facts.lock().unwrap().as_slice(),
+            &[Some("已改 3 个文件".to_string())]
+        );
+    }
+
+    #[test]
+    fn supervisor_uses_status_when_turn_has_no_text() {
+        let facts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let driver = SupervisorChatDriver::new(
+            Arc::new(FakeRunner {
+                report: Ok(ToolTurnReport {
+                    text: String::new(),
+                    steps: 4,
+                    completed: false,
+                    tool_calls: 2,
+                }),
+                objectives: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+            Arc::new(CaptureChat {
+                facts: Arc::clone(&facts),
+            }),
+        );
+
+        driver.respond(request(0)).unwrap();
+        assert_eq!(
+            facts.lock().unwrap()[0].as_deref(),
+            Some("完成=false；步数=4；工具调用=2")
+        );
+    }
+
+    #[test]
+    fn supervisor_propagates_runner_failure() {
+        let driver = SupervisorChatDriver::new(
+            Arc::new(FakeRunner {
+                report: Err("openai 502".into()),
+                objectives: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+            Arc::new(CaptureChat {
+                facts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+        );
+
+        assert!(matches!(
+            driver.respond(request(0)).unwrap_err(),
+            ChatDriverError::Provider(detail) if detail == "openai 502"
         ));
     }
 }
