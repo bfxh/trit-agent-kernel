@@ -7,17 +7,21 @@ B 包解决“会话固定主库（可中途切换）、左侧库名与实时状
 
 ## 1. 后端已经交付什么
 
-- `crates/trit-host/src/session_library.rs`：会话主库状态机（12 个单测）
+- `crates/trit-host/src/session_library.rs`：会话主库状态机 + 多会话注册与事件广播
   - 绑定主库、中途切换（校验 → 记录历史 → 清空冲突 → 中断任务 → 保留遗漏 → 审计）
   - 任务可并行（`task_status` 九态，含 `interrupted`）
   - 冲突：类型 × 等级 × 目标库 × 是否解决；解除即从活动列表移除，按等级排序
   - 消息：`role` + `label`，只给标签键，不给色值
   - 遗漏清单：`attended / partial / missed` + 判定理由
   - 回看注入决策：去重（跳过已在上下文里的条目）→ missed 优先 → 预算截断
-  - 全量状态 JSON 与审计日志
-- 尚未接：HTTP 路由、SSE 传输、语义检测模型、会话落盘（见 API 文档 §6）
+  - 全量状态 JSON 与审计日志；`SessionLibraryHub` 订阅/发布（断开的订阅者自动清理）
+- `crates/trit-host/src/serve.rs`：六条 `/api/session` 路由与 `/api/chat` 的路由决策
+- `crates/trit-host/src/session_detector.rs`：检测请求、提示词、宽容解析与校验
+- `crates/trit-host/src/session_library_store.rs`：按会话落盘与恢复（原子写、schema 校验）
+- `crates/trit-host/src/session_stream.rs`：SSE 帧编码（id / event / data、心跳、重连提示）
 
-前端现在就可以按契约做静态渲染与 SSE 客户端，后端补齐后联调。
+尚未接：socket 传输本身（由宿主传输实现消费路由、订阅通道与帧编码）、检测器的真实模型调用。
+前端现在就可以按契约做静态渲染与 SSE 客户端。
 
 ## 2. 左侧面板
 
