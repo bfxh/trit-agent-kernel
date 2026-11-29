@@ -250,7 +250,8 @@
 | 路由决策（六条新路径、动态 session 段、405/404） | 已实现，`serve::route` |
 | 多会话注册与事件广播 | 已实现，`SessionLibraryHub`（订阅 + 发布 + 断开的订阅者自动清理） |
 | 错误映射（`LibraryError` → HTTP 状态 + code） | 已实现（`status()` / `code()`） |
-| HTTP socket 传输与 SSE 编码 | 待接：由宿主的传输实现消费 `Route` 与订阅通道 |
+| SSE 帧编码（id / event / data、心跳、重连提示） | 已实现：`session_stream.rs` |
+| HTTP socket 传输 | 待接：由宿主传输实现消费 `Route`、订阅通道与上面的帧编码 |
 | 语义遗漏检测 | 已实现契约层：`session_detector.rs`（提示词、宽容解析、ID/状态/理由校验、降级不覆盖旧结果） |
 | 语义检测的模型调用 | 待接：把 `DetectorRequest` 交给模型执行，失败按 §3.7 降级 |
 | 会话持久化（落盘 / 恢复） | 已实现：`session_library_store.rs`（每会话一个文件、`.tmp` 原子替换、schema 校验、不安全文件名哈希防碰撞） |
