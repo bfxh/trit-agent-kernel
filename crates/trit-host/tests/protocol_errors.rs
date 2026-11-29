@@ -274,6 +274,10 @@ fn missing_usage_is_marked_estimated_per_protocol() {
             Protocol::GeminiGenerateContent => {
                 r#"{"candidates":[{"content":{"parts":[{"text":"done"}]}}]}"#
             }
+            Protocol::VertexGenerateContent => {
+                r#"{"candidates":[{"content":{"parts":[{"text":"done"}]}}]}"#
+            }
+            Protocol::BedrockConverse => r#"{"output":{"message":{"content":[{"text":"done"}]}}}"#,
         };
         let response = protocol.parse_body(body, &[]).unwrap();
         assert!(

@@ -30,6 +30,22 @@ fn run(workspace: &PathBuf, args: &[&str]) -> (bool, String, String) {
         .env_remove("GEMINI_API_KEY")
         .env_remove("GEMINI_MODEL")
         .env_remove("GEMINI_BASE_URL")
+        .env_remove("BEDROCK_BASE_URL")
+        .env_remove("BEDROCK_MODEL")
+        .env_remove("BEDROCK_REGION")
+        .env_remove("AWS_BEARER_TOKEN_BEDROCK")
+        .env_remove("AWS_ACCESS_KEY_ID")
+        .env_remove("AWS_SECRET_ACCESS_KEY")
+        .env_remove("AWS_SESSION_TOKEN")
+        .env_remove("AWS_REGION")
+        .env_remove("VERTEX_BASE_URL")
+        .env_remove("VERTEX_MODEL")
+        .env_remove("VERTEX_PROJECT")
+        .env_remove("VERTEX_LOCATION")
+        .env_remove("VERTEX_ACCESS_TOKEN")
+        .env_remove("GOOGLE_CLOUD_PROJECT")
+        .env_remove("GOOGLE_CLOUD_LOCATION")
+        .env_remove("GOOGLE_ACCESS_TOKEN")
         .env_remove("TRIT_PROTOCOL")
         .env_remove("TRIT_API_KEY")
         .env_remove("TRIT_MODEL")
@@ -87,13 +103,68 @@ fn unknown_protocol_lists_supported_names() {
             "--provider",
             "openai",
             "--protocol",
-            "bedrock",
+            "bogus-protocol",
         ],
     );
     assert!(!ok, "未知协议必须 fail closed");
     assert!(stderr.contains("unknown protocol"), "{stderr}");
     assert!(stderr.contains("anthropic-messages"), "{stderr}");
     assert!(stderr.contains("gemini-generate-content"), "{stderr}");
+    assert!(stderr.contains("bedrock-converse"), "{stderr}");
+    assert!(stderr.contains("vertex-generate-content"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn bedrock_without_any_credentials_names_both_options() {
+    let workspace = temp_workspace("bedrock-key");
+    let (ok, _stdout, stderr) = run(
+        &workspace,
+        &[
+            "run",
+            "--task",
+            "t",
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--protocol",
+            "bedrock-converse",
+        ],
+    );
+    assert!(!ok, "没有任何凭据必须 fail closed");
+    assert!(stderr.contains("AWS_BEARER_TOKEN_BEDROCK"), "{stderr}");
+    assert!(stderr.contains("AWS_ACCESS_KEY_ID"), "{stderr}");
+    assert!(stderr.contains("AWS_SECRET_ACCESS_KEY"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn vertex_without_project_names_the_missing_variable() {
+    let workspace = temp_workspace("vertex-project");
+    let (ok, _stdout, stderr) = run(
+        &workspace,
+        &[
+            "run",
+            "--task",
+            "t",
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--protocol",
+            "vertex-generate-content",
+        ],
+    );
+    assert!(
+        !ok,
+        "缺 project 必须 fail closed，不能拼出 /projects//locations"
+    );
+    assert!(stderr.contains("VERTEX_PROJECT"), "{stderr}");
+    assert!(
+        !stderr.contains("OPENAI_API_KEY"),
+        "不能悄悄回落到别家凭据: {stderr}"
+    );
     let _ = std::fs::remove_dir_all(&workspace);
 }
 
