@@ -299,6 +299,7 @@ fn describe(event: &SessionEvent) -> (&'static str, Option<String>, Option<bool>
         SessionEvent::CompletionClaimed { .. } => ("completion_claimed", None, None, None),
         SessionEvent::Judgment { .. } => ("judgment", None, None, None),
         SessionEvent::TurnFinished { .. } => ("turn_finished", None, None, None),
+        SessionEvent::TurnCancelled { .. } => ("turn_cancelled", None, None, None),
         SessionEvent::GateChain { status, .. } => ("gate_chain", None, None, Some(status.clone())),
     }
 }

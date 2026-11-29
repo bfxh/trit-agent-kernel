@@ -95,3 +95,40 @@ fn session_status_handles_missing_session_and_bad_args() {
     );
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn session_status_counts_cancelled_turn_without_metrics() {
+    let root = root("cancelled");
+    let path = root.join("session.jsonl");
+    let mut log = SessionLog::open(&path).unwrap();
+    log.append(SessionEvent::TurnStarted {
+        task: "headless".into(),
+        objective: "write a file".into(),
+        max_steps: 4,
+    })
+    .unwrap();
+    log.append(SessionEvent::Proposal {
+        step: 0,
+        tool_calls: 0,
+        completion: false,
+        usage: Default::default(),
+        text: None,
+        reasoning: None,
+        context: None,
+    })
+    .unwrap();
+    log.append(SessionEvent::TurnCancelled {
+        step: 0,
+        reason: Some("ctrl-c".into()),
+    })
+    .unwrap();
+    drop(log);
+
+    let (code, value) = run(&path);
+    assert_eq!(code, Some(0), "{value}");
+    assert_eq!(value["turns"], 1);
+    // 取消走错误路径，不产出 TurnOutcome，因此没有 metrics。
+    assert_eq!(value["latest_metrics"], Value::Null);
+    assert_eq!(value["gate_chains"]["blocked"], false);
+    let _ = fs::remove_dir_all(root);
+}

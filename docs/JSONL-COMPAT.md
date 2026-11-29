@@ -22,7 +22,7 @@
 | --- | --- | --- | --- | --- |
 | `.agent/write-journal.jsonl` | 1 | `schema, seq, op_id, phase, tool, at` | `call_id=""`, `paths=[]`, `lease_epoch=null`, `lease_locks=[]`, `passed=false`, `in_doubt=false`, `output=""`, `backups=[]` | 容忍 |
 | `rewind-journal.jsonl` | 1 | `schema, seq, op_id, phase, turn, at` | `paths=[]`, `backups=[]`, `backend=""`（按 files）, `backup=""`, `path=""`, `restored=[]`, `deleted=[]`, `failures=[]` | 容忍 |
-| `<session>.jsonl` | 1 | `schema, seq, event` | `event.proposal.context=null`, `event.proposal.text=null`, `event.proposal.reasoning=null`；`event.context_compacted.{retained,dropped_chars,truncated_chars,epoch_before,epoch_after,freshness}` 默认 0/null；`event.turn_finished.metrics=null`；`event.gate_chain.{failed_at,failures,passed,blocked,unknown,skipped,report}` 默认空/0 | 不容忍 |
+| `<session>.jsonl` | 1 | `schema, seq, event` | `event.proposal.context=null`, `event.proposal.text=null`, `event.proposal.reasoning=null`；`event.context_compacted.{retained,dropped_chars,truncated_chars,epoch_before,epoch_after,freshness}` 默认 0/null；`event.turn_finished.metrics=null`；`event.turn_cancelled.reason=null`；`event.gate_chain.{failed_at,failures,passed,blocked,unknown,skipped,report}` 默认空/0 | 不容忍 |
 
 说明：
 

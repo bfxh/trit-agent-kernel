@@ -618,6 +618,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
     workspace.forbid_hardlinks = !allow_hardlinks;
     let session_path = session.clone();
+    let cancel = trit_orch::CancelToken::new();
+    // Ctrl-C 只做协作式取消；安装失败（例如已安装）不阻止执行。
+    let _ = trit_host::cancel_guard::install(cancel.clone());
     let mut config = HeadlessConfig {
         workspace,
         max_steps,
@@ -625,8 +628,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         context,
         write_guard: None,
         resume,
-        // CLI 的 Ctrl-C 由进程信号处理；宿主级取消令牌由 Fleet 与远程路径注入。
-        cancel: None,
+        cancel: Some(cancel),
     };
     let scripted = match provider.as_str() {
         "scripted" => {

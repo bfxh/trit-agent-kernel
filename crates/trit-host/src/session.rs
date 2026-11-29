@@ -105,6 +105,13 @@ pub enum SessionEvent {
         #[serde(default)]
         metrics: Option<TurnMetrics>,
     },
+    /// 宿主取消：回合已收口但未完成；`resume` 不会重跑。
+    TurnCancelled {
+        step: usize,
+        /// 取消来源（`ctrl-c` / `cancelled`）；旧日志缺省为 `None`。
+        #[serde(default)]
+        reason: Option<String>,
+    },
     /// 门链结论：派发前（`pre`）或 run 后复核（`post`）。
     ///
     /// 事件刻意只带判定摘要，不带完整报告；完整报告用 `report` 指向落盘路径。
@@ -460,8 +467,8 @@ impl TurnResume {
 
 /// 找出最后一个未完成 turn 的恢复点；没有未完成 turn 时返回 `None`。
 ///
-/// 只有最后一个 `TurnStarted` 之后完全没有 `TurnFinished` 才可恢复：
-/// 中途夹着已收尾的 turn 会让「同一 turn 的中间状态」失去意义。
+/// 只有最后一个 `TurnStarted` 之后完全没有 `TurnFinished` / `TurnCancelled`
+/// 才可恢复：中途夹着已收尾（含取消）的 turn 会让「同一 turn 的中间状态」失去意义。
 pub fn resume_turn(records: &[SessionRecord]) -> Result<Option<TurnResume>, AgentError> {
     let Some(start) = records
         .iter()
@@ -470,10 +477,12 @@ pub fn resume_turn(records: &[SessionRecord]) -> Result<Option<TurnResume>, Agen
         return Ok(None);
     };
     let tail = &records[start..];
-    if tail
-        .iter()
-        .any(|record| matches!(record.event, SessionEvent::TurnFinished { .. }))
-    {
+    if tail.iter().any(|record| {
+        matches!(
+            record.event,
+            SessionEvent::TurnFinished { .. } | SessionEvent::TurnCancelled { .. }
+        )
+    }) {
         return Ok(None);
     }
     let Some(SessionEvent::TurnStarted {

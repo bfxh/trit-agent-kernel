@@ -70,6 +70,7 @@ pub const SESSION_LOG_LAYOUT: JsonlLayout = JsonlLayout {
         "event.context_compacted.epoch_after",
         "event.context_compacted.freshness",
         "event.turn_finished.metrics",
+        "event.turn_cancelled.reason",
         "event.gate_chain.failed_at",
         "event.gate_chain.failures",
         "event.gate_chain.passed",

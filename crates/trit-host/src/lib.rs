@@ -1017,6 +1017,13 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
 
         for step in start_step..self.max_steps {
             if self.cancelled() {
+                self.log(
+                    &mut session,
+                    SessionEvent::TurnCancelled {
+                        step,
+                        reason: Some("cancelled".into()),
+                    },
+                )?;
                 return Err(AgentError::Cancelled);
             }
             context.step = step;
@@ -1091,6 +1098,13 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             let proposal = self.model.proposal(&brief, &context)?;
             // 模型调用返回后立刻检查取消：已取消的 turn 不再启动任何工具。
             if self.cancelled() {
+                self.log(
+                    &mut session,
+                    SessionEvent::TurnCancelled {
+                        step,
+                        reason: Some("cancelled".into()),
+                    },
+                )?;
                 return Err(AgentError::Cancelled);
             }
             self.log(
@@ -1241,6 +1255,46 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                 }
             }
             if self.cancelled() {
+                // 并行批次：请求已落盘、效果已置 Sending 但尚未执行；补记 in_doubt
+                // 并把账本保守记为 Unknown，避免下一轮重派已可能产生的副作用。
+                if parallel_batch {
+                    for (index, request) in proposal.tool_calls.iter().enumerate() {
+                        if receipts
+                            .iter()
+                            .any(|outcome| outcome.call_id == request.call_id)
+                        {
+                            continue;
+                        }
+                        let outcome = ToolOutcome {
+                            call_id: request.call_id.clone(),
+                            tool: request.tool.clone(),
+                            command: request.command.clone(),
+                            passed: false,
+                            assertions: 0,
+                            written_paths: Vec::new(),
+                            in_doubt: true,
+                            output: "turn cancelled: outcome unknown".into(),
+                        };
+                        self.log(
+                            &mut session,
+                            SessionEvent::ToolCompleted {
+                                step,
+                                outcome: outcome.clone(),
+                            },
+                        )?;
+                        self.context_projection.append(step, &outcome);
+                        if let Some(Some(attempt)) = prepared_attempts.get(index) {
+                            ledger.mark_unknown(attempt)?;
+                        }
+                    }
+                }
+                self.log(
+                    &mut session,
+                    SessionEvent::TurnCancelled {
+                        step,
+                        reason: Some("cancelled".into()),
+                    },
+                )?;
                 return Err(AgentError::Cancelled);
             }
             let mut batched = if parallel_batch {
@@ -1253,6 +1307,18 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                 Vec::new()
             };
             for (index, request) in proposal.tool_calls.iter().enumerate() {
+                // 非并行路径逐条执行：每条请求前检查取消；并行批次已在执行前统一检查，
+                // 这里不能提前返回，否则会丢掉已执行批次的回执。
+                if !parallel_batch && self.cancelled() {
+                    self.log(
+                        &mut session,
+                        SessionEvent::TurnCancelled {
+                            step,
+                            reason: Some("cancelled".into()),
+                        },
+                    )?;
+                    return Err(AgentError::Cancelled);
+                }
                 if !parallel_batch {
                     self.log(
                         &mut session,
@@ -1735,7 +1801,7 @@ pub mod appcontainer;
 mod auth;
 pub mod background;
 pub mod browser;
-mod cancel_guard;
+pub mod cancel_guard;
 pub mod checkpoint;
 pub mod child_env;
 pub mod concurrency_limit;

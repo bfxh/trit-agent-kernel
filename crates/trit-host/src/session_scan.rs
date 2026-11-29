@@ -502,6 +502,13 @@ fn scan_session(path: &Path) -> Result<SessionEntry, AgentError> {
                         }
                         open_turn = false;
                     }
+                    SessionEvent::TurnCancelled { .. } => {
+                        if let Some(task) = tasks.last_mut() {
+                            task.complete = false;
+                            task.finished = true;
+                        }
+                        open_turn = false;
+                    }
                     SessionEvent::ToolCompleted { outcome, .. } if outcome.in_doubt => {
                         in_doubt += 1
                     }

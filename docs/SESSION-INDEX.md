@@ -12,7 +12,7 @@
 | 表 | 列 | 说明 |
 | --- | --- | --- |
 | `meta` | `key`, `value` | `schema`、`source`（来源 JSONL）、`last_seq` |
-| `records` | `seq`, `turn`, `kind`, `tool`, `passed`, `gate_status` | 一行一个事件；`kind` 与 JSONL 的 `type` 一致；`tool` 取 tool_requested / tool_completed |
+| `records` | `seq`, `turn`, `kind`, `tool`, `passed`, `gate_status` | 一行一个事件；`kind` 与 JSONL 的 `type` 一致；`tool` 取 tool_requested / tool_completed；`turn_cancelled` 表示取消收口 |
 | `turns` | `turn`, `task`, `started_seq`, `finished_seq`, `steps`, `complete` | `turn` 从 1 开始；首个 `turn_started` 之前的事件记在 turn 0 |
 
 `passed` 只对 `tool_completed` 有意义（1/0/NULL）；`gate_status` 只对 `gate_chain`
