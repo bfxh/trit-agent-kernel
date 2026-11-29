@@ -353,6 +353,19 @@ pub fn state_layer(records: &[SessionRecord]) -> StateLayer {
                 }
                 current = None;
             }
+            SessionEvent::TurnCancelled { .. } => {
+                if current.is_none() {
+                    validation.push(
+                        StateIssueCode::FinishedWithoutStart,
+                        StateIssueSeverity::Error,
+                        record.seq,
+                        "turn cancelled without a start".into(),
+                    );
+                    continue;
+                }
+                layer.state = AgentState::Failed;
+                current = None;
+            }
             SessionEvent::PrefixChanged { .. } => {}
             SessionEvent::ContextFreshnessRecovered {
                 epoch, freshness, ..
@@ -464,6 +477,31 @@ mod tests {
                 },
             },
         )
+    }
+
+    #[test]
+    fn turn_cancelled_closes_progress_without_warning() {
+        let state = state_layer(&[
+            started(1),
+            proposal(2, 0, 0, false),
+            record(
+                3,
+                SessionEvent::TurnCancelled {
+                    step: 0,
+                    reason: Some("cancelled".into()),
+                },
+            ),
+        ]);
+        assert!(state.in_progress.is_none());
+        assert_eq!(state.state, AgentState::Failed);
+        assert!(
+            !state
+                .validation
+                .issues
+                .iter()
+                .any(|issue| matches!(issue.code, StateIssueCode::UnfinishedTurn)),
+            "取消收口后不得再报 UnfinishedTurn"
+        );
     }
 
     #[test]

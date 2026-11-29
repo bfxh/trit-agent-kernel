@@ -777,3 +777,188 @@ fn event_kind(event: &trit_host::session::SessionEvent) -> &'static str {
         _ => "other",
     }
 }
+
+#[test]
+fn cancelled_turn_records_turn_cancelled_in_session() {
+    let root = temp_workspace("cancel-session");
+    let session = root.join("session.jsonl");
+    let cancel = trit_orch::CancelToken::new();
+    cancel.cancel();
+    let model = ScriptedModel::new(vec![Proposal {
+        tool_calls: vec![ToolRequest::write("w1", "write_file", "a.txt", "hello")],
+        ..Proposal::default()
+    }]);
+    let mut workspace = WorkspaceConfig::new(&root);
+    workspace.allow_write = true;
+    let error = run_headless(
+        turn(),
+        model,
+        HeadlessConfig {
+            workspace,
+            max_steps: 2,
+            session: Some(session.clone()),
+            context: trit_host::ContextPolicy::default(),
+            write_guard: None,
+            resume: false,
+            cancel: Some(cancel),
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, AgentError::Cancelled), "{error:?}");
+    let records = trit_host::SessionLog::open(&session)
+        .unwrap()
+        .load()
+        .unwrap();
+    use trit_host::session::SessionEvent;
+    assert!(
+        records
+            .iter()
+            .any(|record| matches!(record.event, SessionEvent::TurnCancelled { .. })),
+        "取消必须收口为 turn_cancelled"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 模型返回后立刻取消：不再下发任何工具请求，回合以 `turn_cancelled` 收口。
+struct CancelOnProposal {
+    token: trit_orch::CancelToken,
+    proposal: Proposal,
+}
+
+impl trit_host::Model for CancelOnProposal {
+    fn proposal(
+        &mut self,
+        _brief: &trit_orch::TaskBrief,
+        _context: &trit_host::TurnContext,
+    ) -> Result<Proposal, AgentError> {
+        self.token.cancel();
+        Ok(self.proposal.clone())
+    }
+}
+
+#[test]
+fn cancel_after_model_response_stops_before_any_tool() {
+    let root = temp_workspace("cancel-after-model");
+    let session = root.join("session.jsonl");
+    let cancel = trit_orch::CancelToken::new();
+    let model = CancelOnProposal {
+        token: cancel.clone(),
+        proposal: Proposal {
+            tool_calls: vec![ToolRequest::write("w1", "write_file", "a.txt", "hello")],
+            ..Proposal::default()
+        },
+    };
+    let mut workspace = WorkspaceConfig::new(&root);
+    workspace.allow_write = true;
+    let error = run_headless(
+        turn(),
+        model,
+        HeadlessConfig {
+            workspace,
+            max_steps: 2,
+            session: Some(session.clone()),
+            context: trit_host::ContextPolicy::default(),
+            write_guard: None,
+            resume: false,
+            cancel: Some(cancel),
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, AgentError::Cancelled), "{error:?}");
+    use trit_host::session::SessionEvent;
+    let records = trit_host::SessionLog::open(&session)
+        .unwrap()
+        .load()
+        .unwrap();
+    assert!(
+        !records
+            .iter()
+            .any(|record| matches!(record.event, SessionEvent::ToolRequested { .. })),
+        "模型返回后取消不得下发任何工具请求"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|record| matches!(record.event, SessionEvent::TurnCancelled { .. })),
+        "取消必须收口为 turn_cancelled"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 首条工具执行完毕后取消：保留该条回执，后续请求不再下发。
+struct CancelAfterFirstTool {
+    inner: LocalTools,
+    token: trit_orch::CancelToken,
+    executed: usize,
+}
+
+impl ToolExecutor for CancelAfterFirstTool {
+    fn execute(&mut self, request: &ToolRequest) -> Result<trit_host::ToolOutcome, AgentError> {
+        let outcome = self.inner.execute(request)?;
+        self.executed += 1;
+        if self.executed == 1 {
+            self.token.cancel();
+        }
+        Ok(outcome)
+    }
+}
+
+#[test]
+fn cancel_between_serial_tools_keeps_first_receipt_only() {
+    let root = temp_workspace("cancel-between-tools");
+    let session = root.join("session.jsonl");
+    let cancel = trit_orch::CancelToken::new();
+    let mut inner_workspace = WorkspaceConfig::new(&root);
+    inner_workspace.allow_write = true;
+    inner_workspace.allow_shell = true;
+    inner_workspace.allow_unsandboxed_shell = true;
+    let tools = CancelAfterFirstTool {
+        inner: LocalTools::new(inner_workspace).unwrap(),
+        token: cancel.clone(),
+        executed: 0,
+    };
+    let model = ScriptedModel::new(vec![Proposal {
+        // 两条 shell 都不在并行分类里，确保走逐条检查点。
+        tool_calls: vec![
+            ToolRequest::shell("s1", "echo hello"),
+            ToolRequest::shell("s2", "echo world"),
+        ],
+        ..Proposal::default()
+    }]);
+    let mut log = trit_host::SessionLog::open(&session).unwrap();
+    let error = AgentHost::new(model, tools)
+        .with_max_steps(2)
+        .with_cancel(Some(cancel))
+        .run_turn_with_session(&turn(), &mut log)
+        .unwrap_err();
+    assert!(matches!(error, AgentError::Cancelled), "{error:?}");
+    drop(log);
+    use trit_host::session::SessionEvent;
+    let records = trit_host::SessionLog::open(&session)
+        .unwrap()
+        .load()
+        .unwrap();
+    let requested: Vec<&str> = records
+        .iter()
+        .filter_map(|record| match &record.event {
+            SessionEvent::ToolRequested { request, .. } => Some(request.call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(requested, ["s1"], "取消后不得再请求第二条工具");
+    let completed: Vec<&str> = records
+        .iter()
+        .filter_map(|record| match &record.event {
+            SessionEvent::ToolCompleted { outcome, .. } => Some(outcome.call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed, ["s1"], "第一条工具回执必须保留");
+    assert!(
+        records
+            .iter()
+            .any(|record| matches!(record.event, SessionEvent::TurnCancelled { .. })),
+        "取消必须收口为 turn_cancelled"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

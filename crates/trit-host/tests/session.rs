@@ -810,3 +810,37 @@ fn resumed_in_doubt_write_conflicts_with_open_journal_entry() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn resume_turn_refuses_cancelled_turn() {
+    let path = temp_file("resume-cancelled");
+    let mut log = SessionLog::open(&path).unwrap();
+    log.append(SessionEvent::TurnStarted {
+        task: "headless".into(),
+        objective: "write a file".into(),
+        max_steps: 4,
+    })
+    .unwrap();
+    log.append(SessionEvent::Proposal {
+        step: 0,
+        tool_calls: 0,
+        completion: false,
+        usage: HostUsage::default(),
+        text: None,
+        reasoning: None,
+        context: None,
+    })
+    .unwrap();
+    log.append(SessionEvent::TurnCancelled {
+        step: 0,
+        reason: Some("cancelled".into()),
+    })
+    .unwrap();
+    drop(log);
+    let records = SessionLog::open(&path).unwrap().load().unwrap();
+    assert!(
+        trit_host::session::resume_turn(&records).unwrap().is_none(),
+        "取消即收口，不得续跑"
+    );
+    let _ = std::fs::remove_file(&path);
+}
