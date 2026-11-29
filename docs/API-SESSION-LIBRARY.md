@@ -217,16 +217,28 @@
 1. 干活模型：`ToolTurnRunner::run_turn(objective)` 执行一轮带工具的会话
    （`SessionToolTurnRunner<M,T>` 包装 `Session::run_turn`），只产出事实
    （`ToolTurnReport { text, steps, completed, tool_calls }`）；
-2. 交互模型：`ChatDriver` 收到 `ChatTurnRequest.facts`，在 system 提示后追加一条
-   「只可解释、不可改写」的事实消息，再生成回复并跑检测。
+2. 交互模型：`ChatDriver` 收到 `ChatTurnRequest.facts`，把事实作为一条独立 user 消息
+   放在最近历史之后、本轮输入之前（前缀保持稳定，供应商的前缀缓存不被每轮事实打断），
+   再生成回复并跑检测。
 
 工具回合失败按 `chat_failed` 502 处理，不生成回复；交互话术不写进干活模型的回合上下文。
 
 响应 202，正文：
 
 ```json
-{ "accepted": true, "msg_id": "m-2" }
+{
+  "accepted": true,
+  "msg_id": "m-2",
+  "usage": {
+    "chat": { "prompt_tokens": 320, "completion_tokens": 45,
+              "prompt_tokens_details": { "cached_tokens": 256 } },
+    "detector": { "prompt_tokens": 880, "completion_tokens": 52 }
+  }
+}
 ```
+
+`usage` 是两次调用 provider 返回的原始用量（对话 / 检测各一份），供应商没返回则是 `null`；
+同一份明细还会以 `action=chat.tokens` 写进审计。前端不需要展示它，用于计费与排障。
 
 ### 3.7 语义遗漏检测器（内部契约）
 
@@ -234,6 +246,9 @@
 
 - 请求：`DetectorRequest { session_id, library, items[{item_id,title,excerpt}], reply }`
 - 提示词：`build_prompt` 固定要求「只输出 JSON 数组」，状态三值 `attended/partial/missed`，理由不超过 20 字，条目 ID 不得新增或省略
+- 预算：`max_items`（默认 32）与 `max_prompt_chars`（默认 8000，按 `title + excerpt` 累计）双重裁剪，
+  至少保留一条；裁掉的条目不送模型
+- 输出：`max_output_tokens`（默认 512）写进请求体 `max_tokens`，`None` 时不带
 - 解析：`parse_verdicts` 容忍代码块与前后话术，只取最外层 `[...]`
 - 校验：ID 必须属于请求（否则 `UnknownItem`）；同一条目不得重复（`DuplicateItem`）；状态三值（`BadStatus`）；JSON 非法（`InvalidJson`）；没有数组（`NotJson`）
 - 理由：空白填「未说明」；超过上限按字符截断并加 `…`
@@ -277,6 +292,7 @@
 | SSE 帧编码（id / event / data、心跳、重连提示） | 已实现：`session_stream.rs` |
 | HTTP/SSE 服务端（最小 HTTP/1.1、一连接一线程、CORS 预检、Bearer） | 已实现：`session_api.rs`，六条路由 + `/api/chat` 全部可访问；准入见 §7 |
 | 资源限制（连接 128 / 聊天 60 秒 30 次） | 已实现：`with_max_connections`、`with_chat_rate_limit`（429 `rate_limited`、503 `server_busy`） |
+| token 计量与输出上限 | 已实现：对话/检测两份 `usage` 进 202 响应 + `chat.tokens` 审计；对话默认 1024、检测默认 512 输出上限，检测条目另有 8000 字预算 |
 | 语义遗漏检测 | 已实现：`session_detector.rs`（提示词、宽容解析、ID/状态/理由校验、降级不覆盖旧结果） |
 | 检测器的模型调用 | 已实现：`session_detector::run`（`build_body` → provider → `parse_body`），provider 由调用方注入 |
 | 会话驱动层（交互模型） | 已实现：`session_chat.rs`；`ProviderChatDriver` 跑 history + 一次 completion + 检测 + 回看注入 |
@@ -319,6 +335,8 @@
   重连后按 `status-full` 补齐，不会把事件无限堆在内存里。
 - 消息保留最近 500 条、审计 200 条、切库历史 50 条、已解决冲突 100 条（活动冲突不受限）；
   裁剪只丢最旧，`msg_id` 由单调序号生成、不复用，旧快照加载时按现有 ID 修正序号。
+- 模型调用双向封口：对话输出默认 1024 token（`with_max_output_tokens` 可关），
+  检测输出默认 512 token，检测条目另有 8000 字预算；每轮的 `usage` 进 202 响应与 `chat.tokens` 审计。
 - 每连接一线程；SSE 心跳 15 s。
 
 仍接受的取舍：

@@ -88,6 +88,10 @@ struct RawVerdict {
 const MAX_ITEM_FIELD_CHARS: usize = 400;
 /// 模型回复的判定上限；超出部分不参与判定。
 const MAX_REPLY_CHARS: usize = 4000;
+/// 检测提示词默认条目预算：`max_items` 之外的第二道闸，按字符累计。
+pub const DEFAULT_MAX_PROMPT_CHARS: usize = 8000;
+/// 检测输出默认上限：只产出一个 JSON 数组，512 足够。
+pub const DEFAULT_DETECTOR_MAX_TOKENS: u64 = 512;
 
 fn clip(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
@@ -203,6 +207,10 @@ pub struct DetectorConfig {
     pub model: String,
     /// 每轮最多判定多少条，超出部分不送模型。
     pub max_items: usize,
+    /// 单次检测提示词的条目字符预算（`title + excerpt`）；累计超出后剩余条目不送模型。
+    pub max_prompt_chars: usize,
+    /// 输出 token 上限；`None` 交给网关默认。
+    pub max_output_tokens: Option<u64>,
     /// 理由最大字符数。
     pub max_reason_chars: usize,
     /// 采样温度；检测要求稳定，默认 0。
@@ -214,6 +222,8 @@ impl Default for DetectorConfig {
         Self {
             model: String::new(),
             max_items: 32,
+            max_prompt_chars: DEFAULT_MAX_PROMPT_CHARS,
+            max_output_tokens: Some(DEFAULT_DETECTOR_MAX_TOKENS),
             max_reason_chars: 20,
             temperature_millis: 0,
         }
@@ -257,23 +267,51 @@ impl std::fmt::Display for DetectorRunError {
 
 impl std::error::Error for DetectorRunError {}
 
+/// 按 `max_items` 与 `max_prompt_chars` 双重预算裁剪条目。
+///
+/// 至少保留一条，避免检测空转。裁掉的条目不进提示词，模型也不会返回它们；
+/// 契约里的「条目不得新增或省略」只约束已送出的条目，所以不冲突。
+fn fit_items(request: &DetectorRequest, config: &DetectorConfig) -> Vec<DetectorItem> {
+    let mut items = request.items.clone();
+    items.truncate(config.max_items.max(1));
+    if config.max_prompt_chars == 0 || items.is_empty() {
+        return items;
+    }
+    let mut used = 0usize;
+    let mut keep = 0usize;
+    for item in &items {
+        let cost = item.title.chars().count().min(MAX_ITEM_FIELD_CHARS)
+            + item.excerpt.chars().count().min(MAX_ITEM_FIELD_CHARS);
+        if keep > 0 && used.saturating_add(cost) > config.max_prompt_chars {
+            break;
+        }
+        used = used.saturating_add(cost);
+        keep += 1;
+    }
+    items.truncate(keep);
+    items
+}
+
 /// 组装 chat completions 请求体：system 约束 + user 提示词，无工具。
 pub fn build_body(request: &DetectorRequest, config: &DetectorConfig) -> serde_json::Value {
-    let prompt = if request.items.len() > config.max_items {
-        let mut trimmed = request.clone();
-        trimmed.items.truncate(config.max_items);
-        build_prompt(&trimmed)
-    } else {
-        build_prompt(request)
+    let items = fit_items(request, config);
+    let trimmed = DetectorRequest {
+        items,
+        ..request.clone()
     };
-    serde_json::json!({
+    let prompt = build_prompt(&trimmed);
+    let mut body = serde_json::json!({
         "model": config.model,
         "temperature": f64::from(config.temperature_millis) / 1000.0,
         "messages": [
             { "role": "system", "content": "你只输出 JSON 数组，不解释、不调用工具。" },
             { "role": "user", "content": prompt }
         ]
-    })
+    });
+    if let Some(max_tokens) = config.max_output_tokens {
+        body["max_tokens"] = serde_json::json!(max_tokens);
+    }
+    body
 }
 
 /// 从 provider 响应里取 `choices[0].message.content`，再按契约解析。
@@ -496,6 +534,25 @@ mod tests {
         let prompt = body["messages"][1]["content"].as_str().unwrap();
         assert!(prompt.contains("item_id=i1"));
         assert!(!prompt.contains("item_id=i2"));
+    }
+
+    #[test]
+    fn build_body_clips_items_to_prompt_budget() {
+        let mut config = config();
+        config.max_prompt_chars = 10;
+        let body = build_body(&request(), &config);
+        let prompt = body["messages"][1]["content"].as_str().unwrap();
+        assert!(prompt.contains("item_id=i1"), "至少保留一条");
+        assert!(!prompt.contains("item_id=i2"), "预算不足时后续条目被裁掉");
+    }
+
+    #[test]
+    fn build_body_sets_output_cap_and_can_disable_it() {
+        let mut config = config();
+        let body = build_body(&request(), &config);
+        assert_eq!(body["max_tokens"], DEFAULT_DETECTOR_MAX_TOKENS);
+        config.max_output_tokens = None;
+        assert!(build_body(&request(), &config).get("max_tokens").is_none());
     }
 
     #[test]
