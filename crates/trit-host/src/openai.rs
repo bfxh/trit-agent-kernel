@@ -63,7 +63,8 @@ impl ReasoningMode {
     ///
     /// 关推理的字段因协议而异：DeepSeek 与 Anthropic 都是 `thinking.type`，
     /// 百炼是顶层 `enable_thinking`，Gemini 是 `generationConfig.thinkingConfig`。
-    /// `openai-chat` 没有等价字段，直接不动。
+    /// `openai-chat` 与 `azure-openai` 没有等价字段，`openai-responses` 也没有
+    /// 关闭开关（只有 `reasoning.effort` 调档），这三种直接不动。
     pub(crate) fn apply(self, body: &mut Value, protocol: Protocol) -> bool {
         match self {
             Self::Auto | Self::TaskAuto => false,
@@ -113,15 +114,30 @@ fn disable_reasoning(body: &mut Value, protocol: Protocol) -> bool {
             body["generationConfig"]["thinkingConfig"]["thinkingBudget"] = json!(0);
             true
         }
-        // 官方 Chat Completions 没有关闭字段，不注入。
-        Protocol::OpenAiChat => false,
+        // 官方 Chat Completions（含 Azure 部署）没有关闭字段，不注入。
+        // Responses 只有 `reasoning.effort` 调档，也没有"关"的等价值。
+        Protocol::OpenAiChat | Protocol::AzureOpenAi | Protocol::OpenAiResponses => false,
     }
 }
 
 fn set_reasoning_level(body: &mut Value, protocol: Protocol, budget: u64, effort: &str) -> bool {
     match protocol {
-        Protocol::OpenAiChat | Protocol::DeepSeekChat | Protocol::DashScopeChat => {
+        Protocol::OpenAiChat
+        | Protocol::DeepSeekChat
+        | Protocol::DashScopeChat
+        | Protocol::AzureOpenAi => {
             body["reasoning_effort"] = json!(effort);
+            true
+        }
+        Protocol::OpenAiResponses => {
+            // Responses 的官方档位是 minimal/low/medium/high，没有 max；
+            // 内部最低的三档归一到这里，避免发出服务端不认的值。
+            let effort = match effort {
+                "max" => "high",
+                "minimal" => "low",
+                other => other,
+            };
+            body["reasoning"] = json!({ "effort": effort });
             true
         }
         Protocol::AnthropicMessages => {
@@ -246,6 +262,20 @@ impl OpenAiConfig {
                 "DASHSCOPE_MODEL",
                 "https://dashscope.aliyuncs.com/compatible-mode/v1",
             ),
+            // Responses 与 Chat 共用 OpenAI 凭据，只是路径不同；必须显式选协议。
+            Protocol::OpenAiResponses => (
+                "OPENAI_BASE_URL",
+                "OPENAI_API_KEY",
+                "OPENAI_MODEL",
+                "https://api.openai.com/v1",
+            ),
+            // Azure 没有通用默认主机：resource 名由用户提供，必须显式配置。
+            Protocol::AzureOpenAi => (
+                "AZURE_OPENAI_BASE_URL",
+                "AZURE_OPENAI_API_KEY",
+                "AZURE_OPENAI_MODEL",
+                "",
+            ),
             Protocol::AnthropicMessages => (
                 "ANTHROPIC_BASE_URL",
                 "ANTHROPIC_API_KEY",
@@ -271,8 +301,29 @@ impl OpenAiConfig {
                 protocol.as_str()
             ))
         })?;
-        let base_url =
+        let mut base_url =
             env_first(&["TRIT_BASE_URL", base_env]).unwrap_or_else(|| default_base.to_owned());
+        if protocol == Protocol::AzureOpenAi {
+            if base_url.trim().is_empty() {
+                return Err(AgentError::Provider(
+                    "AZURE_OPENAI_BASE_URL is not set for protocol azure-openai; \
+                     set it to https://<resource>.openai.azure.com"
+                        .into(),
+                ));
+            }
+            // api-version 是必填 query：base 里没写就用 AZURE_OPENAI_API_VERSION，
+            // 再退到常量，保证 endpoint 拿到的 base 带上版本。
+            if !base_url.contains("api-version=") {
+                let version = std::env::var("AZURE_OPENAI_API_VERSION")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| crate::protocol::AZURE_API_VERSION.to_owned());
+                let separator = if base_url.contains('?') { '&' } else { '?' };
+                base_url.push(separator);
+                base_url.push_str("api-version=");
+                base_url.push_str(&version);
+            }
+        }
         let reasoning = match std::env::var("TRIT_REASONING") {
             Ok(name) => ReasoningMode::parse(&name)?,
             Err(_) => ReasoningMode::TaskAuto,
@@ -492,11 +543,23 @@ impl StreamingProvider for OpenAiProvider {
         on_event: &mut dyn FnMut(ProviderStreamEvent) -> Result<(), AgentError>,
     ) -> Result<ProviderResponse, AgentError> {
         let mut body = self.config.protocol.build_body(&self.config, request);
-        if self.config.protocol == Protocol::OpenAiChat {
-            body["stream"] = json!(true);
-            if self.config.stream_include_usage {
-                body["stream_options"] = json!({"include_usage": true});
+        match self.config.protocol {
+            // Chat 系（含 Azure 部署）用 body 里的 stream 开关；DeepSeek / 百炼
+            // 之前漏了这一步，会拿到普通 JSON 却按 SSE 解析。
+            Protocol::OpenAiChat
+            | Protocol::DeepSeekChat
+            | Protocol::DashScopeChat
+            | Protocol::AzureOpenAi => {
+                body["stream"] = json!(true);
             }
+            // Responses 用同一个 stream 字段，但没有 stream_options。
+            Protocol::OpenAiResponses => body["stream"] = json!(true),
+            // Anthropic 需要显式 stream；Gemini 由端点 `:streamGenerateContent` 表达。
+            Protocol::AnthropicMessages => body["stream"] = json!(true),
+            Protocol::GeminiGenerateContent => {}
+        }
+        if self.config.protocol == Protocol::OpenAiChat && self.config.stream_include_usage {
+            body["stream_options"] = json!({"include_usage": true});
         }
         let response = self.post_raw(&body, true)?;
         let mut decoder = self.config.protocol.stream_decoder();
@@ -1626,6 +1689,14 @@ mod tests {
         assert!(openai.get("thinking").is_none());
         assert!(openai.get("enable_thinking").is_none());
 
+        // Azure 与 Responses 同样没有关闭开关。
+        let mut azure = json!({ "model": "m" });
+        assert!(!ReasoningMode::Disabled.apply(&mut azure, Protocol::AzureOpenAi));
+        assert!(azure.get("thinking").is_none());
+        let mut responses = json!({ "model": "m" });
+        assert!(!ReasoningMode::Disabled.apply(&mut responses, Protocol::OpenAiResponses));
+        assert!(responses.get("reasoning").is_none());
+
         let mut auto = json!({ "model": "m" });
         assert!(!ReasoningMode::Auto.apply(&mut auto, Protocol::DeepSeekChat));
         assert!(auto.get("thinking").is_none());
@@ -1648,6 +1719,19 @@ mod tests {
         let mut dashscope = json!({});
         assert!(ReasoningMode::Max.apply(&mut dashscope, Protocol::DashScopeChat));
         assert_eq!(dashscope["reasoning_effort"], "max");
+
+        // Responses 用 reasoning.effort 对象，max 归一成官方支持的 high。
+        let mut responses = json!({});
+        assert!(ReasoningMode::Max.apply(&mut responses, Protocol::OpenAiResponses));
+        assert_eq!(responses["reasoning"]["effort"], "high");
+        let mut responses_low = json!({});
+        assert!(ReasoningMode::Low.apply(&mut responses_low, Protocol::OpenAiResponses));
+        assert_eq!(responses_low["reasoning"]["effort"], "low");
+
+        // Azure 跑的是 OpenAI 模型，字段与 Chat 相同。
+        let mut azure = json!({});
+        assert!(ReasoningMode::High.apply(&mut azure, Protocol::AzureOpenAi));
+        assert_eq!(azure["reasoning_effort"], "high");
     }
 
     #[test]

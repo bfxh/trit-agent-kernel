@@ -10,27 +10,37 @@
 | `openai-chat`（默认） | `openai` | `{base}/chat/completions` | `Authorization: Bearer <key>` |
 | `deepseek-chat` | `deepseek` | `{base}/chat/completions`（默认 `https://api.deepseek.com`） | `Authorization: Bearer <key>` |
 | `dashscope-chat` | `dashscope` | `{base}/chat/completions`（默认 `https://dashscope.aliyuncs.com/compatible-mode/v1`） | `Authorization: Bearer <key>` |
+| `openai-responses` | `openai` | `{base}/responses`（base 默认 `https://api.openai.com/v1`） | `Authorization: Bearer <key>` |
+| `azure-openai` | `azure` | `{host}/openai/deployments/{deployment}/chat/completions?api-version=...` | `api-key: <key>` |
 | `anthropic-messages` | `anthropic` | `{base}/v1/messages`（base 带 `/v1` 不重复） | `x-api-key: <key>` + `anthropic-version: 2023-06-01` |
 | `gemini-generate-content` | `gemini` | `{base}/v1beta/models/{model}:generateContent`（流式 `:streamGenerateContent?alt=sse`） | `x-goog-api-key: <key>` |
 
 别名：`openai`、`chat-completions`；`deepseek`、`deepseek-chat`、`deepseek-reasoner`；
 `dashscope`、`bailian`、`aliyun`、`qwen`；
+`openai-responses`、`responses`、`v1-responses`；`azure`、`azure-openai`、`azure-chat`；
 `anthropic`、`claude`；`gemini`、`google`、`generate-content`。
+
+`openai-responses` 不参与 base_url 推断：同一个 `api.openai.com` 既能走 Chat 也能走
+Responses，猜错会静默换掉请求形状，必须显式指定（`--provider openai --protocol openai-responses`）。
 
 ## 2. 环境变量
 
 通用变量优先，其次才是厂商前缀：
 
-| 用途 | 通用 | OpenAI | DeepSeek | DashScope | Anthropic | Gemini |
-| --- | --- | --- | --- | --- | --- | --- |
-| API key | `TRIT_API_KEY` | `OPENAI_API_KEY` | `DEEPSEEK_API_KEY` | `DASHSCOPE_API_KEY` | `ANTHROPIC_API_KEY` | `GEMINI_API_KEY` |
-| 模型 | `TRIT_MODEL` | `OPENAI_MODEL` | `DEEPSEEK_MODEL` | `DASHSCOPE_MODEL` | `ANTHROPIC_MODEL` | `GEMINI_MODEL` |
-| 端点 | `TRIT_BASE_URL` | `OPENAI_BASE_URL` | `DEEPSEEK_BASE_URL` | `DASHSCOPE_BASE_URL` | `ANTHROPIC_BASE_URL` | `GEMINI_BASE_URL` |
+| 用途 | 通用 | OpenAI | DeepSeek | DashScope | Azure | Anthropic | Gemini |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| API key | `TRIT_API_KEY` | `OPENAI_API_KEY` | `DEEPSEEK_API_KEY` | `DASHSCOPE_API_KEY` | `AZURE_OPENAI_API_KEY` | `ANTHROPIC_API_KEY` | `GEMINI_API_KEY` |
+| 模型 | `TRIT_MODEL` | `OPENAI_MODEL` | `DEEPSEEK_MODEL` | `DASHSCOPE_MODEL` | `AZURE_OPENAI_MODEL`（deployment 名） | `ANTHROPIC_MODEL` | `GEMINI_MODEL` |
+| 端点 | `TRIT_BASE_URL` | `OPENAI_BASE_URL` | `DEEPSEEK_BASE_URL` | `DASHSCOPE_BASE_URL` | `AZURE_OPENAI_BASE_URL`（必填） | `ANTHROPIC_BASE_URL` | `GEMINI_BASE_URL` |
+| API 版本 | — | — | — | — | `AZURE_OPENAI_API_VERSION`（默认 `2024-10-21`） | — | — |
 
 - `TRIT_PROTOCOL` 可强制协议（优先级高于 `--provider` 推断与 base_url 推断）。
 - 没显式指定协议时按 base_url 主机推断：含 `deepseek` → DeepSeek Chat；含 `dashscope` 或
-  `bailian` → DashScope Chat；含 `anthropic` → Anthropic Messages；含
-  `generativelanguage.googleapis.com` → Gemini；其他（含自建网关）→ OpenAI Chat。
+  `bailian` → DashScope Chat；含 `openai.azure.com` → Azure OpenAI；含 `anthropic` →
+  Anthropic Messages；含 `generativelanguage.googleapis.com` → Gemini；其他（含自建网关）→
+  OpenAI Chat。
+- Azure 的 `AZURE_OPENAI_BASE_URL` 没有默认值（resource 名因账号而异），缺了直接失败并说明
+  该配哪个变量；base 里若已带 `api-version=` 则以它为准，不再追加。
 - 缺 key 或 model 一律 fail closed，报错里点明该配哪个变量，**不会**回落到别家凭据。
 
 ## 3. 用法
@@ -55,6 +65,15 @@ DEEPSEEK_API_KEY=... DEEPSEEK_MODEL=deepseek-chat \
 DASHSCOPE_API_KEY=... DASHSCOPE_MODEL=qwen-plus \
   trit-host run --task "fix the bug" --workspace . --provider dashscope
 
+# OpenAI Responses API：同一套 OPENAI_* 凭据，协议必须显式选
+OPENAI_API_KEY=... OPENAI_MODEL=gpt-5 \
+  trit-host run --task "fix the bug" --workspace . --provider openai --protocol responses
+
+# Azure OpenAI：base 必填，model 填 deployment 名
+AZURE_OPENAI_BASE_URL=https://myres.openai.azure.com \
+AZURE_OPENAI_API_KEY=... AZURE_OPENAI_MODEL=my-gpt4o-deploy \
+  trit-host run --task "fix the bug" --workspace . --provider azure
+
 # 自建 OpenAI 兼容网关；显式固定协议
 TRIT_API_KEY=... TRIT_MODEL=my-model TRIT_BASE_URL=https://gw.internal/v1 \
 TRIT_PROTOCOL=openai-chat trit-host run --task "..." --workspace .
@@ -64,14 +83,19 @@ TRIT_API_KEY=... TRIT_MODEL=claude-x TRIT_BASE_URL=https://api.anthropic.com \
   trit-host run --task "..." --workspace .
 ```
 
-`plan-exec` 同样支持 `--provider openai|deepseek|dashscope|anthropic|gemini` 与 `--protocol`。
+`plan-exec` 同样支持 `--provider openai|deepseek|dashscope|azure|anthropic|gemini` 与 `--protocol`。
 
 ## 4. 请求体差异
 
 以 OpenAI Chat 请求体为中间态再转换，避免多份 prompt 构造各自漂移：
 
-- OpenAI / DeepSeek / DashScope：`messages[{role:system},{role:user}]`，`tools[].type=function`，
-  `tool_choice=auto`，流式用 `stream: true` 与 `stream_options.include_usage`。
+- OpenAI / DeepSeek / DashScope / Azure：`messages[{role:system},{role:user}]`，
+  `tools[].type=function`，`tool_choice=auto`，流式用 `stream: true` 与
+  `stream_options.include_usage`（仅 `openai-chat`）。
+- Responses：顶层 `instructions`（system）+ `input[{role:user,content[{type:input_text}]}]`，
+  `tools` 摊平成 `{type,name,description,parameters}`（没有 `function` 包一层），
+  `max_output_tokens`，流式 `stream: true`，档位走 `reasoning.effort`。
+  Responses 没有 `messages`，也没有 `max_tokens` 字段。
 - Anthropic：顶层 `system` 字符串 + `max_tokens`（必填，默认 4096）+ `messages[0].content[0].type=text`，
   `tools[].input_schema`，`tool_choice: {"type":"auto"}`，流式用 `stream`。
 - Gemini：`systemInstruction` + `contents[0].parts[0].text`，
@@ -85,38 +109,47 @@ TRIT_API_KEY=... TRIT_MODEL=claude-x TRIT_BASE_URL=https://api.anthropic.com \
 
 | 协议 | 工具调用表示 | usage 字段 | 流式事件 |
 | --- | --- | --- | --- |
-| OpenAI | `choices[0].message.tool_calls[].function` | `prompt_tokens` / `completion_tokens` / `prompt_cache_hit_tokens` | `delta` 增量 |
+| OpenAI / Azure | `choices[0].message.tool_calls[].function` | `prompt_tokens` / `completion_tokens` / `prompt_cache_hit_tokens` | `delta` 增量 |
+| Responses | `output[].type=function_call`（`call_id` / `name` / `arguments`） | `input_tokens` / `output_tokens` / `input_tokens_details.cached_tokens` | `response.output_text.delta` / `response.output_item.added` / `response.function_call_arguments.delta` / `response.completed` |
 | Anthropic | `content[].type=tool_use`（`id` / `name` / `input`） | `input_tokens` / `output_tokens` / `cache_read_input_tokens` / `cache_creation_input_tokens` | `message_start` / `content_block_start` / `content_block_delta`（`text_delta`、`thinking_delta`、`input_json_delta`）/ `message_delta` / `message_stop` |
 | Gemini | `candidates[0].content.parts[].functionCall` | `usageMetadata.promptTokenCount` / `candidatesTokenCount` / `cachedContentTokenCount` | 每个 SSE chunk 一个 JSON，含 parts 与 finishReason |
 
-三者都把工具调用归一成 OpenAI `message.tool_calls` 后复用同一份 `parse_message`：
+所有协议都把工具调用归一成 OpenAI `message.tool_calls` 后复用同一份 `parse_message`：
 `read_file` / `write_file` / `bash` / `context_*` 的语义与 `complete_subtask` 的完成声明
-在三协议下完全一致。
+在全部协议下完全一致。
 
 usage 映射口径：
+- Responses：`prompt = input_tokens`，`completion = output_tokens`，
+  `cache_hit = input_tokens_details.cached_tokens`，`cache_miss = prompt - cached`。
 - Anthropic：`prompt = input + cache_read + cache_creation`，`cache_hit = cache_read`，
   `cache_miss = input + cache_creation`。
 - Gemini：`prompt = promptTokenCount`，`cache_hit = cachedContentTokenCount`，
   `cache_miss = prompt - cached`。
 - 缺 usage 字段时标 `estimated: true`，下游按估算处理，不当精确值结算。
 
+Responses 的 `output[]` 通常同时有文本、`function_call` 和 `reasoning` item，
+不能假设文本一定在 `output[0].content[0]`；解析时按 `type` 分派，
+文本拼 `output_text`，推理取 `reasoning.summary[].text`。
+
 ## 6. 推理强度
 
 `TRIT_REASONING` 控制是否注入推理参数，`ReasoningMode::apply` 按协议写各自的字段：
 
-| `TRIT_REASONING` | OpenAI Chat | DeepSeek Chat | DashScope Chat | Anthropic Messages | Gemini |
-| --- | --- | --- | --- | --- | --- |
-| `auto` | 不注入 | 不注入 | 不注入 | 不注入 | 不注入 |
-| `off` | 不注入（无关闭字段） | `thinking:{"type":"disabled"}` | `enable_thinking:false` | `thinking:{"type":"disabled"}` | `thinkingConfig.thinkingBudget:0` |
-| `low` | `reasoning_effort:low` | `reasoning_effort:low` | `reasoning_effort:low` | `thinking:{type:enabled,budget_tokens:1024}` | `thinkingBudget:1024` |
-| `high` | `reasoning_effort:high` | `reasoning_effort:high` | `reasoning_effort:high` | `budget_tokens:4096` | `thinkingBudget:4096` |
-| `max` | `reasoning_effort:max` | `reasoning_effort:max` | `reasoning_effort:max` | `budget_tokens:16384` | `thinkingBudget:16384` |
-| `task`（默认） | 不注入 | 按任务打分自动选档 | 按任务打分自动选档 | 按任务打分自动选档 | 按任务打分自动选档 |
+| `TRIT_REASONING` | OpenAI Chat / Azure | DeepSeek Chat | DashScope Chat | Responses | Anthropic Messages | Gemini |
+| --- | --- | --- | --- | --- | --- | --- |
+| `auto` | 不注入 | 不注入 | 不注入 | 不注入 | 不注入 | 不注入 |
+| `off` | 不注入（无关闭字段） | `thinking:{"type":"disabled"}` | `enable_thinking:false` | 不注入（无关闭字段） | `thinking:{"type":"disabled"}` | `thinkingConfig.thinkingBudget:0` |
+| `low` | `reasoning_effort:low` | `reasoning_effort:low` | `reasoning_effort:low` | `reasoning:{"effort":"low"}` | `thinking:{type:enabled,budget_tokens:1024}` | `thinkingBudget:1024` |
+| `high` | `reasoning_effort:high` | `reasoning_effort:high` | `reasoning_effort:high` | `reasoning:{"effort":"high"}` | `budget_tokens:4096` | `thinkingBudget:4096` |
+| `max` | `reasoning_effort:max` | `reasoning_effort:max` | `reasoning_effort:max` | `reasoning:{"effort":"high"}` | `budget_tokens:16384` | `thinkingBudget:16384` |
+| `task`（默认） | 不注入 | 按任务打分自动选档 | 按任务打分自动选档 | 按任务打分自动选档 | 按任务打分自动选档 | 按任务打分自动选档 |
 
 - `task` 只在有任务上下文的 `Provider::complete` 生效；`complete_chat` 走
   `ReasoningMode::without_task_context()`，一律落到 `off`。
-- `Protocol::supports_reasoning_control()`：除 `openai-chat` 外都为 true；不支持的协议在
-  `task` 下直接返回 `auto`。
+- `Protocol::supports_reasoning_control()`：`openai-chat` 与 `azure-openai` 为 false
+  （没有关闭字段）；其余为 true。不支持的协议在 `task` 下直接返回 `auto`。
+- Responses 的官方档位只有 `minimal` / `low` / `medium` / `high`：内部 `max` 归一成
+  `high`，不会把服务端不认的 `max` 发出去。
 - 百炼的 `enable_thinking` 优先级高于 `reasoning_effort`；部分 qwen3.5–3.8 系列默认开思考，
   想关必须显式 `off`。智谱 GLM（百炼内）的 `reasoning_effort` 取值依模型而异，
   `glm-5.3` 不支持关闭思考。
@@ -130,9 +163,14 @@ usage 映射口径：
 - Gemini 的 function call 没有 id，适配层生成 `gemini-call-<n>`；会话与回执按该 id 对齐。
 - Gemini 的 JSON Schema 子集比 OpenAI 窄：动态工具若用到 `additionalProperties` 等关键字，
   需要在上游 schema 里先降级，否则可能被服务端拒绝。
+- Azure 的 `model` 字段仍会写入请求体，但真正决定模型的是 deployment 路径；
+  deployment 名要填在 `AZURE_OPENAI_MODEL`（不是底层模型名）。
+- Responses 的 `output[]` 顺序不稳定，文本/工具/推理三类 item 都可能出现；
+  `arguments` 可能是字符串也可能是对象，两种都接受。
+- Responses 的流式事件带 `event:` 行，但部分网关只发 `data:` JSON；解码器优先看
+  `event`，缺失时退回 JSON 里的 `type` 字段。
 - 流式只在显式调用 `complete_stream` 时启用；同步 `complete` 行为不变。
-- 不支持 Bedrock / Vertex 专属协议、OpenAI Responses API、Azure OpenAI；未知 `--protocol`
-  直接报错并列出支持项。
+- 不支持 Bedrock / Vertex 专属协议；未知 `--protocol` 直接报错并列出支持项。
 
 ## 8. 检查
 

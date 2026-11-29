@@ -418,6 +418,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             "gemini" => Protocol::GeminiGenerateContent,
             "deepseek" => Protocol::DeepSeekChat,
             "dashscope" => Protocol::DashScopeChat,
+            "azure" => Protocol::AzureOpenAi,
             _ => Protocol::OpenAiChat,
         },
     };
@@ -644,7 +645,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .map_err(|error| fail(format!("parse script: {error}")))?,
             )
         }
-        "openai" | "anthropic" | "gemini" | "deepseek" | "dashscope" => {
+        "openai" | "anthropic" | "gemini" | "deepseek" | "dashscope" | "azure" => {
             if script.is_some() {
                 return Err(fail(format!(
                     "--script is not used with --provider {provider}"
@@ -1398,7 +1399,7 @@ fn usage() {
          [--alignment-changed <path>] [--alignment-changed-set] \\\n    \
          [--alignment-no-git-changed] [--gate-chain-post] \\\n    \
          [--gate-chain-report <path>] [--gate-chain-post-report <path>]] \\\n    \
-         [--provider scripted|openai|anthropic|gemini|deepseek|dashscope] [--protocol <name>] [--script <proposals.json>] \\\n    \
+         [--provider scripted|openai|anthropic|gemini|deepseek|dashscope|azure] [--protocol <name>] [--script <proposals.json>] \\\n    \
          [--max-steps N] [--allow-write] [--session <jsonl>] [--resume] \\\n    \
          [--checkpoint-dir <dir> [--checkpoint-backend files|git] [--checkpoint-retain N]] \\\n    \
          [--allow-shell (--sandbox <program> [--sandbox-arg <arg>...] | --allow-unsandboxed-shell)] \\\n    \
@@ -1432,6 +1433,12 @@ fn usage() {
          (optionally DEEPSEEK_BASE_URL).\n\
          dashscope: Alibaba Bailian (DashScope) OpenAI-compatible API; set\n\
          DASHSCOPE_API_KEY / DASHSCOPE_MODEL (optionally DASHSCOPE_BASE_URL).\n\
+         azure:    Azure OpenAI deployments; AZURE_OPENAI_BASE_URL is required\n\
+         (https://<resource>.openai.azure.com); set AZURE_OPENAI_API_KEY /\n\
+         AZURE_OPENAI_MODEL (deployment name), optionally AZURE_OPENAI_API_VERSION.\n\
+         --protocol also accepts openai-responses (OpenAI /v1/responses API)\n\
+         and azure-openai; for Responses use --provider openai --protocol\n\
+         openai-responses, since api.openai.com cannot be inferred.\n\
          --protocol overrides the protocol otherwise inferred from --provider;\n\
          TRIT_PROTOCOL / TRIT_API_KEY / TRIT_MODEL / TRIT_BASE_URL work for any protocol.\n\
          Writes are disabled unless --allow-write; links are rejected unless --allow-hardlinks.\n\
@@ -3730,6 +3737,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         && provider != "gemini"
         && provider != "deepseek"
         && provider != "dashscope"
+        && provider != "azure"
     {
         return Err(fail(format!("plan-exec: bad --provider {provider}")));
     }
@@ -3745,6 +3753,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             "gemini" => Protocol::GeminiGenerateContent,
             "deepseek" => Protocol::DeepSeekChat,
             "dashscope" => Protocol::DashScopeChat,
+            "azure" => Protocol::AzureOpenAi,
             _ => Protocol::OpenAiChat,
         },
     };
