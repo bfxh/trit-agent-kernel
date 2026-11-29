@@ -172,6 +172,8 @@ fn route_matches_golden_table() {
 
 #[test]
 fn route_matches_session_api_table() {
+    assert_eq!(route("POST", "/api/session").unwrap(), Route::CreateSession);
+    assert_eq!(route("GET", "/api/session").unwrap_err().status, 405);
     assert_eq!(
         route("GET", "/api/session/s1").unwrap(),
         Route::ApiSession("s1".into())

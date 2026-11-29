@@ -86,6 +86,8 @@ pub enum Route {
     Turn,
     /// `GET /v1/events`（SSE）。
     Events,
+    /// `POST /api/session`：创建会话（显式库对象或经 resolver 解析 `library_id`）。
+    CreateSession,
     /// `GET /api/session/{session_id}`。
     ApiSession(String),
     /// `POST /api/session/{session_id}/switch-library`。
@@ -176,6 +178,7 @@ pub fn route(method: &str, path: &str) -> Result<Route, ServeError> {
         ("GET", "/v1/session/status") => Ok(Route::SessionStatus),
         ("POST", "/v1/turn") => Ok(Route::Turn),
         ("GET", "/v1/events") => Ok(Route::Events),
+        ("POST", "/api/session") => Ok(Route::CreateSession),
         ("POST", "/api/chat") => Ok(Route::ApiChat),
         (method, path) if path.starts_with("/api/session/") => session_api_route(method, path),
         (method, known) if is_known_path(known) => {
@@ -222,7 +225,7 @@ fn is_known_session_action(action: &str) -> bool {
 fn is_known_path(path: &str) -> bool {
     matches!(
         path,
-        "/health" | "/v1/session/status" | "/v1/turn" | "/v1/events" | "/api/chat"
+        "/health" | "/v1/session/status" | "/v1/turn" | "/v1/events" | "/api/chat" | "/api/session"
     ) || path.starts_with("/api/session/")
 }
 
