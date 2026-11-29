@@ -132,3 +132,8 @@ cargo run -q -p trit-host --example frontend_gate -- \
 - 能力表：从 `--matrix` 生成，不手抄。
 - 对拍记录：golden 报告的实际输出；契约/高压测试命令与退出码。
 - 回退说明：锁住/回退时用户看到什么、owner 收到什么。
+
+## 相关交接包
+
+- 交互模型与会话状态面板（双模型分工、消息着色、提醒分级、回看）：
+  [B-INTERACTION-MODEL-HANDOFF.md](B-INTERACTION-MODEL-HANDOFF.md)。
