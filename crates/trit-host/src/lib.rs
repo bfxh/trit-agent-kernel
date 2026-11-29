@@ -1842,6 +1842,7 @@ pub mod separation;
 pub mod serve;
 pub mod session;
 pub mod session_advance;
+pub mod session_api;
 pub mod session_archive;
 pub mod session_callback;
 pub mod session_detector;
@@ -1978,6 +1979,7 @@ pub use session::{
 pub use session_advance::{
     AdvanceDial, AdvanceOptions, AdvanceReport, SESSION_ADVANCE_SCHEMA, advance, plan_from_scan,
 };
+pub use session_api::{LibraryResolver, SessionApiServer};
 pub use session_archive::{
     ArchiveCandidate, ArchiveOptions, ArchiveReport, ArchiveSummary, run_archive,
 };
@@ -1986,7 +1988,8 @@ pub use session_callback::{
     DelegationResult, SESSION_CALLBACK_SCHEMA, callback_sessions,
 };
 pub use session_detector::{
-    DetectorError, DetectorItem, DetectorRequest, build_prompt, parse_verdicts,
+    DetectorConfig, DetectorError, DetectorItem, DetectorOutcome, DetectorRequest,
+    DetectorRunError, build_body, build_prompt, parse_body, parse_verdicts, run,
 };
 pub use session_dispatch::{
     AutoDispatchOptions, DispatchAction, DispatchItem, DispatchOptions, DispatchReport,

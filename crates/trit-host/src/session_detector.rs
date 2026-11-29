@@ -178,6 +178,126 @@ fn truncate_reason(reason: &str, max_chars: usize) -> String {
     truncated
 }
 
+/// 检测器运行时配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectorConfig {
+    /// 传给 provider 的模型名。
+    pub model: String,
+    /// 每轮最多判定多少条，超出部分不送模型。
+    pub max_items: usize,
+    /// 理由最大字符数。
+    pub max_reason_chars: usize,
+    /// 采样温度；检测要求稳定，默认 0。
+    pub temperature_millis: u16,
+}
+
+impl Default for DetectorConfig {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            max_items: 32,
+            max_reason_chars: 20,
+            temperature_millis: 0,
+        }
+    }
+}
+
+impl DetectorConfig {
+    pub fn new(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// 一次检测的产物。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DetectorOutcome {
+    pub verdicts: Vec<ContextMissItem>,
+    /// provider 返回的 usage，原样透传供计费。
+    pub usage: Option<serde_json::Value>,
+}
+
+/// 运行失败：调用方据此降级，不覆盖上一轮结果。
+#[derive(Debug, Clone, PartialEq)]
+pub enum DetectorRunError {
+    /// provider 调用失败或响应结构不对。
+    Unavailable(String),
+    /// 回复内容不满足契约。
+    Parse(DetectorError),
+}
+
+impl std::fmt::Display for DetectorRunError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(detail) => write!(formatter, "detector unavailable: {detail}"),
+            Self::Parse(error) => write!(formatter, "detector reply rejected: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for DetectorRunError {}
+
+/// 组装 chat completions 请求体：system 约束 + user 提示词，无工具。
+pub fn build_body(request: &DetectorRequest, config: &DetectorConfig) -> serde_json::Value {
+    let prompt = if request.items.len() > config.max_items {
+        let mut trimmed = request.clone();
+        trimmed.items.truncate(config.max_items);
+        build_prompt(&trimmed)
+    } else {
+        build_prompt(request)
+    };
+    serde_json::json!({
+        "model": config.model,
+        "temperature": f64::from(config.temperature_millis) / 1000.0,
+        "messages": [
+            { "role": "system", "content": "你只输出 JSON 数组，不解释、不调用工具。" },
+            { "role": "user", "content": prompt }
+        ]
+    })
+}
+
+/// 从 provider 响应里取 `choices[0].message.content`，再按契约解析。
+pub fn parse_body(
+    response: &serde_json::Value,
+    request: &DetectorRequest,
+    config: &DetectorConfig,
+) -> Result<DetectorOutcome, DetectorRunError> {
+    let content = response
+        .get("choices")
+        .and_then(|choices| choices.get(0))
+        .and_then(|choice| choice.get("message"))
+        .and_then(|message| message.get("content"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            DetectorRunError::Unavailable("response missing choices[0].message.content".into())
+        })?;
+    let verdicts = parse_verdicts(content, request, config.max_reason_chars)
+        .map_err(DetectorRunError::Parse)?;
+    Ok(DetectorOutcome {
+        verdicts,
+        usage: response.get("usage").cloned(),
+    })
+}
+
+/// 完整一轮：组装请求 → 调 provider（由调用方注入）→ 解析。
+///
+/// `call` 在生产里传 `|body| provider.complete_chat(body).map_err(|e| e.to_string())`，
+/// 测试里传闭包，避免这一层依赖网络。
+pub fn run<F>(
+    request: &DetectorRequest,
+    config: &DetectorConfig,
+    call: F,
+) -> Result<DetectorOutcome, DetectorRunError>
+where
+    F: FnOnce(&serde_json::Value) -> Result<serde_json::Value, String>,
+{
+    let body = build_body(request, config);
+    let response = call(&body).map_err(DetectorRunError::Unavailable)?;
+    parse_body(&response, request, config)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,5 +427,74 @@ mod tests {
         .unwrap();
         assert_eq!(verdicts[0].reason.chars().count(), 21);
         assert!(verdicts[0].reason.ends_with('…'));
+    }
+
+    fn config() -> DetectorConfig {
+        DetectorConfig::new("detector-model")
+    }
+
+    fn response_with(content: &str) -> serde_json::Value {
+        serde_json::json!({
+            "choices": [{ "message": { "content": content } }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+        })
+    }
+
+    #[test]
+    fn build_body_carries_model_messages_and_prompt() {
+        let body = build_body(&request(), &config());
+        assert_eq!(body["model"], "detector-model");
+        assert_eq!(body["temperature"], 0.0);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "system");
+        assert!(
+            messages[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("item_id=i1")
+        );
+    }
+
+    #[test]
+    fn build_body_truncates_to_max_items() {
+        let mut config = config();
+        config.max_items = 1;
+        let body = build_body(&request(), &config);
+        let prompt = body["messages"][1]["content"].as_str().unwrap();
+        assert!(prompt.contains("item_id=i1"));
+        assert!(!prompt.contains("item_id=i2"));
+    }
+
+    #[test]
+    fn run_calls_provider_and_parses_usage() {
+        let outcome = run(&request(), &config(), |body| {
+            assert_eq!(body["model"], "detector-model");
+            Ok(response_with(
+                r#"[{"item_id":"i1","attend_status":"attended","reason":"已覆盖"},
+                   {"item_id":"i2","attend_status":"missed","reason":"未提及"}]"#,
+            ))
+        })
+        .unwrap();
+        assert_eq!(outcome.verdicts.len(), 2);
+        assert_eq!(outcome.verdicts[1].attend_status, AttendStatus::Missed);
+        assert_eq!(outcome.usage.unwrap()["prompt_tokens"], 10);
+    }
+
+    #[test]
+    fn run_reports_provider_failures_as_unavailable() {
+        let error = run(&request(), &config(), |_| Err("HTTP 500".to_string())).unwrap_err();
+        assert!(matches!(error, DetectorRunError::Unavailable(_)));
+        assert!(error.to_string().contains("HTTP 500"));
+    }
+
+    #[test]
+    fn parse_body_rejects_missing_content_and_bad_content() {
+        assert!(matches!(
+            parse_body(&serde_json::json!({}), &request(), &config()).unwrap_err(),
+            DetectorRunError::Unavailable(_)
+        ));
+        let error = parse_body(&response_with("没有数组"), &request(), &config()).unwrap_err();
+        assert_eq!(error, DetectorRunError::Parse(DetectorError::NotJson));
     }
 }

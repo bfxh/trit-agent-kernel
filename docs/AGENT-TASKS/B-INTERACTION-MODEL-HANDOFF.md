@@ -16,11 +16,12 @@ B 包解决“会话固定主库（可中途切换）、左侧库名与实时状
   - 回看注入决策：去重（跳过已在上下文里的条目）→ missed 优先 → 预算截断
   - 全量状态 JSON 与审计日志；`SessionLibraryHub` 订阅/发布（断开的订阅者自动清理）
 - `crates/trit-host/src/serve.rs`：六条 `/api/session` 路由与 `/api/chat` 的路由决策
-- `crates/trit-host/src/session_detector.rs`：检测请求、提示词、宽容解析与校验
+- `crates/trit-host/src/session_api.rs`：HTTP/SSE 服务端（最小 HTTP/1.1、一连接一线程、CORS 预检）
+- `crates/trit-host/src/session_detector.rs`：检测请求、提示词、宽容解析、校验与模型调用（`run`）
 - `crates/trit-host/src/session_library_store.rs`：按会话落盘与恢复（原子写、schema 校验）
 - `crates/trit-host/src/session_stream.rs`：SSE 帧编码（id / event / data、心跳、重连提示）
 
-尚未接：socket 传输本身（由宿主传输实现消费路由、订阅通道与帧编码）、检测器的真实模型调用。
+尚未接：会话驱动层把 `POST /api/chat` 接到真实模型回合与检测（传输层目前只落用户消息并推送）。
 前端现在就可以按契约做静态渲染与 SSE 客户端。
 
 ## 2. 左侧面板
