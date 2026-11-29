@@ -12,35 +12,59 @@
 | `dashscope-chat` | `dashscope` | `{base}/chat/completions`（默认 `https://dashscope.aliyuncs.com/compatible-mode/v1`） | `Authorization: Bearer <key>` |
 | `openai-responses` | `openai` | `{base}/responses`（base 默认 `https://api.openai.com/v1`） | `Authorization: Bearer <key>` |
 | `azure-openai` | `azure` | `{host}/openai/deployments/{deployment}/chat/completions?api-version=...` | `api-key: <key>` |
+| `bedrock-converse` | `openai` + `--protocol` | `{base}/model/{model}/converse`（base 默认 `https://bedrock-runtime.{region}.amazonaws.com`） | `Authorization: Bearer <AWS_BEARER_TOKEN_BEDROCK>`，或有 AK/SK 时 SigV4 |
+| `vertex-generate-content` | `openai` + `--protocol` | `{base}/models/{model}:generateContent`（base 默认 `https://{loc}-aiplatform.googleapis.com/v1/projects/{project}/locations/{loc}/publishers/google`） | `Authorization: Bearer <access token>` |
 | `anthropic-messages` | `anthropic` | `{base}/v1/messages`（base 带 `/v1` 不重复） | `x-api-key: <key>` + `anthropic-version: 2023-06-01` |
 | `gemini-generate-content` | `gemini` | `{base}/v1beta/models/{model}:generateContent`（流式 `:streamGenerateContent?alt=sse`） | `x-goog-api-key: <key>` |
 
 别名：`openai`、`chat-completions`；`deepseek`、`deepseek-chat`、`deepseek-reasoner`；
 `dashscope`、`bailian`、`aliyun`、`qwen`；
 `openai-responses`、`responses`、`v1-responses`；`azure`、`azure-openai`、`azure-chat`；
+`bedrock`、`bedrock-converse`、`aws-bedrock`；`vertex`、`vertex-ai`、`google-vertex`；
 `anthropic`、`claude`；`gemini`、`google`、`generate-content`。
 
 `openai-responses` 不参与 base_url 推断：同一个 `api.openai.com` 既能走 Chat 也能走
 Responses，猜错会静默换掉请求形状，必须显式指定（`--provider openai --protocol openai-responses`）。
+Bedrock / Vertex 的 base 主机名可推断（`bedrock-runtime` / `aiplatform.googleapis.com`），
+但 `--provider` 列表里没有这两个名字，仍要配 `--protocol` 或 `TRIT_PROTOCOL`。
 
 ## 2. 环境变量
 
 通用变量优先，其次才是厂商前缀：
 
-| 用途 | 通用 | OpenAI | DeepSeek | DashScope | Azure | Anthropic | Gemini |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| API key | `TRIT_API_KEY` | `OPENAI_API_KEY` | `DEEPSEEK_API_KEY` | `DASHSCOPE_API_KEY` | `AZURE_OPENAI_API_KEY` | `ANTHROPIC_API_KEY` | `GEMINI_API_KEY` |
-| 模型 | `TRIT_MODEL` | `OPENAI_MODEL` | `DEEPSEEK_MODEL` | `DASHSCOPE_MODEL` | `AZURE_OPENAI_MODEL`（deployment 名） | `ANTHROPIC_MODEL` | `GEMINI_MODEL` |
-| 端点 | `TRIT_BASE_URL` | `OPENAI_BASE_URL` | `DEEPSEEK_BASE_URL` | `DASHSCOPE_BASE_URL` | `AZURE_OPENAI_BASE_URL`（必填） | `ANTHROPIC_BASE_URL` | `GEMINI_BASE_URL` |
-| API 版本 | — | — | — | — | `AZURE_OPENAI_API_VERSION`（默认 `2024-10-21`） | — | — |
+| 用途 | 通用 | OpenAI | DeepSeek | DashScope | Azure | Bedrock | Vertex | Anthropic | Gemini |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| API key | `TRIT_API_KEY` | `OPENAI_API_KEY` | `DEEPSEEK_API_KEY` | `DASHSCOPE_API_KEY` | `AZURE_OPENAI_API_KEY` | `AWS_BEARER_TOKEN_BEDROCK` | `VERTEX_ACCESS_TOKEN`（或 `GOOGLE_ACCESS_TOKEN`） | `ANTHROPIC_API_KEY` | `GEMINI_API_KEY` |
+| 模型 | `TRIT_MODEL` | `OPENAI_MODEL` | `DEEPSEEK_MODEL` | `DASHSCOPE_MODEL` | `AZURE_OPENAI_MODEL`（deployment 名） | `BEDROCK_MODEL` | `VERTEX_MODEL` | `ANTHROPIC_MODEL` | `GEMINI_MODEL` |
+| 端点 | `TRIT_BASE_URL` | `OPENAI_BASE_URL` | `DEEPSEEK_BASE_URL` | `DASHSCOPE_BASE_URL` | `AZURE_OPENAI_BASE_URL`（必填） | `BEDROCK_BASE_URL` | `VERTEX_BASE_URL` | `ANTHROPIC_BASE_URL` | `GEMINI_BASE_URL` |
+| API 版本 | — | — | — | — | `AZURE_OPENAI_API_VERSION`（默认 `2024-10-21`） | — | — | — | — |
+
+Bedrock 额外的凭据/区域变量：
+
+| 用途 | 变量 |
+| --- | --- |
+| 签名密钥 | `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY`（可选 `AWS_SESSION_TOKEN`） |
+| 区域 | `BEDROCK_REGION`（或 `AWS_REGION`，默认 `us-east-1`） |
+
+Vertex 额外的变量：
+
+| 用途 | 变量 |
+| --- | --- |
+| 项目 | `VERTEX_PROJECT`（或 `GOOGLE_CLOUD_PROJECT`），base 未被覆盖时必填 |
+| 区域 | `VERTEX_LOCATION`（或 `GOOGLE_CLOUD_LOCATION`，默认 `us-central1`） |
 
 - `TRIT_PROTOCOL` 可强制协议（优先级高于 `--provider` 推断与 base_url 推断）。
 - 没显式指定协议时按 base_url 主机推断：含 `deepseek` → DeepSeek Chat；含 `dashscope` 或
-  `bailian` → DashScope Chat；含 `openai.azure.com` → Azure OpenAI；含 `anthropic` →
+  `bailian` → DashScope Chat；含 `openai.azure.com` → Azure OpenAI；含 `bedrock-runtime` →
+  Bedrock Converse；含 `aiplatform.googleapis.com` → Vertex；含 `anthropic` →
   Anthropic Messages；含 `generativelanguage.googleapis.com` → Gemini；其他（含自建网关）→
   OpenAI Chat。
 - Azure 的 `AZURE_OPENAI_BASE_URL` 没有默认值（resource 名因账号而异），缺了直接失败并说明
   该配哪个变量；base 里若已带 `api-version=` 则以它为准，不再追加。
+- Bedrock 的凭据二选一：有 `AWS_BEARER_TOKEN_BEDROCK`（或 `TRIT_API_KEY`）走 Bearer；
+  否则必须同时给 `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY`，缺任一项都直接失败。
+- Vertex 的 `VERTEX_PROJECT` 是路径的一部分：base 没被 `VERTEX_BASE_URL` / `TRIT_BASE_URL`
+  覆盖时必填，否则会拼出 `/projects//locations`，因此在取凭据之前就 fail closed。
 - 缺 key 或 model 一律 fail closed，报错里点明该配哪个变量，**不会**回落到别家凭据。
 
 ## 3. 用法
@@ -74,6 +98,20 @@ AZURE_OPENAI_BASE_URL=https://myres.openai.azure.com \
 AZURE_OPENAI_API_KEY=... AZURE_OPENAI_MODEL=my-gpt4o-deploy \
   trit-host run --task "fix the bug" --workspace . --provider azure
 
+# AWS Bedrock：Bearer（API key）或 AK/SK 走 SigV4，model 是 modelId
+AWS_BEARER_TOKEN_BEDROCK=... BEDROCK_REGION=us-east-1 \
+BEDROCK_MODEL=anthropic.claude-3-5-sonnet-20240620-v1:0 \
+  trit-host run --task "fix the bug" --workspace . --provider openai --protocol bedrock
+
+# 同上，但用长期 AK/SK 签名（不需要 Bearer）
+AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... BEDROCK_MODEL=... \
+  trit-host run --task "fix the bug" --workspace . --provider openai --protocol bedrock
+
+# Google Vertex AI：project 必填，token 是 OAuth access token
+VERTEX_PROJECT=my-project VERTEX_LOCATION=us-central1 \
+VERTEX_ACCESS_TOKEN=... VERTEX_MODEL=gemini-2.5-pro \
+  trit-host run --task "fix the bug" --workspace . --provider openai --protocol vertex
+
 # 自建 OpenAI 兼容网关；显式固定协议
 TRIT_API_KEY=... TRIT_MODEL=my-model TRIT_BASE_URL=https://gw.internal/v1 \
 TRIT_PROTOCOL=openai-chat trit-host run --task "..." --workspace .
@@ -98,6 +136,12 @@ TRIT_API_KEY=... TRIT_MODEL=claude-x TRIT_BASE_URL=https://api.anthropic.com \
   Responses 没有 `messages`，也没有 `max_tokens` 字段。
 - Anthropic：顶层 `system` 字符串 + `max_tokens`（必填，默认 4096）+ `messages[0].content[0].type=text`，
   `tools[].input_schema`，`tool_choice: {"type":"auto"}`，流式用 `stream`。
+- Bedrock Converse：`system[{text}]` + `messages[{role,content:[{text}]}]`，
+  `toolConfig.tools[].toolSpec{name,description,inputSchema:{json}}`，
+  `toolConfig.toolChoice.auto={}`，`inferenceConfig.maxTokens`；**没有** `stream` 字段
+  （流式是另一套二进制 `/converse-stream`，见边界）。
+- Vertex：请求形状与 Gemini 完全一致（`systemInstruction` / `contents` /
+  `tools[].functionDeclarations` / `toolConfig`），只有端点与鉴权不同。
 - Gemini：`systemInstruction` + `contents[0].parts[0].text`，
   `tools[0].functionDeclarations[].parameters`，`toolConfig.functionCallingConfig.mode=AUTO`，
   流式走 `:streamGenerateContent?alt=sse`。
@@ -112,6 +156,8 @@ TRIT_API_KEY=... TRIT_MODEL=claude-x TRIT_BASE_URL=https://api.anthropic.com \
 | OpenAI / Azure | `choices[0].message.tool_calls[].function` | `prompt_tokens` / `completion_tokens` / `prompt_cache_hit_tokens` | `delta` 增量 |
 | Responses | `output[].type=function_call`（`call_id` / `name` / `arguments`） | `input_tokens` / `output_tokens` / `input_tokens_details.cached_tokens` | `response.output_text.delta` / `response.output_item.added` / `response.function_call_arguments.delta` / `response.completed` |
 | Anthropic | `content[].type=tool_use`（`id` / `name` / `input`） | `input_tokens` / `output_tokens` / `cache_read_input_tokens` / `cache_creation_input_tokens` | `message_start` / `content_block_start` / `content_block_delta`（`text_delta`、`thinking_delta`、`input_json_delta`）/ `message_delta` / `message_stop` |
+| Bedrock Converse | `output.message.content[].toolUse`（`toolUseId` / `name` / `input`） | `inputTokens` / `outputTokens` / `totalTokens` | 不支持：`UnsupportedProtocolStream` 直接报错 |
+| Vertex | `candidates[0].content.parts[].functionCall`（无 id） | `usageMetadata`，同 Gemini | 同 Gemini（`:streamGenerateContent?alt=sse`） |
 | Gemini | `candidates[0].content.parts[].functionCall` | `usageMetadata.promptTokenCount` / `candidatesTokenCount` / `cachedContentTokenCount` | 每个 SSE chunk 一个 JSON，含 parts 与 finishReason |
 
 所有协议都把工具调用归一成 OpenAI `message.tool_calls` 后复用同一份 `parse_message`：
@@ -125,6 +171,9 @@ usage 映射口径：
   `cache_miss = input + cache_creation`。
 - Gemini：`prompt = promptTokenCount`，`cache_hit = cachedContentTokenCount`，
   `cache_miss = prompt - cached`。
+- Bedrock：`prompt = inputTokens`，`completion = outputTokens`；Converse 的 usage 不暴露
+  缓存命中，`cache_hit = 0`、`cache_miss = prompt`，不编造命中率。
+- Vertex：与 Gemini 同口径（读 `usageMetadata`）。
 - 缺 usage 字段时标 `estimated: true`，下游按估算处理，不当精确值结算。
 
 Responses 的 `output[]` 通常同时有文本、`function_call` 和 `reasoning` item，
@@ -135,19 +184,22 @@ Responses 的 `output[]` 通常同时有文本、`function_call` 和 `reasoning`
 
 `TRIT_REASONING` 控制是否注入推理参数，`ReasoningMode::apply` 按协议写各自的字段：
 
-| `TRIT_REASONING` | OpenAI Chat / Azure | DeepSeek Chat | DashScope Chat | Responses | Anthropic Messages | Gemini |
-| --- | --- | --- | --- | --- | --- | --- |
-| `auto` | 不注入 | 不注入 | 不注入 | 不注入 | 不注入 | 不注入 |
-| `off` | 不注入（无关闭字段） | `thinking:{"type":"disabled"}` | `enable_thinking:false` | 不注入（无关闭字段） | `thinking:{"type":"disabled"}` | `thinkingConfig.thinkingBudget:0` |
-| `low` | `reasoning_effort:low` | `reasoning_effort:low` | `reasoning_effort:low` | `reasoning:{"effort":"low"}` | `thinking:{type:enabled,budget_tokens:1024}` | `thinkingBudget:1024` |
-| `high` | `reasoning_effort:high` | `reasoning_effort:high` | `reasoning_effort:high` | `reasoning:{"effort":"high"}` | `budget_tokens:4096` | `thinkingBudget:4096` |
-| `max` | `reasoning_effort:max` | `reasoning_effort:max` | `reasoning_effort:max` | `reasoning:{"effort":"high"}` | `budget_tokens:16384` | `thinkingBudget:16384` |
-| `task`（默认） | 不注入 | 按任务打分自动选档 | 按任务打分自动选档 | 按任务打分自动选档 | 按任务打分自动选档 | 按任务打分自动选档 |
+| `TRIT_REASONING` | OpenAI Chat / Azure | DeepSeek Chat | DashScope Chat | Responses | Anthropic Messages | Bedrock | Vertex / Gemini |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `auto` | 不注入 | 不注入 | 不注入 | 不注入 | 不注入 | 不注入 | 不注入 |
+| `off` | 不注入（无关闭字段） | `thinking:{"type":"disabled"}` | `enable_thinking:false` | 不注入（无关闭字段） | `thinking:{"type":"disabled"}` | 不注入 | `thinkingConfig.thinkingBudget:0` |
+| `low` | `reasoning_effort:low` | `reasoning_effort:low` | `reasoning_effort:low` | `reasoning:{"effort":"low"}` | `thinking:{type:enabled,budget_tokens:1024}` | 不注入 | `thinkingBudget:1024` |
+| `high` | `reasoning_effort:high` | `reasoning_effort:high` | `reasoning_effort:high` | `reasoning:{"effort":"high"}` | `budget_tokens:4096` | 不注入 | `thinkingBudget:4096` |
+| `max` | `reasoning_effort:max` | `reasoning_effort:max` | `reasoning_effort:max` | `reasoning:{"effort":"high"}` | `budget_tokens:16384` | 不注入 | `thinkingBudget:16384` |
+| `task`（默认） | 不注入 | 按任务打分自动选档 | 按任务打分自动选档 | 按任务打分自动选档 | 按任务打分自动选档 | 不注入 | 按任务打分自动选档 |
 
 - `task` 只在有任务上下文的 `Provider::complete` 生效；`complete_chat` 走
   `ReasoningMode::without_task_context()`，一律落到 `off`。
-- `Protocol::supports_reasoning_control()`：`openai-chat` 与 `azure-openai` 为 false
-  （没有关闭字段）；其余为 true。不支持的协议在 `task` 下直接返回 `auto`。
+- `Protocol::supports_reasoning_control()`：`openai-chat`、`azure-openai`、
+  `bedrock-converse` 为 false（前两者没有关闭字段，Bedrock 的推理字段随模型而异）；
+  其余为 true。不支持的协议在 `task` 下直接返回 `auto`。
+- Bedrock 的推理开关因模型而异（Claude 走 `additionalModelRequestFields`），适配层不做
+  猜测，一律不注入，避免把服务端不认的字段发出去被 400。
 - Responses 的官方档位只有 `minimal` / `low` / `medium` / `high`：内部 `max` 归一成
   `high`，不会把服务端不认的 `max` 发出去。
 - 百炼的 `enable_thinking` 优先级高于 `reasoning_effort`；部分 qwen3.5–3.8 系列默认开思考，
@@ -170,11 +222,19 @@ Responses 的 `output[]` 通常同时有文本、`function_call` 和 `reasoning`
 - Responses 的流式事件带 `event:` 行，但部分网关只发 `data:` JSON；解码器优先看
   `event`，缺失时退回 JSON 里的 `type` 字段。
 - 流式只在显式调用 `complete_stream` 时启用；同步 `complete` 行为不变。
-- 不支持 Bedrock / Vertex 专属协议；未知 `--protocol` 直接报错并列出支持项。
+- Bedrock 的流式是二进制 event stream（`/converse-stream`），不是 SSE，本轮不支持：
+  `complete_stream` 在发请求前就直接报错，不会静默降级成同步。
+- Bedrock 的 SigV4 只覆盖 `POST` + `content-type;host;x-amz-content-sha256;x-amz-date`
+  （有 session token 时多一项）；AK/SK 由 `AWS_*` 环境变量读取，不落盘、不打印。
+- Vertex 只接受现成的 OAuth access token（`VERTEX_ACCESS_TOKEN` / `GOOGLE_ACCESS_TOKEN`）；
+  服务账号 JSON → JWT → token 交换尚未实现，长期运行需要外部刷新 token。
+- Vertex 的 token 过期会以 401 形式返回，适配层把它当普通 provider error 抛出，不自动重试。
+- 未知 `--protocol` 直接报错并列出支持项。
 
 ## 8. 检查
 
 ```bash
 cargo test -p trit-host --test protocol       # 端点/请求体/响应/流式/错误映射
 cargo test -p trit-host --test protocol_cli   # 误配 fail closed
+cargo test -p trit-host --lib signing         # SigV4 时间戳/canonical/signature
 ```

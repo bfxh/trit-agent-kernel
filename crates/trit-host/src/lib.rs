@@ -1863,6 +1863,7 @@ pub mod session_stream;
 pub mod session_tool_turn;
 pub mod session_verify;
 pub mod settings;
+mod signing;
 pub mod state_layer;
 pub mod subagent_cli;
 pub mod subagent_process;

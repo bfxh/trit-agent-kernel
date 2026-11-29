@@ -109,14 +109,19 @@ fn disable_reasoning(body: &mut Value, protocol: Protocol) -> bool {
             body["enable_thinking"] = json!(false);
             true
         }
-        // Gemini 的 0 表示关闭思考预算。
-        Protocol::GeminiGenerateContent => {
+        // Gemini 的 0 表示关闭思考预算；Vertex 复用同一套 generationConfig。
+        Protocol::VertexGenerateContent | Protocol::GeminiGenerateContent => {
             body["generationConfig"]["thinkingConfig"]["thinkingBudget"] = json!(0);
             true
         }
         // 官方 Chat Completions（含 Azure 部署）没有关闭字段，不注入。
         // Responses 只有 `reasoning.effort` 调档，也没有"关"的等价值。
-        Protocol::OpenAiChat | Protocol::AzureOpenAi | Protocol::OpenAiResponses => false,
+        // Bedrock 的推理字段随模型而异（Claude 走 additionalModelRequestFields），
+        // 不做猜测，一律不注入。
+        Protocol::OpenAiChat
+        | Protocol::AzureOpenAi
+        | Protocol::OpenAiResponses
+        | Protocol::BedrockConverse => false,
     }
 }
 
@@ -144,11 +149,21 @@ fn set_reasoning_level(body: &mut Value, protocol: Protocol, budget: u64, effort
             body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
             true
         }
-        Protocol::GeminiGenerateContent => {
+        Protocol::VertexGenerateContent | Protocol::GeminiGenerateContent => {
             body["generationConfig"]["thinkingConfig"]["thinkingBudget"] = json!(budget);
             true
         }
+        // Bedrock：`additionalModelRequestFields` 里放什么取决于具体模型，
+        // 猜错会被 400，保持不注入。
+        Protocol::BedrockConverse => false,
     }
+}
+
+#[derive(Clone)]
+pub struct AwsCredentials {
+    pub access_key: String,
+    pub secret_key: String,
+    pub session_token: Option<String>,
 }
 
 #[derive(Clone)]
@@ -158,6 +173,8 @@ pub struct OpenAiConfig {
     pub model: String,
     /// 模型协议：决定端点、认证头、请求体与响应/流式解析。
     pub protocol: Protocol,
+    /// Bedrock SigV4 凭据；有值时覆盖 Bearer 认证。
+    pub aws_credentials: Option<AwsCredentials>,
     /// 推理控制；默认 `auto` 表示不干预厂商默认。
     pub reasoning: ReasoningMode,
     pub timeout: Duration,
@@ -174,6 +191,10 @@ impl fmt::Debug for OpenAiConfig {
             .field("base_url", &self.base_url)
             .field("model", &self.model)
             .field("protocol", &self.protocol)
+            .field(
+                "aws_credentials",
+                &self.aws_credentials.as_ref().map(|_| "AwsSigV4"),
+            )
             .field("reasoning", &self.reasoning)
             .field("api_key", &"<redacted>")
             .field("timeout", &self.timeout)
@@ -195,6 +216,7 @@ impl OpenAiConfig {
             api_key: api_key.into(),
             model: model.into(),
             protocol: Protocol::default(),
+            aws_credentials: None,
             reasoning: ReasoningMode::TaskAuto,
             timeout: Duration::from_secs(120),
             connect_timeout: Duration::from_secs(10),
@@ -224,6 +246,12 @@ impl OpenAiConfig {
         self
     }
 
+    /// Bedrock SigV4 凭据；有值时覆盖 Bearer 认证。
+    pub fn with_aws_credentials(mut self, credentials: Option<AwsCredentials>) -> Self {
+        self.aws_credentials = credentials;
+        self
+    }
+
     /// 默认协议（OpenAI Chat）的配置；等价于 `from_env_for(Protocol::OpenAiChat)`。
     pub fn from_env() -> Result<Self, AgentError> {
         Self::from_env_for(Protocol::OpenAiChat)
@@ -243,58 +271,149 @@ impl OpenAiConfig {
             }
             _ => protocol,
         };
-        let (base_env, key_env, model_env, default_base) = match protocol {
-            Protocol::OpenAiChat => (
-                "OPENAI_BASE_URL",
-                "OPENAI_API_KEY",
-                "OPENAI_MODEL",
-                "https://api.openai.com/v1",
-            ),
-            Protocol::DeepSeekChat => (
-                "DEEPSEEK_BASE_URL",
-                "DEEPSEEK_API_KEY",
-                "DEEPSEEK_MODEL",
-                "https://api.deepseek.com",
-            ),
-            Protocol::DashScopeChat => (
-                "DASHSCOPE_BASE_URL",
-                "DASHSCOPE_API_KEY",
-                "DASHSCOPE_MODEL",
-                "https://dashscope.aliyuncs.com/compatible-mode/v1",
-            ),
-            // Responses 与 Chat 共用 OpenAI 凭据，只是路径不同；必须显式选协议。
-            Protocol::OpenAiResponses => (
-                "OPENAI_BASE_URL",
-                "OPENAI_API_KEY",
-                "OPENAI_MODEL",
-                "https://api.openai.com/v1",
-            ),
-            // Azure 没有通用默认主机：resource 名由用户提供，必须显式配置。
-            Protocol::AzureOpenAi => (
-                "AZURE_OPENAI_BASE_URL",
-                "AZURE_OPENAI_API_KEY",
-                "AZURE_OPENAI_MODEL",
-                "",
-            ),
-            Protocol::AnthropicMessages => (
-                "ANTHROPIC_BASE_URL",
-                "ANTHROPIC_API_KEY",
-                "ANTHROPIC_MODEL",
-                "https://api.anthropic.com",
-            ),
-            Protocol::GeminiGenerateContent => (
-                "GEMINI_BASE_URL",
-                "GEMINI_API_KEY",
-                "GEMINI_MODEL",
-                "https://generativelanguage.googleapis.com",
-            ),
+        let (base_env, key_env, model_env, default_base): (&str, &str, &str, String) =
+            match protocol {
+                Protocol::OpenAiChat => (
+                    "OPENAI_BASE_URL",
+                    "OPENAI_API_KEY",
+                    "OPENAI_MODEL",
+                    "https://api.openai.com/v1".to_owned(),
+                ),
+                Protocol::DeepSeekChat => (
+                    "DEEPSEEK_BASE_URL",
+                    "DEEPSEEK_API_KEY",
+                    "DEEPSEEK_MODEL",
+                    "https://api.deepseek.com".to_owned(),
+                ),
+                Protocol::DashScopeChat => (
+                    "DASHSCOPE_BASE_URL",
+                    "DASHSCOPE_API_KEY",
+                    "DASHSCOPE_MODEL",
+                    "https://dashscope.aliyuncs.com/compatible-mode/v1".to_owned(),
+                ),
+                // Responses 与 Chat 共用 OpenAI 凭据，只是路径不同；必须显式选协议。
+                Protocol::OpenAiResponses => (
+                    "OPENAI_BASE_URL",
+                    "OPENAI_API_KEY",
+                    "OPENAI_MODEL",
+                    "https://api.openai.com/v1".to_owned(),
+                ),
+                // Azure 没有通用默认主机：resource 名由用户提供，必须显式配置。
+                Protocol::AzureOpenAi => (
+                    "AZURE_OPENAI_BASE_URL",
+                    "AZURE_OPENAI_API_KEY",
+                    "AZURE_OPENAI_MODEL",
+                    String::new(),
+                ),
+                // Bedrock 的主机由 region 决定；有 AK/SK 时不需要 API key。
+                Protocol::BedrockConverse => {
+                    let region = env_first(&["BEDROCK_REGION", "AWS_REGION"])
+                        .unwrap_or_else(|| "us-east-1".to_owned());
+                    (
+                        "BEDROCK_BASE_URL",
+                        "AWS_BEARER_TOKEN_BEDROCK",
+                        "BEDROCK_MODEL",
+                        format!("https://bedrock-runtime.{region}.amazonaws.com"),
+                    )
+                }
+                // Vertex 的路径里带 project 与 location，默认主机按 location 拼。
+                Protocol::VertexGenerateContent => {
+                    let project =
+                        env_first(&["VERTEX_PROJECT", "GOOGLE_CLOUD_PROJECT"]).unwrap_or_default();
+                    let location = env_first(&["VERTEX_LOCATION", "GOOGLE_CLOUD_LOCATION"])
+                        .unwrap_or_else(|| "us-central1".to_owned());
+                    (
+                        "VERTEX_BASE_URL",
+                        "VERTEX_ACCESS_TOKEN",
+                        "VERTEX_MODEL",
+                        format!(
+                            "https://{location}-aiplatform.googleapis.com/v1/projects/\
+                             {project}/locations/{location}/publishers/google"
+                        ),
+                    )
+                }
+                Protocol::AnthropicMessages => (
+                    "ANTHROPIC_BASE_URL",
+                    "ANTHROPIC_API_KEY",
+                    "ANTHROPIC_MODEL",
+                    "https://api.anthropic.com".to_owned(),
+                ),
+                Protocol::GeminiGenerateContent => (
+                    "GEMINI_BASE_URL",
+                    "GEMINI_API_KEY",
+                    "GEMINI_MODEL",
+                    "https://generativelanguage.googleapis.com".to_owned(),
+                ),
+            };
+        // Bedrock 允许没有 API key：有 Bearer token 走 Bearer，没有就用 AK/SK 走 SigV4。
+        let aws_credentials = if protocol == Protocol::BedrockConverse {
+            let bearer = env_first(&["TRIT_API_KEY", "AWS_BEARER_TOKEN_BEDROCK"])
+                .filter(|value| !value.trim().is_empty());
+            if bearer.is_none() {
+                let access_key = std::env::var("AWS_ACCESS_KEY_ID")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty());
+                let secret_key = std::env::var("AWS_SECRET_ACCESS_KEY")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty());
+                match (access_key, secret_key) {
+                    (Some(access_key), Some(secret_key)) => Some(AwsCredentials {
+                        access_key,
+                        secret_key,
+                        session_token: std::env::var("AWS_SESSION_TOKEN")
+                            .ok()
+                            .filter(|value| !value.trim().is_empty()),
+                    }),
+                    _ => {
+                        return Err(AgentError::Provider(
+                            "bedrock-converse needs AWS_BEARER_TOKEN_BEDROCK (or TRIT_API_KEY), \
+                             or AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY for SigV4"
+                                .into(),
+                        ));
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
         };
-        let api_key = env_first(&["TRIT_API_KEY", key_env]).ok_or_else(|| {
-            AgentError::Provider(format!(
-                "{key_env} is not set for protocol {}; set {key_env} or TRIT_API_KEY",
-                protocol.as_str()
-            ))
-        })?;
+        // Vertex 的 project 是路径的一部分，缺了会拼出 /projects//locations：
+        // 先于凭据校验报错，除非用户用 VERTEX_BASE_URL / TRIT_BASE_URL 给了完整前缀。
+        if protocol == Protocol::VertexGenerateContent {
+            let explicit_base =
+                env_first(&["TRIT_BASE_URL", "VERTEX_BASE_URL"]).filter(|v| !v.trim().is_empty());
+            let has_project = env_first(&["VERTEX_PROJECT", "GOOGLE_CLOUD_PROJECT"])
+                .filter(|value| !value.trim().is_empty())
+                .is_some();
+            if explicit_base.is_none() && !has_project {
+                return Err(AgentError::Provider(
+                    "VERTEX_PROJECT (or GOOGLE_CLOUD_PROJECT) is required for protocol \
+                     vertex-generate-content; set it or VERTEX_BASE_URL"
+                        .into(),
+                ));
+            }
+        }
+        let api_key = if protocol == Protocol::BedrockConverse {
+            env_first(&["TRIT_API_KEY", key_env])
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_default()
+        } else if protocol == Protocol::VertexGenerateContent {
+            env_first(&["TRIT_API_KEY", key_env, "GOOGLE_ACCESS_TOKEN"]).ok_or_else(|| {
+                AgentError::Provider(
+                    "VERTEX_ACCESS_TOKEN is not set for protocol vertex-generate-content; \
+                     set VERTEX_ACCESS_TOKEN (or GOOGLE_ACCESS_TOKEN / TRIT_API_KEY)"
+                        .into(),
+                )
+            })?
+        } else {
+            env_first(&["TRIT_API_KEY", key_env]).ok_or_else(|| {
+                AgentError::Provider(format!(
+                    "{key_env} is not set for protocol {}; set {key_env} or TRIT_API_KEY",
+                    protocol.as_str()
+                ))
+            })?
+        };
         let model = env_first(&["TRIT_MODEL", model_env]).ok_or_else(|| {
             AgentError::Provider(format!(
                 "{model_env} is not set for protocol {}; set {model_env} or TRIT_MODEL",
@@ -336,6 +455,7 @@ impl OpenAiConfig {
         let model = Self::resolve_model(model);
         Ok(Self::new(base_url, api_key, model)
             .with_connect_timeout(connect_timeout)
+            .with_aws_credentials(aws_credentials)
             .with_protocol(protocol)
             .with_reasoning(reasoning))
     }
@@ -456,15 +576,21 @@ impl OpenAiProvider {
             .config
             .protocol
             .endpoint(&self.config.base_url, &self.config.model, stream);
+        let payload = body.to_string();
         let mut request = self.agent.post(&url);
-        for (name, value) in self.config.protocol.headers(&self.config.api_key) {
-            request = request.set(name, &value);
+        // Bedrock 在配置 AK/SK 时需要按最终 URL 与 body 做 SigV4，不能复用静态头。
+        for (name, value) in
+            self.config
+                .protocol
+                .request_headers(&self.config, "POST", &url, payload.as_bytes())?
+        {
+            request = request.set(&name, &value);
         }
         request = request.set("Content-Type", "application/json");
         if stream {
             request = request.set("Accept", "text/event-stream");
         }
-        match request.send_string(&body.to_string()) {
+        match request.send_string(&payload) {
             Ok(response) => {
                 self.record_success();
                 Ok(response)
@@ -542,6 +668,14 @@ impl StreamingProvider for OpenAiProvider {
         request: &ProviderRequest,
         on_event: &mut dyn FnMut(ProviderStreamEvent) -> Result<(), AgentError>,
     ) -> Result<ProviderResponse, AgentError> {
+        // Bedrock 的流式是另一套二进制 event stream（/converse-stream），
+        // 本轮不支持：直接失败，不要把 SSE 请求发出去再报错。
+        if self.config.protocol == Protocol::BedrockConverse {
+            return Err(AgentError::Provider(
+                "bedrock-converse streaming is not supported; use the synchronous complete path"
+                    .into(),
+            ));
+        }
         let mut body = self.config.protocol.build_body(&self.config, request);
         match self.config.protocol {
             // Chat 系（含 Azure 部署）用 body 里的 stream 开关；DeepSeek / 百炼
@@ -554,9 +688,12 @@ impl StreamingProvider for OpenAiProvider {
             }
             // Responses 用同一个 stream 字段，但没有 stream_options。
             Protocol::OpenAiResponses => body["stream"] = json!(true),
-            // Anthropic 需要显式 stream；Gemini 由端点 `:streamGenerateContent` 表达。
+            // Anthropic 需要显式 stream；Gemini / Vertex 由端点 `:streamGenerateContent`
+            // 表达；Bedrock 的流式本轮不支持，前面已提前返回。
             Protocol::AnthropicMessages => body["stream"] = json!(true),
-            Protocol::GeminiGenerateContent => {}
+            Protocol::GeminiGenerateContent
+            | Protocol::VertexGenerateContent
+            | Protocol::BedrockConverse => {}
         }
         if self.config.protocol == Protocol::OpenAiChat && self.config.stream_include_usage {
             body["stream_options"] = json!({"include_usage": true});

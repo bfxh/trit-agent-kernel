@@ -206,6 +206,26 @@ fn responses_body(n: usize) -> String {
     .to_string()
 }
 
+/// Bedrock Converse 形态的响应体：`n` 个 toolUse。
+fn bedrock_body(n: usize) -> String {
+    let mut content = vec![json!({"text": "working"})];
+    content.extend((0..n).map(|index| {
+        json!({
+            "toolUse": {
+                "toolUseId": format!("tu-{index}"),
+                "name": "tool_0",
+                "input": {"command": "ls -la"}
+            }
+        })
+    }));
+    json!({
+        "output": {"message": {"role": "assistant", "content": content}},
+        "stopReason": "tool_use",
+        "usage": {"inputTokens": 1_000, "outputTokens": 200, "totalTokens": 1_200}
+    })
+    .to_string()
+}
+
 fn body_for(protocol: Protocol, n: usize) -> String {
     match protocol {
         Protocol::OpenAiChat
@@ -214,7 +234,8 @@ fn body_for(protocol: Protocol, n: usize) -> String {
         | Protocol::AzureOpenAi => openai_body(n),
         Protocol::OpenAiResponses => responses_body(n),
         Protocol::AnthropicMessages => anthropic_body(n),
-        Protocol::GeminiGenerateContent => gemini_body(n),
+        Protocol::GeminiGenerateContent | Protocol::VertexGenerateContent => gemini_body(n),
+        Protocol::BedrockConverse => bedrock_body(n),
     }
 }
 

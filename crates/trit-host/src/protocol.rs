@@ -41,17 +41,26 @@ pub enum Protocol {
     /// Azure OpenAI：`api-key` 认证头 + `/openai/deployments/{deployment}` 路径 +
     /// `api-version` 查询参数；请求/响应体与 OpenAI Chat 同构。
     AzureOpenAi,
+    /// Amazon Bedrock Converse：`/model/{modelId}/converse`，请求是
+    /// `messages` / `system` / `inferenceConfig` / `toolConfig`，响应是
+    /// `output.message.content`（`text` 与 `toolUse`）。认证走 SigV4 或 Bearer。
+    BedrockConverse,
+    /// Google Vertex AI generateContent：请求/响应与 Gemini 同构，
+    /// 端点带 project/location，认证是 OAuth2 access token。
+    VertexGenerateContent,
     AnthropicMessages,
     GeminiGenerateContent,
 }
 
 impl Protocol {
-    pub const ALL: [Protocol; 7] = [
+    pub const ALL: [Protocol; 9] = [
         Protocol::OpenAiChat,
         Protocol::DeepSeekChat,
         Protocol::DashScopeChat,
         Protocol::OpenAiResponses,
         Protocol::AzureOpenAi,
+        Protocol::BedrockConverse,
+        Protocol::VertexGenerateContent,
         Protocol::AnthropicMessages,
         Protocol::GeminiGenerateContent,
     ];
@@ -67,14 +76,18 @@ impl Protocol {
             }
             "openai-responses" | "responses" | "v1-responses" => Ok(Self::OpenAiResponses),
             "azure" | "azure-openai" | "azure-chat" => Ok(Self::AzureOpenAi),
+            "bedrock" | "bedrock-converse" | "aws-bedrock" => Ok(Self::BedrockConverse),
+            "vertex" | "vertex-ai" | "vertex-generate-content" | "google-vertex" => {
+                Ok(Self::VertexGenerateContent)
+            }
             "anthropic" | "anthropic-messages" | "claude" => Ok(Self::AnthropicMessages),
             "gemini" | "google" | "gemini-generate-content" | "generate-content" => {
                 Ok(Self::GeminiGenerateContent)
             }
             other => Err(AgentError::Provider(format!(
                 "unknown protocol {other:?}; supported: openai-chat, deepseek-chat, \
-                 dashscope-chat, openai-responses, azure-openai, anthropic-messages, \
-                 gemini-generate-content"
+                 dashscope-chat, openai-responses, azure-openai, bedrock-converse, \
+                 vertex-generate-content, anthropic-messages, gemini-generate-content"
             ))),
         }
     }
@@ -86,6 +99,8 @@ impl Protocol {
             Self::DashScopeChat => "dashscope-chat",
             Self::OpenAiResponses => "openai-responses",
             Self::AzureOpenAi => "azure-openai",
+            Self::BedrockConverse => "bedrock-converse",
+            Self::VertexGenerateContent => "vertex-generate-content",
             Self::AnthropicMessages => "anthropic-messages",
             Self::GeminiGenerateContent => "gemini-generate-content",
         }
@@ -103,6 +118,10 @@ impl Protocol {
             Self::DashScopeChat
         } else if lower.contains("openai.azure.com") {
             Self::AzureOpenAi
+        } else if lower.contains("bedrock-runtime") {
+            Self::BedrockConverse
+        } else if lower.contains("aiplatform.googleapis.com") {
+            Self::VertexGenerateContent
         } else if lower.contains("anthropic") {
             Self::AnthropicMessages
         } else if lower.contains("generativelanguage.googleapis.com") {
@@ -118,7 +137,10 @@ impl Protocol {
     /// "关闭推理"的等价字段，自动注入会被严格网关 400。
     /// Responses 有 `reasoning.effort` 可调档，返回 true。
     pub fn supports_reasoning_control(&self) -> bool {
-        !matches!(self, Self::OpenAiChat | Self::AzureOpenAi)
+        !matches!(
+            self,
+            Self::OpenAiChat | Self::AzureOpenAi | Self::BedrockConverse
+        )
     }
 
     /// 可用环境变量名；用于报错时提示该配哪个变量。
@@ -129,6 +151,8 @@ impl Protocol {
             Self::DashScopeChat => "DASHSCOPE_API_KEY",
             Self::OpenAiResponses => "OPENAI_API_KEY",
             Self::AzureOpenAi => "AZURE_OPENAI_API_KEY",
+            Self::BedrockConverse => "AWS_BEARER_TOKEN_BEDROCK",
+            Self::VertexGenerateContent => "VERTEX_ACCESS_TOKEN",
             Self::AnthropicMessages => "ANTHROPIC_API_KEY",
             Self::GeminiGenerateContent => "GEMINI_API_KEY",
         }
@@ -141,6 +165,15 @@ impl Protocol {
                 join(base, "chat/completions")
             }
             Self::OpenAiResponses => join(base, "responses"),
+            Self::BedrockConverse => format!("{base}/model/{model}/converse"),
+            Self::VertexGenerateContent => format!(
+                "{base}/models/{model}:{}",
+                if stream {
+                    "streamGenerateContent?alt=sse"
+                } else {
+                    "generateContent"
+                }
+            ),
             Self::AzureOpenAi => {
                 // base 可带 `?api-version=...` 覆盖默认版本；路径必须拼在 query 之前。
                 let (host, query) = base.split_once('?').unwrap_or((base, ""));
@@ -174,6 +207,11 @@ impl Protocol {
             }
             // Azure 用 api-key 头，不是 Bearer。
             Self::AzureOpenAi => vec![("api-key", api_key.to_owned())],
+            // Bedrock 默认走 Bearer（AWS_BEARER_TOKEN_BEDROCK）；SigV4 由
+            // request_headers 在有 AK/SK 时覆盖。
+            Self::BedrockConverse | Self::VertexGenerateContent => {
+                vec![("Authorization", format!("Bearer {api_key}"))]
+            }
             Self::AnthropicMessages => vec![
                 ("x-api-key", api_key.to_owned()),
                 ("anthropic-version", ANTHROPIC_VERSION.to_owned()),
@@ -182,14 +220,53 @@ impl Protocol {
         }
     }
 
+    /// 实际发请求用的头：默认等于 `headers()`；Bedrock 在配置了 AK/SK 时改走 SigV4。
+    ///
+    /// 签名需要 `host` / `x-amz-date` / `x-amz-content-sha256` 与 body 哈希，
+    /// 所以必须拿到最终 URL 和序列化后的 body。
+    pub fn request_headers(
+        &self,
+        config: &OpenAiConfig,
+        method: &str,
+        url: &str,
+        body: &[u8],
+    ) -> Result<Vec<(String, String)>, AgentError> {
+        let default = self
+            .headers(&config.api_key)
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect::<Vec<_>>();
+        if *self != Self::BedrockConverse {
+            return Ok(default);
+        }
+        let Some(credentials) = &config.aws_credentials else {
+            return Ok(default);
+        };
+        let (timestamp, _date) = crate::signing::aws_timestamps(std::time::SystemTime::now());
+        crate::signing::sigv4_authorization(&crate::signing::SigV4Request {
+            access_key: &credentials.access_key,
+            secret_key: &credentials.secret_key,
+            session_token: credentials.session_token.as_deref(),
+            region: &bedrock_region(&config.base_url),
+            service: "bedrock",
+            method,
+            timestamp: &timestamp,
+            url,
+            body,
+        })
+    }
+
     /// 构造请求体；`stream` 只影响 OpenAI 与 Gemini 的字段（Anthropic 用端点区分）。
     pub fn build_body(&self, config: &OpenAiConfig, request: &ProviderRequest) -> Value {
         let base = openai::build_request_body(config, request);
         match self {
             Self::OpenAiChat | Self::DeepSeekChat | Self::DashScopeChat | Self::AzureOpenAi => base,
             Self::OpenAiResponses => responses_body(&base, config, request),
+            Self::BedrockConverse => bedrock_body(&base, config, request),
             Self::AnthropicMessages => anthropic_body(&base, config, request),
-            Self::GeminiGenerateContent => gemini_body(&base, config, request),
+            Self::VertexGenerateContent | Self::GeminiGenerateContent => {
+                gemini_body(&base, config, request)
+            }
         }
     }
 
@@ -203,8 +280,9 @@ impl Protocol {
                 openai::parse_response(body, tools)
             }
             Self::OpenAiResponses => responses_parse(body, tools),
+            Self::BedrockConverse => bedrock_parse(body, tools),
             Self::AnthropicMessages => anthropic_parse(body, tools),
-            Self::GeminiGenerateContent => gemini_parse(body, tools),
+            Self::VertexGenerateContent | Self::GeminiGenerateContent => gemini_parse(body, tools),
         }
     }
 
@@ -215,8 +293,13 @@ impl Protocol {
                 Box::new(OpenAiProtocolStream::default())
             }
             Self::OpenAiResponses => Box::new(ResponsesProtocolStream::default()),
+            // Bedrock 的流式是 `/converse-stream` 的二进制 event stream，
+            // 不是 SSE；本轮只支持同步 Converse，显式失败而不是静默降级。
+            Self::BedrockConverse => Box::new(UnsupportedProtocolStream),
             Self::AnthropicMessages => Box::new(AnthropicProtocolStream::default()),
-            Self::GeminiGenerateContent => Box::new(GeminiProtocolStream::default()),
+            Self::VertexGenerateContent | Self::GeminiGenerateContent => {
+                Box::new(GeminiProtocolStream::default())
+            }
         }
     }
 }
@@ -241,6 +324,41 @@ pub trait ProtocolStream {
     fn finish(self: Box<Self>, tools: &[ToolSpec]) -> Result<ProviderResponse, AgentError>;
 }
 
+/// 该协议不支持本轮的 SSE 流式路径：任何事件都直接失败，避免静默降级。
+pub struct UnsupportedProtocolStream;
+
+impl ProtocolStream for UnsupportedProtocolStream {
+    fn push(&mut self, _event: &SseEvent) -> Result<Vec<ProviderStreamEvent>, AgentError> {
+        Err(AgentError::Provider(
+            "bedrock-converse streaming is not supported; use the synchronous complete path".into(),
+        ))
+    }
+
+    fn finish(self: Box<Self>, _tools: &[ToolSpec]) -> Result<ProviderResponse, AgentError> {
+        Err(AgentError::Provider(
+            "bedrock-converse streaming is not supported; use the synchronous complete path".into(),
+        ))
+    }
+}
+
+/// 从 Bedrock 的 base_url 取 region：`https://bedrock-runtime.{region}.amazonaws.com`。
+fn bedrock_region(base_url: &str) -> String {
+    let host = base_url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(base_url)
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let parts = host.split('.').collect::<Vec<_>>();
+    parts
+        .iter()
+        .position(|part| *part == "bedrock-runtime")
+        .and_then(|index| parts.get(index + 1))
+        .map(|region| (*region).to_owned())
+        .unwrap_or_else(|| "us-east-1".to_owned())
+}
+
 // ---------------------------------------------------------------- OpenAI Chat
 
 /// 复用 `provider_stream::OpenAiStreamAssembler`，保持既有行为不变。
@@ -257,6 +375,130 @@ impl ProtocolStream for OpenAiProtocolStream {
     fn finish(self: Box<Self>, tools: &[ToolSpec]) -> Result<ProviderResponse, AgentError> {
         self.assembler.finish(tools)
     }
+}
+
+// ---------------------------------------------------------------- Bedrock Converse
+
+/// Bedrock 的工具定义：`{toolSpec: {name, description, inputSchema: {json: ...}}}`。
+fn bedrock_tools(tools: &[ToolSpec]) -> Vec<Value> {
+    openai::tool_schemas(tools)
+        .into_iter()
+        .filter_map(|schema| {
+            let function = schema.get("function")?;
+            Some(json!({
+                "toolSpec": {
+                    "name": function.get("name")?.clone(),
+                    "description": function.get("description").cloned().unwrap_or(json!("")),
+                    "inputSchema": {
+                        "json": function
+                            .get("parameters")
+                            .cloned()
+                            .unwrap_or(json!({"type": "object"}))
+                    }
+                }
+            }))
+        })
+        .collect()
+}
+
+fn bedrock_body(base: &Value, config: &OpenAiConfig, request: &ProviderRequest) -> Value {
+    let (system, user) = system_and_user(base);
+    let mut body = json!({
+        "messages": [{"role": "user", "content": [{"text": user}]}],
+        "system": [{"text": system}],
+        "toolConfig": {
+            "tools": bedrock_tools(&request.tools),
+            "toolChoice": {"auto": {}}
+        },
+    });
+    if let Some(max_output_tokens) = config.max_output_tokens {
+        body["inferenceConfig"] = json!({"maxTokens": max_output_tokens});
+    }
+    body
+}
+
+fn bedrock_usage(usage: Option<&Value>) -> HostUsage {
+    let Some(usage) = usage else {
+        return host_usage_unknown();
+    };
+    let prompt = usage.get("inputTokens").and_then(Value::as_u64);
+    let completion = usage.get("outputTokens").and_then(Value::as_u64);
+    let estimated = prompt.is_none() || completion.is_none();
+    let prompt_tokens = prompt.unwrap_or(0);
+    HostUsage {
+        prompt_tokens,
+        completion_tokens: completion.unwrap_or(0),
+        // Converse 的 usage 不暴露缓存命中数：整段按 fresh 计，不编造命中。
+        cache_hit_tokens: 0,
+        cache_miss_tokens: prompt_tokens,
+        estimated,
+    }
+}
+
+fn bedrock_parse(body: &str, tools: &[ToolSpec]) -> Result<ProviderResponse, AgentError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|error| AgentError::Provider(format!("bad json: {error}")))?;
+    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+        let message = value
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| error.to_string());
+        return Err(AgentError::Provider(format!("provider error: {message}")));
+    }
+    let message = value
+        .pointer("/output/message")
+        .ok_or_else(|| AgentError::Provider("missing output.message".into()))?;
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let mut calls = Vec::new();
+    for block in message
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(part) = block.get("text").and_then(Value::as_str) {
+            text.push_str(part);
+        }
+        if let Some(reasoning_content) = block.get("reasoningContent")
+            && let Some(part) = reasoning_content
+                .pointer("/reasoningText/text")
+                .or_else(|| reasoning_content.pointer("/reasoningText"))
+                .and_then(Value::as_str)
+        {
+            reasoning.push_str(part);
+        }
+        if let Some(tool_use) = block.get("toolUse") {
+            let id = tool_use
+                .get("toolUseId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("call-{}", calls.len()));
+            let name = tool_use
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let input = tool_use.get("input").cloned().unwrap_or(json!({}));
+            calls.push(json!({
+                "id": id,
+                "type": "function",
+                "function": {"name": name, "arguments": input}
+            }));
+        }
+    }
+    let normalized = json!({"content": text, "tool_calls": calls});
+    let (tool_calls, completion) = openai::parse_message(&normalized, tools)?;
+    Ok(ProviderResponse {
+        tool_calls,
+        completion,
+        usage: bedrock_usage(value.get("usage")),
+        prefix: None,
+        context: None,
+        text: openai::non_empty(Some(text.as_str())),
+        reasoning: openai::non_empty(Some(reasoning.as_str())),
+    })
 }
 
 // ---------------------------------------------------------------- OpenAI Responses
@@ -958,9 +1200,50 @@ pub fn convert_chat_body(protocol: Protocol, body: &Value) -> Value {
         | Protocol::DashScopeChat
         | Protocol::AzureOpenAi => body.clone(),
         Protocol::OpenAiResponses => chat_body_to_responses(body),
+        Protocol::BedrockConverse => chat_body_to_bedrock(body),
         Protocol::AnthropicMessages => chat_body_to_anthropic(body),
-        Protocol::GeminiGenerateContent => chat_body_to_gemini(body),
+        Protocol::VertexGenerateContent | Protocol::GeminiGenerateContent => {
+            chat_body_to_gemini(body)
+        }
     }
+}
+
+fn chat_body_to_bedrock(body: &Value) -> Value {
+    let mut system = String::new();
+    let mut messages = Vec::new();
+    if let Some(items) = body.get("messages").and_then(Value::as_array) {
+        for item in items {
+            let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
+            let content = item.get("content").and_then(Value::as_str).unwrap_or("");
+            match role {
+                "system" => {
+                    if !system.is_empty() {
+                        system.push_str("\n\n");
+                    }
+                    system.push_str(content);
+                }
+                "assistant" => messages.push(json!({
+                    "role": "assistant",
+                    "content": [{"text": content}]
+                })),
+                _ => messages.push(json!({
+                    "role": "user",
+                    "content": [{"text": content}]
+                })),
+            }
+        }
+    }
+    let mut out = json!({"messages": messages});
+    if !system.is_empty() {
+        out["system"] = json!([{"text": system}]);
+    }
+    if let Some(max_tokens) = body.get("max_tokens") {
+        out["inferenceConfig"] = json!({"maxTokens": max_tokens.clone()});
+    }
+    if let Some(temperature) = body.get("temperature") {
+        out["inferenceConfig"]["temperature"] = temperature.clone();
+    }
+    out
 }
 
 fn chat_body_to_responses(body: &Value) -> Value {

@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::json;
+use trit_host::openai::AwsCredentials;
 use trit_host::protocol::{ANTHROPIC_VERSION, DEFAULT_ANTHROPIC_MAX_TOKENS, convert_chat_body};
 use trit_host::{OpenAiConfig, Protocol, ProviderRequest, ProviderStreamEvent, SseEvent, ToolSpec};
 use trit_orch::{
@@ -379,10 +380,13 @@ fn protocol_names_parse_and_unknown_fails_closed() {
     );
     assert_eq!(Protocol::parse("").unwrap(), Protocol::OpenAiChat);
 
-    let error = Protocol::parse("bedrock").unwrap_err();
+    // 真正未知的协议名必须失败，并在报错里列出全部 9 个。
+    let error = Protocol::parse("bogus-protocol").unwrap_err();
     let message = error.to_string();
     assert!(message.contains("unknown protocol"), "{message}");
     assert!(message.contains("anthropic-messages"), "{message}");
+    assert!(message.contains("bedrock-converse"), "{message}");
+    assert!(message.contains("vertex-generate-content"), "{message}");
     assert_eq!(Protocol::parse("deepseek").unwrap(), Protocol::DeepSeekChat);
     assert_eq!(
         Protocol::parse("deepseek-chat").unwrap(),
@@ -397,7 +401,21 @@ fn protocol_names_parse_and_unknown_fails_closed() {
     for alias in ["azure", "azure-openai", "azure-chat"] {
         assert_eq!(Protocol::parse(alias).unwrap(), Protocol::AzureOpenAi);
     }
-    assert_eq!(Protocol::ALL.len(), 7);
+    for alias in ["bedrock", "bedrock-converse", "aws-bedrock"] {
+        assert_eq!(Protocol::parse(alias).unwrap(), Protocol::BedrockConverse);
+    }
+    for alias in [
+        "vertex",
+        "vertex-ai",
+        "vertex-generate-content",
+        "google-vertex",
+    ] {
+        assert_eq!(
+            Protocol::parse(alias).unwrap(),
+            Protocol::VertexGenerateContent
+        );
+    }
+    assert_eq!(Protocol::ALL.len(), 9);
 }
 
 #[test]
@@ -429,6 +447,16 @@ fn base_url_inference_picks_known_hosts() {
     assert_eq!(
         Protocol::from_base_url("https://myres.openai.azure.com"),
         Protocol::AzureOpenAi
+    );
+    assert_eq!(
+        Protocol::from_base_url("https://bedrock-runtime.us-east-1.amazonaws.com"),
+        Protocol::BedrockConverse
+    );
+    assert_eq!(
+        Protocol::from_base_url(
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/google"
+        ),
+        Protocol::VertexGenerateContent
     );
     // api.openai.com 既能走 Chat 也能走 Responses，不能靠主机推断。
     assert_eq!(
@@ -631,4 +659,229 @@ fn gemini_stream_assembles_function_call() {
     assert_eq!(response.tool_calls.len(), 1);
     assert_eq!(response.tool_calls[0].command.as_deref(), Some("ls"));
     assert_eq!(response.usage.prompt_tokens, 4);
+}
+
+#[test]
+fn bedrock_endpoint_and_bearer_or_sigv4_headers() {
+    assert_eq!(
+        Protocol::BedrockConverse.endpoint(
+            "https://bedrock-runtime.us-east-1.amazonaws.com/",
+            "anthropic.claude-3-5-sonnet-20240620-v1:0",
+            false
+        ),
+        "https://bedrock-runtime.us-east-1.amazonaws.com/model/\
+         anthropic.claude-3-5-sonnet-20240620-v1:0/converse"
+    );
+    assert_eq!(
+        Protocol::BedrockConverse.api_key_env(),
+        "AWS_BEARER_TOKEN_BEDROCK"
+    );
+
+    // 没有 AK/SK：沿用 Bearer，头部不含签名。
+    let cfg = config(Protocol::BedrockConverse);
+    let url = Protocol::BedrockConverse.endpoint(&cfg.base_url, &cfg.model, false);
+    let headers = Protocol::BedrockConverse
+        .request_headers(&cfg, "POST", &url, b"{}")
+        .unwrap();
+    assert_eq!(headers[0].0, "Authorization");
+    assert!(
+        headers[0].1.starts_with("Bearer sk-test"),
+        "{}",
+        headers[0].1
+    );
+    assert!(!headers[0].1.contains("AWS4-HMAC-SHA256"));
+
+    // 配置 AK/SK：改走 SigV4，必须带 x-amz-date / x-amz-content-sha256。
+    let signed = OpenAiConfig::new("https://bedrock-runtime.us-east-1.amazonaws.com", "", "m")
+        .with_protocol(Protocol::BedrockConverse)
+        .with_aws_credentials(Some(AwsCredentials {
+            access_key: "AKIDEXAMPLE".into(),
+            secret_key: "secret".into(),
+            session_token: None,
+        }));
+    let url = Protocol::BedrockConverse.endpoint(&signed.base_url, &signed.model, false);
+    let headers = Protocol::BedrockConverse
+        .request_headers(&signed, "POST", &url, b"{\"messages\":[]}")
+        .unwrap();
+    let names = headers
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        ["Authorization", "x-amz-content-sha256", "x-amz-date"],
+        "{headers:?}"
+    );
+    assert!(
+        headers[0]
+            .1
+            .starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"),
+        "{}",
+        headers[0].1
+    );
+    assert!(
+        headers[0].1.contains("/us-east-1/bedrock/aws4_request"),
+        "{}",
+        headers[0].1
+    );
+    assert!(!headers.iter().any(|(_, value)| value.starts_with("Bearer")));
+
+    // 别的协议不会因为配置了 AK/SK 而被签名。
+    let gemini = config(Protocol::GeminiGenerateContent);
+    let headers = Protocol::GeminiGenerateContent
+        .request_headers(&gemini, "POST", "https://x.test/v1beta/models/m", b"{}")
+        .unwrap();
+    assert_eq!(headers[0].0, "x-goog-api-key");
+}
+
+#[test]
+fn bedrock_body_carries_system_messages_tools_and_inference_config() {
+    let request = request();
+    let mut cfg = config(Protocol::BedrockConverse);
+    cfg.max_output_tokens = Some(512);
+    let body = Protocol::BedrockConverse.build_body(&cfg, &request);
+
+    let system = body["system"][0]["text"].as_str().expect("system 数组");
+    assert!(!system.is_empty());
+    assert_eq!(body["messages"][0]["role"], "user");
+    assert!(
+        body["messages"][0]["content"][0].get("type").is_none(),
+        "Converse 的 content block 只有 text"
+    );
+    let user = body["messages"][0]["content"][0]["text"]
+        .as_str()
+        .expect("user 文本");
+    assert!(user.contains("Continue the task"), "{user}");
+
+    let tools = body["toolConfig"]["tools"]
+        .as_array()
+        .expect("toolConfig.tools");
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0]["toolSpec"]["name"], "bash");
+    assert_eq!(tools[0]["toolSpec"]["description"], "run it");
+    assert!(
+        tools[0]["toolSpec"]["inputSchema"]["json"]["type"]
+            .as_str()
+            .is_some(),
+        "inputSchema.json 必须是 JSON Schema 对象"
+    );
+    assert_eq!(body["toolConfig"]["toolChoice"]["auto"], json!({}));
+    assert_eq!(body["inferenceConfig"]["maxTokens"], 512);
+    // Converse 没有 OpenAI 的 `stream` 字段，同步路径不能带。
+    assert!(body.get("stream").is_none());
+}
+
+#[test]
+fn bedrock_parse_maps_tool_use_usage_and_error() {
+    let tools = vec![tool("bash")];
+    let body = r#"{
+        "output": {"message": {"role": "assistant", "content": [
+            {"text": "working"},
+            {"toolUse": {"toolUseId": "tu-1", "name": "bash", "input": {"command": "ls"}}}
+        ]}},
+        "stopReason": "tool_use",
+        "usage": {"inputTokens": 30, "outputTokens": 8, "totalTokens": 38}
+    }"#;
+    let response = Protocol::BedrockConverse.parse_body(body, &tools).unwrap();
+    assert_eq!(response.text.as_deref(), Some("working"));
+    assert_eq!(response.tool_calls.len(), 1);
+    assert_eq!(response.tool_calls[0].tool, "bash");
+    assert_eq!(response.tool_calls[0].command.as_deref(), Some("ls"));
+    assert_eq!(response.usage.prompt_tokens, 30);
+    assert_eq!(response.usage.completion_tokens, 8);
+    // Converse 不暴露缓存命中：按 fresh 计，且不冒充精确值。
+    assert_eq!(response.usage.cache_hit_tokens, 0);
+    assert_eq!(response.usage.cache_miss_tokens, 30);
+    assert!(!response.usage.estimated);
+
+    let error = Protocol::BedrockConverse
+        .parse_body(r#"{"error":{"message":"bad model"}}"#, &[])
+        .unwrap_err();
+    assert!(error.to_string().contains("bad model"), "{error}");
+}
+
+#[test]
+fn bedrock_reasoning_is_never_injected() {
+    assert!(!Protocol::BedrockConverse.supports_reasoning_control());
+    assert!(Protocol::VertexGenerateContent.supports_reasoning_control());
+    let request = request();
+    let body = Protocol::BedrockConverse.build_body(&config(Protocol::BedrockConverse), &request);
+    assert!(body.get("additionalModelRequestFields").is_none());
+    assert!(body.get("thinking").is_none());
+}
+
+#[test]
+fn bedrock_stream_fails_closed_instead_of_degrading() {
+    let mut decoder = Protocol::BedrockConverse.stream_decoder();
+    let error = decoder.push(&sse(r#"{"x":1}"#)).unwrap_err();
+    assert!(error.to_string().contains("bedrock-converse"), "{error}");
+    assert!(error.to_string().contains("not supported"), "{error}");
+}
+
+#[test]
+fn chat_body_converts_to_bedrock_shape() {
+    let chat = json!({
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "ok"}
+        ],
+        "max_tokens": 64,
+        "temperature": 0.2
+    });
+    let body = convert_chat_body(Protocol::BedrockConverse, &chat);
+    assert_eq!(body["system"][0]["text"], "sys");
+    assert_eq!(body["messages"][0]["role"], "user");
+    assert_eq!(body["messages"][0]["content"][0]["text"], "hi");
+    assert_eq!(body["messages"][1]["role"], "assistant");
+    assert_eq!(body["inferenceConfig"]["maxTokens"], 64);
+    assert_eq!(body["inferenceConfig"]["temperature"], 0.2);
+}
+
+#[test]
+fn vertex_endpoint_is_project_scoped_and_reuses_gemini_shape() {
+    let base = "https://us-central1-aiplatform.googleapis.com/v1/projects/proj-1/\
+                locations/us-central1/publishers/google";
+    assert_eq!(
+        Protocol::VertexGenerateContent.endpoint(base, "gemini-1.5-pro", false),
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/proj-1/\
+         locations/us-central1/publishers/google/models/gemini-1.5-pro:generateContent"
+    );
+    assert_eq!(
+        Protocol::VertexGenerateContent.endpoint(base, "gemini-1.5-pro", true),
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/proj-1/\
+         locations/us-central1/publishers/google/models/gemini-1.5-pro:\
+         streamGenerateContent?alt=sse"
+    );
+    assert_eq!(
+        Protocol::VertexGenerateContent.api_key_env(),
+        "VERTEX_ACCESS_TOKEN"
+    );
+    assert_eq!(
+        Protocol::VertexGenerateContent.headers("tok")[0].1,
+        "Bearer tok"
+    );
+
+    // 请求/响应形状与 Gemini 完全一致，只是端点与鉴权不同。
+    let request = request();
+    let body = Protocol::VertexGenerateContent
+        .build_body(&config(Protocol::VertexGenerateContent), &request);
+    let declarations = body["tools"][0]["functionDeclarations"]
+        .as_array()
+        .expect("functionDeclarations");
+    assert_eq!(declarations.len(), 2);
+    assert!(body["systemInstruction"]["parts"][0]["text"].is_string());
+    assert!(body["contents"][0]["parts"][0]["text"].is_string());
+
+    let parsed = Protocol::VertexGenerateContent
+        .parse_body(
+            r#"{"candidates":[{"content":{"parts":[
+                {"text":"ok"},
+                {"functionCall":{"name":"bash","args":{"command":"pwd"}}}
+            ]}}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}}"#,
+            &[tool("bash")],
+        )
+        .unwrap();
+    assert_eq!(parsed.tool_calls[0].command.as_deref(), Some("pwd"));
+    assert_eq!(parsed.usage.prompt_tokens, 9);
 }
