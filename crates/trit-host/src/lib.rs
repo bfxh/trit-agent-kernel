@@ -1844,6 +1844,7 @@ pub mod session;
 pub mod session_advance;
 pub mod session_archive;
 pub mod session_callback;
+pub mod session_detector;
 pub mod session_dispatch;
 pub mod session_fleet;
 pub mod session_fleet_remote;
@@ -1981,6 +1982,9 @@ pub use session_archive::{
 pub use session_callback::{
     CallbackItem, CallbackOptions, CallbackReport, CallbackStatus, DELEGATIONS_FILE,
     DelegationResult, SESSION_CALLBACK_SCHEMA, callback_sessions,
+};
+pub use session_detector::{
+    DetectorError, DetectorItem, DetectorRequest, build_prompt, parse_verdicts,
 };
 pub use session_dispatch::{
     AutoDispatchOptions, DispatchAction, DispatchItem, DispatchOptions, DispatchReport,

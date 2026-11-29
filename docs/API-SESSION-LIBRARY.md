@@ -205,6 +205,17 @@
 { "accepted": true, "msg_id": "m-2" }
 ```
 
+### 3.7 语义遗漏检测器（内部契约）
+
+判定由模型完成，后端只负责构造、解析与校验（`session_detector.rs`）；前端不接触这一步。
+
+- 请求：`DetectorRequest { session_id, library, items[{item_id,title,excerpt}], reply }`
+- 提示词：`build_prompt` 固定要求「只输出 JSON 数组」，状态三值 `attended/partial/missed`，理由不超过 20 字，条目 ID 不得新增或省略
+- 解析：`parse_verdicts` 容忍代码块与前后话术，只取最外层 `[...]`
+- 校验：ID 必须属于请求（否则 `UnknownItem`）；同一条目不得重复（`DuplicateItem`）；状态三值（`BadStatus`）；JSON 非法（`InvalidJson`）；没有数组（`NotJson`）
+- 理由：空白填「未说明」；超过上限按字符截断并加 `…`
+- 降级：任何解析失败都不覆盖上一轮结果，返回 `detector_unavailable`，不阻塞对话
+
 ## 4. 回看（后端行为，前端只展示开关）
 
 触发：**后端识别收尾时机**且 `review_enabled=true`；前端不能主动触发。
@@ -240,7 +251,8 @@
 | 多会话注册与事件广播 | 已实现，`SessionLibraryHub`（订阅 + 发布 + 断开的订阅者自动清理） |
 | 错误映射（`LibraryError` → HTTP 状态 + code） | 已实现（`status()` / `code()`） |
 | HTTP socket 传输与 SSE 编码 | 待接：由宿主的传输实现消费 `Route` 与订阅通道 |
-| 语义遗漏检测（调用模型） | 待接：检测器接口，失败按 `detector_unavailable` 不阻塞对话 |
+| 语义遗漏检测 | 已实现契约层：`session_detector.rs`（提示词、宽容解析、ID/状态/理由校验、降级不覆盖旧结果） |
+| 语义检测的模型调用 | 待接：把 `DetectorRequest` 交给模型执行，失败按 §3.7 降级 |
 | 会话持久化（落盘 / 恢复） | 待接：接 `session.jsonl` 布局 |
 
 前端可先按本契约做静态渲染与 SSE 客户端，后端按上表补齐后联调。
