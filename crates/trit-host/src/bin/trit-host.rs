@@ -96,6 +96,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     if command == "skills" {
         return run_skills(args);
     }
+    if command == "hooks" {
+        return run_hooks(args);
+    }
     if command == "journal-status" {
         return run_journal_status(args);
     }
@@ -1562,6 +1565,10 @@ fn usage() {
          [--match <text>] [--strict]\n\
          scans SKILL.md files and prints the skill catalog plus shadowed / disabled / parse-error\n\
          diagnostics; read-only, grants no tools and runs nothing; --strict exits 1 on diagnostics.\n\
+         hooks: trit-host hooks --file <path> --event <event> [--tool <name>] [--json]\n\
+         loads a JSON array of hook specs and evaluates the declarative actions for one event;\n\
+         noop/warn allow, deny exits 1; unknown actions, invalid matchers and deny outside\n\
+         pre_tool are rejected before evaluation.\n\
          memory: trit-host memory --workspace <dir> [--file <path>] [--json] <subcommand>\n\
          subcommands: add|update --id <id> --text <text> [--tag <t>]... [--scope public|internal|secret];\n\
          remove --id <id>; list; search --query <q> [--limit N] [--allow-secret]; archive.\n\
@@ -2888,6 +2895,84 @@ fn run_skills(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
     }
 
     if strict && scan.has_diagnostics() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// `hooks --file <path> --event <event> [--tool <name>] [--json]`：
+/// 从 JSON 数组加载 [`trit_host::HookSpec`]，注册并求值一次；deny 退出码 1。
+fn run_hooks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut file: Option<PathBuf> = None;
+    let mut event: Option<trit_host::HookEvent> = None;
+    let mut tool: Option<String> = None;
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--file" => file = Some(PathBuf::from(next(&mut args, "--file")?)),
+            "--event" => {
+                let value = next(&mut args, "--event")?;
+                event = Some(
+                    trit_host::HookEvent::parse(&value).map_err(|error| fail(error.to_string()))?,
+                );
+            }
+            "--tool" => tool = Some(next(&mut args, "--tool")?),
+            "--json" => json = true,
+            other => return Err(fail(format!("unknown hooks argument: {other}"))),
+        }
+    }
+    let file = file.ok_or_else(|| fail("hooks requires --file <path>".to_owned()))?;
+    let event = event.ok_or_else(|| fail("hooks requires --event <event>".to_owned()))?;
+
+    let text = std::fs::read_to_string(&file)
+        .map_err(|error| fail(format!("read {}: {error}", file.display())))?;
+    let hooks: Vec<trit_host::HookSpec> = serde_json::from_str(&text)
+        .map_err(|error| fail(format!("parse {}: {error}", file.display())))?;
+    let mut registry = trit_host::HookRegistry::new();
+    for hook in hooks {
+        registry
+            .register(hook)
+            .map_err(|error| fail(error.to_string()))?;
+    }
+
+    let execution = trit_host::HookExecutor::new(&registry)
+        .run(event, tool.as_deref())
+        .map_err(|error| fail(error.to_string()))?;
+
+    if json {
+        let report = serde_json::json!({
+            "file": file,
+            "event": event.as_str(),
+            "tool": tool,
+            "ok": !execution.is_denied(),
+            "matched": execution.matched,
+            "warnings": execution.warnings,
+            "denial": execution.denial,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|error| fail(error.to_string()))?
+        );
+    } else {
+        println!("file: {}", file.display());
+        match &tool {
+            Some(tool) => println!("event: {} tool={tool}", event.as_str()),
+            None => println!("event: {}", event.as_str()),
+        }
+        println!("matched: {}", execution.matched.len());
+        if !execution.matched.is_empty() {
+            println!("  {}", execution.matched.join(", "));
+        }
+        for warning in &execution.warnings {
+            println!("warning: {warning}");
+        }
+        match &execution.denial {
+            Some(denial) => println!("decision: deny (hook {}: {})", denial.hook, denial.reason),
+            None => println!("decision: allow"),
+        }
+    }
+
+    if execution.is_denied() {
         std::process::exit(1);
     }
     Ok(())
