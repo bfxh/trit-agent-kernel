@@ -4,6 +4,8 @@
 //! 宿主显式套上 `PermissionGate` / `ClaimingTools` 后才启用逐调用权限和路径 claim。
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::Duration;
 
 use globset::{GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
@@ -103,6 +105,113 @@ impl PermissionPolicy {
 
 pub trait PermissionApprover {
     fn approve(&mut self, request: &ToolRequest) -> Result<bool, AgentError>;
+}
+
+/// 一条等待宿主应答的权限请求。
+///
+/// 字段是宿主渲染审批界面所需的最小事实集；审批方不应依赖模型自述。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApproval {
+    pub call_id: String,
+    pub tool: String,
+    pub command: Option<String>,
+    pub paths: Vec<String>,
+    pub read_only: bool,
+}
+
+/// 宿主侧通道端：应答线程用 `next_request()` 取请求，用 `answer(bool)` 回执。
+///
+/// 应答可以先于请求投递（预投递），但每个 `approve` 都会先发出请求，
+/// 因此请求顺序不会被跳过。
+pub struct ApprovalHost {
+    requests: Receiver<PendingApproval>,
+    decisions: Sender<bool>,
+}
+
+impl ApprovalHost {
+    /// 阻塞取下一条待审批请求；approver 被释放后返回 `None`。
+    pub fn next_request(&self) -> Option<PendingApproval> {
+        self.requests.recv().ok()
+    }
+
+    /// 非阻塞取下一条请求，供宿主事件循环轮询。
+    pub fn try_next_request(&self) -> Option<PendingApproval> {
+        self.requests.try_recv().ok()
+    }
+
+    /// 为最早一条待审批请求回执；返回 `false` 表示 approver 已释放。
+    pub fn answer(&self, allow: bool) -> bool {
+        self.decisions.send(allow).is_ok()
+    }
+}
+
+/// `PermissionApprover` 的通道实现：`approve` 把请求交给宿主线程并阻塞等待应答。
+///
+/// 超时按 `with_timeout` 的 `on_timeout` 收口，默认拒绝（fail-closed）；
+/// 通道断开同样按拒绝处理，不会因为宿主退出而放行。
+pub struct ChannelApprover {
+    requests: Sender<PendingApproval>,
+    decisions: Receiver<bool>,
+    timeout: Option<Duration>,
+    on_timeout: bool,
+}
+
+impl ChannelApprover {
+    /// 创建一对 `(approver, host)`：approver 装进 `PermissionGate`，
+    /// host 交给宿主的应答线程。
+    pub fn new() -> (Self, ApprovalHost) {
+        let (requests, request_rx) = mpsc::channel();
+        let (decision_tx, decisions) = mpsc::channel();
+        (
+            Self {
+                requests,
+                decisions,
+                timeout: None,
+                on_timeout: false,
+            },
+            ApprovalHost {
+                requests: request_rx,
+                decisions: decision_tx,
+            },
+        )
+    }
+
+    /// 设置等待上限；超时回 `on_timeout`（调用方应默认传 `false`）。
+    pub fn with_timeout(mut self, timeout: Duration, on_timeout: bool) -> Self {
+        self.timeout = Some(timeout);
+        self.on_timeout = on_timeout;
+        self
+    }
+
+    /// 当前配置的等待上限；`None` 表示一直等到应答或通道断开。
+    pub fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+}
+
+impl PermissionApprover for ChannelApprover {
+    fn approve(&mut self, request: &ToolRequest) -> Result<bool, AgentError> {
+        let pending = PendingApproval {
+            call_id: request.call_id.clone(),
+            tool: request.tool.clone(),
+            command: request.command.clone(),
+            paths: request.paths.clone(),
+            read_only: request.read_only,
+        };
+        // 先发请求再等应答：即使宿主提前回执，请求也不会被跳过。
+        if self.requests.send(pending).is_err() {
+            return Ok(false);
+        }
+        let allow = match self.timeout {
+            Some(timeout) => match self.decisions.recv_timeout(timeout) {
+                Ok(allow) => allow,
+                Err(RecvTimeoutError::Timeout) => self.on_timeout,
+                Err(RecvTimeoutError::Disconnected) => false,
+            },
+            None => self.decisions.recv().unwrap_or(false),
+        };
+        Ok(allow)
+    }
 }
 
 /// 逐调用权限包装器；`Ask` 没有 approver 或 approver 拒绝时返回 blocked 回执。
@@ -1015,5 +1124,66 @@ mod tests {
             "无法证明写入目标时 fail closed"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn channel_approver_round_trip_allows_or_rejects() {
+        let policy = PermissionPolicy::default();
+
+        let (approver, host) = ChannelApprover::new();
+        let mut gate =
+            PermissionGate::new(FakeTools::new(), policy.clone()).with_approver(approver);
+        let answerer = std::thread::spawn(move || {
+            let pending = host.next_request().expect("approval request");
+            assert_eq!(pending.call_id, "call-1");
+            assert_eq!(pending.tool, "write_file");
+            assert_eq!(pending.paths, ["src/a.txt"]);
+            assert!(!pending.read_only);
+            host.answer(true)
+        });
+        let outcome = gate.execute(&write_request()).unwrap();
+        assert!(outcome.passed);
+        assert_eq!(gate.inner().calls, 1);
+        assert!(answerer.join().unwrap());
+
+        let (approver, host) = ChannelApprover::new();
+        let mut gate = PermissionGate::new(FakeTools::new(), policy).with_approver(approver);
+        let answerer = std::thread::spawn(move || {
+            let pending = host.next_request().expect("approval request");
+            assert_eq!(pending.call_id, "call-1");
+            host.answer(false)
+        });
+        let outcome = gate.execute(&write_request()).unwrap();
+        assert!(!outcome.passed, "{outcome:?}");
+        assert!(outcome.output.contains("rejected"));
+        assert_eq!(gate.inner().calls, 0);
+        assert!(answerer.join().unwrap());
+    }
+
+    #[test]
+    fn channel_approver_timeout_defaults_to_reject() {
+        let (approver, host) = ChannelApprover::new();
+        let approver = approver.with_timeout(Duration::from_millis(50), false);
+        assert_eq!(approver.timeout(), Some(Duration::from_millis(50)));
+        let mut gate = PermissionGate::new(FakeTools::new(), PermissionPolicy::default())
+            .with_approver(approver);
+        let outcome = gate.execute(&write_request()).unwrap();
+        assert!(!outcome.passed, "{outcome:?}");
+        assert_eq!(gate.inner().calls, 0);
+        // 超时只是“不答应”，请求本身仍必须被记录，不能被跳过。
+        let pending = host.try_next_request().expect("request recorded");
+        assert_eq!(pending.call_id, "call-1");
+    }
+
+    #[test]
+    fn channel_approver_accepts_pre_answer_without_skipping_request() {
+        let (approver, host) = ChannelApprover::new();
+        assert!(host.answer(true), "预投递应答");
+        let mut gate = PermissionGate::new(FakeTools::new(), PermissionPolicy::default())
+            .with_approver(approver);
+        assert!(gate.execute(&write_request()).unwrap().passed);
+        assert_eq!(gate.inner().calls, 1);
+        let pending = host.try_next_request().expect("请求仍必须被记录");
+        assert_eq!(pending.call_id, "call-1");
     }
 }

@@ -1916,8 +1916,9 @@ pub use mcp_tools::{McpToolClient, McpToolExecutor, McpToolRoute};
 pub use memory::{MemoryEntry, MemoryHit, MemoryStore};
 pub use openai::{OpenAiConfig, OpenAiProvider};
 pub use permissions::{
-    ClaimingTools, PermissionApprover, PermissionDecision, PermissionGate, PermissionMode,
-    PermissionPolicy, PermissionRule, ToolWhitelist, WriteClaim, WriteGuard, wrap_claim,
+    ApprovalHost, ChannelApprover, ClaimingTools, PendingApproval, PermissionApprover,
+    PermissionDecision, PermissionGate, PermissionMode, PermissionPolicy, PermissionRule,
+    ToolWhitelist, WriteClaim, WriteGuard, wrap_claim,
 };
 pub use plan_exec::{
     ExecutorSetup, PlanExecuteConfig, PlanExecuteOutcome, run_plan_then_execute,
