@@ -318,6 +318,13 @@ impl SessionLibraryState {
         self.next_msg_seq = self.next_msg_seq.max(observed.saturating_add(1)).max(1);
     }
 
+    /// 记录一轮模型调用的 token 用量（对话与检测两次分别给）。
+    ///
+    /// 只写审计、不改状态；供应商没返回 usage 时调用方不该调这里。
+    pub fn record_chat_usage(&mut self, now: u64, detail: impl Into<String>) {
+        self.audit(now, "chat.tokens", detail);
+    }
+
     fn audit(&mut self, at: u64, action: impl Into<String>, detail: impl Into<String>) {
         self.audit.push(AuditEntry {
             at,

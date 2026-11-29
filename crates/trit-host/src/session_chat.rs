@@ -13,6 +13,9 @@ use crate::session_detector::{
 };
 use crate::session_library::{ChatMessage, ContextMissItem, LibraryRef, MessageRole};
 
+/// 对话调用的默认输出上限：交互模型只解释事实，1024 token 足够。
+pub const DEFAULT_CHAT_MAX_TOKENS: u64 = 1024;
+
 /// 一轮对话请求。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatTurnRequest {
@@ -32,7 +35,10 @@ pub struct ChatTurnRequest {
 pub struct ChatTurnReply {
     pub content: String,
     pub verdicts: Vec<ContextMissItem>,
+    /// 检测器那次调用的 usage（原样透传，供计费与审计）。
     pub usage: Option<Value>,
+    /// 对话那次调用的 usage（原样透传）；与 `usage` 分开，避免两次调用互相覆盖。
+    pub chat_usage: Option<Value>,
 }
 
 /// 驱动失败；传输层据此返回 `chat_failed`，已完成的消息不回滚。
@@ -67,27 +73,30 @@ pub fn system_prompt(library: &LibraryRef) -> String {
     )
 }
 
-/// 组装 chat completions 的 messages：system → 最近的历史 → 本轮输入。
+/// 组装 chat completions 的 messages：system → 最近的历史 → 事实 → 本轮输入。
+///
+/// 事实放在历史之后、本轮输入之前：这样 system + 历史是一段稳定前缀，
+/// 供应商的前缀缓存不会因为每轮变化的事实而整段失效。
 pub fn build_chat_messages(request: &ChatTurnRequest, max_history: usize) -> Vec<Value> {
     let mut messages = vec![json!({
         "role": "system",
         "content": system_prompt(&request.library),
     })];
+    let start = request.history.len().saturating_sub(max_history);
+    for message in &request.history[start..] {
+        messages.push(json!({
+            "role": role_name(message.role),
+            "content": message.content,
+        }));
+    }
     if let Some(facts) = request
         .facts
         .as_deref()
         .filter(|facts| !facts.trim().is_empty())
     {
         messages.push(json!({
-            "role": "system",
-            "content": format!("本轮工具回合事实（只可解释，不可改写）：\n{facts}"),
-        }));
-    }
-    let start = request.history.len().saturating_sub(max_history);
-    for message in &request.history[start..] {
-        messages.push(json!({
-            "role": role_name(message.role),
-            "content": message.content,
+            "role": "user",
+            "content": format!("（系统注入的事实说明，不是用户发言）本轮工具回合事实（只可解释，不可改写）：\n{facts}"),
         }));
     }
     messages.push(json!({ "role": "user", "content": request.content }));
@@ -122,6 +131,7 @@ pub struct ProviderChatDriver {
     provider: Arc<OpenAiProvider>,
     detector: DetectorConfig,
     max_history: usize,
+    max_output_tokens: Option<u64>,
 }
 
 impl ProviderChatDriver {
@@ -130,6 +140,7 @@ impl ProviderChatDriver {
             provider,
             detector,
             max_history: 20,
+            max_output_tokens: Some(DEFAULT_CHAT_MAX_TOKENS),
         }
     }
 
@@ -137,20 +148,30 @@ impl ProviderChatDriver {
         self.max_history = max_history.max(1);
         self
     }
+
+    /// 覆盖对话调用的输出上限；`None` 交给网关默认（不封顶）。
+    pub fn with_max_output_tokens(mut self, max_output_tokens: Option<u64>) -> Self {
+        self.max_output_tokens = max_output_tokens;
+        self
+    }
 }
 
 impl ChatDriver for ProviderChatDriver {
     fn respond(&self, request: ChatTurnRequest) -> Result<ChatTurnReply, ChatDriverError> {
-        let body = json!({
+        let mut body = json!({
             "model": self.detector.model,
             "temperature": 0.4,
             "messages": build_chat_messages(&request, self.max_history),
         });
+        if let Some(max_tokens) = self.max_output_tokens {
+            body["max_tokens"] = json!(max_tokens);
+        }
         let response = self
             .provider
             .complete_chat(&body)
             .map_err(|error| ChatDriverError::Provider(error.to_string()))?;
         let content = reply_content(&response)?;
+        let chat_usage = response.get("usage").cloned();
 
         let detector_request = DetectorRequest::new(
             request.session_id.clone(),
@@ -169,6 +190,7 @@ impl ChatDriver for ProviderChatDriver {
             content,
             verdicts: outcome.verdicts,
             usage: outcome.usage,
+            chat_usage,
         })
     }
 }
@@ -307,19 +329,30 @@ mod tests {
     }
 
     #[test]
-    fn facts_are_injected_after_system_prompt() {
+    fn facts_are_injected_before_the_turn_user_message() {
         let mut request = request(2);
         request.facts = Some("检查结果：12 处通过".into());
         let messages = build_chat_messages(&request, 20);
         assert_eq!(messages.len(), 5);
-        assert_eq!(messages[1]["role"], "system");
+        assert_eq!(messages[3]["role"], "user");
         assert!(
-            messages[1]["content"]
+            messages[3]["content"]
                 .as_str()
                 .unwrap()
                 .contains("检查结果：12 处通过")
         );
         assert_eq!(messages[4]["content"], "现在怎么办");
+    }
+
+    #[test]
+    fn facts_do_not_break_the_history_prefix() {
+        // 历史与 system 必须先成形，facts 只能落在它们之后，否则前缀缓存每轮失效。
+        let mut base = request(2);
+        base.facts = None;
+        let without = build_chat_messages(&base, 20);
+        base.facts = Some("每次都不一样的事实".into());
+        let with = build_chat_messages(&base, 20);
+        assert_eq!(&with[..3], &without[..3]);
     }
 
     #[test]
@@ -353,6 +386,7 @@ mod tests {
                 content: "话术".into(),
                 verdicts: Vec::new(),
                 usage: None,
+                chat_usage: None,
             })
         }
     }

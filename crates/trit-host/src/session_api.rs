@@ -636,6 +636,12 @@ fn dispatch(
                 }
             };
 
+            // 两次调用的用量分别留档；供应商没返回就是 null，不编造。
+            let usage = json!({
+                "chat": reply.chat_usage,
+                "detector": reply.usage,
+            });
+
             let mut state = lock_hub(hub);
             let (model_msg_id, events) = {
                 let Some(library_state) = state.state_mut(session_id) else {
@@ -665,6 +671,9 @@ fn dispatch(
                     now_millis(),
                 );
                 let miss_event = library_state.record_miss_list(reply.verdicts, now_millis());
+                if let Some(detail) = usage_detail(&usage) {
+                    library_state.record_chat_usage(now_millis(), detail);
+                }
                 let mut events = vec![model_event, miss_event];
 
                 if library_state.review_enabled {
@@ -702,7 +711,7 @@ fn dispatch(
                 stream,
                 202,
                 "Accepted",
-                &json!({ "accepted": true, "msg_id": model_msg_id }),
+                &json!({ "accepted": true, "msg_id": model_msg_id, "usage": usage }),
                 origin,
             )
         }
@@ -719,6 +728,38 @@ fn session_json(hub: &SessionLibraryHub, session_id: &str) -> Option<Value> {
         "review_enabled": state.review_enabled,
         "library_switch_history": &state.library_switch_history,
     }))
+}
+
+/// 审计里 token 明细的最大字符数：够看清 prompt/completion/cached，又不挤掉别的条目。
+const MAX_USAGE_DETAIL_CHARS: usize = 240;
+
+/// 把一轮的两次 usage 压成一行审计明细；两次都没有时返回 `None`，不写空条目。
+fn usage_detail(usage: &Value) -> Option<String> {
+    let chat = usage.get("chat").filter(|value| !value.is_null());
+    let detector = usage.get("detector").filter(|value| !value.is_null());
+    if chat.is_none() && detector.is_none() {
+        return None;
+    }
+    let mut detail = String::new();
+    if let Some(chat) = chat {
+        detail.push_str(&format!("chat={chat}"));
+    }
+    if let Some(detector) = detector {
+        if !detail.is_empty() {
+            detail.push(' ');
+        }
+        detail.push_str(&format!("detector={detector}"));
+    }
+    Some(clip_detail(&detail, MAX_USAGE_DETAIL_CHARS))
+}
+
+fn clip_detail(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut clipped: String = text.chars().take(max_chars).collect();
+    clipped.push('…');
+    clipped
 }
 
 fn read_payload(
@@ -966,6 +1007,8 @@ mod tests {
     struct FakeDriver {
         reply: String,
         verdicts: Vec<ContextMissItem>,
+        chat_usage: Option<Value>,
+        detector_usage: Option<Value>,
         fail: bool,
         calls: std::sync::atomic::AtomicUsize,
     }
@@ -975,6 +1018,23 @@ mod tests {
             Arc::new(Self {
                 reply: "模型回复".into(),
                 verdicts,
+                chat_usage: None,
+                detector_usage: None,
+                fail: false,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn ok_with_usage(
+            verdicts: Vec<ContextMissItem>,
+            chat_usage: Value,
+            detector_usage: Value,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                reply: "模型回复".into(),
+                verdicts,
+                chat_usage: Some(chat_usage),
+                detector_usage: Some(detector_usage),
                 fail: false,
                 calls: std::sync::atomic::AtomicUsize::new(0),
             })
@@ -984,6 +1044,8 @@ mod tests {
             Arc::new(Self {
                 reply: String::new(),
                 verdicts: Vec::new(),
+                chat_usage: None,
+                detector_usage: None,
                 fail: true,
                 calls: std::sync::atomic::AtomicUsize::new(0),
             })
@@ -1001,7 +1063,8 @@ mod tests {
             Ok(ChatTurnReply {
                 content: self.reply.clone(),
                 verdicts: self.verdicts.clone(),
-                usage: None,
+                usage: self.detector_usage.clone(),
+                chat_usage: self.chat_usage.clone(),
             })
         }
     }
@@ -1222,6 +1285,70 @@ mod tests {
                 .audit
                 .iter()
                 .any(|entry| entry.action == "miss.detected")
+        );
+    }
+
+    #[test]
+    fn chat_reports_usage_in_response_and_audit() {
+        let hub = hub_with_session();
+        let driver = FakeDriver::ok_with_usage(
+            Vec::new(),
+            json!({
+                "prompt_tokens": 300,
+                "completion_tokens": 40,
+                "prompt_tokens_details": { "cached_tokens": 200 }
+            }),
+            json!({ "prompt_tokens": 900, "completion_tokens": 60 }),
+        );
+        let addr = spawn_server_with_driver(Arc::clone(&hub), config(), driver);
+
+        let (code, value) = post(
+            addr,
+            "/api/chat",
+            json!({ "session_id": "s1", "content": "对齐 schema" }),
+        );
+        assert_eq!(code, 202);
+        assert_eq!(value["usage"]["chat"]["prompt_tokens"], 300);
+        assert_eq!(
+            value["usage"]["chat"]["prompt_tokens_details"]["cached_tokens"],
+            200
+        );
+        assert_eq!(value["usage"]["detector"]["prompt_tokens"], 900);
+
+        let state = lock_hub(&hub);
+        let entry = state
+            .state("s1")
+            .unwrap()
+            .audit
+            .iter()
+            .find(|entry| entry.action == "chat.tokens")
+            .expect("两次调用的用量要进审计");
+        assert!(entry.detail.contains("cached_tokens"), "{}", entry.detail);
+        assert!(entry.detail.contains("detector="), "{}", entry.detail);
+    }
+
+    #[test]
+    fn chat_without_provider_usage_writes_no_token_audit() {
+        let hub = hub_with_session();
+        let addr = spawn_server_with_driver(Arc::clone(&hub), config(), FakeDriver::ok(Vec::new()));
+        let (code, value) = post(
+            addr,
+            "/api/chat",
+            json!({ "session_id": "s1", "content": "对齐 schema" }),
+        );
+        assert_eq!(code, 202);
+        assert!(value["usage"]["chat"].is_null());
+        assert!(value["usage"]["detector"].is_null());
+
+        let state = lock_hub(&hub);
+        assert!(
+            !state
+                .state("s1")
+                .unwrap()
+                .audit
+                .iter()
+                .any(|entry| entry.action == "chat.tokens"),
+            "没有用量就不该写空审计"
         );
     }
 
