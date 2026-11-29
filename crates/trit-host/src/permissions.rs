@@ -5,7 +5,7 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use globset::{GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::journal::MutationJournal;
 use crate::lease::OperationLease;
 use crate::{AgentError, ToolExecutor, ToolOutcome, ToolRequest};
+
+/// 带取消令牌的审批等待按此粒度轮询取消标志。
+const APPROVAL_CANCEL_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -154,6 +157,8 @@ pub struct ChannelApprover {
     decisions: Receiver<bool>,
     timeout: Option<Duration>,
     on_timeout: bool,
+    cancel: Option<trit_orch::CancelToken>,
+    poisoned: bool,
 }
 
 impl ChannelApprover {
@@ -168,6 +173,8 @@ impl ChannelApprover {
                 decisions,
                 timeout: None,
                 on_timeout: false,
+                cancel: None,
+                poisoned: false,
             },
             ApprovalHost {
                 requests: request_rx,
@@ -187,10 +194,22 @@ impl ChannelApprover {
     pub fn timeout(&self) -> Option<Duration> {
         self.timeout
     }
+
+    /// 让审批等待响应回合取消：等待期间命中取消立即返回 `AgentError::Cancelled`。
+    ///
+    /// 取消后 approver 进入终止态，后续 `approve` 一律返回取消——迟到的应答不会
+    /// 被下一个请求误用。
+    pub fn with_cancel(mut self, cancel: trit_orch::CancelToken) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
 }
 
 impl PermissionApprover for ChannelApprover {
     fn approve(&mut self, request: &ToolRequest) -> Result<bool, AgentError> {
+        if self.poisoned {
+            return Err(AgentError::Cancelled);
+        }
         let pending = PendingApproval {
             call_id: request.call_id.clone(),
             tool: request.tool.clone(),
@@ -202,15 +221,49 @@ impl PermissionApprover for ChannelApprover {
         if self.requests.send(pending).is_err() {
             return Ok(false);
         }
-        let allow = match self.timeout {
-            Some(timeout) => match self.decisions.recv_timeout(timeout) {
-                Ok(allow) => allow,
-                Err(RecvTimeoutError::Timeout) => self.on_timeout,
-                Err(RecvTimeoutError::Disconnected) => false,
-            },
-            None => self.decisions.recv().unwrap_or(false),
+
+        let Some(cancel) = self.cancel.clone() else {
+            let allow = match self.timeout {
+                Some(timeout) => match self.decisions.recv_timeout(timeout) {
+                    Ok(allow) => allow,
+                    Err(RecvTimeoutError::Timeout) => self.on_timeout,
+                    Err(RecvTimeoutError::Disconnected) => false,
+                },
+                None => self.decisions.recv().unwrap_or(false),
+            };
+            return Ok(allow);
         };
-        Ok(allow)
+
+        // 有取消令牌：按固定粒度切片等待，取消命中直接收口；总超时仍按 deadline 计。
+        let deadline = self.timeout.map(|timeout| Instant::now() + timeout);
+        loop {
+            if cancel.is_cancelled() {
+                self.poisoned = true;
+                return Err(AgentError::Cancelled);
+            }
+            let slice = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(self.on_timeout);
+                    }
+                    remaining.min(APPROVAL_CANCEL_POLL)
+                }
+                None => APPROVAL_CANCEL_POLL,
+            };
+            match self.decisions.recv_timeout(slice) {
+                Ok(allow) => {
+                    // 取消与应答同时到达时以取消为准，避免先把工具放出去。
+                    if cancel.is_cancelled() {
+                        self.poisoned = true;
+                        return Err(AgentError::Cancelled);
+                    }
+                    return Ok(allow);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(false),
+            }
+        }
     }
 }
 
@@ -1185,5 +1238,45 @@ mod tests {
         assert_eq!(gate.inner().calls, 1);
         let pending = host.try_next_request().expect("请求仍必须被记录");
         assert_eq!(pending.call_id, "call-1");
+    }
+
+    #[test]
+    fn channel_approver_cancel_interrupts_wait_and_poisons_later_calls() {
+        let token = trit_orch::CancelToken::new();
+        let (approver, host) = ChannelApprover::new();
+        let mut approver = approver.with_cancel(token.clone());
+        let answerer = std::thread::spawn(move || {
+            let pending = host.next_request().expect("approval request");
+            assert_eq!(pending.call_id, "call-1");
+            token.cancel();
+            // 迟到应答：取消已置位，不得被下一个请求消费。
+            host.answer(true)
+        });
+
+        let started = Instant::now();
+        let outcome = approver.approve(&write_request());
+        assert!(matches!(outcome, Err(AgentError::Cancelled)), "{outcome:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancel must not wait for the host answer"
+        );
+        assert!(answerer.join().unwrap());
+
+        // 终止态：后续审批一律取消，迟到的 true 不会把下一次调用放出去。
+        assert!(matches!(
+            approver.approve(&write_request()),
+            Err(AgentError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn channel_approver_cancel_keeps_timeout_closed() {
+        let token = trit_orch::CancelToken::new();
+        let (approver, _host) = ChannelApprover::new();
+        let mut approver = approver
+            .with_timeout(Duration::from_millis(50), false)
+            .with_cancel(token);
+        let outcome = approver.approve(&write_request());
+        assert!(matches!(outcome, Ok(false)), "{outcome:?}");
     }
 }

@@ -63,7 +63,9 @@ let host = AgentHost::new(model, tools).with_cancel(Some(cancel.clone()));
 4. 返回 `AgentError::Cancelled`。
 
 边界：正在执行的同步 HTTP 调用与工具子进程不可中断，取消在下一个检查点生效，
-时延由工具自身超时约束。`TurnMetrics` 不产出（取消走错误路径）。
+时延由工具自身超时约束。审批等待是个例外：把同一枚令牌交给
+`ChannelApprover::with_cancel` 后，等待答复期间也能被取消打断（见 §5）。
+`TurnMetrics` 不产出（取消走错误路径）。
 
 ## 5. 权限应答
 
@@ -86,6 +88,10 @@ while let Some(pending) = approvals.next_request() {
 
 - `with_timeout(Duration, on_timeout)`：等待超过上限按 `on_timeout` 收口；调用方
   应传 `false`（fail-closed）。未设置上限时一直等到应答或通道断开。
+- `with_cancel(CancelToken)`：审批等待按固定切片响应回合取消，命中后返回
+  `AgentError::Cancelled`，且 approver 进入终止态——取消之后迟到的 `answer(true)`
+  不会被下一个请求消费。建议把 `AgentHost::with_cancel` 的同一枚令牌也交给
+  approver；不传时，取消只能等应答或超时生效。
 - 通道断开（approver 被释放）按拒绝处理，不会因为宿主退出而放行。
 - 应答可以预投递：`answer` 先于 `approve` 调用也有效，但每个 `approve` 仍会先
   发出 `PendingApproval`，请求顺序不会被跳过。
