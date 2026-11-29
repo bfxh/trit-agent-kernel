@@ -61,6 +61,9 @@
 ## 验收（可复算）
 
 ```bash
+# 0) 一键跑完下面的契约、高压、golden 与交互能力检查
+bash scripts/frontend-contract-check.sh
+
 # 1) 内核契约 + 高压/交叉/混沌基线
 cargo test -p trit-host --test frontend_contract
 cargo test -p trit-host --test frontend_scale
@@ -70,13 +73,14 @@ cargo test -p trit-host permissions        # 交互权限应答通道
 # 2) 当前内核能力矩阵（前端据此生成能力表）
 cargo run -q -p trit-host --example frontend_gate -- --matrix
 
-# 3) 按 golden 输入生成报告
+# 3) 按 golden 输入生成报告并结构等价对拍（差异打印首个路径，退出非 0）
 cargo run -q -p trit-host --example frontend_gate -- \
   --capabilities docs/fixtures/frontend/capabilities.json \
-  --request docs/fixtures/frontend/gate-request.json
+  --request docs/fixtures/frontend/gate-request.json \
+  --verify docs/fixtures/frontend/gate-report.golden.json
 
-# 4) 与 golden 比较（JSON 结构等价，不要求对象键顺序逐字节）
-#    期望：features / groups / notices 与 gate-report.golden.json 完全一致。
+# 4) 期望：features / groups / notices 与 gate-report.golden.json 完全一致；
+#    对象键顺序不参与比较，数组顺序参与。
 ```
 
 前端的验收必须包含：
