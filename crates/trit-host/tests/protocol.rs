@@ -4,7 +4,8 @@
 
 use std::collections::BTreeMap;
 
-use trit_host::protocol::{ANTHROPIC_VERSION, DEFAULT_ANTHROPIC_MAX_TOKENS};
+use serde_json::json;
+use trit_host::protocol::{ANTHROPIC_VERSION, DEFAULT_ANTHROPIC_MAX_TOKENS, convert_chat_body};
 use trit_host::{OpenAiConfig, Protocol, ProviderRequest, ProviderStreamEvent, SseEvent, ToolSpec};
 use trit_orch::{
     Limits, Observation, Plan, Resources, Snapshot, TaskBrief, Ternary, TokenUsage, task_brief,
@@ -116,6 +117,23 @@ fn endpoint_and_headers_per_protocol() {
     assert_eq!(Protocol::DeepSeekChat.api_key_env(), "DEEPSEEK_API_KEY");
 
     assert_eq!(
+        Protocol::DashScopeChat.endpoint(
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "qwen-plus",
+            false
+        ),
+        "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+    );
+    let headers = Protocol::DashScopeChat.headers("ds-key");
+    assert_eq!(headers[0].0, "Authorization");
+    assert_eq!(Protocol::DashScopeChat.api_key_env(), "DASHSCOPE_API_KEY");
+    assert_eq!(Protocol::DashScopeChat.as_str(), "dashscope-chat");
+    assert_eq!(
+        Protocol::from_base_url("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+        Protocol::DashScopeChat
+    );
+
+    assert_eq!(
         Protocol::GeminiGenerateContent.endpoint(
             "https://generativelanguage.googleapis.com",
             "gemini-x",
@@ -135,6 +153,43 @@ fn endpoint_and_headers_per_protocol() {
         Protocol::GeminiGenerateContent.headers("g-key")[0].0,
         "x-goog-api-key"
     );
+}
+
+#[test]
+fn chat_body_converts_to_native_shapes() {
+    let chat = json!({
+        "model": "m",
+        "temperature": 0.2,
+        "max_tokens": 256,
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+            {"role": "user", "content": "again"}
+        ]
+    });
+
+    // OpenAI 系（含 DeepSeek、百炼）请求体同构，原样透传。
+    assert_eq!(convert_chat_body(Protocol::DashScopeChat, &chat), chat);
+    assert_eq!(convert_chat_body(Protocol::OpenAiChat, &chat), chat);
+
+    let anthropic = convert_chat_body(Protocol::AnthropicMessages, &chat);
+    assert_eq!(anthropic["max_tokens"], 256);
+    assert_eq!(anthropic["temperature"], 0.2);
+    assert_eq!(anthropic["system"], "sys");
+    assert_eq!(anthropic["messages"][0]["role"], "user");
+    assert_eq!(anthropic["messages"][0]["content"][0]["type"], "text");
+    assert_eq!(anthropic["messages"][0]["content"][0]["text"], "hi");
+    assert_eq!(anthropic["messages"][1]["role"], "assistant");
+
+    let gemini = convert_chat_body(Protocol::GeminiGenerateContent, &chat);
+    assert_eq!(gemini["systemInstruction"]["parts"][0]["text"], "sys");
+    assert_eq!(gemini["contents"][0]["role"], "user");
+    assert_eq!(gemini["contents"][0]["parts"][0]["text"], "hi");
+    assert_eq!(gemini["contents"][1]["role"], "model");
+    assert_eq!(gemini["contents"][1]["parts"][0]["text"], "hello");
+    assert_eq!(gemini["generationConfig"]["maxOutputTokens"], 256);
+    assert!(gemini.get("model").is_none());
 }
 
 #[test]
@@ -167,7 +222,10 @@ fn protocol_names_parse_and_unknown_fails_closed() {
         Protocol::parse("deepseek-chat").unwrap(),
         Protocol::DeepSeekChat
     );
-    assert_eq!(Protocol::ALL.len(), 4);
+    for alias in ["dashscope", "bailian", "aliyun", "qwen"] {
+        assert_eq!(Protocol::parse(alias).unwrap(), Protocol::DashScopeChat);
+    }
+    assert_eq!(Protocol::ALL.len(), 5);
 }
 
 #[test]
@@ -187,6 +245,14 @@ fn base_url_inference_picks_known_hosts() {
     assert_eq!(
         Protocol::from_base_url("https://my-gateway.internal/v1"),
         Protocol::OpenAiChat
+    );
+    assert_eq!(
+        Protocol::from_base_url("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+        Protocol::DashScopeChat
+    );
+    assert_eq!(
+        Protocol::from_base_url("https://bailian.console.aliyun.com/api/v1"),
+        Protocol::DashScopeChat
     );
 }
 

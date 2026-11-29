@@ -27,14 +27,18 @@ pub enum Protocol {
     OpenAiChat,
     /// DeepSeek：OpenAI Chat 兼容的传输，独立的默认端点与凭据变量。
     DeepSeekChat,
+    /// 阿里云百炼（DashScope）兼容模式：OpenAI Chat 传输，
+    /// 推理开关是顶层 `enable_thinking`，不是 OpenAI 的 `reasoning_effort`。
+    DashScopeChat,
     AnthropicMessages,
     GeminiGenerateContent,
 }
 
 impl Protocol {
-    pub const ALL: [Protocol; 4] = [
+    pub const ALL: [Protocol; 5] = [
         Protocol::OpenAiChat,
         Protocol::DeepSeekChat,
+        Protocol::DashScopeChat,
         Protocol::AnthropicMessages,
         Protocol::GeminiGenerateContent,
     ];
@@ -45,12 +49,16 @@ impl Protocol {
         match normalized.as_str() {
             "" | "openai" | "openai-chat" | "chat-completions" => Ok(Self::OpenAiChat),
             "deepseek" | "deepseek-chat" | "deepseek-reasoner" => Ok(Self::DeepSeekChat),
+            "dashscope" | "dashscope-chat" | "bailian" | "aliyun" | "qwen" => {
+                Ok(Self::DashScopeChat)
+            }
             "anthropic" | "anthropic-messages" | "claude" => Ok(Self::AnthropicMessages),
             "gemini" | "google" | "gemini-generate-content" | "generate-content" => {
                 Ok(Self::GeminiGenerateContent)
             }
             other => Err(AgentError::Provider(format!(
-                "unknown protocol {other:?}; supported: openai-chat, anthropic-messages, gemini-generate-content"
+                "unknown protocol {other:?}; supported: openai-chat, deepseek-chat, \
+                 dashscope-chat, anthropic-messages, gemini-generate-content"
             ))),
         }
     }
@@ -59,6 +67,7 @@ impl Protocol {
         match self {
             Self::OpenAiChat => "openai-chat",
             Self::DeepSeekChat => "deepseek-chat",
+            Self::DashScopeChat => "dashscope-chat",
             Self::AnthropicMessages => "anthropic-messages",
             Self::GeminiGenerateContent => "gemini-generate-content",
         }
@@ -69,6 +78,8 @@ impl Protocol {
         let lower = base_url.to_ascii_lowercase();
         if lower.contains("deepseek") {
             Self::DeepSeekChat
+        } else if lower.contains("dashscope") || lower.contains("bailian") {
+            Self::DashScopeChat
         } else if lower.contains("anthropic") {
             Self::AnthropicMessages
         } else if lower.contains("generativelanguage.googleapis.com") {
@@ -78,11 +89,20 @@ impl Protocol {
         }
     }
 
+    /// 该协议有没有可用的推理开关。
+    ///
+    /// `openai-chat` 返回 false：官方 Chat Completions 没有"关闭推理"的等价字段，
+    /// 自动注入会被严格网关 400，只能由用户显式配置 `reasoning_effort`。
+    pub fn supports_reasoning_control(&self) -> bool {
+        !matches!(self, Self::OpenAiChat)
+    }
+
     /// 可用环境变量名；用于报错时提示该配哪个变量。
     pub fn api_key_env(&self) -> &'static str {
         match self {
             Self::OpenAiChat => "OPENAI_API_KEY",
             Self::DeepSeekChat => "DEEPSEEK_API_KEY",
+            Self::DashScopeChat => "DASHSCOPE_API_KEY",
             Self::AnthropicMessages => "ANTHROPIC_API_KEY",
             Self::GeminiGenerateContent => "GEMINI_API_KEY",
         }
@@ -91,7 +111,9 @@ impl Protocol {
     pub fn endpoint(&self, base_url: &str, model: &str, stream: bool) -> String {
         let base = base_url.trim_end_matches('/');
         match self {
-            Self::OpenAiChat | Self::DeepSeekChat => join(base, "chat/completions"),
+            Self::OpenAiChat | Self::DeepSeekChat | Self::DashScopeChat => {
+                join(base, "chat/completions")
+            }
             Self::AnthropicMessages => join_versioned(base, "v1/messages"),
             Self::GeminiGenerateContent => format!(
                 "{}/v1beta/models/{}:{}",
@@ -108,7 +130,7 @@ impl Protocol {
 
     pub fn headers(&self, api_key: &str) -> Vec<(&'static str, String)> {
         match self {
-            Self::OpenAiChat | Self::DeepSeekChat => {
+            Self::OpenAiChat | Self::DeepSeekChat | Self::DashScopeChat => {
                 vec![("Authorization", format!("Bearer {api_key}"))]
             }
             Self::AnthropicMessages => vec![
@@ -123,7 +145,7 @@ impl Protocol {
     pub fn build_body(&self, config: &OpenAiConfig, request: &ProviderRequest) -> Value {
         let base = openai::build_request_body(config, request);
         match self {
-            Self::OpenAiChat | Self::DeepSeekChat => base,
+            Self::OpenAiChat | Self::DeepSeekChat | Self::DashScopeChat => base,
             Self::AnthropicMessages => anthropic_body(&base, config, request),
             Self::GeminiGenerateContent => gemini_body(&base, config, request),
         }
@@ -135,7 +157,9 @@ impl Protocol {
         tools: &[ToolSpec],
     ) -> Result<ProviderResponse, AgentError> {
         match self {
-            Self::OpenAiChat | Self::DeepSeekChat => openai::parse_response(body, tools),
+            Self::OpenAiChat | Self::DeepSeekChat | Self::DashScopeChat => {
+                openai::parse_response(body, tools)
+            }
             Self::AnthropicMessages => anthropic_parse(body, tools),
             Self::GeminiGenerateContent => gemini_parse(body, tools),
         }
@@ -144,7 +168,9 @@ impl Protocol {
     /// 流式解码器；三种协议的 SSE 事件形状不同，统一产出 `ProviderStreamEvent`。
     pub fn stream_decoder(&self) -> Box<dyn ProtocolStream> {
         match self {
-            Self::OpenAiChat | Self::DeepSeekChat => Box::new(OpenAiProtocolStream::default()),
+            Self::OpenAiChat | Self::DeepSeekChat | Self::DashScopeChat => {
+                Box::new(OpenAiProtocolStream::default())
+            }
             Self::AnthropicMessages => Box::new(AnthropicProtocolStream::default()),
             Self::GeminiGenerateContent => Box::new(GeminiProtocolStream::default()),
         }
@@ -524,6 +550,97 @@ fn gemini_body(base: &Value, config: &OpenAiConfig, request: &ProviderRequest) -
         body["generationConfig"] = json!({"maxOutputTokens": max_output_tokens});
     }
     body
+}
+
+/// 把 OpenAI Chat 格式的请求体转成该协议的原生结构。
+///
+/// `complete_chat` 这类入口只拿到成品 body（没有 `ProviderRequest`），
+/// 不转换就会把 OpenAI 结构直接发给 Anthropic/Gemini，必然 400。
+pub fn convert_chat_body(protocol: Protocol, body: &Value) -> Value {
+    match protocol {
+        Protocol::OpenAiChat | Protocol::DeepSeekChat | Protocol::DashScopeChat => body.clone(),
+        Protocol::AnthropicMessages => chat_body_to_anthropic(body),
+        Protocol::GeminiGenerateContent => chat_body_to_gemini(body),
+    }
+}
+
+fn chat_body_to_anthropic(body: &Value) -> Value {
+    let mut system = String::new();
+    let mut messages = Vec::new();
+    if let Some(items) = body.get("messages").and_then(Value::as_array) {
+        for item in items {
+            let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
+            let content = item.get("content").and_then(Value::as_str).unwrap_or("");
+            match role {
+                "system" => {
+                    if !system.is_empty() {
+                        system.push_str("\n\n");
+                    }
+                    system.push_str(content);
+                }
+                "assistant" => messages.push(json!({
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": content}]
+                })),
+                _ => messages.push(json!({
+                    "role": "user",
+                    "content": [{"type": "text", "text": content}]
+                })),
+            }
+        }
+    }
+    let mut out = json!({
+        "model": body.get("model").cloned().unwrap_or(json!("")),
+        "max_tokens": body
+            .get("max_tokens")
+            .cloned()
+            .unwrap_or(json!(DEFAULT_ANTHROPIC_MAX_TOKENS)),
+        "messages": messages,
+    });
+    if !system.is_empty() {
+        out["system"] = json!(system);
+    }
+    if let Some(temperature) = body.get("temperature") {
+        out["temperature"] = temperature.clone();
+    }
+    out
+}
+
+fn chat_body_to_gemini(body: &Value) -> Value {
+    let mut system_parts = Vec::new();
+    let mut contents = Vec::new();
+    if let Some(items) = body.get("messages").and_then(Value::as_array) {
+        for item in items {
+            let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
+            let content = item.get("content").and_then(Value::as_str).unwrap_or("");
+            match role {
+                "system" => system_parts.push(json!({"text": content})),
+                "assistant" => contents.push(json!({
+                    "role": "model",
+                    "parts": [{"text": content}]
+                })),
+                _ => contents.push(json!({
+                    "role": "user",
+                    "parts": [{"text": content}]
+                })),
+            }
+        }
+    }
+    let mut generation = serde_json::Map::new();
+    if let Some(max_tokens) = body.get("max_tokens") {
+        generation.insert("maxOutputTokens".into(), max_tokens.clone());
+    }
+    if let Some(temperature) = body.get("temperature") {
+        generation.insert("temperature".into(), temperature.clone());
+    }
+    let mut out = json!({ "contents": contents });
+    if !system_parts.is_empty() {
+        out["systemInstruction"] = json!({ "parts": system_parts });
+    }
+    if !generation.is_empty() {
+        out["generationConfig"] = Value::Object(generation);
+    }
+    out
 }
 
 /// 从 OpenAI function 声明转成 Anthropic `tools`（`input_schema`）。
