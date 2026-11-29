@@ -14,6 +14,9 @@
 
 ## 0. 与当前代码的差异核对
 
+> 下表锚定 `1e506bb` 的核对结果，保留作历史记录；批次 1–4 已于后续合入，当前状态见 README
+> 的「助手文本入账」「流式增量与回合观察」「协作式取消收口」「交互式权限应答」四条。
+
 | 批次 | 原方案假设 | 当前实际（`1e506bb`） | 修订结论 |
 | --- | --- | --- | --- |
 | 1 助手内容入账 | 未实现 | 确认未实现：`Proposal`(lib.rs:253)、`ProviderResponse`(provider.rs:57)、`SessionEvent::Proposal`(session.rs:36)、`TurnStepRecord`(lib.rs:271)、`TurnOutcome`(lib.rs:552) 均无文本字段；`parse_message`(openai.rs:523) 只读 `tool_calls`；`build_request_body`(openai.rs:347) 只发 system + user；`EmptyProposal`(lib.rs:1128) 只看工具与完成声明 | 保留原设计，补缓存口径验证 |

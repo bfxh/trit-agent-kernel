@@ -13,8 +13,8 @@ use trit_host::{
     MutationJournal, OpenAiConfig, OpenAiProvider, OpenAiSamplingHandler, OperationLease,
     PlanExecuteConfig, Proposal, Protocol, ProviderModel, ReasoningEffort, RecoveryContext,
     ResolvedContext, RewindScope, SamplingHandler, ScriptedModel, SearchOrder, SelectionPressure,
-    Session, SupervisorConfig, SupervisorRuntime, ToolCatalog, ToolExecutor, ToolSpec, WriteClaim,
-    WriteGuard, default_tools, planner_catalog_specs, recovery_context_for_session,
+    Sensitivity, Session, SupervisorConfig, SupervisorRuntime, ToolCatalog, ToolExecutor, ToolSpec,
+    WriteClaim, WriteGuard, default_tools, planner_catalog_specs, recovery_context_for_session,
     rewind_session_git_with_policy, rewind_session_with_policy, run_headless,
     run_plan_then_execute_with,
 };
@@ -95,6 +95,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     if command == "journal-status" {
         return run_journal_status(args);
+    }
+    if command == "memory" {
+        return run_memory(args);
     }
     if command == "rewind-status" {
         return run_rewind_status(args);
@@ -1552,6 +1555,11 @@ fn usage() {
          prints a static, read-only capability report (kernel schema versions, built-in\n\
          tool catalog, write-journal reconciliation, optional session/projection summary).\n\
          it starts no MCP/gateway/subprocess and creates no files.\n\
+         memory: trit-host memory --workspace <dir> [--file <path>] [--json] <subcommand>\n\
+         subcommands: add|update --id <id> --text <text> [--tag <t>]... [--scope public|internal|secret];\n\
+         remove --id <id>; list; search --query <q> [--limit N] [--allow-secret]; archive.\n\
+         writes <root>/.agent/memory/memory.json atomically and archives replaced entries to\n\
+         memory.archive.jsonl; read-only subcommands create no files.\n\
          journal-status: trit-host journal-status --workspace <dir> [--rollback] [--prune]\n\
          prints the write-journal reconciliation; --rollback restores in-doubt writes\n\
          only after reacquiring their recorded lease locks (a live holder blocks it);\n\
@@ -2724,6 +2732,229 @@ fn rollback_in_doubt(
 ) -> Result<(Vec<trit_host::RollbackOutcome>, Vec<serde_json::Value>), Box<dyn Error>> {
     trit_host::journal::rollback_in_doubt(journal, workspace, records, owned)
         .map_err(|error| fail(error.to_string()))
+}
+
+/// `memory --workspace <dir> [--file <path>] [--json] <add|update|remove|list|search|archive>`：
+/// 读写 `.agent/memory/memory.json`；写命令原子替换主文件，更新/删除的旧值追加到
+/// `memory.archive.jsonl`。`list` / `search` / `archive` 只读，不创建目录。
+fn run_memory(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut workspace = PathBuf::from(".");
+    let mut explicit_file: Option<PathBuf> = None;
+    let mut json = false;
+    let mut subcommand: Option<String> = None;
+    let mut id: Option<String> = None;
+    let mut text: Option<String> = None;
+    let mut tags: Vec<String> = Vec::new();
+    let mut sensitivity = Sensitivity::Public;
+    let mut query: Option<String> = None;
+    let mut limit = 5usize;
+    let mut allow_secret = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--workspace" => workspace = PathBuf::from(next(&mut args, "--workspace")?),
+            "--file" => explicit_file = Some(PathBuf::from(next(&mut args, "--file")?)),
+            "--json" => json = true,
+            "--id" => id = Some(next(&mut args, "--id")?),
+            "--text" => text = Some(next(&mut args, "--text")?),
+            "--tag" => tags.push(next(&mut args, "--tag")?),
+            "--scope" => {
+                let value = next(&mut args, "--scope")?;
+                sensitivity = match value.as_str() {
+                    "public" => Sensitivity::Public,
+                    "internal" => Sensitivity::Internal,
+                    "secret" => Sensitivity::Secret,
+                    other => return Err(fail(format!("unknown --scope {other}"))),
+                };
+            }
+            "--query" => query = Some(next(&mut args, "--query")?),
+            "--limit" => {
+                limit = next(&mut args, "--limit")?
+                    .parse()
+                    .map_err(|error| fail(format!("bad --limit: {error}")))?;
+            }
+            "--allow-secret" => allow_secret = true,
+            other if !other.starts_with("--") => {
+                if subcommand.is_some() {
+                    return Err(fail(format!("unexpected memory argument: {other}")));
+                }
+                subcommand = Some(other.to_owned());
+            }
+            other => return Err(fail(format!("unknown memory argument: {other}"))),
+        }
+    }
+
+    let sub = subcommand.ok_or_else(|| fail("memory requires a subcommand".to_owned()))?;
+    let path = explicit_file.unwrap_or_else(|| workspace.join(trit_host::MEMORY_PATH));
+
+    match sub.as_str() {
+        "add" | "update" | "put" => {
+            let id = id.ok_or_else(|| fail("memory add requires --id".to_owned()))?;
+            let text = text.ok_or_else(|| fail("memory add requires --text".to_owned()))?;
+            let mut file =
+                trit_host::MemoryFile::load(&path).map_err(|error| fail(error.to_string()))?;
+            if sub == "add" && file.get(&id).is_some() {
+                return Err(fail(format!("memory {id} already exists; use update")));
+            }
+            if sub == "update" && file.get(&id).is_none() {
+                return Err(fail(format!("memory {id} does not exist; use add")));
+            }
+            let revision = file
+                .put(trit_host::MemoryEntry {
+                    id: id.clone(),
+                    text,
+                    tags,
+                    sensitivity,
+                })
+                .map_err(|error| fail(error.to_string()))?;
+            file.save().map_err(|error| fail(error.to_string()))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "id": id,
+                        "revision": revision,
+                        "path": path,
+                    }))
+                    .map_err(|error| fail(error.to_string()))?
+                );
+            } else {
+                println!(
+                    "{} memory {id} (revision {revision}) at {}",
+                    if sub == "add" { "added" } else { "updated" },
+                    path.display()
+                );
+            }
+            Ok(())
+        }
+        "remove" | "rm" => {
+            let id = id.ok_or_else(|| fail("memory remove requires --id".to_owned()))?;
+            let mut file =
+                trit_host::MemoryFile::load(&path).map_err(|error| fail(error.to_string()))?;
+            let revision = file.remove(&id).map_err(|error| fail(error.to_string()))?;
+            if let Some(revision) = revision {
+                file.save().map_err(|error| fail(error.to_string()))?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "id": id,
+                            "removed": true,
+                            "revision": revision,
+                            "path": path,
+                        }))
+                        .map_err(|error| fail(error.to_string()))?
+                    );
+                } else {
+                    println!("removed memory {id} (revision {revision})");
+                }
+            } else if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "id": id,
+                        "removed": false,
+                        "path": path,
+                    }))
+                    .map_err(|error| fail(error.to_string()))?
+                );
+            } else {
+                println!("memory {id} not found");
+            }
+            Ok(())
+        }
+        "list" | "ls" => {
+            let file =
+                trit_host::MemoryFile::load(&path).map_err(|error| fail(error.to_string()))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "path": path,
+                        "revision": file.revision(),
+                        "entries": file.iter().collect::<Vec<_>>(),
+                    }))
+                    .map_err(|error| fail(error.to_string()))?
+                );
+            } else if file.is_empty() {
+                println!("memory is empty ({})", path.display());
+            } else {
+                for entry in file.iter() {
+                    let tags = if entry.tags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", entry.tags.join(","))
+                    };
+                    println!(
+                        "{}\t{:?}\t{}{tags}",
+                        entry.id, entry.sensitivity, entry.text
+                    );
+                }
+            }
+            Ok(())
+        }
+        "search" => {
+            let query = query.ok_or_else(|| fail("memory search requires --query".to_owned()))?;
+            let file =
+                trit_host::MemoryFile::load(&path).map_err(|error| fail(error.to_string()))?;
+            let hits = file.search(&query, limit, allow_secret);
+            if json {
+                let hits: Vec<_> = hits
+                    .iter()
+                    .map(|hit| {
+                        serde_json::json!({
+                            "score": hit.score,
+                            "entry": hit.entry,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "query": query,
+                        "limit": limit,
+                        "allow_secret": allow_secret,
+                        "hits": hits,
+                    }))
+                    .map_err(|error| fail(error.to_string()))?
+                );
+            } else if hits.is_empty() {
+                println!("no memory matched {query:?}");
+            } else {
+                for hit in hits {
+                    println!("{:.3}\t{}\t{}", hit.score, hit.entry.id, hit.entry.text);
+                }
+            }
+            Ok(())
+        }
+        "archive" => {
+            let file =
+                trit_host::MemoryFile::load(&path).map_err(|error| fail(error.to_string()))?;
+            let lines = file
+                .archive_len()
+                .map_err(|error| fail(error.to_string()))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "archive": file.archive_path(),
+                        "lines": lines,
+                        "revision": file.revision(),
+                    }))
+                    .map_err(|error| fail(error.to_string()))?
+                );
+            } else {
+                println!("{} ({lines} lines)", file.archive_path().display());
+            }
+            Ok(())
+        }
+        other => Err(fail(format!(
+            "unknown memory subcommand: {other} (expected add|update|remove|list|search|archive)"
+        ))),
+    }
 }
 
 /// `journal-status --workspace <dir>`：只读输出 mutation journal 对账结果。

@@ -1823,6 +1823,7 @@ pub mod lease;
 pub mod mcp_http;
 pub mod mcp_tools;
 pub mod memory;
+pub mod memory_file;
 pub mod openai;
 pub mod permissions;
 pub mod plan_exec;
@@ -1924,6 +1925,7 @@ pub use journal::{
 pub use lease::{LEASE_PATH, LeaseError, OperationLease, SingleInstanceLock};
 pub use mcp_tools::{McpToolClient, McpToolExecutor, McpToolRoute};
 pub use memory::{MemoryEntry, MemoryHit, MemoryStore};
+pub use memory_file::{MEMORY_PATH, MEMORY_SCHEMA, MemoryFile};
 pub use openai::{OpenAiConfig, OpenAiProvider, ReasoningMode};
 pub use permissions::{
     ApprovalHost, ChannelApprover, ClaimingTools, PendingApproval, PermissionApprover,

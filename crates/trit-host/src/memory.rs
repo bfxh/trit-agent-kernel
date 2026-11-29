@@ -68,6 +68,24 @@ impl MemoryStore {
         self.entries.remove(id).is_some()
     }
 
+    /// 用同 id 覆盖已有条目，返回被替换的旧值；校验规则与 `insert` 相同。
+    ///
+    /// 持久化层用它做“更新”：旧值由调用方负责归档，本层不持有历史。
+    pub fn upsert(&mut self, entry: MemoryEntry) -> Result<Option<MemoryEntry>, AgentError> {
+        if entry.id.trim().is_empty() {
+            return Err(memory("memory id is blank"));
+        }
+        if entry.text.trim().is_empty() {
+            return Err(memory(format!("memory {} has blank text", entry.id)));
+        }
+        Ok(self.entries.insert(entry.id.clone(), entry))
+    }
+
+    /// 按 id 升序迭代（`BTreeMap` 顺序，排序稳定）。
+    pub fn iter(&self) -> impl Iterator<Item = &MemoryEntry> {
+        self.entries.values()
+    }
+
     pub fn get(&self, id: &str) -> Option<&MemoryEntry> {
         self.entries.get(id)
     }
