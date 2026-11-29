@@ -587,6 +587,18 @@ impl SessionLibraryHub {
         self.sessions.remove(session_id)
     }
 
+    /// 直接插入（或替换）一个会话状态，返回被替换的旧状态。
+    pub fn insert(&mut self, state: SessionLibraryState) -> Option<SessionLibraryState> {
+        self.sessions.insert(state.session_id.clone(), state)
+    }
+
+    /// 全部会话状态，按 `session_id` 升序（落盘顺序稳定）。
+    pub fn sessions(&self) -> impl Iterator<Item = &SessionLibraryState> {
+        let mut ids: Vec<&str> = self.sessions.keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        ids.into_iter().filter_map(|id| self.sessions.get(id))
+    }
+
     pub fn len(&self) -> usize {
         self.sessions.len()
     }

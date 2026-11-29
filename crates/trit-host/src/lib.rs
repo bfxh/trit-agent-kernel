@@ -1851,6 +1851,7 @@ pub mod session_fleet_remote;
 pub mod session_fleet_run;
 pub mod session_index;
 pub mod session_library;
+pub mod session_library_store;
 pub mod session_migration;
 pub mod session_plan;
 pub mod session_run;
@@ -2004,6 +2005,10 @@ pub use session_library::{
     AttendStatus, AuditEntry, ChatMessage, Conflict, ConflictLevel, ConflictType, ContextMissItem,
     LibraryError, LibraryEvent, LibraryRef, LibraryTask, MessageLabel, MessageRole, ReviewPlan,
     SessionLibraryHub, SessionLibraryState, SwitchRecord, TaskStatus,
+};
+pub use session_library_store::{
+    SESSION_LIBRARY_SCHEMA, SessionLibrarySnapshot, StoreError, library_file_path, load_hub,
+    load_session, save_hub, save_session, session_file_name,
 };
 pub use session_migration::{
     CacheDropReason, ContextConflictPolicy, ContextVersion, HookDescriptor, MigrationPlan,
