@@ -210,6 +210,16 @@ impl PermissionApprover for ChannelApprover {
         if self.poisoned {
             return Err(AgentError::Cancelled);
         }
+        // 令牌已经取消时不再投递：宿主的审批界面不必为一个已收口的回合弹窗，
+        // 也避免留下永远不会被消费的待审批请求。
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.is_cancelled())
+        {
+            self.poisoned = true;
+            return Err(AgentError::Cancelled);
+        }
         let pending = PendingApproval {
             call_id: request.call_id.clone(),
             tool: request.tool.clone(),

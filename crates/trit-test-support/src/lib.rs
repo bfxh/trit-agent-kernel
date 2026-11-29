@@ -207,4 +207,64 @@ mod tests {
         assert!(path.exists());
         fs::remove_file(path).unwrap();
     }
+
+    #[test]
+    fn paths_live_under_the_process_temp_dir_with_the_trit_prefix() {
+        let dir = TempDir::new("selftest-layout").unwrap();
+        assert!(dir.path().starts_with(env::temp_dir()));
+        let name = dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(name.starts_with("trit-selftest-layout-"), "{name}");
+        assert!(name.contains(&process::id().to_string()), "{name}");
+
+        let file = TempFile::new("selftest-layout", "jsonl").unwrap();
+        assert!(file.path().starts_with(env::temp_dir()));
+        assert!(file.path().to_string_lossy().ends_with(".jsonl"));
+    }
+
+    #[test]
+    fn deref_and_as_ref_expose_the_same_path() {
+        let dir = TempDir::new("selftest-deref").unwrap();
+        assert_eq!(dir.path(), dir.as_ref());
+        assert_eq!(dir.path(), &*dir);
+
+        let file = TempFile::new("selftest-deref", "tmp").unwrap();
+        assert_eq!(file.path(), file.as_ref());
+        assert_eq!(file.path(), &*file);
+    }
+
+    #[test]
+    fn nested_files_are_removed_recursively() {
+        let path = {
+            let dir = TempDir::new("selftest-nested").unwrap();
+            let nested = dir.join("a/b/c");
+            fs::create_dir_all(&nested).unwrap();
+            fs::write(nested.join("leaf.bin"), b"x").unwrap();
+            dir.path().to_path_buf()
+        };
+        assert!(!path.exists(), "嵌套内容应随目录一起删除");
+    }
+
+    #[test]
+    fn temp_file_placeholder_is_not_created() {
+        let file = TempFile::new("selftest-placeholder", "jsonl").unwrap();
+        assert!(!file.path().exists(), "TempFile::new 只占位，不落文件");
+    }
+
+    #[test]
+    fn empty_extension_leaves_no_trailing_dot() {
+        let file = TempFile::new("selftest-noext", "").unwrap();
+        let name = file
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(!name.ends_with('.'), "{name}");
+        assert!(name.starts_with("trit-selftest-noext-"), "{name}");
+    }
 }
