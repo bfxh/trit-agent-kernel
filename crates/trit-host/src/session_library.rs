@@ -267,7 +267,19 @@ pub struct SessionLibraryState {
     pub context_sources: Vec<ContextSource>,
     pub messages: Vec<ChatMessage>,
     pub audit: Vec<AuditEntry>,
+    /// 下一条消息的序号；裁剪历史后仍单调递增，避免 `msg_id` 复用。
+    #[serde(default)]
+    pub next_msg_seq: u64,
 }
+
+/// 消息保留上限；超出丢弃最旧，避免 `/api/chat` 的历史复制与 `status-full` 无限膨胀。
+pub const MAX_MESSAGES: usize = 500;
+/// 审计保留上限。
+pub const MAX_AUDIT: usize = 200;
+/// 切库历史保留上限。
+pub const MAX_SWITCH_HISTORY: usize = 50;
+/// 已解决冲突的保留上限（活动冲突不受限）。
+pub const MAX_RESOLVED_CONFLICTS: usize = 100;
 
 impl SessionLibraryState {
     pub fn new(session_id: impl Into<String>, library: LibraryRef, now: u64) -> Self {
@@ -283,9 +295,27 @@ impl SessionLibraryState {
             context_sources: Vec::new(),
             messages: Vec::new(),
             audit: Vec::new(),
+            next_msg_seq: 1,
         };
         state.audit(now, "session.created", format!("library={}", library.id));
         state
+    }
+
+    /// 下一条消息 ID；在锁内取、随后 `push_message` 自增。
+    pub fn next_message_id(&self) -> String {
+        format!("m-{}", self.next_msg_seq.max(1))
+    }
+
+    /// 修复旧快照里的序号：取现有 `m-N` 的最大值 + 1，且至少为 1。
+    pub fn repair_message_seq(&mut self) {
+        let observed = self
+            .messages
+            .iter()
+            .filter_map(|message| message.msg_id.strip_prefix("m-"))
+            .filter_map(|seq| seq.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        self.next_msg_seq = self.next_msg_seq.max(observed.saturating_add(1)).max(1);
     }
 
     fn audit(&mut self, at: u64, action: impl Into<String>, detail: impl Into<String>) {
@@ -294,6 +324,10 @@ impl SessionLibraryState {
             action: action.into(),
             detail: detail.into(),
         });
+        if self.audit.len() > MAX_AUDIT {
+            let excess = self.audit.len() - MAX_AUDIT;
+            self.audit.drain(0..excess);
+        }
     }
 
     /// 切换主库：校验 → 记录历史 → 清空冲突 → 终止任务 → 审计。
@@ -313,6 +347,10 @@ impl SessionLibraryState {
             old_library_id: old.id.clone(),
             new_library_id: target.id.clone(),
         });
+        if self.library_switch_history.len() > MAX_SWITCH_HISTORY {
+            let excess = self.library_switch_history.len() - MAX_SWITCH_HISTORY;
+            self.library_switch_history.drain(0..excess);
+        }
         self.primary_library = target.clone();
         let cleared_conflicts = self.conflicts.len();
         self.conflicts.clear();
@@ -428,10 +466,32 @@ impl SessionLibraryState {
             .find(|conflict| conflict.conflict_id == conflict_id)?;
         conflict.resolved = true;
         self.audit(now, "conflict.resolved", conflict_id);
+        self.prune_resolved_conflicts();
         Some(LibraryEvent::ConflictChange {
             session_id: self.session_id.clone(),
             conflicts: self.active_conflicts().into_iter().cloned().collect(),
         })
+    }
+
+    /// 已解决冲突只保留最近 [`MAX_RESOLVED_CONFLICTS`] 条，活动冲突不动。
+    fn prune_resolved_conflicts(&mut self) {
+        let mut resolved: Vec<usize> = self
+            .conflicts
+            .iter()
+            .enumerate()
+            .filter(|(_, conflict)| conflict.resolved)
+            .map(|(index, _)| index)
+            .collect();
+        if resolved.len() <= MAX_RESOLVED_CONFLICTS {
+            return;
+        }
+        resolved.sort_by_key(|&index| self.conflicts[index].created_at);
+        let excess = resolved.len() - MAX_RESOLVED_CONFLICTS;
+        let mut doomed = resolved[..excess].to_vec();
+        doomed.sort_unstable_by(|left, right| right.cmp(left));
+        for index in doomed {
+            self.conflicts.remove(index);
+        }
     }
 
     /// 活动冲突（未解决）；按等级从高到低。
@@ -487,14 +547,19 @@ impl SessionLibraryState {
         }
     }
 
-    /// 追加一条消息；返回推送事件。
+    /// 追加一条消息；历史超过 [`MAX_MESSAGES`] 时丢弃最旧。
     pub fn push_message(&mut self, message: ChatMessage, now: u64) -> LibraryEvent {
         self.audit(
             now,
             "message.appended",
             format!("{}={:?}", message.msg_id, message.label),
         );
+        self.next_msg_seq = self.next_msg_seq.max(1).saturating_add(1);
         self.messages.push(message.clone());
+        if self.messages.len() > MAX_MESSAGES {
+            let excess = self.messages.len() - MAX_MESSAGES;
+            self.messages.drain(0..excess);
+        }
         LibraryEvent::MessageNew {
             session_id: self.session_id.clone(),
             message,
@@ -1004,5 +1069,93 @@ mod tests {
         assert!(hub.remove("s1").is_some());
         assert!(hub.state("s1").is_none());
         assert!(hub.is_empty());
+    }
+
+    #[test]
+    fn message_history_is_capped_and_ids_stay_unique() {
+        let mut state = state();
+        for index in 0..(MAX_MESSAGES + 2) {
+            let msg_id = state.next_message_id();
+            state.push_message(
+                ChatMessage {
+                    msg_id,
+                    role: MessageRole::User,
+                    label: MessageLabel::User,
+                    content: format!("c-{index}"),
+                    ref_item_ids: Vec::new(),
+                },
+                100 + index as u64,
+            );
+        }
+        assert_eq!(state.messages.len(), MAX_MESSAGES);
+        assert_eq!(state.messages[0].msg_id, "m-3", "最旧两条被丢弃");
+        assert_eq!(
+            state.messages.last().unwrap().msg_id,
+            format!("m-{}", MAX_MESSAGES + 2)
+        );
+        assert_eq!(state.next_msg_seq, MAX_MESSAGES as u64 + 3);
+    }
+
+    #[test]
+    fn audit_and_switch_history_are_capped() {
+        let mut state = state();
+        for index in 0..(MAX_AUDIT + 10) {
+            state.audit(100, "probe", format!("i={index}"));
+        }
+        assert_eq!(state.audit.len(), MAX_AUDIT);
+        assert_eq!(
+            state.audit.last().unwrap().detail,
+            format!("i={}", MAX_AUDIT + 9)
+        );
+
+        for index in 0..(MAX_SWITCH_HISTORY + 5) {
+            let target = if index.is_multiple_of(2) {
+                library("lib-b")
+            } else {
+                library("lib-a")
+            };
+            state.switch_library(target, 200 + index as u64).unwrap();
+        }
+        assert_eq!(state.library_switch_history.len(), MAX_SWITCH_HISTORY);
+        assert_eq!(
+            state.library_switch_history.last().unwrap().at,
+            200 + MAX_SWITCH_HISTORY as u64 + 4
+        );
+    }
+
+    #[test]
+    fn resolved_conflicts_are_capped_without_touching_active_ones() {
+        let mut state = state();
+        state.add_conflict(conflict("active", ConflictLevel::Error), 100);
+        for index in 0..(MAX_RESOLVED_CONFLICTS + 5) {
+            let mut entry = conflict(&format!("c-{index}"), ConflictLevel::Info);
+            entry.created_at = index as u64;
+            state.add_conflict(entry, 100);
+        }
+        for index in 0..(MAX_RESOLVED_CONFLICTS + 5) {
+            state.resolve_conflict(&format!("c-{index}"), 200);
+        }
+        assert!(
+            state
+                .conflicts
+                .iter()
+                .any(|conflict| conflict.conflict_id == "active" && !conflict.resolved)
+        );
+        assert_eq!(state.active_conflicts().len(), 1);
+        assert_eq!(
+            state
+                .conflicts
+                .iter()
+                .filter(|conflict| conflict.resolved)
+                .count(),
+            MAX_RESOLVED_CONFLICTS
+        );
+        assert!(
+            !state
+                .conflicts
+                .iter()
+                .any(|conflict| conflict.conflict_id == "c-0"),
+            "最旧的已解决冲突被清理"
+        );
     }
 }

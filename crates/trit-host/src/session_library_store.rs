@@ -112,7 +112,9 @@ pub fn load_session(path: &Path) -> Result<SessionLibraryState, StoreError> {
     }
     let snapshot: SessionLibrarySnapshot = serde_json::from_value(value)
         .map_err(|error| StoreError::InvalidJson(error.to_string()))?;
-    Ok(snapshot.state)
+    let mut state = snapshot.state;
+    state.repair_message_seq();
+    Ok(state)
 }
 
 /// 保存全部会话，返回写入数量。
