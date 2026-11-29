@@ -419,7 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn real_sse_tool_call_fixture_assembles() {
+    fn fragmented_tool_call_sse_assembles() {
         // 真实录制形态：多事件、tool args 分片、usage 与 [DONE]。
         let fixture = r#": keep-alive
 data: {"id":"chatcmpl-1","choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_abc","type":"function","function":{"name":"read_file","arguments":""}}]}}]}

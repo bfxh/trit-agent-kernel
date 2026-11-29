@@ -1774,9 +1774,40 @@ pub fn run_headless<M: Model>(
     model: M,
     config: HeadlessConfig,
 ) -> Result<TurnOutcome, AgentError> {
+    run_headless_with_policy(turn, model, config, ToolPolicy::default())
+}
+
+/// 同 [`run_headless`]，但可把 hook 求值包在工具执行器外层。
+///
+/// `pre_tool` 的 deny 会让工具调用直接失败；`post_tool` / turn 边界只产生警告。
+pub fn run_headless_with_hooks<M: Model>(
+    turn: TurnSpec,
+    model: M,
+    config: HeadlessConfig,
+    hooks: Option<crate::extensions::HookRegistry>,
+) -> Result<TurnOutcome, AgentError> {
+    run_headless_with_policy(
+        turn,
+        model,
+        config,
+        ToolPolicy {
+            hooks,
+            ..ToolPolicy::default()
+        },
+    )
+}
+
+/// 同 [`run_headless`]，但按 [`ToolPolicy`] 包装工具并过滤模型目录。
+pub fn run_headless_with_policy<M: Model>(
+    turn: TurnSpec,
+    model: M,
+    config: HeadlessConfig,
+    policy: ToolPolicy,
+) -> Result<TurnOutcome, AgentError> {
     let claim = config.write_guard.as_ref().map(|guard| guard.claim.clone());
     let tools = crate::tools::LocalTools::new(config.workspace)?;
     let tools = crate::permissions::wrap_claim(tools, config.write_guard);
+    let tools = policy.apply(tools);
     let mut host = AgentHost::new(model, tools)
         .with_max_steps(config.max_steps)
         .with_context(config.context)
@@ -1817,6 +1848,7 @@ pub mod extensions;
 pub mod fleet_runner;
 pub mod frontend_compat;
 pub mod git_checkpoint;
+pub mod hook_tools;
 mod http_read;
 pub mod journal;
 pub mod jsonl_layout;
@@ -1873,6 +1905,7 @@ pub mod subagent_process;
 pub mod supervisor;
 pub mod tech_stack;
 pub mod temp_cleanup;
+pub mod tool_policy;
 pub mod tools;
 pub use trit_orch::{RemoteNode, SelectionPressure};
 
@@ -1923,6 +1956,7 @@ pub use frontend_compat::{
 pub use git_checkpoint::{
     GitCheckpointStore, GitCheckpointingTools, rewind_session_git, rewind_session_git_with_policy,
 };
+pub use hook_tools::HookTools;
 pub use journal::{
     BackupEntry, JOURNAL_PATH, JOURNAL_SCHEMA, JournalEntry, JournalError, JournalPhase,
     JournalRecord, JournalReport, MutationJournal, RollbackOutcome,
@@ -2074,6 +2108,7 @@ pub use supervisor::{
     SamplingHandler, SupervisorConfig, SupervisorError, SupervisorLoop, SupervisorRuntime,
     SupervisorStatus,
 };
+pub use tool_policy::ToolPolicy;
 
 #[cfg(test)]
 mod claim_backing_tests;

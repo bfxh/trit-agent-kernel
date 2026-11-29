@@ -11,6 +11,8 @@ use trit_orch::{TaskBrief, Ternary, TokenUsage};
 
 const STOP_FIXTURE: &str = include_str!("fixtures/reasonix/streaming/deepseek_stream_stop.sse");
 const LENGTH_FIXTURE: &str = include_str!("fixtures/reasonix/streaming/deepseek_stream_length.sse");
+const TOOL_FIXTURE: &str =
+    include_str!("fixtures/reasonix/streaming/deepseek_stream_tool_call.sse");
 
 fn serve_sse(body: &'static str) -> (String, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -161,6 +163,45 @@ fn recorded_deepseek_length_stream_keeps_truncation_reason() {
         event,
         ProviderStreamEvent::Finish { reason: Some(reason) } if reason == "length"
     )));
+}
+
+#[test]
+fn recorded_deepseek_tool_call_stream_roundtrips_over_http() {
+    let (base_url, server) = serve_sse(TOOL_FIXTURE);
+    let mut provider = OpenAiProvider::new(OpenAiConfig::new(base_url, "sk-test", "model-x"));
+    let mut events = Vec::new();
+    let response = provider
+        .complete_stream(&provider_request(), &mut |event| {
+            events.push(event);
+            Ok(())
+        })
+        .unwrap();
+    server.join().unwrap();
+
+    assert_eq!(response.tool_calls.len(), 1);
+    let call = &response.tool_calls[0];
+    assert_eq!(call.call_id, "call_00_NoupCmJTxNYmAm7efzYV4058");
+    assert_eq!(call.tool, "bash");
+    assert_eq!(call.command.as_deref(), Some("echo hi"));
+    assert!(response.text.is_none(), "{:?}", response.text);
+    assert_eq!(response.usage.prompt_tokens, 375);
+    assert_eq!(response.usage.completion_tokens, 73);
+    assert_eq!(response.usage.cache_hit_tokens, 0);
+    assert_eq!(response.usage.cache_miss_tokens, 375);
+    assert!(!response.usage.estimated);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ProviderStreamEvent::Finish { reason: Some(reason) } if reason == "tool_calls"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ProviderStreamEvent::ToolCallDelta {
+            index: 0,
+            name: Some(name),
+            ..
+        } if name == "bash"
+    )));
+    assert!(events.contains(&ProviderStreamEvent::Done));
 }
 
 #[test]
