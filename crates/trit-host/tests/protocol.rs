@@ -673,6 +673,15 @@ fn bedrock_endpoint_and_bearer_or_sigv4_headers() {
          anthropic.claude-3-5-sonnet-20240620-v1:0/converse"
     );
     assert_eq!(
+        Protocol::BedrockConverse.endpoint(
+            "https://bedrock-runtime.us-east-1.amazonaws.com/",
+            "anthropic.claude-3-5-sonnet-20240620-v1:0",
+            true
+        ),
+        "https://bedrock-runtime.us-east-1.amazonaws.com/model/\
+         anthropic.claude-3-5-sonnet-20240620-v1:0/converse-stream"
+    );
+    assert_eq!(
         Protocol::BedrockConverse.api_key_env(),
         "AWS_BEARER_TOKEN_BEDROCK"
     );
@@ -811,11 +820,11 @@ fn bedrock_reasoning_is_never_injected() {
 }
 
 #[test]
-fn bedrock_stream_fails_closed_instead_of_degrading() {
+fn bedrock_sse_decoder_fails_closed_instead_of_degrading() {
     let mut decoder = Protocol::BedrockConverse.stream_decoder();
     let error = decoder.push(&sse(r#"{"x":1}"#)).unwrap_err();
     assert!(error.to_string().contains("bedrock-converse"), "{error}");
-    assert!(error.to_string().contains("not supported"), "{error}");
+    assert!(error.to_string().contains("converse-stream"), "{error}");
 }
 
 #[test]

@@ -1800,6 +1800,7 @@ pub fn run_headless<M: Model>(
 pub mod appcontainer;
 mod auth;
 pub mod background;
+pub mod bedrock_stream;
 pub mod browser;
 pub mod cancel_guard;
 pub mod checkpoint;
@@ -1875,6 +1876,9 @@ pub mod temp_cleanup;
 pub mod tools;
 pub use trit_orch::{RemoteNode, SelectionPressure};
 
+pub use bedrock_stream::{
+    BedrockStreamAssembler, EventStreamFrame, HeaderValue, read_event_stream,
+};
 pub use checkpoint::{
     CHECKPOINT_SCHEMA, Checkpoint, CheckpointRecorder, CheckpointStore, CheckpointingTools,
     REWIND_JOURNAL, REWIND_SCHEMA, RewindBackup, RewindDoubt, RewindJournalReport, RewindPhase,

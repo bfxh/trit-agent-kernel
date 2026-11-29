@@ -165,7 +165,14 @@ impl Protocol {
                 join(base, "chat/completions")
             }
             Self::OpenAiResponses => join(base, "responses"),
-            Self::BedrockConverse => format!("{base}/model/{model}/converse"),
+            Self::BedrockConverse => format!(
+                "{base}/model/{model}/{}",
+                if stream {
+                    "converse-stream"
+                } else {
+                    "converse"
+                }
+            ),
             Self::VertexGenerateContent => format!(
                 "{base}/models/{model}:{}",
                 if stream {
@@ -293,8 +300,8 @@ impl Protocol {
                 Box::new(OpenAiProtocolStream::default())
             }
             Self::OpenAiResponses => Box::new(ResponsesProtocolStream::default()),
-            // Bedrock 的流式是 `/converse-stream` 的二进制 event stream，
-            // 不是 SSE；本轮只支持同步 Converse，显式失败而不是静默降级。
+            // Bedrock 的流式由 `complete_stream` 直接读 `/converse-stream` 二进制帧，
+            // 不走 SSE；这里保持 fail-closed，避免调用方误把 SSE 解码器用在 Bedrock 上。
             Self::BedrockConverse => Box::new(UnsupportedProtocolStream),
             Self::AnthropicMessages => Box::new(AnthropicProtocolStream::default()),
             Self::VertexGenerateContent | Self::GeminiGenerateContent => {
@@ -330,13 +337,13 @@ pub struct UnsupportedProtocolStream;
 impl ProtocolStream for UnsupportedProtocolStream {
     fn push(&mut self, _event: &SseEvent) -> Result<Vec<ProviderStreamEvent>, AgentError> {
         Err(AgentError::Provider(
-            "bedrock-converse streaming is not supported; use the synchronous complete path".into(),
+            "bedrock-converse does not speak SSE; complete_stream reads /converse-stream".into(),
         ))
     }
 
     fn finish(self: Box<Self>, _tools: &[ToolSpec]) -> Result<ProviderResponse, AgentError> {
         Err(AgentError::Provider(
-            "bedrock-converse streaming is not supported; use the synchronous complete path".into(),
+            "bedrock-converse does not speak SSE; complete_stream reads /converse-stream".into(),
         ))
     }
 }

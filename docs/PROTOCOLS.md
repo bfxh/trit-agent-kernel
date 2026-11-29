@@ -12,7 +12,7 @@
 | `dashscope-chat` | `dashscope` | `{base}/chat/completions`（默认 `https://dashscope.aliyuncs.com/compatible-mode/v1`） | `Authorization: Bearer <key>` |
 | `openai-responses` | `openai` | `{base}/responses`（base 默认 `https://api.openai.com/v1`） | `Authorization: Bearer <key>` |
 | `azure-openai` | `azure` | `{host}/openai/deployments/{deployment}/chat/completions?api-version=...` | `api-key: <key>` |
-| `bedrock-converse` | `openai` + `--protocol` | `{base}/model/{model}/converse`（base 默认 `https://bedrock-runtime.{region}.amazonaws.com`） | `Authorization: Bearer <AWS_BEARER_TOKEN_BEDROCK>`，或有 AK/SK 时 SigV4 |
+| `bedrock-converse` | `openai` + `--protocol` | `{base}/model/{model}/converse`（流式 `/converse-stream`；base 默认 `https://bedrock-runtime.{region}.amazonaws.com`） | `Authorization: Bearer <AWS_BEARER_TOKEN_BEDROCK>`，或有 AK/SK 时 SigV4 |
 | `vertex-generate-content` | `openai` + `--protocol` | `{base}/models/{model}:generateContent`（base 默认 `https://{loc}-aiplatform.googleapis.com/v1/projects/{project}/locations/{loc}/publishers/google`） | `Authorization: Bearer <access token>` |
 | `anthropic-messages` | `anthropic` | `{base}/v1/messages`（base 带 `/v1` 不重复） | `x-api-key: <key>` + `anthropic-version: 2023-06-01` |
 | `gemini-generate-content` | `gemini` | `{base}/v1beta/models/{model}:generateContent`（流式 `:streamGenerateContent?alt=sse`） | `x-goog-api-key: <key>` |
@@ -139,7 +139,7 @@ TRIT_API_KEY=... TRIT_MODEL=claude-x TRIT_BASE_URL=https://api.anthropic.com \
 - Bedrock Converse：`system[{text}]` + `messages[{role,content:[{text}]}]`，
   `toolConfig.tools[].toolSpec{name,description,inputSchema:{json}}`，
   `toolConfig.toolChoice.auto={}`，`inferenceConfig.maxTokens`；**没有** `stream` 字段
-  （流式是另一套二进制 `/converse-stream`，见边界）。
+  （流式是另一套二进制 `/converse-stream`，见 §5）。
 - Vertex：请求形状与 Gemini 完全一致（`systemInstruction` / `contents` /
   `tools[].functionDeclarations` / `toolConfig`），只有端点与鉴权不同。
 - Gemini：`systemInstruction` + `contents[0].parts[0].text`，
@@ -156,7 +156,7 @@ TRIT_API_KEY=... TRIT_MODEL=claude-x TRIT_BASE_URL=https://api.anthropic.com \
 | OpenAI / Azure | `choices[0].message.tool_calls[].function` | `prompt_tokens` / `completion_tokens` / `prompt_cache_hit_tokens` | `delta` 增量 |
 | Responses | `output[].type=function_call`（`call_id` / `name` / `arguments`） | `input_tokens` / `output_tokens` / `input_tokens_details.cached_tokens` | `response.output_text.delta` / `response.output_item.added` / `response.function_call_arguments.delta` / `response.completed` |
 | Anthropic | `content[].type=tool_use`（`id` / `name` / `input`） | `input_tokens` / `output_tokens` / `cache_read_input_tokens` / `cache_creation_input_tokens` | `message_start` / `content_block_start` / `content_block_delta`（`text_delta`、`thinking_delta`、`input_json_delta`）/ `message_delta` / `message_stop` |
-| Bedrock Converse | `output.message.content[].toolUse`（`toolUseId` / `name` / `input`） | `inputTokens` / `outputTokens` / `totalTokens` | 不支持：`UnsupportedProtocolStream` 直接报错 |
+| Bedrock Converse | `output.message.content[].toolUse`（`toolUseId` / `name` / `input`） | `inputTokens` / `outputTokens` / `totalTokens` | 支持：`/converse-stream` 二进制帧（`:event-type`=`messageStart` / `contentBlockStart` / `contentBlockDelta` / `messageStop` / `metadata`，`reasoningContent` 映射推理） |
 | Vertex | `candidates[0].content.parts[].functionCall`（无 id） | `usageMetadata`，同 Gemini | 同 Gemini（`:streamGenerateContent?alt=sse`） |
 | Gemini | `candidates[0].content.parts[].functionCall` | `usageMetadata.promptTokenCount` / `candidatesTokenCount` / `cachedContentTokenCount` | 每个 SSE chunk 一个 JSON，含 parts 与 finishReason |
 
@@ -222,8 +222,9 @@ Responses 的 `output[]` 通常同时有文本、`function_call` 和 `reasoning`
 - Responses 的流式事件带 `event:` 行，但部分网关只发 `data:` JSON；解码器优先看
   `event`，缺失时退回 JSON 里的 `type` 字段。
 - 流式只在显式调用 `complete_stream` 时启用；同步 `complete` 行为不变。
-- Bedrock 的流式是二进制 event stream（`/converse-stream`），不是 SSE，本轮不支持：
-  `complete_stream` 在发请求前就直接报错，不会静默降级成同步。
+- Bedrock 的流式是二进制 event stream（`/converse-stream`），不是 SSE：`complete_stream`
+  改走 `application/vnd.amazon.eventstream`，逐帧校验 prelude 与整帧 CRC32，单帧上限
+  16 MiB；`Protocol::stream_decoder()` 仍对该协议 fail-closed，避免把 SSE 解码器误用上去。
 - Bedrock 的 SigV4 只覆盖 `POST` + `content-type;host;x-amz-content-sha256;x-amz-date`
   （有 session token 时多一项）；AK/SK 由 `AWS_*` 环境变量读取，不落盘、不打印。
 - Vertex 只接受现成的 OAuth access token（`VERTEX_ACCESS_TOKEN` / `GOOGLE_ACCESS_TOKEN`）；
