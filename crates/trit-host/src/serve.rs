@@ -73,7 +73,7 @@ impl ServeError {
 }
 
 /// golden 路由。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
     /// `GET /health`。
     Health,
@@ -83,6 +83,32 @@ pub enum Route {
     Turn,
     /// `GET /v1/events`（SSE）。
     Events,
+    /// `GET /api/session/{session_id}`。
+    ApiSession(String),
+    /// `POST /api/session/{session_id}/switch-library`。
+    ApiSwitchLibrary(String),
+    /// `POST /api/session/{session_id}/review-setting`。
+    ApiReviewSetting(String),
+    /// `GET /api/session/{session_id}/status-full`。
+    ApiStatusFull(String),
+    /// `GET /api/session/{session_id}/stream`（SSE）。
+    ApiStream(String),
+    /// `POST /api/chat`。
+    ApiChat,
+}
+
+impl Route {
+    /// 路由绑定的会话 ID；不带会话的路由返回 `None`。
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::ApiSession(id)
+            | Self::ApiSwitchLibrary(id)
+            | Self::ApiReviewSetting(id)
+            | Self::ApiStatusFull(id)
+            | Self::ApiStream(id) => Some(id),
+            _ => None,
+        }
+    }
 }
 
 impl ServeConfig {
@@ -147,6 +173,8 @@ pub fn route(method: &str, path: &str) -> Result<Route, ServeError> {
         ("GET", "/v1/session/status") => Ok(Route::SessionStatus),
         ("POST", "/v1/turn") => Ok(Route::Turn),
         ("GET", "/v1/events") => Ok(Route::Events),
+        ("POST", "/api/chat") => Ok(Route::ApiChat),
+        (method, path) if path.starts_with("/api/session/") => session_api_route(method, path),
         (method, known) if is_known_path(known) => {
             Err(ServeError::method_not_allowed(method, known))
         }
@@ -154,11 +182,45 @@ pub fn route(method: &str, path: &str) -> Result<Route, ServeError> {
     }
 }
 
+/// `/api/session/{id}[/{action}]`：ID 必须非空，动作段必须精确匹配。
+fn session_api_route(method: &str, path: &str) -> Result<Route, ServeError> {
+    let rest = path.strip_prefix("/api/session/").unwrap_or_default();
+    let (session_id, tail) = match rest.split_once('/') {
+        Some((id, tail)) => (id, Some(tail)),
+        None => (rest, None),
+    };
+    if session_id.is_empty() {
+        return Err(ServeError::not_found("session id is empty"));
+    }
+    let action = match (method, tail) {
+        ("GET", None) => return Ok(Route::ApiSession(session_id.to_string())),
+        ("POST", Some("switch-library")) => Route::ApiSwitchLibrary(session_id.to_string()),
+        ("POST", Some("review-setting")) => Route::ApiReviewSetting(session_id.to_string()),
+        ("GET", Some("status-full")) => Route::ApiStatusFull(session_id.to_string()),
+        ("GET", Some("stream")) => Route::ApiStream(session_id.to_string()),
+        (_, None) => return Err(ServeError::method_not_allowed(method, path)),
+        (_, Some(known)) if is_known_session_action(known) => {
+            return Err(ServeError::method_not_allowed(method, path));
+        }
+        (_, Some(_)) => {
+            return Err(ServeError::not_found(format!("unknown path: {path}")));
+        }
+    };
+    Ok(action)
+}
+
+fn is_known_session_action(action: &str) -> bool {
+    matches!(
+        action,
+        "switch-library" | "review-setting" | "status-full" | "stream"
+    )
+}
+
 fn is_known_path(path: &str) -> bool {
     matches!(
         path,
-        "/health" | "/v1/session/status" | "/v1/turn" | "/v1/events"
-    )
+        "/health" | "/v1/session/status" | "/v1/turn" | "/v1/events" | "/api/chat"
+    ) || path.starts_with("/api/session/")
 }
 
 fn host_allowed(host: &str, config: &ServeConfig) -> bool {

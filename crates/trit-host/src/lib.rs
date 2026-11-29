@@ -1999,7 +1999,7 @@ pub use session_index::{INDEX_SCHEMA, IndexSummary, RebuildReport, SessionIndex,
 pub use session_library::{
     AttendStatus, AuditEntry, ChatMessage, Conflict, ConflictLevel, ConflictType, ContextMissItem,
     LibraryError, LibraryEvent, LibraryRef, LibraryTask, MessageLabel, MessageRole, ReviewPlan,
-    SessionLibraryState, SwitchRecord, TaskStatus,
+    SessionLibraryHub, SessionLibraryState, SwitchRecord, TaskStatus,
 };
 pub use session_migration::{
     CacheDropReason, ContextConflictPolicy, ContextVersion, HookDescriptor, MigrationPlan,
