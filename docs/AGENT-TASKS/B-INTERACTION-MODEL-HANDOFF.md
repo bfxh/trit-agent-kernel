@@ -1,135 +1,90 @@
-# 前端交接：交互模型与会话状态面板（B 包）
+# 前端交接：会话主库与库状态面板（B 包）
 
-A 包（[A-FRONTEND-HANDOFF.md](A-FRONTEND-HANDOFF.md)）解决“内核能力门禁 + 三态渲染”；
-B 包解决“两条模型线分工、会话状态面板、消息着色、注意力分级与回看”。
-后端只产出**事实与事件**，渲染与交互归前端。
+A 包（[A-FRONTEND-HANDOFF.md](A-FRONTEND-HANDOFF.md)）解决“内核能力门禁 + 三态渲染”。
+B 包解决“会话固定主库（可中途切换）、左侧库名与实时状态、冲突与遗漏展示、收尾自动回看开关”。
 
-## 0. 一句话契约
+**字段与事件以 [API-SESSION-LIBRARY.md](../API-SESSION-LIBRARY.md) 为准**，本文件只讲前端怎么用。
 
-干活模型只产出事实，交互模型只解释事实；两者在消息层拼接，状态由事件流驱动，
-提醒按“是否必须打断”分级。
+## 1. 后端已经交付什么
 
-## 1. 两条模型线必须分开
+- `crates/trit-host/src/session_library.rs`：会话主库状态机（12 个单测）
+  - 绑定主库、中途切换（校验 → 记录历史 → 清空冲突 → 中断任务 → 保留遗漏 → 审计）
+  - 任务可并行（`task_status` 九态，含 `interrupted`）
+  - 冲突：类型 × 等级 × 目标库 × 是否解决；解除即从活动列表移除，按等级排序
+  - 消息：`role` + `label`，只给标签键，不给色值
+  - 遗漏清单：`attended / partial / missed` + 判定理由
+  - 回看注入决策：去重（跳过已在上下文里的条目）→ missed 优先 → 预算截断
+  - 全量状态 JSON 与审计日志
+- 尚未接：HTTP 路由、SSE 传输、语义检测模型、会话落盘（见 API 文档 §6）
 
-| 维度 | 干活模型（worker） | 交互模型（interaction） |
-| --- | --- | --- |
-| 输入 | `TaskBrief` + `TurnContext` + 工具回执 | 重放的会话事件 + 用户消息 + 事实块 |
-| 输出 | `Proposal`（`tool_calls` / `completion` / `text` / `reasoning`） | 面向用户的话术、澄清问题、提醒建议 |
-| 禁止 | 不写用户话术、不做产品化解释 | 不改写数字 / 路径 / 判定；不发起工具调用 |
-| 落盘 | `SessionEvent::Proposal { text, reasoning }` | 前端消息表，建议标 `source: interaction` |
+前端现在就可以按契约做静态渲染与 SSE 客户端，后端补齐后联调。
 
-一条用户可见消息由三段拼成，顺序固定：
+## 2. 左侧面板
 
-1. **事实块**（后端渲染，结构化）：判定、步数、改动路径、门链结论、取消原因。
-2. **话术**（交互模型）：只解释事实块，必须能回指事实块里的字段。
-3. **状态行**（前端生成）：主库 / 工作库 / 当前阻塞。
-
-冲突处理：话术与事实块不一致时，以事实块为准，并在消息上标注“话术与事实不一致”，
-不得静默采用话术。
-
-## 2. 事件源（不要轮询）
-
-| 事件 | 前端用途 |
-| --- | --- |
-| `TurnStarted { task, objective, max_steps }` | 状态行：开始、目标、预算 |
-| `Proposal { step, text, reasoning, usage }` | 流式文本；`reasoning` 折叠展示 |
-| `ToolRequested { step, request }` | “正在处理”的文件 / 命令 |
-| `ToolCompleted { step, outcome }` | 回执徽标（passed / in_doubt） |
-| `PlanPatched` | 计划变更提示（state 级） |
-| `ContextCompacted { dropped, truncated, dropped_chars, truncated_chars }` | “未纳入上下文”计数（见 §6） |
-| `ContextFreshnessRecovered` | 上下文恢复提示（trace 级） |
-| `CompletionClaimed` / `Judgment` | 结论徽标（Proved / Refuted / Neither） |
-| `TurnFinished { steps, complete, metrics }` | 收口、效率指标 |
-| `TurnCancelled { step, reason }` | 收口为“已取消”，不弹窗 |
-| `GateChain { phase, status, blocked, failed_at }` | 阻塞原因与失败阶段 |
-
-断线重连后从 `session.jsonl` 回放补齐，不要增量轮询。
-
-## 3. 会话状态面板
-
-固定头部（左对齐，单行）：
+固定文案由后端下发，前端不拼：
 
 ```
-主库：<repo>          会话：<id>          工作库：<worktree>
+本会话主库：{primary_library.name}
 ```
 
-下方实时区（最多 5 条，超出滚动）：
+下方两块，最多各 5 条，超出滚动：
 
-- 当前任务与步数预算（来自 `TurnStarted`）
-- 正在处理的路径 / 命令（来自 `ToolRequested`）
-- 阻塞：待审批、门链 blocked、已取消（三者同时出现时按“审批 > 门链 > 取消”排序）
-- 最近一次判定（来自 `Judgment`）
+1. **任务**：`status` 文案 + 可选进度；多任务并列，不要只显示第一条。
+2. **冲突**：按 `level` 排序（error → warning → info），同组按 `created_at`。
+   - `error` 用高对比样式并可阻断动作；
+   - `warning` 提示但可继续；
+   - `info` 弱化，可折叠。
+   - 是否阻断由**前端**按等级决定，后端只给事实。
 
-颜色：状态用中性色，阻塞用高对比色，**不闪动**。
+切库成功后：名称整体替换、冲突区清空、旧任务显示 `interrupted`，不做淡出动画以免误读为“完成”。
 
-后端现状：
+## 3. 消息与配色
 
-- `Session` 目前没有 `repo` / `worktree` 字段，需后端补 `SessionMeta`（见 §8）。
-- 跨库冲突目前没有事件；前端可先用“同一路径被两个任务写入 + 门链失败”推导，
-  标注为“推断”，不要当事实展示。
+- 消息只带 `label`：`user` / `model` / `system` / `tool` / `missed_remind` / `review_inject`。
+- 色值全部在前端主题表；换主题只改本地映射，不请求后端。
+- 颜色只表达**来源**，不表达对错；`missed_remind` 与 `review_inject` 需要可点击的
+  `ref_item_ids`，点了定位到对应上下文条目。
+- `reasoning` 之类推理内容默认折叠，不占主视线。
 
-## 4. 消息着色
+## 4. 遗漏面板与回看
 
-| token | 含义 | 默认呈现 |
-| --- | --- | --- |
-| `worker.fact` | 事实块 | 正文色，等宽数字 |
-| `interaction.text` | 交互话术 | 次级正文色 |
-| `system.state` | 运行 / 重试 / 取消 | 中性灰 |
-| `system.blocking` | 审批 / 缺输入 / 不可自愈失败 | 高对比 |
-| `system.trace` | 工具日志 / 心跳 | 弱化，可折叠 |
-| `muted.notice` | 已折叠 / 被忽略的提醒 | 低对比 + 计数 |
+- 遗漏面板直接渲染 `context_miss_list`；`reason` 是后端语义判定的理由，前端只展示。
+- 面板按 `attend_status` 分组：`missed` 在前，`partial` 其次，`attended` 可隐藏。
+- 回看开关是**会话级**的：勾选 → `POST review-setting` 回写；刷新后以 `GET /api/session/{id}` 为准。
+- 回看由后端在收尾链路自动触发，前端**不得**提供“立即回看”按钮，也不参与注入。
 
-颜色只表达**来源**，不表达对错；主题（浅色 / 深色 / 高对比）可切换，语义不变。
+## 5. 推送与兜底
 
-## 5. 注意力分级（核心）
+- 订阅 `GET /api/session/{id}/stream`：`library_changed`、`state_update`、`conflict_change`、
+  `miss_detect_update`、`message_new`。
+- 只处理增量；**重连后必须先拉 `status-full`**，用全量覆盖本地，再继续消费增量。
+- 心跳是注释行，不产生消息；事件 `id` 单调，前端按 `id` 去重。
+- 不同会话的事件不共享连接，切换会话要重建订阅。
 
-| 级别 | 例子 | 呈现 | 是否打断 |
-| --- | --- | --- | --- |
-| blocking | 权限审批、缺用户输入、无法自愈的失败 | 一条请求一个卡片 | 是，必须答 |
-| state | 运行中、重试、取消、切库、计划变更 | 状态栏 | 否 |
-| trace | 工具日志、心跳、上下文恢复 | 折叠区 | 否 |
+## 6. 前端职责边界（不要越界）
 
-规则：
+- 不做语义判定：不判断“模型有没有注意到”、不自己算冲突、不推断遗漏。
+- 不自己拼主库文案、不硬编码库名。
+- 不定义色值到后端；后端永远不会下发十六进制颜色。
+- 不主动触发回看；只维护开关。
+- 空数组就显示空态，不用“字段缺失”当空态。
 
-1. 同一 `call_id` 只提醒一次；答完即消。
-2. 重试**不重复弹**；连续失败合并为一条“连续 N 次失败，最后一次原因”。
-3. 每分钟最多 1 条 blocking，超出的排队并显示“还有 N 条待处理”。
-4. 默认只弹 blocking；state / trace 一律不弹。
-5. 提醒卡片必须带“稍后处理”，但 blocking 未答时回合保持等待，不得自动放行。
+## 7. 验收（前端自测）
 
-## 6. “模型哪些没注意”
+1. 给一份 `status-full`：左侧显示主库名、任务列表、冲突列表；空数组显示空态。
+2. 切库事件到达：名称替换、冲突区清空、旧任务显示 `interrupted`。
+3. 三条冲突（error / warning / info）：排序正确，error 高亮，解除后自动消失。
+4. 一条 `missed_remind` 消息：按标签上色，点击 `ref_item_ids` 能定位条目。
+5. 换主题：上述语义不变，只有颜色变化。
+6. 断开 SSE 再连：先拉全量，状态与断前一致，无重复消息。
 
-数据源：
+## 8. 与双模型的关系
 
-- `ContextCompacted` 的 `dropped` / `truncated` / 字符数
-- `assistant_history` 上限：最近 **8 步**、单条 **4096 字符**（当前无截断事件，见 §8）
-- 前端侧的未读事件计数与被折叠的提醒数
+- 干活模型只产出事实（Proposal、工具回执、判定），交互模型只解释事实。
+- 本包的面板数据全部来自后端状态机与事件流，**不来自交互模型的话术**。
+- 交互话术不得写进干活模型的 `TurnContext`；回看只注入交互侧上下文。
 
-展示：消息旁徽标“未纳入 N 条 / N 字符”，点开列出被丢弃条目的时间与来源。
+## 9. 相关文档
 
-回看：用户勾选一段上下文 → 前端发起“让交互模型回看这段”，后端把该段作为补充上下文
-注入**交互模型**；不得注入 worker 的 `TurnContext`（会污染干活判定）。
-
-## 7. 验收（每条可被前端自测）
-
-1. 回放一份 `session.jsonl`：面板显示主库、工作库、当前任务、最近判定。
-2. 注入 3 条连续审批：只弹 1 条，其余显示“还有 2 条”。
-3. 同一 `call_id` 重复事件：只出现一次提醒。
-4. 注入 `ContextCompacted { dropped: 3 }`：消息出现“未纳入 3 条”徽标。
-5. 取消回合：状态行变“已取消”，不出现 blocking 卡片。
-6. 切换主题：`worker.fact` / `interaction.text` / `system.blocking` 的语义不变。
-
-## 8. 后端待补（按优先级，前端不要自行实现）
-
-1. `SessionMeta { repo, worktree }` 写入 `session.jsonl` 头部。
-2. `HistoryTruncated { steps, chars }` 事件：`assistant_history` 截断时发出。
-3. `RepoConflict { repo, paths, tasks }` 事件：跨库 / 同路径并发写。
-4. `interaction_context(session_id, range)` 接口：为“回看”注入交互模型。
-5. 提醒预算与去重由前端实现，后端只保证事件不丢、不重排。
-
-## 9. 禁区
-
-- 不得把交互话术写进 worker 的 `TurnContext`。
-- 不得用颜色表达“对 / 错”。
-- 不得在前端反推内核能力（回到 A 包与 `frontend_gate`）。
-- 不得把多条 blocking 合并成一条，导致用户漏答。
+- 字段与接口：[API-SESSION-LIBRARY.md](../API-SESSION-LIBRARY.md)
+- 能力门禁与三态：[A-FRONTEND-HANDOFF.md](A-FRONTEND-HANDOFF.md)、[FRONTEND-CONTRACT.md](../FRONTEND-CONTRACT.md)

@@ -1,0 +1,243 @@
+# 接口契约：会话主库与库状态（后端 → 前端）
+
+本文件是前端对接的唯一依据。字段、枚举、事件名以本文件为准；色值、布局、动画归前端。
+后端实现见 `crates/trit-host/src/session_library.rs`（状态机与审计）与本文件末尾的“实现状态”。
+
+## 0. 通用约定
+
+- Base：`/api`
+- 鉴权：与 serve 层一致，`Authorization: Bearer <token>`（配置了 token 时必带）
+- 时间：Unix 毫秒（`u64`）
+- 空态：无任务 / 无冲突 / 无遗漏时返回**空数组**，前端不得靠字段缺失判断
+- 错误体：
+
+```json
+{ "code": "library_not_found", "message": "library lib-x not found" }
+```
+
+| HTTP | code | 含义 |
+| --- | --- | --- |
+| 400 | `invalid_request` | 参数缺失或类型错误 |
+| 403 | `library_switch_forbidden` | 无权限或策略禁止切库 |
+| 404 | `library_not_found` | 目标库不存在 |
+| 409 | `same_library` | 目标库就是当前主库 |
+| 503 | `detector_unavailable` | 语义遗漏检测暂不可用（不阻塞对话） |
+
+## 1. 枚举（前后端必须一致）
+
+| 枚举 | 取值 |
+| --- | --- |
+| `task_status` | `idle` `loading` `indexing` `retrieving` `validating` `merging` `syncing` `interrupted` `error` |
+| `conflict_type` | `data` `schema` `version` `reference` `duplicate` |
+| `conflict_level` | `info` `warning` `error` |
+| `attend_status` | `attended` `partial` `missed` |
+| `role` | `user` `model` `system` `tool` |
+| `label` | `user` `model` `system` `tool` `missed_remind` `review_inject` |
+
+`interrupted` 只由切库产生；`error` 表示任务失败，二者都保留在列表里直到下一轮清理。
+
+## 2. 数据结构
+
+### 2.1 会话
+
+```json
+{
+  "session_id": "s-1",
+  "primary_library": { "id": "lib-a", "name": "主库 A", "type": "knowledge_base", "version": "1.0" },
+  "review_enabled": false,
+  "library_switch_history": [
+    { "at": 1764300000000, "old_library_id": "lib-a", "new_library_id": "lib-b" }
+  ]
+}
+```
+
+左侧固定文案由后端拼：`本会话主库：{primary_library.name}`。前端直接渲染，不自己拼字符串。
+
+### 2.2 任务（可并行多条）
+
+```json
+{
+  "task_id": "t-1",
+  "status": "indexing",
+  "desc": "重建索引",
+  "progress": 0.42,
+  "start_at": 1764300000000
+}
+```
+
+`progress` 可为 `null`（未知进度）；面板按 `status` 文案 + 可选进度条渲染。
+
+### 2.3 冲突
+
+```json
+{
+  "conflict_id": "c-1",
+  "type": "schema",
+  "level": "error",
+  "target_library_id": "lib-b",
+  "message": "字段 status 类型不一致",
+  "created_at": 1764300000000,
+  "resolved": false
+}
+```
+
+只返回活动冲突（`resolved=false`）；解除后自动从列表移除。排序：`level` 高 → 低，同级按 `created_at` 升序。
+
+### 2.4 上下文遗漏条目
+
+```json
+{
+  "item_id": "i-1",
+  "title": "用户约束：不要改 public API",
+  "source_library_id": "lib-a",
+  "attend_status": "missed",
+  "reason": "回复未提及该约束"
+}
+```
+
+`reason` 是后端语义判定的理由，前端只展示，不重新判定。
+
+### 2.5 消息
+
+```json
+{
+  "msg_id": "m-1",
+  "role": "model",
+  "label": "missed_remind",
+  "content": "有一条约束此前未被覆盖……",
+  "ref_item_ids": ["i-1"]
+}
+```
+
+`label` 是配色表键；`ref_item_ids` 供前端点击定位条目。
+
+## 3. 接口
+
+### 3.1 会话信息
+
+`GET /api/session/{session_id}`
+
+返回 2.1 的会话结构。
+
+### 3.2 切换主库
+
+`POST /api/session/{session_id}/switch-library`
+
+```json
+{ "target_library_id": "lib-b" }
+```
+
+成功 200，返回切换后的会话结构。后端动作顺序（原子）：
+
+1. 校验目标库存在、权限合法；
+2. 写 `library_switch_history`；
+3. **清空冲突列表**；
+4. 所有进行中任务置 `interrupted` 并清空进度；
+5. 保留上下文遗漏记录（后续检测以新主库为基准）；
+6. 推送 `library_changed` + `state_update` + `conflict_change`；
+7. 重新触发一轮库校验与冲突扫描（扫描结果后续以 `conflict_change` 推送）。
+
+失败时状态不变，返回 4xx 错误体。
+
+### 3.3 回看开关
+
+`POST /api/session/{session_id}/review-setting`
+
+```json
+{ "review_enabled": true }
+```
+
+返回会话结构；后端写审计 `review.setting_changed`。
+
+### 3.4 全量状态（断线兜底）
+
+`GET /api/session/{session_id}/status-full`
+
+```json
+{
+  "session_id": "s-1",
+  "primary_library": { "id": "lib-a", "name": "主库 A", "type": "knowledge_base", "version": "1.0" },
+  "review_enabled": false,
+  "current_tasks": [],
+  "conflicts": [],
+  "context_miss_list": [],
+  "messages": []
+}
+```
+
+前端在 SSE 重连后**必须**拉一次本接口，覆盖本地状态。
+
+### 3.5 SSE 推送
+
+`GET /api/session/{session_id}/stream`（`Accept: text/event-stream`）
+
+事件名与载荷：
+
+| event | 载荷 | 触发 |
+| --- | --- | --- |
+| `library_changed` | `{ session_id, library }` | 切库成功 |
+| `state_update` | `{ session_id, tasks }` | 任务新增/更新/结束、开关变更 |
+| `conflict_change` | `{ session_id, conflicts }` | 冲突新增/解除/扫描结果 |
+| `miss_detect_update` | `{ session_id, items }` | 每轮检测完成 |
+| `message_new` | `{ session_id, message }` | 新消息（含 label） |
+
+约束：
+
+- 单会话隔离，不同会话事件不串流；
+- 只推增量；重连后前端拉 `status-full`；
+- `id:` 字段用单调序号，便于前端去重；
+- 心跳每 15 秒一次注释行，不当作事件。
+
+### 3.6 对话提交
+
+`POST /api/chat`
+
+```json
+{ "session_id": "s-1", "content": "帮我把主库的 schema 对齐" }
+```
+
+后端流程：调用模型 → 写消息（`label=model`）→ 每轮检测上下文遗漏 → 推送 `message_new` 与 `miss_detect_update`。
+收尾阶段若 `review_enabled=true`，先做回看注入再生成收尾回复，并推 `message_new(label=review_inject)`。
+
+响应 202，正文：
+
+```json
+{ "accepted": true, "msg_id": "m-2" }
+```
+
+## 4. 回看（后端行为，前端只展示开关）
+
+触发：**后端识别收尾时机**且 `review_enabled=true`；前端不能主动触发。
+
+后端顺序：
+
+1. 取 `context_miss_list` 中 `missed` / `partial` 条目；
+2. 去掉已在当前上下文窗口里的条目（去重）；
+3. 按 `missed` → `partial`、条目 ID 稳定排序，累计字符数不超过预算，超出记截断；
+4. 注入附加上下文并生成收尾回复；
+5. 审计：时间、注入条目、截断条目、是否被采纳。
+
+`review_enabled=false`：跳过 1–4，不注入。
+
+## 5. 前端职责边界
+
+- 左侧：渲染 `本会话主库：{name}` + 任务列表 + 冲突列表；冲突按 `level` 配色，**是否阻断由前端决定**。
+- 消息：按 `label` 查本地主题表；换主题只改本地映射，不请求后端。
+- 遗漏面板：展示 `context_miss_list`，点击条目定位上下文；前端不做语义判断。
+- 开关：勾选后调用 3.3 回写；刷新后以 `GET /api/session/{id}` 为准。
+- SSE：监听五类事件；断连重连后拉 `status-full`。
+- 空态：数组为空时显示空态文案，不隐藏面板。
+
+## 6. 实现状态（截至本文件提交）
+
+| 能力 | 状态 |
+| --- | --- |
+| 会话绑定主库 / 切换规则（清冲突、中断任务、保留遗漏、审计） | 已实现，`session_library.rs`，12 个单测 |
+| 任务（并行）/ 冲突（等级、解决移除） | 已实现 |
+| 消息标签 / 遗漏清单 / 回看注入决策（去重、优先级、预算） | 已实现 |
+| 全量状态 JSON | 已实现（`status_full`） |
+| HTTP 路由与 SSE 传输 | 待接：`serve.rs` 路由表与宿主传输层 |
+| 语义遗漏检测（调用模型） | 待接：检测器接口，失败按 `detector_unavailable` 不阻塞对话 |
+| 会话持久化（落盘 / 恢复） | 待接：接 `session.jsonl` 布局 |
+
+前端可先按本契约做静态渲染与 SSE 客户端，后端按上表补齐后联调。

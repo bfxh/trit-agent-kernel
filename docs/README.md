@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | 用户 / 运维 | [STARTUP-AND-GAME-MODE.md](STARTUP-AND-GAME-MODE.md) | [RESPONSIBILITY.md](RESPONSIBILITY.md) | 开机后程序会动什么？游戏模式保留什么？出问题找谁？ |
 | 前端 / 桌面开发者 | [AGENT-TASKS/A-FRONTEND-HANDOFF.md](AGENT-TASKS/A-FRONTEND-HANDOFF.md) | [FRONTEND-CONTRACT.md](FRONTEND-CONTRACT.md)、[STARTUP-AND-GAME-MODE.md](STARTUP-AND-GAME-MODE.md)、[RESPONSIBILITY.md](RESPONSIBILITY.md) | 内核更新而前端没跟上时，功能怎么锁？锁住后通知谁？ |
-| 交互设计 / 会话面板 | [AGENT-TASKS/B-INTERACTION-MODEL-HANDOFF.md](AGENT-TASKS/B-INTERACTION-MODEL-HANDOFF.md) | [AGENT-MODEL-MANIFEST.md](AGENT-MODEL-MANIFEST.md)、[FRONTEND-CONTRACT.md](FRONTEND-CONTRACT.md) | 干活模型与交互模型怎么分工？什么提醒才该打断人？ |
+| 交互设计 / 会话面板 | [AGENT-TASKS/B-INTERACTION-MODEL-HANDOFF.md](AGENT-TASKS/B-INTERACTION-MODEL-HANDOFF.md) | [API-SESSION-LIBRARY.md](API-SESSION-LIBRARY.md)、[FRONTEND-CONTRACT.md](FRONTEND-CONTRACT.md) | 会话主库怎么固定与切换？状态、冲突、遗漏、回看各由谁负责？ |
 | 上层组件开发者 | [LIBRARY-STACK.md](LIBRARY-STACK.md) | [RIGHTS.md](RIGHTS.md) | 引入哪些库？三进制原生库怎么用？哪些 API 不能碰？ |
 | 维护者 / 仓库所有者 | [RESPONSIBILITY.md](RESPONSIBILITY.md) | [RIGHTS.md](RIGHTS.md)、[MERGE-POLICY.md](MERGE-POLICY.md) | 五类问题谁负责？批次怎么合？权益怎么分层？ |
 | 智能体 / 模型 / 插件接入 | [AGENT-MODEL-MANIFEST.md](AGENT-MODEL-MANIFEST.md) | [FRONTEND-CONTRACT.md](FRONTEND-CONTRACT.md) | 谁负责哪一层？哪些是后端、前端、内核各自的义务？人类面板与智能体清单怎么分开？ |
@@ -28,7 +28,8 @@
 | [STARTUP-AND-GAME-MODE.md](STARTUP-AND-GAME-MODE.md) | 设计契约，桌面宿主待接入 | 内核不直接管理桌面进程 |
 | [FRONTEND-CONTRACT.md](FRONTEND-CONTRACT.md) | 门禁库 + 交接包 + golden fixtures 已实现；桌面适配待接入 | `crates/trit-host/src/frontend_compat.rs` |
 | [AGENT-TASKS/A-FRONTEND-HANDOFF.md](AGENT-TASKS/A-FRONTEND-HANDOFF.md) | A 级交接包已就绪；前端未接入 | `examples/frontend_gate.rs`、`tests/frontend_contract.rs` / `frontend_scale.rs` |
-| [AGENT-TASKS/B-INTERACTION-MODEL-HANDOFF.md](AGENT-TASKS/B-INTERACTION-MODEL-HANDOFF.md) | B 级交接包已就绪；双模型与会话面板未接入 | `SessionEvent` 事件流、`SessionObserver` |
+| [AGENT-TASKS/B-INTERACTION-MODEL-HANDOFF.md](AGENT-TASKS/B-INTERACTION-MODEL-HANDOFF.md) | B 级交接包：会话主库与库状态；状态机已实现，HTTP/SSE 待接 | `crates/trit-host/src/session_library.rs` |
+| [API-SESSION-LIBRARY.md](API-SESSION-LIBRARY.md) | 接口契约已冻结；传输层与语义检测待接 | `SessionLibraryState::status_full`、`ReviewPlan` |
 | [fixtures/frontend/](fixtures/frontend/) | golden 能力表 / 请求 / 报告 | `FeatureGate::kernel_defaults()` 实际输出 |
 | [RESPONSIBILITY.md](RESPONSIBILITY.md) | 现行流程 | GitHub 标签 / CODEOWNERS 待逐仓配置 |
 | [LIBRARY-STACK.md](LIBRARY-STACK.md) | 现行规范 | 工作区依赖与公开 API |

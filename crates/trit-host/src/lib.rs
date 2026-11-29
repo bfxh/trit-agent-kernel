@@ -1849,6 +1849,7 @@ pub mod session_fleet;
 pub mod session_fleet_remote;
 pub mod session_fleet_run;
 pub mod session_index;
+pub mod session_library;
 pub mod session_migration;
 pub mod session_plan;
 pub mod session_run;
@@ -1995,6 +1996,11 @@ pub use session_fleet_run::{
     FleetRunOptions, FleetRunOutcome, SESSION_FLEET_RUN_SCHEMA, build_plan, execute_fleet,
 };
 pub use session_index::{INDEX_SCHEMA, IndexSummary, RebuildReport, SessionIndex, VerifyReport};
+pub use session_library::{
+    AttendStatus, AuditEntry, ChatMessage, Conflict, ConflictLevel, ConflictType, ContextMissItem,
+    LibraryError, LibraryEvent, LibraryRef, LibraryTask, MessageLabel, MessageRole, ReviewPlan,
+    SessionLibraryState, SwitchRecord, TaskStatus,
+};
 pub use session_migration::{
     CacheDropReason, ContextConflictPolicy, ContextVersion, HookDescriptor, MigrationPlan,
     MigrationPolicy, MigrationReport, MigrationTarget, SESSION_MIGRATION_SCHEMA,
