@@ -219,7 +219,7 @@
    （`ToolTurnReport { text, steps, completed, tool_calls }`）；
 2. 交互模型：`ChatDriver` 收到 `ChatTurnRequest.facts`，把事实作为一条独立 user 消息
    放在最近历史之后、本轮输入之前（前缀保持稳定，供应商的前缀缓存不被每轮事实打断），
-   再生成回复并跑检测。
+   再生成回复并跑检测。事实超过 8000 字截断（`MAX_FACTS_CHARS`）。
 
 工具回合失败按 `chat_failed` 502 处理，不生成回复；交互话术不写进干活模型的回合上下文。
 
@@ -337,6 +337,7 @@
   裁剪只丢最旧，`msg_id` 由单调序号生成、不复用，旧快照加载时按现有 ID 修正序号。
 - 模型调用双向封口：对话输出默认 1024 token（`with_max_output_tokens` 可关），
   检测输出默认 512 token，检测条目另有 8000 字预算；每轮的 `usage` 进 202 响应与 `chat.tokens` 审计。
+- 单条用户消息上限 8000 字；注入的工具回合事实同样 8000 字截断；同会话对话串行（`ChatGates`）。
 - 每连接一线程；SSE 心跳 15 s。
 
 仍接受的取舍：
