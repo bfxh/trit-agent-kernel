@@ -41,7 +41,8 @@
   并保证令牌真的能被触发——没有可靠入口就不要开这个能力。
 - `permission.interactive` 开启才显示审批卡片；前端需常驻应答线程消费 `PendingApproval`
   （`call_id` / `tool` / `command` / `paths` / `read_only`）并回 `answer(bool)`，超时按
-  `on_timeout`（默认拒绝）。没有审批通道时不得把 `Ask` 渲染成自动放行。
+  `on_timeout`（默认拒绝）。把同一枚取消令牌交给 `ChannelApprover::with_cancel`，
+  用户点“停止”时审批等待也会立即收口。没有审批通道时不得把 `Ask` 渲染成自动放行。
 
 ## 目标（每条可被命令判真假）
 

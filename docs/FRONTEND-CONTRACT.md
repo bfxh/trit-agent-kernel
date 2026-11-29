@@ -239,5 +239,5 @@ FeatureGroupSpec { id, members[] }
 - `turn.assistant_text`：`Proposal.text` / `reasoning` 与 `SessionEvent::proposal.text` / `reasoning` 落盘，前端可展示模型自然语言回复；`api_level < 3` 的前端锁住该能力。
 - `turn.stream`：`ProviderModel::with_stream_sink` 把 `TextDelta*` → `ToolCallDelta*` → `Usage` → `Finish` → `Done` 转发给宿主；增量不写 JSONL，回放以 `Proposal.text` 为准。默认关闭，由宿主显式开启。
 - `turn.cancel`：`AgentHost::with_cancel` 在步骤开始、模型返回后、并行批次前与每条非并行工具前检查取消；命中后补 `in_doubt`、把已 `prepare` 的效果记 `Unknown`、追加 `turn_cancelled` 并返回 `AgentError::Cancelled`。宿主必须提供可触发的取消入口，否则不要暴露“停止”按钮。
-- `permission.interactive`：`ChannelApprover` / `ApprovalHost` 的双通道审批；宿主需有应答线程消费 `PendingApproval` 并回 `answer(bool)`。不装 approver 时 `PermissionMode::Ask` 仍然 fail-closed，前端不得把“无审批通道”渲染成“自动放行”。
+- `permission.interactive`：`ChannelApprover` / `ApprovalHost` 的双通道审批；宿主需有应答线程消费 `PendingApproval` 并回 `answer(bool)`。把同一枚取消令牌交给 `with_cancel` 后，审批等待可被取消打断（approver 随之终止，迟到应答不生效）。不装 approver 时 `PermissionMode::Ask` 仍然 fail-closed，前端不得把“无审批通道”渲染成“自动放行”。
 - 四项能力只影响展示、观察与交互边界，不参与完成裁决；`TurnOutcome.text` 是最后一步文本，供无头报告使用。
