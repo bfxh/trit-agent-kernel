@@ -127,16 +127,32 @@ fn role_name(role: MessageRole) -> &'static str {
 
 /// 从 provider 响应取回复正文。
 pub fn reply_content(response: &Value) -> Result<String, ChatDriverError> {
-    response
-        .get("choices")
-        .and_then(|choices| choices.get(0))
+    let choice = response.get("choices").and_then(|choices| choices.get(0));
+    let content = choice
         .and_then(|choice| choice.get("message"))
         .and_then(|message| message.get("content"))
         .and_then(Value::as_str)
-        .map(str::to_string)
         .ok_or_else(|| {
             ChatDriverError::Provider("response missing choices[0].message.content".into())
-        })
+        })?;
+    if content.trim().is_empty() {
+        // 推理模型最典型：max_tokens 被 reasoning 吃光，content 为空且 finish_reason=length。
+        // 空回复对会话没有意义，宁可报出可诊断的错误，也不要静默落一条空消息。
+        let finish = choice
+            .and_then(|choice| choice.get("finish_reason"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let reasoning_tokens = response
+            .pointer("/usage/completion_tokens_details/reasoning_tokens")
+            .and_then(Value::as_u64)
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        return Err(ChatDriverError::Provider(format!(
+            "model returned empty content (finish_reason={finish}, reasoning_tokens={reasoning_tokens}); \
+             raise max_tokens or disable reasoning (TRIT_REASONING=off)"
+        )));
+    }
+    Ok(content.to_string())
 }
 
 /// 基于 OpenAI-compatible provider 的默认驱动。
@@ -169,12 +185,19 @@ impl ProviderChatDriver {
     }
 }
 
-impl ChatDriver for ProviderChatDriver {
-    fn respond(&self, request: ChatTurnRequest) -> Result<ChatTurnReply, ChatDriverError> {
+impl ProviderChatDriver {
+    /// 只跑交互那一轮，不做检测。
+    ///
+    /// 评测需要把「生成质量」（L3）和「判定准确率」（L2）拆开：L2 用固定回复
+    /// 当输入，才能复现；L3 用这里的真实回复打分。
+    pub fn chat_only(
+        &self,
+        request: &ChatTurnRequest,
+    ) -> Result<(String, Option<Value>), ChatDriverError> {
         let mut body = json!({
             "model": self.detector.model,
             "temperature": 0.4,
-            "messages": build_chat_messages(&request, self.max_history),
+            "messages": build_chat_messages(request, self.max_history),
         });
         if let Some(max_tokens) = self.max_output_tokens {
             body["max_tokens"] = json!(max_tokens);
@@ -184,7 +207,13 @@ impl ChatDriver for ProviderChatDriver {
             .complete_chat(&body)
             .map_err(|error| ChatDriverError::Provider(error.to_string()))?;
         let content = reply_content(&response)?;
-        let chat_usage = response.get("usage").cloned();
+        Ok((content, response.get("usage").cloned()))
+    }
+}
+
+impl ChatDriver for ProviderChatDriver {
+    fn respond(&self, request: ChatTurnRequest) -> Result<ChatTurnReply, ChatDriverError> {
+        let (content, chat_usage) = self.chat_only(&request)?;
 
         let detector_request = DetectorRequest::new(
             request.session_id.clone(),
@@ -342,6 +371,21 @@ mod tests {
             reply_content(&json!({})).unwrap_err(),
             ChatDriverError::Provider(_)
         ));
+    }
+
+    #[test]
+    fn empty_content_from_reasoning_truncation_is_diagnosed() {
+        let response = json!({
+            "choices": [{
+                "message": { "content": "" },
+                "finish_reason": "length"
+            }],
+            "usage": { "completion_tokens_details": { "reasoning_tokens": 200 } }
+        });
+        let message = reply_content(&response).unwrap_err().to_string();
+        assert!(message.contains("finish_reason=length"), "{message}");
+        assert!(message.contains("reasoning_tokens=200"), "{message}");
+        assert!(message.contains("TRIT_REASONING=off"), "{message}");
     }
 
     #[test]

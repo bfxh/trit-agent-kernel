@@ -1922,7 +1922,7 @@ pub use journal::{
 pub use lease::{LEASE_PATH, LeaseError, OperationLease, SingleInstanceLock};
 pub use mcp_tools::{McpToolClient, McpToolExecutor, McpToolRoute};
 pub use memory::{MemoryEntry, MemoryHit, MemoryStore};
-pub use openai::{OpenAiConfig, OpenAiProvider};
+pub use openai::{OpenAiConfig, OpenAiProvider, ReasoningMode};
 pub use permissions::{
     ApprovalHost, ChannelApprover, ClaimingTools, PendingApproval, PermissionApprover,
     PermissionDecision, PermissionGate, PermissionMode, PermissionPolicy, PermissionRule,

@@ -20,6 +20,76 @@ use crate::{
 };
 use trit_reasonix::{ClaimRequest, CriterionKind, CriterionRequest, HostUsage};
 
+/// 推理（thinking）控制。
+///
+/// 推理模型（DeepSeek V4、o 系列等）默认会把 `max_tokens` 预算优先花在推理上，
+/// 预算小时 `content` 直接为空、`finish_reason=length`。交互回复与判官都不需要
+/// 这种长推理，所以允许显式关闭或调档。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReasoningMode {
+    /// 不干预，按厂商默认。
+    #[default]
+    Auto,
+    /// 关闭推理；仅 `deepseek-chat` 协议支持（写入 `thinking.type=disabled`）。
+    Disabled,
+    Low,
+    High,
+    Max,
+}
+
+impl ReasoningMode {
+    pub fn parse(name: &str) -> Result<Self, AgentError> {
+        let normalized = name.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "" | "auto" | "default" => Ok(Self::Auto),
+            "off" | "disabled" | "none" => Ok(Self::Disabled),
+            "low" => Ok(Self::Low),
+            "high" => Ok(Self::High),
+            "max" => Ok(Self::Max),
+            other => Err(AgentError::Provider(format!(
+                "unknown reasoning mode {other:?}; supported: auto, off, low, high, max"
+            ))),
+        }
+    }
+
+    /// 把推理控制写进 OpenAI 兼容请求体；返回是否真的改动。
+    ///
+    /// `auto` 不动；`off` 只对 DeepSeek 生效（其他厂商没有等价的关闭字段，
+    /// 乱塞未知字段会被严格网关 400）。
+    pub(crate) fn apply(self, body: &mut Value, protocol: Protocol) -> bool {
+        match (self, protocol) {
+            (Self::Auto, _) => false,
+            (Self::Disabled, Protocol::DeepSeekChat) => {
+                body["thinking"] = json!({ "type": "disabled" });
+                true
+            }
+            (Self::Disabled, _) => false,
+            (Self::Low, _) => {
+                body["reasoning_effort"] = json!("low");
+                true
+            }
+            (Self::High, _) => {
+                body["reasoning_effort"] = json!("high");
+                true
+            }
+            (Self::Max, _) => {
+                body["reasoning_effort"] = json!("max");
+                true
+            }
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Disabled => "off",
+            Self::Low => "low",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct OpenAiConfig {
     pub base_url: String,
@@ -27,6 +97,8 @@ pub struct OpenAiConfig {
     pub model: String,
     /// 模型协议：决定端点、认证头、请求体与响应/流式解析。
     pub protocol: Protocol,
+    /// 推理控制；默认 `auto` 表示不干预厂商默认。
+    pub reasoning: ReasoningMode,
     pub timeout: Duration,
     /// 建连超时：DNS/TCP/TLS 握手；与整次请求超时分开。
     pub connect_timeout: Duration,
@@ -41,6 +113,7 @@ impl fmt::Debug for OpenAiConfig {
             .field("base_url", &self.base_url)
             .field("model", &self.model)
             .field("protocol", &self.protocol)
+            .field("reasoning", &self.reasoning)
             .field("api_key", &"<redacted>")
             .field("timeout", &self.timeout)
             .field("connect_timeout", &self.connect_timeout)
@@ -61,6 +134,7 @@ impl OpenAiConfig {
             api_key: api_key.into(),
             model: model.into(),
             protocol: Protocol::default(),
+            reasoning: ReasoningMode::Auto,
             timeout: Duration::from_secs(120),
             connect_timeout: Duration::from_secs(10),
             max_output_tokens: None,
@@ -75,6 +149,11 @@ impl OpenAiConfig {
 
     pub fn with_stream_include_usage(mut self, include: bool) -> Self {
         self.stream_include_usage = include;
+        self
+    }
+
+    pub fn with_reasoning(mut self, reasoning: ReasoningMode) -> Self {
+        self.reasoning = reasoning;
         self
     }
 
@@ -143,6 +222,10 @@ impl OpenAiConfig {
         })?;
         let base_url =
             env_first(&["TRIT_BASE_URL", base_env]).unwrap_or_else(|| default_base.to_owned());
+        let reasoning = match std::env::var("TRIT_REASONING") {
+            Ok(name) => ReasoningMode::parse(&name)?,
+            Err(_) => ReasoningMode::Auto,
+        };
         let connect_timeout = std::env::var("TRIT_OPENAI_CONNECT_TIMEOUT_SECS")
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
@@ -151,7 +234,8 @@ impl OpenAiConfig {
         let model = Self::resolve_model(model);
         Ok(Self::new(base_url, api_key, model)
             .with_connect_timeout(connect_timeout)
-            .with_protocol(protocol))
+            .with_protocol(protocol)
+            .with_reasoning(reasoning))
     }
 
     /// `TRIT_MODEL_ALIASES`（JSON 对象）命中时替换模型名；非法 JSON 保持原名。
@@ -300,8 +384,23 @@ impl OpenAiProvider {
     }
 
     /// 原始 chat completion：供 MCP sampling 等非工具循环调用。
+    ///
+    /// 配置了推理档位时在这里统一注入；`auto` 原样发送。
     pub fn complete_chat(&self, body: &Value) -> Result<Value, AgentError> {
-        let text = self.post_chat(body)?;
+        let text = if self.config.reasoning == ReasoningMode::Auto {
+            self.post_chat(body)?
+        } else {
+            let mut controlled = body.clone();
+            if self
+                .config
+                .reasoning
+                .apply(&mut controlled, self.config.protocol)
+            {
+                self.post_chat(&controlled)?
+            } else {
+                self.post_chat(body)?
+            }
+        };
         serde_json::from_str(&text)
             .map_err(|error| AgentError::Provider(format!("bad json: {error}")))
     }
@@ -1395,5 +1494,50 @@ mod tests {
                 .unwrap()
                 .ends_with("…[truncated]")
         );
+    }
+
+    #[test]
+    fn reasoning_mode_parses_known_names() {
+        assert_eq!(ReasoningMode::parse("").unwrap(), ReasoningMode::Auto);
+        assert_eq!(ReasoningMode::parse("AUTO").unwrap(), ReasoningMode::Auto);
+        assert_eq!(
+            ReasoningMode::parse("off").unwrap(),
+            ReasoningMode::Disabled
+        );
+        assert_eq!(
+            ReasoningMode::parse("disabled").unwrap(),
+            ReasoningMode::Disabled
+        );
+        assert_eq!(ReasoningMode::parse("low").unwrap(), ReasoningMode::Low);
+        assert!(ReasoningMode::parse("turbo").is_err());
+    }
+
+    #[test]
+    fn reasoning_disabled_only_touches_deepseek_bodies() {
+        let mut deepseek = json!({ "model": "m" });
+        assert!(ReasoningMode::Disabled.apply(&mut deepseek, Protocol::DeepSeekChat));
+        assert_eq!(deepseek["thinking"]["type"], "disabled");
+
+        // OpenAI 官方没有等价的关闭字段，乱塞会被严格网关 400：必须保持原样。
+        let mut openai = json!({ "model": "m" });
+        assert!(!ReasoningMode::Disabled.apply(&mut openai, Protocol::OpenAiChat));
+        assert!(openai.get("thinking").is_none());
+
+        let mut auto = json!({ "model": "m" });
+        assert!(!ReasoningMode::Auto.apply(&mut auto, Protocol::DeepSeekChat));
+        assert!(auto.get("thinking").is_none());
+    }
+
+    #[test]
+    fn reasoning_levels_write_effort() {
+        for (mode, expected) in [
+            (ReasoningMode::Low, "low"),
+            (ReasoningMode::High, "high"),
+            (ReasoningMode::Max, "max"),
+        ] {
+            let mut body = json!({ "model": "m" });
+            assert!(mode.apply(&mut body, Protocol::DeepSeekChat));
+            assert_eq!(body["reasoning_effort"], expected);
+        }
     }
 }

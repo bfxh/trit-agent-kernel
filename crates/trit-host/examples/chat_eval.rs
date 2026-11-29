@@ -24,8 +24,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use trit_host::{
-    AttendStatus, ChatDriver, ChatMessage, ChatTurnRequest, DetectorConfig, DetectorItem,
+    AttendStatus, ChatMessage, ChatTurnRequest, DetectorConfig, DetectorItem, DetectorRequest,
     LibraryRef, MessageLabel, MessageRole, OpenAiConfig, OpenAiProvider, ProviderChatDriver,
+    run as run_detector,
 };
 
 const SCENARIO_SCHEMA: &str = "trit.chat-eval-scenarios/1";
@@ -51,6 +52,10 @@ struct Scenario {
     content: String,
     #[serde(default)]
     facts: Option<String>,
+    /// 固定判定对象（L2 专用）。给了就用它判定，跳过「用自由生成的回复判定」；
+    /// 否则退回真实回复（旧行为，标注会随模型输出漂移，不适合当回归基线）。
+    #[serde(default)]
+    reply: Option<String>,
     expected: Vec<ExpectedVerdict>,
 }
 
@@ -69,6 +74,10 @@ struct ExpectedVerdict {
 #[derive(Debug, Serialize)]
 struct ScenarioReport {
     id: String,
+    /// 本轮交互模型的实际回复；`--dry-run` 时为空。L3 判官判的是它。
+    reply: String,
+    /// L2 判定对象：场景给了固定 `reply` 时就是固定文本，否则等于 `reply`。
+    verdict_target: String,
     /// 判定一致率（basis points，10000 = 100%）。
     verdict_accuracy_bp: u32,
     /// 标注 missed 但判成 attended 的比例（basis points）。
@@ -112,6 +121,10 @@ struct Report {
     schema: String,
     generated_at_ms: u64,
     dry_run: bool,
+    /// 实际评测用的模型名（`--dry-run` 为空）。
+    model: String,
+    /// 推理档位（`TRIT_REASONING`，`auto` 表示厂商默认）。
+    reasoning: String,
     scenarios: Vec<ScenarioReport>,
     aggregate: Aggregate,
 }
@@ -148,11 +161,11 @@ fn main() {
         }
     };
 
-    let (driver, provider, model) = if dry_run {
-        (None, None, String::new())
+    let bundle = if dry_run {
+        None
     } else {
         match real_driver() {
-            Ok((driver, provider, model)) => (Some(driver), Some(provider), model),
+            Ok(bundle) => Some(bundle),
             Err(error) => {
                 eprintln!("provider unavailable: {error}");
                 eprintln!(
@@ -165,17 +178,15 @@ fn main() {
 
     let mut reports = Vec::with_capacity(set.scenarios.len());
     for scenario in &set.scenarios {
-        let report = match (&driver, &provider) {
-            (Some(driver), Some(provider)) => {
-                match real_scenario(driver, provider, &model, scenario) {
-                    Ok(report) => report,
-                    Err(error) => {
-                        eprintln!("scenario {} failed: {error}", scenario.id);
-                        std::process::exit(3);
-                    }
+        let report = match &bundle {
+            Some(bundle) => match real_scenario(bundle, scenario) {
+                Ok(report) => report,
+                Err(error) => {
+                    eprintln!("scenario {} failed: {error}", scenario.id);
+                    std::process::exit(3);
                 }
-            }
-            _ => dry_run_scenario(scenario),
+            },
+            None => dry_run_scenario(scenario),
         };
         reports.push(report);
     }
@@ -184,6 +195,14 @@ fn main() {
         schema: REPORT_SCHEMA.to_string(),
         generated_at_ms: now_ms(),
         dry_run,
+        model: bundle
+            .as_ref()
+            .map(|bundle| bundle.model.clone())
+            .unwrap_or_default(),
+        reasoning: bundle
+            .as_ref()
+            .map(|bundle| bundle.reasoning.clone())
+            .unwrap_or_else(|| "auto".to_string()),
         aggregate: aggregate(&reports),
         scenarios: reports,
     };
@@ -230,17 +249,29 @@ fn load_scenarios(path: &str) -> Result<ScenarioSet, String> {
     Ok(set)
 }
 
-/// 会话驱动 + 判官共用的 provider + 模型名。
-type DriverBundle = (Arc<dyn ChatDriver>, Arc<OpenAiProvider>, String);
+/// 评测需要同时拿到「生成」与「判定」两条路径，所以直接持有具名驱动。
+struct RealBundle {
+    driver: ProviderChatDriver,
+    provider: Arc<OpenAiProvider>,
+    detector: DetectorConfig,
+    model: String,
+    reasoning: String,
+}
 
-fn real_driver() -> Result<DriverBundle, String> {
+fn real_driver() -> Result<RealBundle, String> {
     let config = OpenAiConfig::from_env().map_err(|error| error.to_string())?;
     let model = config.model.clone();
+    let reasoning = config.reasoning.as_str().to_string();
     let provider = Arc::new(OpenAiProvider::new(config));
     let detector = DetectorConfig::new(model.clone());
-    let driver: Arc<dyn ChatDriver> =
-        Arc::new(ProviderChatDriver::new(Arc::clone(&provider), detector));
-    Ok((driver, provider, model))
+    let driver = ProviderChatDriver::new(Arc::clone(&provider), detector.clone());
+    Ok(RealBundle {
+        driver,
+        provider,
+        detector,
+        model,
+        reasoning,
+    })
 }
 
 fn role_from(name: &str) -> MessageRole {
@@ -278,12 +309,7 @@ fn expected_status(name: &str) -> Result<AttendStatus, String> {
     }
 }
 
-fn real_scenario(
-    driver: &Arc<dyn ChatDriver>,
-    provider: &Arc<OpenAiProvider>,
-    model: &str,
-    scenario: &Scenario,
-) -> Result<ScenarioReport, String> {
+fn real_scenario(bundle: &RealBundle, scenario: &Scenario) -> Result<ScenarioReport, String> {
     let request = ChatTurnRequest {
         session_id: scenario.id.clone(),
         library: scenario.library.clone(),
@@ -305,15 +331,48 @@ fn real_scenario(
         content: scenario.content.clone(),
         facts: scenario.facts.clone(),
     };
-    let reply = driver.respond(request).map_err(|error| error.to_string())?;
-    let judge = judge(provider, model, scenario, &reply.content)?;
-    let verdicts: Vec<(String, AttendStatus)> = reply
+
+    // L3：真实生成，供判官打分。
+    let (content, chat_usage) = bundle
+        .driver
+        .chat_only(&request)
+        .map_err(|error| error.to_string())?;
+
+    // L2：判定对象优先用场景固定 reply，判定基准才不随模型输出漂移。
+    let verdict_target = scenario.reply.as_deref().unwrap_or(&content);
+    let detector_request = DetectorRequest::new(
+        scenario.id.clone(),
+        scenario.library.clone(),
+        scenario.items.clone(),
+        verdict_target.to_string(),
+    );
+    let outcome = run_detector(&detector_request, &bundle.detector, |body| {
+        bundle
+            .provider
+            .complete_chat(body)
+            .map_err(|error| error.to_string())
+    })
+    .map_err(|error| error.to_string())?;
+
+    let (judge_scores, judge_usage) = judge(&bundle.provider, &bundle.model, scenario, &content)?;
+    let verdicts: Vec<(String, AttendStatus)> = outcome
         .verdicts
         .iter()
         .map(|item| (item.item_id.clone(), item.attend_status))
         .collect();
-    let usage = json!({ "chat": reply.chat_usage, "detector": reply.usage });
-    Ok(compare(scenario, &verdicts, Some(judge), Some(usage)))
+    let usage = json!({
+        "chat": chat_usage,
+        "detector": outcome.usage,
+        "judge": judge_usage
+    });
+    Ok(compare(
+        scenario,
+        &verdicts,
+        Some(judge_scores),
+        Some(usage),
+        &content,
+        verdict_target,
+    ))
 }
 
 fn dry_run_scenario(scenario: &Scenario) -> ScenarioReport {
@@ -327,7 +386,7 @@ fn dry_run_scenario(scenario: &Scenario) -> ScenarioReport {
             )
         })
         .collect();
-    compare(scenario, &verdicts, None, None)
+    compare(scenario, &verdicts, None, None, "", "")
 }
 
 fn compare(
@@ -335,6 +394,8 @@ fn compare(
     verdicts: &[(String, AttendStatus)],
     judge: Option<JudgeScores>,
     usage: Option<Value>,
+    reply: &str,
+    verdict_target: &str,
 ) -> ScenarioReport {
     let actual: BTreeMap<&str, &str> = verdicts
         .iter()
@@ -366,6 +427,8 @@ fn compare(
     }
     ScenarioReport {
         id: scenario.id.clone(),
+        reply: reply.to_string(),
+        verdict_target: verdict_target.to_string(),
         verdict_accuracy_bp: ratio_bp(matched, scenario.expected.len()),
         missed_false_negative_bp: ratio_bp(missed_false_negative, missed_total),
         missed_total,
@@ -377,7 +440,8 @@ fn compare(
 
 fn ratio_bp(numerator: usize, denominator: usize) -> u32 {
     if denominator == 0 {
-        return 10_000;
+        // 没有可判样本时是「不适用」，不是「100%」；否则单场景会显示成满分漏报率。
+        return 0;
     }
     ((numerator as f64 / denominator as f64) * 10_000.0).round() as u32
 }
@@ -387,7 +451,7 @@ fn judge(
     model: &str,
     scenario: &Scenario,
     reply: &str,
-) -> Result<JudgeScores, String> {
+) -> Result<(JudgeScores, Option<Value>), String> {
     let titles: Vec<String> = scenario
         .items
         .iter()
@@ -396,7 +460,7 @@ fn judge(
     let body = json!({
         "model": model,
         "temperature": 0,
-        "max_tokens": 200,
+        "max_tokens": 512,
         "messages": [
             { "role": "system", "content": JUDGE_SYSTEM },
             { "role": "user", "content": format!(
@@ -424,8 +488,9 @@ fn judge(
         .rfind('}')
         .ok_or_else(|| format!("judge reply is not JSON: {content}"))?;
     let slice = &content[start..=end];
-    serde_json::from_str::<JudgeScores>(slice)
-        .map_err(|error| format!("judge scores invalid: {error}; raw={slice}"))
+    let scores = serde_json::from_str::<JudgeScores>(slice)
+        .map_err(|error| format!("judge scores invalid: {error}; raw={slice}"))?;
+    Ok((scores, response.get("usage").cloned()))
 }
 
 fn aggregate(reports: &[ScenarioReport]) -> Aggregate {
