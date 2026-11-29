@@ -268,10 +268,10 @@
 | 消息标签 / 遗漏清单 / 回看注入决策（去重、优先级、预算） | 已实现 |
 | 全量状态 JSON | 已实现（`status_full`） |
 | 路由决策（六条新路径、动态 session 段、405/404） | 已实现，`serve::route` |
-| 多会话注册与事件广播 | 已实现，`SessionLibraryHub`（订阅 + 发布 + 断开的订阅者自动清理） |
+| 多会话注册与事件广播 | 已实现，`SessionLibraryHub`（订阅 + 发布 + 断开的订阅者自动清理；每订阅者 256 条有界缓冲，慢客户端被丢弃后重连） |
 | 错误映射（`LibraryError` → HTTP 状态 + code） | 已实现（`status()` / `code()`） |
 | SSE 帧编码（id / event / data、心跳、重连提示） | 已实现：`session_stream.rs` |
-| HTTP/SSE 服务端（最小 HTTP/1.1、一连接一线程、CORS 预检、Bearer） | 已实现：`session_api.rs`，六条路由 + `/api/chat` 全部可访问 |
+| HTTP/SSE 服务端（最小 HTTP/1.1、一连接一线程、CORS 预检、Bearer） | 已实现：`session_api.rs`，六条路由 + `/api/chat` 全部可访问；准入见 §7 |
 | 语义遗漏检测 | 已实现：`session_detector.rs`（提示词、宽容解析、ID/状态/理由校验、降级不覆盖旧结果） |
 | 检测器的模型调用 | 已实现：`session_detector::run`（`build_body` → provider → `parse_body`），provider 由调用方注入 |
 | 会话驱动层（交互模型） | 已实现：`session_chat.rs`；`ProviderChatDriver` 跑 history + 一次 completion + 检测 + 回看注入 |
@@ -287,3 +287,33 @@
 消息与遗漏变更都会原子写回；写盘失败只记录，不改变已返回的响应。
 
 前端可先按本契约做静态渲染与 SSE 客户端，后端按上表补齐后联调。
+
+## 7. 安全边界与威胁模型
+
+信任模型：服务只绑 loopback（`ServeConfig::validate` 拒绝非 loopback），默认面向本机页面与进程，
+不是公网服务。未配置 `auth_token` 时，本机任何进程都能读写会话状态——这是有意的默认，
+需要隔离时配 token。
+
+准入（`serve::authorize`，顺序固定）：
+
+- `Host` 必须是 loopback 名（`127.0.0.1` / `localhost` / `::1`，IPv6 带方括号等价）或白名单 origin 的 host；
+  端口必须是纯数字，`127.0.0.1:8787.evil.com` 这类夹带会被拒绝。
+- `Origin` 必须是合法 `http(s)://host[:port]`：无控制字符/空白/userinfo/反斜杠，长度 ≤ 256；
+  同源判定比较 scheme + host + 端口，只认明文 `http`（本服务端无 TLS），`https` 来源必须进白名单。
+  非法 Origin 直接 403，且不会回显出 `Access-Control-Allow-Origin`。
+- 配置 token 时校验 `Authorization`：scheme 大小写不敏感，值逐字节常数时间比较。
+- JSON 与 SSE 响应带 `X-Content-Type-Options: nosniff`。
+
+资源边界：
+
+- 请求体 ≤ 256 KiB；请求行/单头 ≤ 8 KiB；头部总数 ≤ 64、总字节 ≤ 64 KiB；读取总时限 60 s。
+- SSE 每个订阅者 256 条事件缓冲；客户端长期不消费时该订阅者被丢弃，连接收到重连提示，
+  重连后按 `status-full` 补齐，不会把事件无限堆在内存里。
+- 每连接一线程；SSE 心跳 15 s。
+
+已知未做（本机信任模型下接受的取舍，需要公网或多用户时再补）：
+
+- 全局连接数 / `/api/chat` 速率限制（本机进程可反复触发模型调用，产生费用）。
+- 消息、审计、切换历史的保留上限（`status-full` 与 `/api/chat` 的历史复制随会话时长线性增长）。
+- 检测器提示词可被上下文条目内容影响（模型判定本质可被说服）；ID/状态/理由的解析校验只能保证结构合法。
+

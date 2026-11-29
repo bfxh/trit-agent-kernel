@@ -561,9 +561,12 @@ fn rank(status: AttendStatus) -> u8 {
 ///
 /// 传输层为每个 SSE 连接 `subscribe()` 一次，按事件里的 `session_id` 过滤；
 /// 事件只在这里产生，状态机方法返回的事件由调用方交给 [`SessionLibraryHub::publish`]。
+/// 每个 SSE 订阅者的事件缓冲上限；满了就丢弃该订阅者，避免慢客户端撑爆内存。
+const SUBSCRIBER_BUFFER: usize = 256;
+
 pub struct SessionLibraryHub {
     sessions: std::collections::HashMap<String, SessionLibraryState>,
-    subscribers: Vec<std::sync::mpsc::Sender<LibraryEvent>>,
+    subscribers: Vec<std::sync::mpsc::SyncSender<LibraryEvent>>,
 }
 
 impl Default for SessionLibraryHub {
@@ -630,22 +633,28 @@ impl SessionLibraryHub {
         self.sessions.is_empty()
     }
 
-    /// 新增一个订阅者；断开后的发送端在下次发布时自动清理。
+    /// 新增一个订阅者；断开或长期不消费的订阅者在下次发布时自动清理。
+    ///
+    /// 缓冲有上限：SSE 客户端只读不消费时不会把事件无限堆在内存里，
+    /// 而是被丢弃并让连接收到断开（客户端按 `reconnect_hint` 重连后拉 `status-full`）。
     pub fn subscribe(&mut self) -> std::sync::mpsc::Receiver<LibraryEvent> {
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(SUBSCRIBER_BUFFER);
         self.subscribers.push(sender);
         receiver
     }
 
-    /// 广播事件，返回实际送达的订阅者数；没有订阅者时返回 0。
+    /// 广播事件，返回仍在线的订阅者数；没有订阅者时返回 0。
     pub fn publish(&mut self, events: impl IntoIterator<Item = LibraryEvent>) -> usize {
-        let mut delivered = 0;
         for event in events {
-            self.subscribers
-                .retain(|sender| sender.send(event.clone()).is_ok());
-            delivered = delivered.max(self.subscribers.len());
+            self.subscribers.retain(|sender| {
+                !matches!(
+                    sender.try_send(event.clone()),
+                    Err(std::sync::mpsc::TrySendError::Full(_))
+                        | Err(std::sync::mpsc::TrySendError::Disconnected(_))
+                )
+            });
         }
-        delivered
+        self.subscribers.len()
     }
 
     /// 全量状态；会话不存在返回 `None`。
@@ -959,6 +968,28 @@ mod tests {
             }]),
             0
         );
+    }
+
+    #[test]
+    fn slow_subscriber_is_dropped_instead_of_buffering_without_bound() {
+        let mut hub = SessionLibraryHub::new();
+        let receiver = hub.subscribe();
+        let event = || LibraryEvent::StateUpdate {
+            session_id: "s1".into(),
+            tasks: Vec::new(),
+        };
+        // 订阅者完全不读，发布超过缓冲上限的事件。
+        for _ in 0..=SUBSCRIBER_BUFFER {
+            hub.publish(vec![event()]);
+        }
+        assert_eq!(hub.subscribers.len(), 0, "慢订阅者应被清理");
+        assert_eq!(hub.publish(vec![event()]), 0);
+
+        // 已入缓冲的事件仍可读完，之后是断开。
+        for _ in 0..SUBSCRIBER_BUFFER {
+            assert!(receiver.try_recv().is_ok());
+        }
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]

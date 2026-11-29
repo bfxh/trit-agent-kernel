@@ -11,6 +11,9 @@
 
 use std::net::SocketAddr;
 
+/// Origin 头的长度上限；浏览器不会发送超长 origin。
+const MAX_ORIGIN_LEN: usize = 256;
+
 /// Serve 配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServeConfig {
@@ -225,8 +228,8 @@ fn is_known_path(path: &str) -> bool {
 
 fn host_allowed(host: &str, config: &ServeConfig) -> bool {
     let host = host.trim().to_ascii_lowercase();
-    let name = strip_port(&host);
-    if is_loopback_name(name) {
+    let (name, _port) = split_authority(&host);
+    if is_loopback_name(&name) {
         return true;
     }
     config
@@ -236,11 +239,12 @@ fn host_allowed(host: &str, config: &ServeConfig) -> bool {
 }
 
 fn origin_allowed(origin: &str, host: &str, config: &ServeConfig) -> bool {
-    let origin = origin.trim().to_ascii_lowercase();
-    if origin.is_empty() || origin == "null" {
+    let origin = origin.trim();
+    if origin.is_empty() || origin.eq_ignore_ascii_case("null") || !is_safe_origin(origin) {
         return false;
     }
-    if origin_host(&origin) == strip_port(&host.trim().to_ascii_lowercase()) {
+    let origin = origin.to_ascii_lowercase();
+    if same_origin(&origin, host) {
         return true;
     }
     config.allowed_origins.iter().any(|allowed| {
@@ -251,14 +255,89 @@ fn origin_allowed(origin: &str, host: &str, config: &ServeConfig) -> bool {
     })
 }
 
+/// Origin 必须是 `http(s)://host[:port]`，不含控制字符、空白、userinfo 与反斜杠。
+///
+/// 这一步同时挡住把裸 CR 混进 header 值、再借 `Access-Control-Allow-Origin`
+/// 回显造成响应头注入的请求。
+pub(crate) fn is_safe_origin(origin: &str) -> bool {
+    if origin.len() > MAX_ORIGIN_LEN {
+        return false;
+    }
+    if origin
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return false;
+    }
+    if origin.contains('\\') || origin.contains('@') {
+        return false;
+    }
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    !rest.is_empty() && !rest.starts_with('/')
+}
+
+/// 同源判定：scheme、host、端口都必须与请求一致（端口缺省按协议默认值）。
+///
+/// 本服务只跑明文 HTTP，所以同源只认 `http`；`https` 来源必须显式进白名单。
+fn same_origin(origin: &str, host: &str) -> bool {
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let origin = split_authority(rest.split('/').next().unwrap_or_default());
+    let host = split_authority(&host.trim().to_ascii_lowercase());
+    origin.0 == host.0 && origin.1.unwrap_or(80) == host.1.unwrap_or(80)
+}
+
+/// 拆 `host[:port]` / `[ipv6][:port]`；端口非数字时按无端口处理。
+fn split_authority(authority: &str) -> (String, Option<u16>) {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (name, tail) = rest.split_once(']').unwrap_or((rest, ""));
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|port| port.parse::<u16>().ok());
+        return (format!("[{name}]"), port);
+    }
+    match authority.rsplit_once(':') {
+        Some((name, port)) if port.chars().all(|ch| ch.is_ascii_digit()) => {
+            (name.to_string(), port.parse::<u16>().ok())
+        }
+        _ => (authority.to_string(), None),
+    }
+}
+
 fn bearer_matches(header: &str, token: &str) -> bool {
-    header
-        .strip_prefix("Bearer ")
-        .map(str::trim)
-        .is_some_and(|value| value == token)
+    let Some((scheme, value)) = header.split_once(' ') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("Bearer")
+        && constant_time_eq(value.trim().as_bytes(), token.as_bytes())
+}
+
+/// 长度先比、内容逐字节异或；不因提前返回泄露前缀信息。
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in left.iter().zip(right) {
+        diff |= left ^ right;
+    }
+    diff == 0
 }
 
 fn is_loopback_name(name: &str) -> bool {
+    let name = name
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(name);
     matches!(name, "127.0.0.1" | "localhost" | "::1")
 }
 
