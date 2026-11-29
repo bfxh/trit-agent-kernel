@@ -146,9 +146,9 @@ cargo test --workspace
 | B4 | CI 交叉编译目标接线（aarch64 / loongarch64） | 已完成：`ci.yml cross-check`（aarch64 整工作区；LoongArch 核心 crates，`trit-host` 因 TLS 仍排除） | B1/B2 |
 | B5 | MCP 资源读取并发 / 背压 | 本地完成 | 无 |
 | B6 | 缓存冷热分层 | 本地完成 | B1 |
-| B7 | Reasonix 能力矩阵与 Rust 移植批次 | B7.1–B7.8 多批已合入 main（PR #11–#34）；B7.9 记忆持久化首刀已合入 main；剩余见 `REASONIX-PORT-MATRIX.md` §7 | B2/B4 |
+| B7 | Reasonix 能力矩阵与 Rust 移植批次 | B7.1–B7.8 多批已合入 main（PR #11–#34）；B7.9 记忆持久化与技能目录发现首刀已合入 main；剩余见 `REASONIX-PORT-MATRIX.md` §7 | B2/B4 |
 | B8 | 上下文回执压缩摘要与预算 | 本地完成 | 无 |
 
 队列不是承诺日期；每次只推进一个可验证批次。B1/B2/B3 合并后先跑全量 CI，再开 B4，避免把“文档 + 代码 + CI”混成一个大 PR。
 
-最后复核：2026-11-30（B7.9 记忆持久化首刀已合入；B4 已接线，B7.5–B7.8 的已合并切片见 PR #11–#34）。
+最后复核：2026-11-30（B7.9 记忆持久化与技能目录发现首刀已合入；B4 已接线，B7.5–B7.8 的已合并切片见 PR #11–#34）。

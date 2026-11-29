@@ -93,6 +93,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     if command == "settings" {
         return run_settings(args);
     }
+    if command == "skills" {
+        return run_skills(args);
+    }
     if command == "journal-status" {
         return run_journal_status(args);
     }
@@ -1555,6 +1558,10 @@ fn usage() {
          prints a static, read-only capability report (kernel schema versions, built-in\n\
          tool catalog, write-journal reconciliation, optional session/projection summary).\n\
          it starts no MCP/gateway/subprocess and creates no files.\n\
+         skills: trit-host skills --dir <path> [--max-depth N] [--max-prompt-chars N] [--json]\n\
+         [--match <text>] [--strict]\n\
+         scans SKILL.md files and prints the skill catalog plus shadowed / disabled / parse-error\n\
+         diagnostics; read-only, grants no tools and runs nothing; --strict exits 1 on diagnostics.\n\
          memory: trit-host memory --workspace <dir> [--file <path>] [--json] <subcommand>\n\
          subcommands: add|update --id <id> --text <text> [--tag <t>]... [--scope public|internal|secret];\n\
          remove --id <id>; list; search --query <q> [--limit N] [--allow-secret]; archive.\n\
@@ -2732,6 +2739,158 @@ fn rollback_in_doubt(
 ) -> Result<(Vec<trit_host::RollbackOutcome>, Vec<serde_json::Value>), Box<dyn Error>> {
     trit_host::journal::rollback_in_doubt(journal, workspace, records, owned)
         .map_err(|error| fail(error.to_string()))
+}
+
+/// `skills --dir <path> [--max-depth N] [--max-prompt-chars N] [--json] [--match <text>] [--strict]`：
+/// 扫描目录树里的 `SKILL.md`，输出技能清单与 shadowed / disabled / 解析失败诊断。
+/// 本命令只读，不授予工具、不执行技能。
+fn run_skills(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut dir = PathBuf::from(".");
+    let mut options = trit_host::SkillScanOptions::default();
+    let mut json = false;
+    let mut match_text: Option<String> = None;
+    let mut strict = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--dir" => dir = PathBuf::from(next(&mut args, "--dir")?),
+            "--max-depth" => {
+                options.max_depth = next(&mut args, "--max-depth")?
+                    .parse()
+                    .map_err(|error| fail(format!("bad --max-depth: {error}")))?;
+            }
+            "--max-prompt-chars" => {
+                options.max_prompt_chars = next(&mut args, "--max-prompt-chars")?
+                    .parse()
+                    .map_err(|error| fail(format!("bad --max-prompt-chars: {error}")))?;
+            }
+            "--json" => json = true,
+            "--match" => match_text = Some(next(&mut args, "--match")?),
+            "--strict" => strict = true,
+            other => return Err(fail(format!("unknown skills argument: {other}"))),
+        }
+    }
+    if options.max_prompt_chars == 0 {
+        return Err(fail("--max-prompt-chars must be at least 1".to_owned()));
+    }
+
+    let scan = trit_host::discover_skills_with(&dir, &options);
+    let matches: Vec<String> = match_text
+        .as_deref()
+        .map(|text| {
+            scan.index
+                .match_input(text)
+                .into_iter()
+                .map(|skill| skill.name.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if json {
+        let skills: Vec<_> = scan
+            .sources
+            .iter()
+            .map(|source| {
+                serde_json::json!({
+                    "name": source.spec.name,
+                    "description": source.spec.description,
+                    "triggers": source.spec.triggers,
+                    "tools": source.spec.tools,
+                    "read_only": source.spec.read_only,
+                    "path": source.path,
+                    "prompt_chars": source.spec.prompt.chars().count(),
+                    "prompt_truncated": source.prompt_truncated,
+                })
+            })
+            .collect();
+        let report = serde_json::json!({
+            "root": scan.root,
+            "options": {
+                "max_depth": options.max_depth,
+                "max_prompt_chars": options.max_prompt_chars,
+            },
+            "count": skills.len(),
+            "skills": skills,
+            "matches": matches,
+            "shadowed": scan.shadowed,
+            "disabled": scan.disabled,
+            "errors": scan.errors,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|error| fail(error.to_string()))?
+        );
+    } else {
+        println!(
+            "root: {} (max depth {}, prompt limit {})",
+            scan.root.display(),
+            options.max_depth,
+            options.max_prompt_chars
+        );
+        println!("skills: {}", scan.sources.len());
+        for source in &scan.sources {
+            let triggers = if source.spec.triggers.is_empty() {
+                "-".to_owned()
+            } else {
+                source.spec.triggers.join(",")
+            };
+            let flags = if source.spec.read_only {
+                "read-only"
+            } else {
+                "read-write"
+            };
+            println!(
+                "  {}\ttriggers={triggers}\t{flags}\t{}\t{} chars{}",
+                source.spec.name,
+                source.path.display(),
+                source.spec.prompt.chars().count(),
+                if source.prompt_truncated {
+                    " (truncated)"
+                } else {
+                    ""
+                }
+            );
+        }
+        if let Some(text) = &match_text {
+            if matches.is_empty() {
+                println!("match {text:?}: none");
+            } else {
+                println!("match {text:?}: {}", matches.join(", "));
+            }
+        }
+        if !scan.shadowed.is_empty() {
+            println!("shadowed: {}", scan.shadowed.len());
+            for shadow in &scan.shadowed {
+                println!(
+                    "  {}\tkept={}\tignored={}",
+                    shadow.name,
+                    shadow.kept.display(),
+                    shadow.ignored.display()
+                );
+            }
+        }
+        if !scan.disabled.is_empty() {
+            println!("disabled: {}", scan.disabled.len());
+            for disabled in &scan.disabled {
+                println!(
+                    "  {}\t{}\t{}",
+                    disabled.name,
+                    disabled.path.display(),
+                    disabled.reason
+                );
+            }
+        }
+        if !scan.errors.is_empty() {
+            println!("errors: {}", scan.errors.len());
+            for error in &scan.errors {
+                println!("  {}\t{}", error.path.display(), error.message);
+            }
+        }
+    }
+
+    if strict && scan.has_diagnostics() {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 /// `memory --workspace <dir> [--file <path>] [--json] <add|update|remove|list|search|archive>`：
