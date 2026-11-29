@@ -81,9 +81,23 @@ read_only: true
 文本输出按 `name` 升序，包含 `triggers`、读/写标记、路径、正文长度与是否截断；
 `shadowed` / `disabled` / `errors` 各占一段。命令只读，不创建目录或文件。
 
+## 显式调用
+
+```text
+trit-host run ... --skill <name> [--skills-dir <dir>]
+```
+
+- 用与 `skills` 命令相同的扫描器解析目录；`--skills-dir` 缺省 `.`，只能与 `--skill` 一起使用。
+- 按**精确名字**取技能，不做触发词匹配；找不到、正文为空都是用法错误（退出 2）。
+- 正文追加到本轮 objective 末尾（`--- skill: <name> ---` 标题 + 原文），
+  截断状态会写一条 stderr 诊断；不改 system prompt，也不改 `TurnSpec` 结构。
+- `tools` 非空时：执行侧用 `ToolWhitelist` 只放行列出的工具，同时过滤模型看到的内置工具目录。
+- `read_only: true` 时：执行侧套 `ReadOnlyTools`；即使命令行给了 `--allow-write`，写调用也会被拒绝。
+- `--hooks` 与技能策略可同时使用；包装顺序是 hook → 白名单 → 只读 → 工具。
+- 多技能、触发词自动选择、技能间依赖暂不支持：一次只显式调用一个。
+
 ## 边界
 
-- 不授予工具：`tools` 只是清单字段，没有和 `default_tools` / 权限门联动。
-- 不注入 prompt：正文只保存、截断，尚未进入 system prompt 或 `ProviderRequest`。
-- 不执行、不调用：没有“显式调用技能”的入口；hook 动作执行是独立能力，见 [EXTENSIONS.md](EXTENSIONS.md)。
+- 发现层不授予工具：`tools` 只是清单字段；执行侧限制由 `ToolPolicy` 在 `run` 中完成。
+- 发现层不注入 prompt：正文只保存、截断；显式调用由 `run --skill` 追加到 objective。
 - 不做市场分发、远程技能、主题包；不解析完整 YAML（锚点、多文档、嵌套映射都不支持）。

@@ -15,8 +15,7 @@ use trit_host::{
     ResolvedContext, RewindScope, SamplingHandler, ScriptedModel, SearchOrder, SelectionPressure,
     Sensitivity, Session, SupervisorConfig, SupervisorRuntime, ToolCatalog, ToolExecutor, ToolSpec,
     WriteClaim, WriteGuard, default_tools, planner_catalog_specs, recovery_context_for_session,
-    rewind_session_git_with_policy, rewind_session_with_policy, run_headless,
-    run_plan_then_execute_with,
+    rewind_session_git_with_policy, rewind_session_with_policy, run_plan_then_execute_with,
 };
 use trit_orch::alignment::AlignmentOptions;
 use trit_orch::gate_chain::{
@@ -207,6 +206,12 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut supervisor_config: Option<SupervisorConfig> = None;
     let mut mcp_sampling = false;
     let mut mcp_sampling_model: Option<String> = None;
+    let mut hooks_path: Option<PathBuf> = None;
+    let mut skill_name: Option<String> = None;
+    let mut skills_dir = PathBuf::from(".");
+    let mut skills_dir_set = false;
+    let mut skill_tools: Vec<String> = Vec::new();
+    let mut skill_read_only = false;
     // 人类面默认输出 Markdown；需要机器消费时显式 `--output-format json`。
     let mut output_format = String::from("md");
 
@@ -389,6 +394,12 @@ fn run() -> Result<(), Box<dyn Error>> {
             "--mcp-sampling-model" => {
                 mcp_sampling_model = Some(next(&mut args, "--mcp-sampling-model")?);
             }
+            "--hooks" => hooks_path = Some(PathBuf::from(next(&mut args, "--hooks")?)),
+            "--skill" => skill_name = Some(next(&mut args, "--skill")?),
+            "--skills-dir" => {
+                skills_dir = PathBuf::from(next(&mut args, "--skills-dir")?);
+                skills_dir_set = true;
+            }
             "--help" | "-h" => {
                 usage();
                 return Ok(());
@@ -397,13 +408,67 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
 
+    if skills_dir_set && skill_name.is_none() {
+        return Err(fail("--skills-dir requires --skill"));
+    }
+    // hook 配置在装配工具前加载；非法动作/越界 deny 在注册期失败关闭。
+    let hook_registry = hooks_path
+        .as_ref()
+        .map(|path| load_hook_registry(path))
+        .transpose()?;
+    let mut objective = task.unwrap_or_else(|| "headless task".into());
+    if let Some(name) = skill_name.as_deref() {
+        let scan =
+            trit_host::discover_skills_with(&skills_dir, &trit_host::SkillScanOptions::default());
+        let source = scan
+            .sources
+            .iter()
+            .find(|source| source.spec.name == name)
+            .ok_or_else(|| {
+                fail(format!(
+                    "skill {name} not found under {} (scanned {}, {} parse error(s))",
+                    skills_dir.display(),
+                    scan.index.len(),
+                    scan.errors.len()
+                ))
+            })?;
+        if source.spec.prompt.trim().is_empty() {
+            return Err(fail(format!("skill {name} has an empty prompt")));
+        }
+        skill_tools = source.spec.tools.clone();
+        skill_read_only = source.spec.read_only;
+        if source.prompt_truncated {
+            eprintln!(
+                "skill: {} prompt truncated at {} chars (from {})",
+                source.spec.name,
+                trit_host::DEFAULT_MAX_PROMPT_CHARS,
+                source.path.display()
+            );
+        } else {
+            eprintln!(
+                "skill: {} ({} chars, from {})",
+                source.spec.name,
+                source.spec.prompt.chars().count(),
+                source.path.display()
+            );
+        }
+        objective.push_str(&format!(
+            "\n\n--- skill: {} ---\n{}",
+            source.spec.name, source.spec.prompt
+        ));
+    }
     let turn = TurnSpec {
         task: "headless".into(),
-        objective: task.unwrap_or_else(|| "headless task".into()),
+        objective,
         constraints: Vec::new(),
         stop_when: Vec::new(),
         min_assertions: 1,
         max_tokens: 1_000_000,
+    };
+    let tool_policy = trit_host::ToolPolicy {
+        hooks: hook_registry,
+        allowed_tools: skill_tools,
+        read_only: skill_read_only,
     };
     if allow_shell && sandbox.is_none() && !allow_unsandboxed_shell {
         return Err(fail(
@@ -802,6 +867,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             &shared_cache_ledger,
             &cache_options,
             mcp_tool_catalog.clone(),
+            &tool_policy,
         )?;
         let local = LocalTools::new(config.workspace.clone())?;
         let tools: Box<dyn ToolExecutor> = match checkpoint_dir {
@@ -837,7 +903,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             Some(client) => Box::new(McpToolExecutor::new(client.clone(), tools)),
             None => tools,
         };
-        let tools = apply_write_guard(tools, write_guard.take());
+        let tools = tool_policy.apply(apply_write_guard(tools, write_guard.take()));
         let mut session = Session::open(model, tools, &path)?
             .with_max_steps(max_steps)
             .with_context(context)
@@ -864,6 +930,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             &shared_cache_ledger,
             &cache_options,
             mcp_tool_catalog.clone(),
+            &tool_policy,
         )?;
         let local = LocalTools::new(config.workspace.clone())?;
         let tools = AgentContextTools::new(local, Arc::clone(shared))
@@ -873,7 +940,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             Some(client) => Box::new(McpToolExecutor::new(client.clone(), tools)),
             None => Box::new(tools),
         };
-        let tools = apply_write_guard(tools, write_guard.take());
+        let tools = tool_policy.apply(apply_write_guard(tools, write_guard.take()));
         if let Some(path) = config.session.as_ref() {
             let mut session = Session::open(model, tools, path)?
                 .with_max_steps(max_steps)
@@ -902,11 +969,15 @@ fn run() -> Result<(), Box<dyn Error>> {
             &shared_cache_ledger,
             &cache_options,
             mcp_tool_catalog.clone(),
+            &tool_policy,
         )?;
         if let Some(client) = mcp_tool_client.as_ref() {
             let local = LocalTools::new(config.workspace.clone())?;
             let tools = McpToolExecutor::new(client.clone(), local);
-            let tools = apply_write_guard(Box::new(tools), config.write_guard.take());
+            let tools = tool_policy.apply(apply_write_guard(
+                Box::new(tools),
+                config.write_guard.take(),
+            ));
             if let Some(path) = config.session.as_ref() {
                 let mut session = Session::open(model, tools, path)?
                     .with_max_steps(max_steps)
@@ -927,7 +998,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                 (outcome, Some(ledger))
             }
         } else {
-            (run_headless(turn, model, config)?, None)
+            (
+                trit_host::run_headless_with_policy(turn, model, config, tool_policy)?,
+                None,
+            )
         }
     };
 
@@ -1040,12 +1114,14 @@ fn build_model(
     cache_ledger: &Arc<Mutex<CacheLedger>>,
     cache_options: &CacheOptions,
     tool_catalog: Option<Arc<dyn ToolCatalog>>,
+    tool_policy: &trit_host::ToolPolicy,
 ) -> Result<Box<dyn Model>, Box<dyn Error>> {
     if let Some(proposals) = scripted {
         return Ok(Box::new(ScriptedModel::new(proposals)));
     }
     let config = config.ok_or_else(|| fail("--provider requires a configured provider"))?;
-    let mut model = ProviderModel::with_tools(OpenAiProvider::new(config.clone()), default_tools())
+    let specs = tool_policy.filter_catalog(default_tools());
+    let mut model = ProviderModel::with_tools(OpenAiProvider::new(config.clone()), specs)
         .with_verification_signals(verification_signals_enabled());
     if let Some(catalog) = tool_catalog {
         model = model.with_tool_catalog(catalog);
@@ -1129,6 +1205,17 @@ fn apply_write_guard(
             }
             Box::new(claiming)
         }
+        None => tools,
+    }
+}
+
+/// hook 包在工具执行器最外层，保证读工具和写工具都受 `pre_tool` 约束。
+fn apply_hooks(
+    tools: Box<dyn ToolExecutor>,
+    hooks: Option<trit_host::HookRegistry>,
+) -> Box<dyn ToolExecutor> {
+    match hooks {
+        Some(registry) => Box::new(trit_host::HookTools::new(tools, registry)),
         None => tools,
     }
 }
@@ -1428,10 +1515,11 @@ fn usage() {
          [--cache-pressure-scale-bp N] [--cache-search-scale-bp N] \\\n    \
          [--cache-search-order keep|dynamic-first] \\\n    \
          [--cache-task-selection normal|low-cost] [--cache-ledger <json>] \\\n    \
-         [--supervisor-config <json>] [--mcp-sampling [--mcp-sampling-model <name>]]]\n\n\
+         [--supervisor-config <json>] [--mcp-sampling [--mcp-sampling-model <name>]]] \\\n    \
+         [--hooks <json>] [--skill <name> [--skills-dir <dir>]]\n\n\
          trit-host plan-exec --task <text> --workspace <dir> \\\n    \
          --planner-script <proposals.json> --script <proposals.json> \\\n    \
-         [--allow-write [--write-journal]] \\\n    \
+         [--allow-write [--write-journal]] [--hooks <json>] \\\n    \
          [--max-plan-steps N] [--max-exec-steps N] [--capsule-budget N] \\\n    \
          [--protocol <name>] [--output-format md|json]\n\n\
          scripted: deterministic replay from a JSON array of Proposal objects.\n\
@@ -1479,6 +1567,10 @@ fn usage() {
          <workspace>/.agent/write-journal.jsonl and warn about in-doubt writes.\n\
          --write-journal-rollback: roll back in-doubt writes at startup\n\
          (requires --write-journal).\n\
+         --hooks: JSON array of hook specs; pre_tool deny fails the tool call, other\n\
+         events only emit warnings (see docs/EXTENSIONS.md).\n\
+         --skill: load SKILL.md under --skills-dir (default .) by name and append its\n\
+         prompt to the objective; tools/read_only are enforced by ToolPolicy.\n\
          --resume reloads prior turns from --session and appends one new turn.\n\
          checkpoint: files (per-file snapshots) or git (shadow bare repo of the workspace).\n\
          context-catalog: JSON array of {{reference, document}} entries; enables agent-driven\n\
@@ -3031,6 +3123,21 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
     Ok(())
 }
 
+/// 从 JSON 数组加载 hook 配置；注册期校验失败即拒绝整个文件。
+fn load_hook_registry(file: &Path) -> Result<trit_host::HookRegistry, Box<dyn Error>> {
+    let text = std::fs::read_to_string(file)
+        .map_err(|error| fail(format!("read {}: {error}", file.display())))?;
+    let hooks: Vec<trit_host::HookSpec> = serde_json::from_str(&text)
+        .map_err(|error| fail(format!("parse {}: {error}", file.display())))?;
+    let mut registry = trit_host::HookRegistry::new();
+    for hook in hooks {
+        registry
+            .register(hook)
+            .map_err(|error| fail(error.to_string()))?;
+    }
+    Ok(registry)
+}
+
 /// `hooks --file <path> --event <event> [--tool <name>] [--json]`：
 /// 从 JSON 数组加载 [`trit_host::HookSpec`]，注册并求值一次；deny 退出码 1。
 fn run_hooks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
@@ -3055,16 +3162,7 @@ fn run_hooks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
     let file = file.ok_or_else(|| fail("hooks requires --file <path>".to_owned()))?;
     let event = event.ok_or_else(|| fail("hooks requires --event <event>".to_owned()))?;
 
-    let text = std::fs::read_to_string(&file)
-        .map_err(|error| fail(format!("read {}: {error}", file.display())))?;
-    let hooks: Vec<trit_host::HookSpec> = serde_json::from_str(&text)
-        .map_err(|error| fail(format!("parse {}: {error}", file.display())))?;
-    let mut registry = trit_host::HookRegistry::new();
-    for hook in hooks {
-        registry
-            .register(hook)
-            .map_err(|error| fail(error.to_string()))?;
-    }
+    let registry = load_hook_registry(&file)?;
 
     let execution = trit_host::HookExecutor::new(&registry)
         .run(event, tool.as_deref())
@@ -4294,6 +4392,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     let mut exec_max_steps = 8usize;
     let mut capsule_budget = 4096usize;
     let mut output_format = String::from("md");
+    let mut hooks_path: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -4333,6 +4432,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                     other => return Err(fail(format!("bad --output-format: {other}"))),
                 };
             }
+            "--hooks" => hooks_path = Some(PathBuf::from(next(&mut args, "--hooks")?)),
             other => return Err(fail(format!("plan-exec: unknown argument {other}"))),
         }
     }
@@ -4363,11 +4463,20 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             _ => Protocol::OpenAiChat,
         },
     };
+    let hook_registry = hooks_path
+        .as_ref()
+        .map(|path| load_hook_registry(path))
+        .transpose()?;
 
     // planner 侧只读：即便脚本里塞了写调用，也会被 ReadOnlyTools 拒绝。
     let mut planner_config = WorkspaceConfig::new(&workspace);
     planner_config.allow_write = false;
-    let planner_tools = trit_host::ReadOnlyTools::new(LocalTools::new(planner_config)?);
+    let planner_tools: Box<dyn ToolExecutor> = apply_hooks(
+        Box::new(trit_host::ReadOnlyTools::new(LocalTools::new(
+            planner_config,
+        )?)),
+        hook_registry.clone(),
+    );
 
     let planner_model = plan_exec_model(
         &provider,
@@ -4387,6 +4496,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     )?;
 
     let workspace_for_exec = workspace.clone();
+    let hooks_for_exec = hook_registry.clone();
     let executor =
         move |plan: &trit_orch::PlanHandoff| -> Result<ExecutorSetup<Box<dyn ToolExecutor>>, trit_host::AgentError> {
             let mut config = WorkspaceConfig::new(&workspace_for_exec);
@@ -4397,6 +4507,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             } else {
                 Box::new(trit_host::ReadOnlyTools::new(local))
             };
+            let tools = apply_hooks(tools, hooks_for_exec.clone());
             if !allow_write {
                 return Ok(ExecutorSetup {
                     tools,

@@ -7,11 +7,12 @@
 
 | 层 | 类型 | 职责 | 明确不做 |
 | --- | --- | --- | --- |
-| 技能 | `SkillIndex` | 名字唯一、触发词最长优先匹配 | 不授予工具、不注入 prompt |
+| 技能 | `SkillIndex` | 名字唯一、触发词最长优先匹配 | 注册表本身不授予工具、不注入 prompt；显式调用见 [SKILLS.md](SKILLS.md) |
 | 命令 | `CommandRegistry` | 解析 `/name args...`，未知命令/参数不符/缺 `/` fail-closed | 不执行命令 |
 | hook | `HookRegistry` + `HookExecutor` | 事件 + 工具名匹配、失效联动、声明式动作求值 | 不启动进程、不执行 shell、不发网络请求 |
 
-注册表本身是纯数据；只有 `HookExecutor` 会解释 `HookSpec.action`。
+注册表本身是纯数据；只有 `HookExecutor` 会解释 `HookSpec.action`。工具循环接线由
+`HookTools`（本文件 §6.1）完成。
 
 ## 2. Hook 定义
 
@@ -103,10 +104,26 @@ trit-host hooks --file <path> --event <event> [--tool <name>] [--json]
 文本输出包含 `matched` 名单、每条 warning 与最终 `decision: allow|deny`。
 CLI 只做一次求值，不执行任何工具，也不修改文件。
 
+### 6.1 接入工具循环
+
+`HookTools<T>` 把求值包在任意 `ToolExecutor` 外层：
+
+- `execute`：先求值 `pre_tool`；有 deny 直接返回 `AgentError::ToolDenied`，**内层工具不会被调用**。
+  没有 deny 才执行内层；无论成功或失败都会求值 `post_tool`，但工具本身失败时保留原错误。
+- `begin_turn` / `end_turn`：进入内层前后分别求值 `turn_start` / `turn_end`。
+- `warn` 以 `hook warning: <text>` 写到 stderr；不改变工具输出，也不写结构化事件。
+
+CLI 接线：
+
+- `trit-host run ... --hooks <json>`：hooks 包在读写工具、claim、技能策略外层；
+  `--hooks` 可与其他工具选项同时使用。
+- `trit-host plan-exec ... --hooks <json>`：planner 只读工具与 executor 工具都受同一份 hook 约束。
+- `subagent-run`、fleet、serve 路径尚未自动接线；需要这些路径时由宿主显式包 `HookTools`。
+
 ## 7. 边界
 
 - 动作是**声明式白名单**，不是通用脚本运行时；不支持 shell、网络、模板或第三方插件。
-- 尚未接入 agent 工具循环：库与 CLI 已能求值，但 `run` / supervisor 路径还不会自动在工具调用前后调用 `HookExecutor`；接入时需要宿主保证 deny 后不执行工具。
+- 已接入 `run` / `plan-exec` 的工具循环（§6.1）；其他入口尚未自动接线。
 - 不自动发现配置：CLI 只读显式 `--file`，不从 `.agent/` 或环境变量加载 hook。
 - `invalidate_on` 只做标记，不会自动重新注册；恢复 hook 需要宿主重新注册。
 - hook 失败不会回滚已发生的副作用；这也是 `deny` 只允许 `pre_tool` 的原因。
