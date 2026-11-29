@@ -293,13 +293,7 @@ mod tests {
 
     #[test]
     fn save_and_load_round_trip() {
-        let root = std::env::temp_dir().join(format!(
-            "trit-settings-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let root = trit_test_support::TempDir::new("settings").unwrap();
         let mut settings = Settings::default();
         settings.concurrency.max = 2;
         settings.budget.cny = 100.0;
@@ -311,13 +305,8 @@ mod tests {
 
     #[test]
     fn load_rejects_oversized_settings() {
-        let root = std::env::temp_dir().join(format!(
-            "trit-settings-big-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join(".agent")).unwrap();
+        let root = trit_test_support::TempDir::new("settings-big").unwrap();
+        std::fs::create_dir_all(root.path().join(".agent")).unwrap();
         let path = root.join(".agent/settings.json");
         std::fs::write(&path, "{}").unwrap();
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
@@ -331,13 +320,8 @@ mod tests {
     #[test]
     fn load_rejects_symlinked_settings() {
         use std::os::unix::fs::symlink;
-        let root = std::env::temp_dir().join(format!(
-            "trit-settings-link-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join(".agent")).unwrap();
+        let root = trit_test_support::TempDir::new("settings-link").unwrap();
+        std::fs::create_dir_all(root.path().join(".agent")).unwrap();
         let target = root.join("target.json");
         std::fs::write(&target, "{}").unwrap();
         symlink(&target, root.join(".agent/settings.json")).unwrap();
@@ -347,13 +331,8 @@ mod tests {
 
     #[test]
     fn broken_settings_fail_closed() {
-        let root = std::env::temp_dir().join(format!(
-            "trit-settings-bad-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join(".agent")).unwrap();
+        let root = trit_test_support::TempDir::new("settings-bad").unwrap();
+        std::fs::create_dir_all(root.path().join(".agent")).unwrap();
         std::fs::write(root.join(".agent/settings.json"), "{not json").unwrap();
         assert!(load(&root).is_err());
         let _ = std::fs::remove_dir_all(&root);

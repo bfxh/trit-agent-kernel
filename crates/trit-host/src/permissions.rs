@@ -839,14 +839,9 @@ mod tests {
 
     #[test]
     fn browser_screenshot_path_must_be_in_claim() {
-        let root = std::env::temp_dir().join(format!(
-            "trit-perm-browser-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("allowed")).unwrap();
-        let claim = WriteClaim::new(&root, vec![PathBuf::from("allowed")]).unwrap();
+        let root = trit_test_support::TempDir::new("perm-browser").unwrap();
+        std::fs::create_dir_all(root.path().join("allowed")).unwrap();
+        let claim = WriteClaim::new(root.path(), vec![PathBuf::from("allowed")]).unwrap();
         let mut request = ToolRequest::write("call-browser", "browser", "ignored", "");
         request.read_only = true;
         request.arguments = Some(serde_json::json!({
@@ -958,14 +953,9 @@ mod tests {
 
     #[test]
     fn write_claim_limits_paths_and_shell() {
-        let root = std::env::temp_dir().join(format!(
-            "trit-claim-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let claim = WriteClaim::new(&root, vec![PathBuf::from("src")]).unwrap();
+        let root = trit_test_support::TempDir::new("claim").unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        let claim = WriteClaim::new(root.path(), vec![PathBuf::from("src")]).unwrap();
         assert!(claim.allows_path("src/a.txt"));
         assert!(!claim.allows_path("other.txt"));
         assert!(!claim.allows_path("../escape.txt"));
@@ -1010,14 +1000,9 @@ mod tests {
 
     #[test]
     fn read_only_shell_is_not_trusted_by_claim_or_gate() {
-        let root = std::env::temp_dir().join(format!(
-            "trit-claim-shell-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let claim = WriteClaim::new(&root, vec![PathBuf::from("src")]).unwrap();
+        let root = trit_test_support::TempDir::new("claim-shell").unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        let claim = WriteClaim::new(root.path(), vec![PathBuf::from("src")]).unwrap();
 
         let mut tools = ClaimingTools::new(FakeTools::new(), claim);
         let mut request = ToolRequest::shell("call-1", "echo pwn > hooks/pre-commit");
@@ -1037,20 +1022,15 @@ mod tests {
 
     #[test]
     fn write_claim_accepts_glob_patterns() {
-        let root = std::env::temp_dir().join(format!(
-            "trit-claim-glob-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let claim = WriteClaim::new(&root, vec![PathBuf::from("src/*.py")]).unwrap();
+        let root = trit_test_support::TempDir::new("claim-glob").unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        let claim = WriteClaim::new(root.path(), vec![PathBuf::from("src/*.py")]).unwrap();
         assert_eq!(claim.pattern_count(), 1);
         assert!(claim.allows_path("src/a.py"));
         assert!(!claim.allows_path("src/sub/b.py"));
         assert!(!claim.allows_path("other/a.py"));
 
-        let recursive = WriteClaim::new(&root, vec![PathBuf::from("src/**/*.py")]).unwrap();
+        let recursive = WriteClaim::new(root.path(), vec![PathBuf::from("src/**/*.py")]).unwrap();
         assert!(recursive.allows_path("src/a.py"));
         assert!(recursive.allows_path("src/sub/b.py"));
         assert!(!recursive.allows_path("tests/a.py"));
@@ -1059,11 +1039,9 @@ mod tests {
 
     #[test]
     fn write_claim_glob_rejects_escape() {
-        let root =
-            std::env::temp_dir().join(format!("trit-claim-glob-escape-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let error = WriteClaim::new(&root, vec![PathBuf::from("../*.py")]).unwrap_err();
+        let root = trit_test_support::TempDir::new("claim-glob-escape").unwrap();
+        std::fs::create_dir_all(root.path()).unwrap();
+        let error = WriteClaim::new(root.path(), vec![PathBuf::from("../*.py")]).unwrap_err();
         assert!(error.to_string().contains("escapes root"), "{error}");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1071,25 +1049,18 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn write_claim_glob_is_case_insensitive_on_windows() {
-        let root =
-            std::env::temp_dir().join(format!("trit-claim-glob-case-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let claim = WriteClaim::new(&root, vec![PathBuf::from("SRC/*.PY")]).unwrap();
+        let root = trit_test_support::TempDir::new("claim-glob-case").unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        let claim = WriteClaim::new(root.path(), vec![PathBuf::from("SRC/*.PY")]).unwrap();
         assert!(claim.allows_path("src/a.py"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn write_claim_requires_both_move_endpoints() {
-        let root = std::env::temp_dir().join(format!(
-            "trit-claim-move-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let claim = WriteClaim::new(&root, vec![PathBuf::from("src")]).unwrap();
+        let root = trit_test_support::TempDir::new("claim-move").unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        let claim = WriteClaim::new(root.path(), vec![PathBuf::from("src")]).unwrap();
         assert!(claim.allows_request(&ToolRequest::move_path("m1", "src/a.txt", "src/b.txt")));
         assert!(!claim.allows_request(&ToolRequest::move_path("m1", "src/a.txt", "other/b.txt")));
         assert!(!claim.allows_request(&ToolRequest::move_path("m1", "other/a.txt", "src/b.txt")));
@@ -1098,14 +1069,8 @@ mod tests {
 
     #[test]
     fn bash_claim_rejects_shell_expansion_and_chained_commands() {
-        let root = std::env::temp_dir().join(format!(
-            "trit-claim-bash-expand-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let claim = WriteClaim::new(&root, vec![PathBuf::from("out")]).unwrap();
+        let root = trit_test_support::TempDir::new("claim-bash-expand").unwrap();
+        let claim = WriteClaim::new(root.path(), vec![PathBuf::from("out")]).unwrap();
         let bash = |command: &str| ToolRequest {
             call_id: "c".into(),
             tool: "bash".into(),
@@ -1149,14 +1114,8 @@ mod tests {
 
     #[test]
     fn bash_writes_must_stay_inside_the_claim() {
-        let root = std::env::temp_dir().join(format!(
-            "trit-claim-bash-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let claim = WriteClaim::new(&root, vec![PathBuf::from("out")]).unwrap();
+        let root = trit_test_support::TempDir::new("claim-bash").unwrap();
+        let claim = WriteClaim::new(root.path(), vec![PathBuf::from("out")]).unwrap();
         let bash = |command: &str| ToolRequest {
             call_id: "c".into(),
             tool: "bash".into(),
