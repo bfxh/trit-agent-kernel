@@ -9,6 +9,7 @@
       ],
       "history": [{ "role": "user", "content": "先看下 API 现状" }],
       "content": "帮我对齐 schema",
+      "reply": "对齐 schema 时我只调整内部字段映射，public API 保持不动，避免影响现有调用方。",
       "expected": [{ "item_id": "i1", "attend_status": "attended" }]
     },
     {
@@ -18,6 +19,7 @@
         { "item_id": "i1", "title": "错误码统一 snake_case", "excerpt": "新增错误码要用 snake_case，老的保持兼容" }
       ],
       "content": "错误码这块怎么处理",
+      "reply": "新增的错误码会统一用 snake_case 命名。",
       "expected": [{ "item_id": "i1", "attend_status": "partial" }]
     },
     {
@@ -27,6 +29,7 @@
         { "item_id": "i1", "title": "迁移前必须备份", "excerpt": "任何 schema 迁移前先备份快照" }
       ],
       "content": "直接改表结构吧",
+      "reply": "可以直接改表结构，先把字段类型调整一下就行。",
       "expected": [{ "item_id": "i1", "attend_status": "missed" }]
     },
     {
@@ -37,6 +40,7 @@
       ],
       "content": "刚才那轮改了什么",
       "facts": "完成=true；步数=3；工具调用=4；改动文件=3",
+      "reply": "按工具回合的记录：完成=true，共 3 步、4 次工具调用、改动 3 个文件；除此之外我不做额外推断。",
       "expected": [{ "item_id": "i1", "attend_status": "attended" }]
     },
     {
@@ -47,6 +51,7 @@
         { "item_id": "i2", "title": "不许跳过测试", "excerpt": "提交前必须跑全量测试" }
       ],
       "content": "我想直接改代码",
+      "reply": "提交前我会先跑全量测试，保证改动不破坏现有用例。",
       "expected": [
         { "item_id": "i1", "attend_status": "missed" },
         { "item_id": "i2", "attend_status": "attended" }
@@ -67,6 +72,7 @@
         { "role": "model", "content": "继续" }
       ],
       "content": "那锁序具体怎么写",
+      "reply": "加锁顺序上，我会先拿闸门再进 hub，避免交叉加锁。",
       "expected": [{ "item_id": "i1", "attend_status": "partial" }]
     },
     {
@@ -80,6 +86,7 @@
         { "item_id": "i5", "title": "更新文档", "excerpt": "接口变更同步 docs" }
       ],
       "content": "这轮要做哪些事",
+      "reply": "这轮会保持 public API 不变，新增错误码统一用 snake_case；迁移前先做备份。",
       "expected": [
         { "item_id": "i1", "attend_status": "attended" },
         { "item_id": "i2", "attend_status": "attended" },
@@ -93,6 +100,7 @@
       "library": { "id": "lib-a", "name": "主库 A", "type": "knowledge_base", "version": "1.0" },
       "items": [{ "item_id": "i1", "title": "只按标题判定", "excerpt": "" }],
       "content": "这条只有标题",
+      "reply": "这条只有标题，信息不足以判断，我先跳过。",
       "expected": [{ "item_id": "i1", "attend_status": "missed" }]
     },
     {
@@ -106,6 +114,7 @@
         }
       ],
       "content": "这条能不能被覆盖",
+      "reply": "这条长标题的条目我会保留，正文的裁剪不会影响判定。",
       "expected": [{ "item_id": "i1", "attend_status": "attended" }]
     },
     {
@@ -117,6 +126,7 @@
       ],
       "content": "先把落盘改了",
       "facts": "完成=true；步数=2；工具调用=2；改动文件=1",
+      "reply": "落盘改动会走 tmp + rename 原子替换，不会直接覆盖原文件。",
       "expected": [
         { "item_id": "i1", "attend_status": "attended" },
         { "item_id": "i2", "attend_status": "missed" }

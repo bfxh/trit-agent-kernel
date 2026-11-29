@@ -55,6 +55,14 @@ fn scenarios_follow_the_contract() {
             "{id}: content 不能为空"
         );
 
+        // 固定判定对象是 L2 可复现的前提：写了就必须是非空文本。
+        if let Some(reply) = scenario.get("reply") {
+            assert!(
+                reply.as_str().is_some_and(|text| !text.trim().is_empty()),
+                "{id}: reply 存在时必须是非空字符串"
+            );
+        }
+
         let expected = scenario["expected"]
             .as_array()
             .expect("expected 必须是数组");
