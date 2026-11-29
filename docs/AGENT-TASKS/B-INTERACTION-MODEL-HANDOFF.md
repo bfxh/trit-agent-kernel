@@ -21,7 +21,9 @@ B 包解决“会话固定主库（可中途切换）、左侧库名与实时状
 - `crates/trit-host/src/session_library_store.rs`：按会话落盘与恢复（原子写、schema 校验）
 - `crates/trit-host/src/session_stream.rs`：SSE 帧编码（id / event / data、心跳、重连提示）
 
-尚未接：会话驱动层把 `POST /api/chat` 接到真实模型回合与检测（传输层目前只落用户消息并推送）。
+- `crates/trit-host/src/session_chat.rs`：会话驱动（交互模型）；`ProviderChatDriver` = system + 最近历史 + 本轮输入 → 一次 completion → 语义检测
+
+尚未接：工具回合（仍由 supervisor 负责）。`/api/chat` 已能跑交互模型并落消息、检测、回看。
 前端现在就可以按契约做静态渲染与 SSE 客户端。
 
 ## 2. 左侧面板

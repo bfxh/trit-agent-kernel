@@ -1845,6 +1845,7 @@ pub mod session_advance;
 pub mod session_api;
 pub mod session_archive;
 pub mod session_callback;
+pub mod session_chat;
 pub mod session_detector;
 pub mod session_dispatch;
 pub mod session_fleet;
@@ -1986,6 +1987,10 @@ pub use session_archive::{
 pub use session_callback::{
     CallbackItem, CallbackOptions, CallbackReport, CallbackStatus, DELEGATIONS_FILE,
     DelegationResult, SESSION_CALLBACK_SCHEMA, callback_sessions,
+};
+pub use session_chat::{
+    ChatDriver, ChatDriverError, ChatTurnReply, ChatTurnRequest, ProviderChatDriver,
+    build_chat_messages, reply_content, system_prompt,
 };
 pub use session_detector::{
     DetectorConfig, DetectorError, DetectorItem, DetectorOutcome, DetectorRequest,

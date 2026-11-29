@@ -117,6 +117,15 @@ pub struct ContextMissItem {
     pub reason: String,
 }
 
+/// 待判定的上下文条目来源（原始条目，不含判定结果）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextSource {
+    pub item_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub excerpt: String,
+}
+
 /// 消息角色与标签；标签是前端配色表的键，后端不传色值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -253,6 +262,9 @@ pub struct SessionLibraryState {
     pub current_tasks: Vec<LibraryTask>,
     pub conflicts: Vec<Conflict>,
     pub context_miss_list: Vec<ContextMissItem>,
+    /// 原始上下文条目；检测以它为输入，判定结果写进 `context_miss_list`。
+    #[serde(default)]
+    pub context_sources: Vec<ContextSource>,
     pub messages: Vec<ChatMessage>,
     pub audit: Vec<AuditEntry>,
 }
@@ -268,6 +280,7 @@ impl SessionLibraryState {
             current_tasks: Vec::new(),
             conflicts: Vec::new(),
             context_miss_list: Vec::new(),
+            context_sources: Vec::new(),
             messages: Vec::new(),
             audit: Vec::new(),
         };
@@ -436,6 +449,16 @@ impl SessionLibraryState {
                 .then_with(|| left.conflict_id.cmp(&right.conflict_id))
         });
         active
+    }
+
+    /// 替换本轮可用的原始上下文条目（不产生事件，只写审计）。
+    pub fn set_context_sources(&mut self, sources: Vec<ContextSource>, now: u64) {
+        self.audit(
+            now,
+            "context.sources_replaced",
+            format!("count={}", sources.len()),
+        );
+        self.context_sources = sources;
     }
 
     /// 写入一轮语义检测结果（整体替换），并记录计数。

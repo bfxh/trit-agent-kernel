@@ -16,7 +16,12 @@ use crate::http_read::{
     MAX_HEADER_LINE_BYTES, MAX_HEADERS, is_timeout, read_http_line,
 };
 use crate::serve::{Route, ServeConfig, ServeHeaders, authorize, route};
-use crate::session_library::{LibraryEvent, LibraryRef, SessionLibraryHub};
+use crate::session_chat::{ChatDriver, ChatTurnRequest};
+use crate::session_detector::DetectorItem;
+use crate::session_library::{
+    AttendStatus, ChatMessage, LibraryEvent, LibraryRef, MessageLabel, MessageRole,
+    SessionLibraryHub,
+};
 use crate::session_stream::{encode_event, heartbeat, reconnect_hint};
 
 const MAX_BODY_BYTES: usize = 256 * 1024;
@@ -31,6 +36,7 @@ pub struct SessionApiServer {
     config: ServeConfig,
     hub: Arc<Mutex<SessionLibraryHub>>,
     resolver: LibraryResolver,
+    driver: Option<Arc<dyn ChatDriver>>,
 }
 
 impl SessionApiServer {
@@ -39,6 +45,16 @@ impl SessionApiServer {
         config: ServeConfig,
         hub: Arc<Mutex<SessionLibraryHub>>,
         resolver: LibraryResolver,
+    ) -> io::Result<Self> {
+        Self::bind_with_driver(config, hub, resolver, None)
+    }
+
+    /// 绑定并注入会话驱动；`None` 时 `/api/chat` 只落消息、不跑模型。
+    pub fn bind_with_driver(
+        config: ServeConfig,
+        hub: Arc<Mutex<SessionLibraryHub>>,
+        resolver: LibraryResolver,
+        driver: Option<Arc<dyn ChatDriver>>,
     ) -> io::Result<Self> {
         config
             .validate()
@@ -54,6 +70,7 @@ impl SessionApiServer {
             config,
             hub,
             resolver,
+            driver,
         })
     }
 
@@ -65,7 +82,13 @@ impl SessionApiServer {
     /// 服务一个连接后返回；测试与单次演示用。
     pub fn serve_once(&self) -> io::Result<()> {
         let (stream, _) = self.listener.accept()?;
-        handle_connection(stream, &self.config, &self.hub, &self.resolver)
+        handle_connection(
+            stream,
+            &self.config,
+            &self.hub,
+            &self.resolver,
+            &self.driver,
+        )
     }
 
     /// 持续服务，直到进程被终止；连接错误只丢弃该连接。
@@ -75,9 +98,10 @@ impl SessionApiServer {
             let config = self.config.clone();
             let hub = Arc::clone(&self.hub);
             let resolver = Arc::clone(&self.resolver);
+            let driver = self.driver.clone();
             std::thread::spawn(move || {
                 let _task = crate::background::register("session-api-conn");
-                let _ = handle_connection(stream, &config, &hub, &resolver);
+                let _ = handle_connection(stream, &config, &hub, &resolver, &driver);
             });
         }
     }
@@ -88,6 +112,7 @@ fn handle_connection(
     config: &ServeConfig,
     hub: &Arc<Mutex<SessionLibraryHub>>,
     resolver: &LibraryResolver,
+    driver: &Option<Arc<dyn ChatDriver>>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -207,7 +232,15 @@ fn handle_connection(
         body
     };
 
-    dispatch(&mut stream, route, &body, origin.as_deref(), hub, resolver)
+    dispatch(
+        &mut stream,
+        route,
+        &body,
+        origin.as_deref(),
+        hub,
+        resolver,
+        driver,
+    )
 }
 
 fn dispatch(
@@ -217,6 +250,7 @@ fn dispatch(
     origin: Option<&str>,
     hub: &Arc<Mutex<SessionLibraryHub>>,
     resolver: &LibraryResolver,
+    driver: &Option<Arc<dyn ChatDriver>>,
 ) -> io::Result<()> {
     match route {
         Route::Health => respond_json(stream, 200, "OK", &json!({ "ok": true }), origin),
@@ -354,31 +388,169 @@ fn dispatch(
                     origin,
                 );
             }
-            let mut state = lock_hub(hub);
-            match state.state_mut(session_id) {
-                None => respond_error(stream, 404, "session_not_found", "unknown session", origin),
-                Some(library_state) => {
-                    let msg_id = format!("m-{}", library_state.messages.len() + 1);
-                    let event = library_state.push_message(
-                        crate::session_library::ChatMessage {
-                            msg_id: msg_id.clone(),
-                            role: crate::session_library::MessageRole::User,
-                            label: crate::session_library::MessageLabel::User,
-                            content: content.to_string(),
-                            ref_item_ids: Vec::new(),
-                        },
-                        now_millis(),
-                    );
-                    state.publish(vec![event]);
-                    respond_json(
-                        stream,
-                        202,
-                        "Accepted",
-                        &json!({ "accepted": true, "msg_id": msg_id }),
-                        origin,
-                    )
+
+            let Some(driver) = driver else {
+                // 未注入驱动：只落用户消息，保持传输层可单独使用。
+                let mut state = lock_hub(hub);
+                return match state.state_mut(session_id) {
+                    None => {
+                        respond_error(stream, 404, "session_not_found", "unknown session", origin)
+                    }
+                    Some(library_state) => {
+                        let msg_id = format!("m-{}", library_state.messages.len() + 1);
+                        let event = library_state.push_message(
+                            ChatMessage {
+                                msg_id: msg_id.clone(),
+                                role: MessageRole::User,
+                                label: MessageLabel::User,
+                                content: content.to_string(),
+                                ref_item_ids: Vec::new(),
+                            },
+                            now_millis(),
+                        );
+                        state.publish(vec![event]);
+                        respond_json(
+                            stream,
+                            202,
+                            "Accepted",
+                            &json!({ "accepted": true, "msg_id": msg_id }),
+                            origin,
+                        )
+                    }
+                };
+            };
+
+            let turn = {
+                let state = lock_hub(hub);
+                match state.state(session_id) {
+                    None => {
+                        return respond_error(
+                            stream,
+                            404,
+                            "session_not_found",
+                            "unknown session",
+                            origin,
+                        );
+                    }
+                    Some(library_state) => ChatTurnRequest {
+                        session_id: session_id.to_string(),
+                        library: library_state.primary_library.clone(),
+                        history: library_state.messages.clone(),
+                        items: library_state
+                            .context_sources
+                            .iter()
+                            .map(|source| DetectorItem {
+                                item_id: source.item_id.clone(),
+                                title: source.title.clone(),
+                                excerpt: source.excerpt.clone(),
+                            })
+                            .collect(),
+                        content: content.to_string(),
+                    },
                 }
+            };
+
+            // 先落用户消息，再跑模型；模型失败时消息保留、返回 chat_failed。
+            {
+                let mut state = lock_hub(hub);
+                let Some(library_state) = state.state_mut(session_id) else {
+                    return respond_error(
+                        stream,
+                        404,
+                        "session_not_found",
+                        "unknown session",
+                        origin,
+                    );
+                };
+                let msg_id = format!("m-{}", library_state.messages.len() + 1);
+                let event = library_state.push_message(
+                    ChatMessage {
+                        msg_id,
+                        role: MessageRole::User,
+                        label: MessageLabel::User,
+                        content: content.to_string(),
+                        ref_item_ids: Vec::new(),
+                    },
+                    now_millis(),
+                );
+                state.publish(vec![event]);
             }
+
+            let reply = match driver.respond(turn) {
+                Ok(reply) => reply,
+                Err(error) => {
+                    return respond_error(stream, 502, "chat_failed", &error.to_string(), origin);
+                }
+            };
+
+            let mut state = lock_hub(hub);
+            let (model_msg_id, events) = {
+                let Some(library_state) = state.state_mut(session_id) else {
+                    return respond_error(
+                        stream,
+                        404,
+                        "session_not_found",
+                        "unknown session",
+                        origin,
+                    );
+                };
+                let model_msg_id = format!("m-{}", library_state.messages.len() + 1);
+                let ref_ids: Vec<String> = reply
+                    .verdicts
+                    .iter()
+                    .filter(|item| item.attend_status != AttendStatus::Attended)
+                    .map(|item| item.item_id.clone())
+                    .collect();
+                let model_event = library_state.push_message(
+                    ChatMessage {
+                        msg_id: model_msg_id.clone(),
+                        role: MessageRole::Model,
+                        label: MessageLabel::Model,
+                        content: reply.content,
+                        ref_item_ids: ref_ids,
+                    },
+                    now_millis(),
+                );
+                let miss_event = library_state.record_miss_list(reply.verdicts, now_millis());
+                let mut events = vec![model_event, miss_event];
+
+                if library_state.review_enabled {
+                    let plan = library_state.review_plan(&[], 2000);
+                    if !plan.injected.is_empty() {
+                        let review_text = plan
+                            .injected
+                            .iter()
+                            .map(|item| format!("{}：{}", item.title, item.reason))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let review_id = format!("m-{}", library_state.messages.len() + 1);
+                        let event = library_state.push_message(
+                            ChatMessage {
+                                msg_id: review_id,
+                                role: MessageRole::System,
+                                label: MessageLabel::ReviewInject,
+                                content: review_text,
+                                ref_item_ids: plan
+                                    .injected
+                                    .iter()
+                                    .map(|item| item.item_id.clone())
+                                    .collect(),
+                            },
+                            now_millis(),
+                        );
+                        events.push(event);
+                    }
+                }
+                (model_msg_id, events)
+            };
+            state.publish(events);
+            respond_json(
+                stream,
+                202,
+                "Accepted",
+                &json!({ "accepted": true, "msg_id": model_msg_id }),
+                origin,
+            )
         }
         Route::ApiStream(session_id) => stream_sse(stream, &session_id, hub, origin),
         _ => respond_error(stream, 404, "not_found", "unknown path", origin),
@@ -567,7 +739,8 @@ fn event_session_id(event: &LibraryEvent) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_library::{LibraryRef, SessionLibraryState};
+    use crate::session_chat::{ChatDriverError, ChatTurnReply};
+    use crate::session_library::{ContextMissItem, LibraryRef, SessionLibraryState};
     use serde_json::json;
     use std::io::BufRead;
 
@@ -603,6 +776,74 @@ mod tests {
             let _ = server.serve_forever();
         });
         (addr, resolver(), hub)
+    }
+
+    fn spawn_server_with_driver(
+        hub: Arc<Mutex<SessionLibraryHub>>,
+        config: ServeConfig,
+        driver: Arc<dyn ChatDriver>,
+    ) -> SocketAddr {
+        let server =
+            SessionApiServer::bind_with_driver(config, Arc::clone(&hub), resolver(), Some(driver))
+                .unwrap();
+        let addr = server.addr().unwrap();
+        std::thread::spawn(move || {
+            let _ = server.serve_forever();
+        });
+        addr
+    }
+
+    struct FakeDriver {
+        reply: String,
+        verdicts: Vec<ContextMissItem>,
+        fail: bool,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeDriver {
+        fn ok(verdicts: Vec<ContextMissItem>) -> Arc<Self> {
+            Arc::new(Self {
+                reply: "模型回复".into(),
+                verdicts,
+                fail: false,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn failing() -> Arc<Self> {
+            Arc::new(Self {
+                reply: String::new(),
+                verdicts: Vec::new(),
+                fail: true,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl ChatDriver for FakeDriver {
+        fn respond(&self, request: ChatTurnRequest) -> Result<ChatTurnReply, ChatDriverError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail {
+                return Err(ChatDriverError::Provider("boom".into()));
+            }
+            assert_eq!(request.session_id, "s1");
+            assert_eq!(request.content, "对齐 schema");
+            Ok(ChatTurnReply {
+                content: self.reply.clone(),
+                verdicts: self.verdicts.clone(),
+                usage: None,
+            })
+        }
+    }
+
+    fn missed_item(id: &str) -> ContextMissItem {
+        ContextMissItem {
+            item_id: id.into(),
+            title: format!("约束-{id}"),
+            source_library_id: "lib-a".into(),
+            attend_status: AttendStatus::Missed,
+            reason: "回复未提及".into(),
+        }
     }
 
     fn get(addr: SocketAddr, path: &str) -> (u16, Value) {
@@ -772,5 +1013,87 @@ mod tests {
         }
         assert!(lines.contains("event: state_update"), "got: {lines}");
         assert!(lines.contains("\"tasks\":[]"), "got: {lines}");
+    }
+
+    #[test]
+    fn chat_with_driver_runs_turn_and_detects_misses() {
+        let hub = hub_with_session();
+        {
+            let mut state = lock_hub(&hub);
+            state.state_mut("s1").unwrap().set_context_sources(
+                vec![crate::session_library::ContextSource {
+                    item_id: "i1".into(),
+                    title: "不要改 public API".into(),
+                    excerpt: String::new(),
+                }],
+                150,
+            );
+        }
+        let driver = FakeDriver::ok(vec![missed_item("i1")]);
+        let addr = spawn_server_with_driver(Arc::clone(&hub), config(), driver.clone());
+
+        let (code, value) = post(
+            addr,
+            "/api/chat",
+            json!({ "session_id": "s1", "content": "对齐 schema" }),
+        );
+        assert_eq!(code, 202);
+        assert_eq!(value["msg_id"], "m-2", "用户消息已占 m-1");
+        assert_eq!(driver.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let state = lock_hub(&hub);
+        let session = state.state("s1").unwrap();
+        assert_eq!(session.messages.len(), 2);
+        assert_eq!(session.messages[1].label, MessageLabel::Model);
+        assert_eq!(session.messages[1].ref_item_ids, vec!["i1"]);
+        assert_eq!(session.context_miss_list.len(), 1);
+        assert!(
+            session
+                .audit
+                .iter()
+                .any(|entry| entry.action == "miss.detected")
+        );
+    }
+
+    #[test]
+    fn chat_driver_failure_is_502_and_keeps_user_message() {
+        let hub = hub_with_session();
+        let addr = spawn_server_with_driver(Arc::clone(&hub), config(), FakeDriver::failing());
+        let (code, value) = post(
+            addr,
+            "/api/chat",
+            json!({ "session_id": "s1", "content": "对齐 schema" }),
+        );
+        assert_eq!(code, 502);
+        assert_eq!(value["code"], "chat_failed");
+        let state = lock_hub(&hub);
+        assert_eq!(state.state("s1").unwrap().messages.len(), 1);
+    }
+
+    #[test]
+    fn review_enabled_injects_a_review_message_after_chat() {
+        let hub = hub_with_session();
+        {
+            let mut state = lock_hub(&hub);
+            state.state_mut("s1").unwrap().set_review_enabled(true, 150);
+        }
+        let addr = spawn_server_with_driver(
+            Arc::clone(&hub),
+            config(),
+            FakeDriver::ok(vec![missed_item("i1")]),
+        );
+        let (code, _value) = post(
+            addr,
+            "/api/chat",
+            json!({ "session_id": "s1", "content": "对齐 schema" }),
+        );
+        assert_eq!(code, 202);
+
+        let state = lock_hub(&hub);
+        let session = state.state("s1").unwrap();
+        assert_eq!(session.messages.len(), 3);
+        assert_eq!(session.messages[2].label, MessageLabel::ReviewInject);
+        assert!(session.messages[2].content.contains("约束-i1"));
+        assert_eq!(session.messages[2].ref_item_ids, vec!["i1"]);
     }
 }
