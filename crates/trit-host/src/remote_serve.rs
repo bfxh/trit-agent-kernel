@@ -923,7 +923,11 @@ fn handle(
     // 浏览器对跨源 POST 总会带 Origin；本协议没有浏览器客户端。拒绝所有带
     // Origin 的请求，避免本机端口被任意网页通过 DNS rebinding / no-cors 触发。
     if origin.is_some() {
-        return respond(&mut stream, 403, "Forbidden", b"");
+        respond(&mut stream, 403, "Forbidden", b"")?;
+        // 客户端此时可能还在发送 body；直接关闭会触发 RST，把 403 一起丢掉
+        // （macOS 尤其明显）。先排空入站数据再关闭。
+        finish_early_rejection(&mut stream);
+        return Ok(());
     }
 
     if is_health {
