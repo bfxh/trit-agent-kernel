@@ -99,6 +99,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     if command == "hooks" {
         return run_hooks(args);
     }
+    if command == "serve" {
+        return run_serve(args);
+    }
     if command == "journal-status" {
         return run_journal_status(args);
     }
@@ -1569,6 +1572,13 @@ fn usage() {
          loads a JSON array of hook specs and evaluates the declarative actions for one event;\n\
          noop/warn allow, deny exits 1; unknown actions, invalid matchers and deny outside\n\
          pre_tool are rejected before evaluation.\n\
+         serve: trit-host serve --workspace <dir> [--bind 127.0.0.1:8787] [--token <t>]\n\
+         [--origin <url>]... [--libraries <json>] [--no-store] [--max-connections N]\n\
+         [--chat-limit N] [--once]\n\
+         serves the session library API over loopback; POST /api/session creates a session\n\
+         (inline library object or library_id from --libraries), /v1/turn and /v1/events are\n\
+         compatibility aliases, /v1/session/status reports the hub; --once handles one\n\
+         connection and exits.\n\
          memory: trit-host memory --workspace <dir> [--file <path>] [--json] <subcommand>\n\
          subcommands: add|update --id <id> --text <text> [--tag <t>]... [--scope public|internal|secret];\n\
          remove --id <id>; list; search --query <q> [--limit N] [--allow-secret]; archive.\n\
@@ -2896,6 +2906,127 @@ fn run_skills(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
 
     if strict && scan.has_diagnostics() {
         std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// `serve --workspace <dir> [--bind <addr>] [--token <t>] [--origin <url>]...
+/// [--libraries <json>] [--no-store] [--max-connections N] [--chat-limit N] [--once]`：
+/// 起会话库 HTTP/SSE 服务；默认落盘 `<workspace>/.agent/session-library`。
+fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut workspace = PathBuf::from(".");
+    let mut bind: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut origins: Vec<String> = Vec::new();
+    let mut libraries_path: Option<PathBuf> = None;
+    let mut no_store = false;
+    let mut once = false;
+    let mut max_connections: Option<usize> = None;
+    let mut chat_limit: Option<usize> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--workspace" => workspace = PathBuf::from(next(&mut args, "--workspace")?),
+            "--bind" => bind = Some(next(&mut args, "--bind")?),
+            "--token" => token = Some(next(&mut args, "--token")?),
+            "--origin" => origins.push(next(&mut args, "--origin")?),
+            "--libraries" => libraries_path = Some(PathBuf::from(next(&mut args, "--libraries")?)),
+            "--no-store" => no_store = true,
+            "--once" => once = true,
+            "--max-connections" => {
+                max_connections = Some(
+                    next(&mut args, "--max-connections")?
+                        .parse()
+                        .map_err(|error| fail(format!("bad --max-connections: {error}")))?,
+                );
+            }
+            "--chat-limit" => {
+                chat_limit = Some(
+                    next(&mut args, "--chat-limit")?
+                        .parse()
+                        .map_err(|error| fail(format!("bad --chat-limit: {error}")))?,
+                );
+            }
+            other => return Err(fail(format!("unknown serve argument: {other}"))),
+        }
+    }
+
+    let bind: std::net::SocketAddr = bind
+        .unwrap_or_else(|| "127.0.0.1:8787".to_owned())
+        .parse()
+        .map_err(|error| fail(format!("bad --bind: {error}")))?;
+
+    let mut libraries = Vec::new();
+    if let Some(path) = libraries_path {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| fail(format!("read {}: {error}", path.display())))?;
+        libraries = serde_json::from_str::<Vec<trit_host::LibraryRef>>(&text)
+            .map_err(|error| fail(format!("parse {}: {error}", path.display())))?;
+        let mut ids = std::collections::BTreeSet::new();
+        for library in &libraries {
+            if library.id.trim().is_empty() {
+                return Err(fail("library id is blank".to_owned()));
+            }
+            if !ids.insert(library.id.clone()) {
+                return Err(fail(format!("duplicate library {}", library.id)));
+            }
+        }
+    }
+    let library_count = libraries.len();
+    let resolver =
+        Arc::new(move |id: &str| libraries.iter().find(|library| library.id == id).cloned());
+
+    let auth_enabled = token.is_some();
+    let config = trit_host::ServeConfig {
+        bind,
+        auth_token: token,
+        allowed_origins: origins,
+    };
+    let hub = Arc::new(Mutex::new(trit_host::SessionLibraryHub::new()));
+    let mut server = trit_host::SessionApiServer::bind(config, hub, resolver)
+        .map_err(|error| fail(format!("bind {bind}: {error}")))?;
+    if let Some(limit) = max_connections {
+        server = server.with_max_connections(limit);
+    }
+    if let Some(limit) = chat_limit {
+        server = server.with_chat_rate_limit(limit, std::time::Duration::from_secs(60));
+    }
+
+    let store = (!no_store).then(|| workspace.join(".agent").join("session-library"));
+    let restored = match &store {
+        Some(dir) => Some(
+            server
+                .enable_store(dir)
+                .map_err(|error| fail(format!("load {}: {error}", dir.display())))?,
+        ),
+        None => None,
+    };
+    let addr = server
+        .addr()
+        .map_err(|error| fail(format!("read bound address: {error}")))?;
+
+    println!("serving: http://{addr}");
+    println!("workspace: {}", workspace.display());
+    match (store, restored) {
+        (Some(dir), Some(count)) => println!("store: {} (restored {count})", dir.display()),
+        _ => println!("store: off"),
+    }
+    println!(
+        "libraries: {library_count}; auth: {}",
+        if auth_enabled { "bearer" } else { "none" }
+    );
+    println!(
+        "routes: /api/session (POST), /api/session/{{id}}, /api/chat, /v1/turn, /v1/events, /v1/session/status"
+    );
+
+    if once {
+        server
+            .serve_once()
+            .map_err(|error| fail(format!("serve once: {error}")))?;
+    } else {
+        server
+            .serve_forever()
+            .map_err(|error| fail(format!("serve: {error}")))?;
     }
     Ok(())
 }

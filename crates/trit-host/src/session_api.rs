@@ -41,6 +41,8 @@ const DEFAULT_CHAT_LIMIT: usize = 30;
 const DEFAULT_CHAT_WINDOW: Duration = Duration::from_secs(60);
 /// 单条用户消息上限：超出直接 400，不送模型，控制 prompt 成本与上下文污染面。
 const MAX_CHAT_CONTENT_CHARS: usize = 8000;
+/// 创建会话时的 session_id 上限；落盘文件名会替换不安全字符并加哈希。
+const MAX_SESSION_ID_CHARS: usize = 128;
 
 /// `/api/chat` 的每会话滑窗限流；`limit == 0` 表示关闭。
 struct ChatRateLimiter {
@@ -404,8 +406,116 @@ fn dispatch(
     rate: &Arc<Mutex<ChatRateLimiter>>,
     gates: &ChatGates,
 ) -> io::Result<()> {
+    // `/v1/turn` 是 `/api/chat` 的兼容别名：同一请求体、同一 202 语义。
+    let route = match route {
+        Route::Turn => Route::ApiChat,
+        route => route,
+    };
+
     match route {
         Route::Health => respond_json(stream, 200, "OK", &json!({ "ok": true }), origin),
+        // 上面已把 `/v1/turn` 归一成 ApiChat；这里只是让 match 保持穷尽。
+        Route::Turn => unreachable!("Route::Turn must be normalized to Route::ApiChat"),
+        Route::SessionStatus => {
+            let value = {
+                let state = lock_hub(hub);
+                let sessions: Vec<Value> = state
+                    .sessions()
+                    .map(|session| {
+                        json!({
+                            "session_id": &session.session_id,
+                            "primary_library_id": &session.primary_library.id,
+                            "review_enabled": session.review_enabled,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "ok": true,
+                    "count": sessions.len(),
+                    "driver": driver.is_some(),
+                    "store": store.is_some(),
+                    "sessions": sessions,
+                })
+            };
+            respond_json(stream, 200, "OK", &value, origin)
+        }
+        Route::CreateSession => {
+            let Some(payload) = read_payload(body, stream, origin)? else {
+                return Ok(());
+            };
+            let session_id = payload
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !valid_session_id(session_id) {
+                return respond_error(
+                    stream,
+                    400,
+                    "invalid_request",
+                    "session_id is required (1..=128 characters, no control characters)",
+                    origin,
+                );
+            }
+            let library = match payload.get("library") {
+                Some(value) => match serde_json::from_value::<LibraryRef>(value.clone()) {
+                    Ok(library) if valid_library(&library) => library,
+                    _ => {
+                        return respond_error(
+                            stream,
+                            400,
+                            "invalid_request",
+                            "library requires non-blank id, name, type and version",
+                            origin,
+                        );
+                    }
+                },
+                None => {
+                    let library_id = payload
+                        .get("library_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if library_id.is_empty() {
+                        return respond_error(
+                            stream,
+                            400,
+                            "invalid_request",
+                            "library or library_id is required",
+                            origin,
+                        );
+                    }
+                    match resolver(library_id) {
+                        Some(library) => library,
+                        None => {
+                            return respond_error(
+                                stream,
+                                404,
+                                "library_not_found",
+                                &format!("library {library_id} not found"),
+                                origin,
+                            );
+                        }
+                    }
+                }
+            };
+            let mut state = lock_hub(hub);
+            if state.state(session_id).is_some() {
+                return respond_error(
+                    stream,
+                    409,
+                    "session_exists",
+                    &format!("session {session_id} already exists"),
+                    origin,
+                );
+            }
+            state.ensure_session(session_id, library, now_millis());
+            state.publish([LibraryEvent::StateUpdate {
+                session_id: session_id.to_string(),
+                tasks: Vec::new(),
+            }]);
+            persist(store, &state);
+            let value = session_json(&state, session_id).unwrap_or(Value::Null);
+            respond_json(stream, 201, "Created", &value, origin)
+        }
         Route::ApiSession(session_id) => {
             let state = lock_hub(hub);
             match session_json(&state, &session_id) {
@@ -746,7 +856,7 @@ fn dispatch(
             )
         }
         Route::ApiStream(session_id) => stream_sse(stream, &session_id, hub, origin),
-        _ => respond_error(stream, 404, "not_found", "unknown path", origin),
+        Route::Events => stream_sse_all(stream, hub, origin),
     }
 }
 
@@ -758,6 +868,19 @@ fn session_json(hub: &SessionLibraryHub, session_id: &str) -> Option<Value> {
         "review_enabled": state.review_enabled,
         "library_switch_history": &state.library_switch_history,
     }))
+}
+
+fn valid_session_id(session_id: &str) -> bool {
+    !session_id.trim().is_empty()
+        && session_id.chars().count() <= MAX_SESSION_ID_CHARS
+        && !session_id.chars().any(char::is_control)
+}
+
+fn valid_library(library: &LibraryRef) -> bool {
+    !library.id.trim().is_empty()
+        && !library.name.trim().is_empty()
+        && !library.library_type.trim().is_empty()
+        && !library.version.trim().is_empty()
 }
 
 /// 审计里 token 明细的最大字符数：够看清 prompt/completion/cached，又不挤掉别的条目。
@@ -906,6 +1029,7 @@ fn respond_preflight(stream: &mut TcpStream, origin: Option<&str>) -> io::Result
 fn reason_for(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
         202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
@@ -933,18 +1057,7 @@ fn stream_sse(
         let mut hub = lock_hub(hub);
         hub.subscribe()
     };
-    let mut head = String::from(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\n",
-    );
-    if let Some(origin) = safe_origin(origin) {
-        head.push_str(&format!(
-            "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"
-        ));
-    }
-    head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(b": connected\n\n")?;
-    stream.flush()?;
+    start_sse(stream, origin)?;
 
     let status_full_path = format!("/api/session/{session_id}/status-full");
     let mut sequence = 0u64;
@@ -977,6 +1090,61 @@ fn stream_sse(
             }
         }
     }
+}
+
+/// 全局事件流：不按会话过滤，帧里仍带 `session_id`；用于兼容 `/v1/events`。
+fn stream_sse_all(
+    stream: &mut TcpStream,
+    hub: &Arc<Mutex<SessionLibraryHub>>,
+    origin: Option<&str>,
+) -> io::Result<()> {
+    let receiver = {
+        let mut hub = lock_hub(hub);
+        hub.subscribe()
+    };
+    start_sse(stream, origin)?;
+
+    let mut sequence = 0u64;
+    loop {
+        match receiver.recv_timeout(SSE_HEARTBEAT) {
+            Ok(event) => {
+                sequence += 1;
+                let frame = encode_event(&event, sequence).map_err(|error| {
+                    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+                })?;
+                if stream.write_all(frame.as_bytes()).is_err() {
+                    return Ok(());
+                }
+                stream.flush()?;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if stream.write_all(heartbeat().as_bytes()).is_err() {
+                    return Ok(());
+                }
+                stream.flush()?;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = stream.write_all(reconnect_hint("/v1/session/status").as_bytes());
+                let _ = stream.flush();
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn start_sse(stream: &mut TcpStream, origin: Option<&str>) -> io::Result<()> {
+    let mut head = String::from(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\n",
+    );
+    if let Some(origin) = safe_origin(origin) {
+        head.push_str(&format!(
+            "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"
+        ));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(b": connected\n\n")?;
+    stream.flush()
 }
 
 fn event_session_id(event: &LibraryEvent) -> &str {
@@ -1289,6 +1457,126 @@ mod tests {
         }
         assert!(lines.contains("event: state_update"), "got: {lines}");
         assert!(lines.contains("\"tasks\":[]"), "got: {lines}");
+    }
+
+    #[test]
+    fn create_session_accepts_inline_or_resolved_library() {
+        let hub = Arc::new(Mutex::new(SessionLibraryHub::new()));
+        let (addr, _, hub) = spawn_server(hub, config());
+
+        let (code, value) = post(
+            addr,
+            "/api/session",
+            json!({
+                "session_id": "s2",
+                "library": {"id": "lib-c", "name": "主库 C", "type": "knowledge_base", "version": "1.0"},
+            }),
+        );
+        assert_eq!(code, 201);
+        assert_eq!(value["session_id"], "s2");
+        assert_eq!(value["primary_library"]["id"], "lib-c");
+        assert_eq!(
+            lock_hub(&hub).state("s2").unwrap().primary_library.id,
+            "lib-c"
+        );
+
+        let (code, _) = post(
+            addr,
+            "/api/session",
+            json!({
+                "session_id": "s2",
+                "library": {"id": "lib-c", "name": "主库 C", "type": "knowledge_base", "version": "1.0"},
+            }),
+        );
+        assert_eq!(code, 409);
+
+        let (code, value) = post(
+            addr,
+            "/api/session",
+            json!({"session_id": "s3", "library_id": "lib-b"}),
+        );
+        assert_eq!(code, 201);
+        assert_eq!(value["primary_library"]["id"], "lib-b");
+
+        let (code, value) = post(
+            addr,
+            "/api/session",
+            json!({"session_id": "s4", "library_id": "lib-missing"}),
+        );
+        assert_eq!(code, 404);
+        assert_eq!(value["code"], "library_not_found");
+
+        let (code, value) = post(
+            addr,
+            "/api/session",
+            json!({"session_id": "", "library_id": "lib-b"}),
+        );
+        assert_eq!(code, 400);
+        assert_eq!(value["code"], "invalid_request");
+
+        let (code, value) = post(
+            addr,
+            "/api/session",
+            json!({"session_id": "s5", "library": {"id": " ", "name": "x", "type": "y", "version": "1"}}),
+        );
+        assert_eq!(code, 400);
+        assert_eq!(value["code"], "invalid_request");
+    }
+
+    #[test]
+    fn legacy_status_turn_and_events_are_wired() {
+        let (addr, _, hub) = spawn_server(hub_with_session(), config());
+
+        let (code, value) = get(addr, "/v1/session/status");
+        assert_eq!(code, 200);
+        assert_eq!(value["count"], 1);
+        assert_eq!(value["driver"], false);
+        assert_eq!(value["store"], false);
+        assert_eq!(value["sessions"][0]["session_id"], "s1");
+        assert_eq!(value["sessions"][0]["primary_library_id"], "lib-a");
+
+        let (code, value) = post(
+            addr,
+            "/v1/turn",
+            json!({ "session_id": "s1", "content": "对齐 schema" }),
+        );
+        assert_eq!(code, 202);
+        assert_eq!(value["accepted"], true);
+        assert_eq!(lock_hub(&hub).state("s1").unwrap().messages.len(), 1);
+    }
+
+    #[test]
+    fn global_event_stream_is_not_filtered_by_session() {
+        let (addr, _, hub) = spawn_server(hub_with_session(), config());
+        let response = ureq::get(&format!("http://{addr}/v1/events"))
+            .call()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let mut reader = std::io::BufReader::new(response.into_reader());
+
+        let mut first = String::new();
+        reader.read_line(&mut first).unwrap();
+        assert_eq!(first.trim_end(), ": connected");
+
+        {
+            let mut state = lock_hub(&hub);
+            state.publish([LibraryEvent::StateUpdate {
+                session_id: "s2".into(),
+                tasks: Vec::new(),
+            }]);
+        }
+
+        let mut lines = String::new();
+        for _ in 0..6 {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            lines.push_str(&line);
+            if line.trim_end().is_empty() && lines.contains("event: state_update") {
+                break;
+            }
+        }
+        assert!(lines.contains("event: state_update"), "got: {lines}");
+        assert!(lines.contains("\"session_id\":\"s2\""), "got: {lines}");
     }
 
     #[test]

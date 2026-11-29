@@ -22,6 +22,7 @@
 | 404 | `library_not_found` | 目标库不存在 |
 | 404 | `session_not_found` | 会话不存在或未注册 |
 | 409 | `same_library` | 目标库就是当前主库 |
+| 409 | `session_exists` | 创建会话时 ID 已存在 |
 | 429 | `rate_limited` | 该会话 `/api/chat` 超出配额（默认 60 秒 30 次） |
 | 502 | `chat_failed` | 会话驱动调用模型失败（用户消息已落库，不回滚） |
 | 503 | `detector_unavailable` | 语义遗漏检测暂不可用（不阻塞对话） |
@@ -117,6 +118,29 @@
 消息只保留最近 500 条（裁剪最旧）；`msg_id` 由单调序号生成，裁剪后不复用，前端可安全按 ID 去重。
 
 ## 3. 接口
+
+### 3.0 创建会话
+
+`POST /api/session`
+
+```json
+{
+  "session_id": "s-1",
+  "library": { "id": "lib-a", "name": "主库 A", "type": "knowledge_base", "version": "1.0" }
+}
+```
+
+也可以只给库 ID，由服务端的 `LibraryResolver` 解析：
+
+```json
+{ "session_id": "s-2", "library_id": "lib-b" }
+```
+
+- 成功 201，返回 2.1 的会话结构。
+- `session_id` 必须非空白、≤ 128 字符、无控制字符；重复返回 409 `session_exists`。
+- `library` 的 `id` / `name` / `type` / `version` 都必须非空白，否则 400 `invalid_request`。
+- `library_id` 解析不到返回 404 `library_not_found`；`library` 与 `library_id` 同时给出时以 `library` 为准。
+- 创建会向全局事件流发布一条 `state_update`。
 
 ### 3.1 会话信息
 
@@ -254,6 +278,18 @@
 - 理由：空白填「未说明」；超过上限按字符截断并加 `…`
 - 降级：任何解析失败都不覆盖上一轮结果，返回 `detector_unavailable`，不阻塞对话
 
+### 3.8 兼容路由（`/v1/*`）
+
+`serve::route` 的 golden 表里还有三条 `/v1` 路由，现全部接到同一会话库：
+
+| 路由 | 语义 |
+| --- | --- |
+| `GET /v1/session/status` | 全库摘要：`{ ok, count, driver, store, sessions:[{session_id, primary_library_id, review_enabled}] }`；`driver` 表示是否注入了 `ChatDriver`，`store` 表示是否挂载落盘目录 |
+| `POST /v1/turn` | `/api/chat` 的别名：请求体、202 响应、限流与串行闸完全一致；新前端应直接用 `/api/chat` |
+| `GET /v1/events` | 全局 SSE：帧格式与 §3.5 相同，但**不按会话过滤**，每条 `data` 仍带 `session_id`；断线提示改为拉 `/v1/session/status` |
+
+三条路由共用同一 Bearer 准入；`/v1/events` 不会额外校验会话是否存在。
+
 ## 4. 回看（后端行为，前端只展示开关）
 
 触发：**后端识别收尾时机**且 `review_enabled=true`；前端不能主动触发。
@@ -286,11 +322,12 @@
 | 消息标签 / 遗漏清单 / 回看注入决策（去重、优先级、预算） | 已实现 |
 | 保留上限（消息 500 / 审计 200 / 切库 50 / 已解决冲突 100） | 已实现，`MAX_*` 常量；`msg_id` 单调不复用 |
 | 全量状态 JSON | 已实现（`status_full`） |
-| 路由决策（六条新路径、动态 session 段、405/404） | 已实现，`serve::route` |
+| 路由决策（六条会话路径（含创建）+ `/api/chat`、动态 session 段、405/404） | 已实现，`serve::route` |
 | 多会话注册与事件广播 | 已实现，`SessionLibraryHub`（订阅 + 发布 + 断开的订阅者自动清理；每订阅者 256 条有界缓冲，慢客户端被丢弃后重连） |
 | 错误映射（`LibraryError` → HTTP 状态 + code） | 已实现（`status()` / `code()`） |
 | SSE 帧编码（id / event / data、心跳、重连提示） | 已实现：`session_stream.rs` |
-| HTTP/SSE 服务端（最小 HTTP/1.1、一连接一线程、CORS 预检、Bearer） | 已实现：`session_api.rs`，六条路由 + `/api/chat` 全部可访问；准入见 §7 |
+| HTTP/SSE 服务端（最小 HTTP/1.1、一连接一线程、CORS 预检、Bearer） | 已实现：`session_api.rs`，六条会话路由 + `/api/chat` + 三条 `/v1` 兼容路由全部可访问；准入见 §7 |
+| CLI 入口 | 已实现：`trit-host serve --workspace <dir> [--bind] [--token] [--origin]... [--libraries <json>] [--no-store] [--max-connections] [--chat-limit] [--once]`；默认落盘 `<workspace>/.agent/session-library`，`--libraries` 提供 `library_id` 解析目录 |
 | 资源限制（连接 128 / 聊天 60 秒 30 次） | 已实现：`with_max_connections`、`with_chat_rate_limit`（429 `rate_limited`、503 `server_busy`） |
 | token 计量与输出上限 | 已实现：对话/检测两份 `usage` 进 202 响应 + `chat.tokens` 审计；对话默认 1024、检测默认 512 输出上限，检测条目另有 8000 字预算 |
 | 语义遗漏检测 | 已实现：`session_detector.rs`（提示词、宽容解析、ID/状态/理由校验、降级不覆盖旧结果） |
@@ -301,9 +338,11 @@
 | 会话持久化（落盘 / 恢复） | 已实现：`session_library_store.rs`（每会话一个文件、`.tmp` 原子替换、schema 校验、不安全文件名哈希防碰撞）；服务端经 `SessionApiServer::enable_store` 启动时恢复、每次状态变更后写回 |
 
 传输层使用说明：`SessionApiServer::bind(ServeConfig, Arc<Mutex<SessionLibraryHub>>, LibraryResolver)`
-之后 `serve_forever()`；`LibraryResolver` 决定 `target_library_id` 能否解析为真实库（默认全部未命中，
-返回 `library_not_found`）。`POST /api/chat` 在传输层只落用户消息并推送 `message_new`，
-模型回合与检测排在会话驱动层，不属于本服务端。
+之后 `serve_forever()`；CLI 入口是 `trit-host serve --workspace <dir>`，默认把会话落盘到
+`<workspace>/.agent/session-library`，`--libraries <json>` 给 `library_id` 解析提供目录，
+`POST /api/session` 也可直接带完整库对象。`LibraryResolver` 决定 `target_library_id` / `library_id`
+能否解析为真实库（默认全部未命中，返回 `library_not_found`）。`POST /api/chat` 在传输层只落
+用户消息并推送 `message_new`，模型回合与检测排在会话驱动层，不属于本服务端。
 持久化：`enable_store(dir)` 先恢复目录里的快照（只补内存中没有的会话），之后切库、回看开关、
 消息与遗漏变更都会原子写回；写盘失败只记录，不改变已返回的响应。
 
