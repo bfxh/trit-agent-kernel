@@ -124,14 +124,18 @@ cargo test -p trit-host --lib session
 cargo test -p trit-host --test session_scan_cli
 cargo test -p trit-host --test session_plan_cli
 cargo test -p trit-host --test session_dispatch_cli
+cargo test -p trit-host --test session_auto_cli
 cargo test -p trit-host --test session_run_cli
 cargo test -p trit-host --test session_callback_cli
+cargo test -p trit-host --test session_callback_verify_cli
 cargo test -p trit-host --test session_verify_cli
 cargo test -p trit-host --test session_fleet_cli
 cargo test -p trit-host --test session_fleet_run_cli
 cargo test -p trit-host --test remote_ledger
 cargo bench -p trit-host --bench session_scan
 ```
+
+`session_auto_cli` 覆盖 dry-run 不落盘、`--apply` 写出的 resume 会话（`turn_started` + `objective=resume <id>` + `max_steps=16`）、`--max-items` 截断与 0=不限、已完成会话不入选、目标被占用时顺延到 `.resume.N.jsonl` 而不覆盖、空根与缓存侧车。`session_callback_verify_cli` 覆盖未回填 `missing_delegation`、回填后 `ok`、child 重开后 `mismatch`（completed → incomplete）、parent 缺失只记 warning 不中断、默认 pretty / `--compact`、缓存参数与未知参数 fail closed。
 
 ## 9. 当前边界
 

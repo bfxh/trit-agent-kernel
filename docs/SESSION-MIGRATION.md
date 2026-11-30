@@ -189,3 +189,15 @@ MCP logging 通知会入队，`logging/setLevel` 已实现但不会改写内核�
   sampling/roots 服务端请求应答、roots 变更通知与 logging 级别设置。
 - roots 文件监听只扫描一级子目录；资源正文按需实时读取，单次超时沿用 MCP timeout。
 - 端口桥接只覆盖新连接的等待与重试；没有连接排空、FD 交接或请求级重放。
+
+## 9. 测试覆盖
+
+```bash
+cargo test -p trit-host --lib mcp_tools
+cargo test -p trit-host --test mcp_http
+cargo test -p trit-host --test tools_cli
+```
+
+- `mcp_http`（18 项）：URL 策略矩阵（非 loopback 明文 http / 非 http scheme / 空 URL 拒绝，`localhost`、`127.0.0.1`、`[::1]` 放行后才进传输层）；JSON 与 SSE 两种响应形态（取最后一条 `data:`）；JSON-RPC error 与 `isError` 判应用层失败，HTTP 5xx / 传输失败 / 响应 id 不符判结果不明；工具列表缓存与 `refresh`、`initialize` 只发一次、请求头（Authorization / Content-Type / Accept）逐字透传、列表超 4096 条截断。
+- `mcp_tools`（16 项）：`mcp__<server>__<tool>` 命名清洗（空格/斜杠/中文/空串）、跨 server 同名冲突加 `__N`、64 字符截断仍唯一；`readOnlyHint` 只进 `declared_read_only`，绝不进 `ToolSpec.read_only`；缺省描述与空 schema 回退；路由缓存与 `invalidate`；未知工具 fail closed；`summarize` 拼接 text 内容、空内容回退 JSON、8000 字符截断；`McpToolExecutor` 只接管 `mcp__` 前缀、非 MCP 请求原样转发内层、应用层失败 `passed=false`、传输失败 `in_doubt=true`、`begin_turn`/`end_turn` 透传。
+- `tools_cli`（5 项）：内置目录始终可用；`--mcp-config` 指向 HTTP MCP 时输出路由的 `exposed_name` / `declared_read_only` / 描述，且不改变内置目录；空配置输出空数组；坏 JSON 与非 `--mcp-config` 参数 fail closed。
