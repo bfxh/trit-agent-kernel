@@ -42,6 +42,7 @@
 | 独立验证（CoVe） | `CriterionKind::Verification { command, call_id }` 的回执由宿主工具执行；`call_id` 可把 criterion 绑定到指定那次调用，省略时退回按命令文本匹配；同一 criterion 可有多条回执聚合 | `crates/trit-host/src/lib.rs` 的 `claim_backing` |
 | 回执来源校验 | 无 `call_id` 的回执不进入背书；diff 只认 `passed && !in_doubt` 的写回执，失败但带路径的回执不能证明改完 | `crates/trit-host/src/lib.rs` 的 `verification_backing` / `diff_backing` |
 | 断言来源 | `assertions` 由宿主从简单 `cargo test` 输出的 `test result: ... N passed` 解析；命令含 shell 元字符、管道、`--nocapture` / `--show-output` 或不是 `cargo test` 时不计断言，`echo` 的假摘要无法充数 | `crates/trit-host/src/tools.rs` 的 `cargo_test_assertions` |
+| 多回执一致 | 同一 criterion 的回执按 `call_id` 去重；全部通过且都有断言才背书，通过/失败混合返回 `Conflicted`，不会把失败洗成通过 | `crates/trit-host/src/lib.rs` 的 `verification_backing` |
 | 模型自述与宿主判定分离 | 交互模型收到的 `facts` 即使采用干活模型的文本，也必须附带 `完成=…；步数=…；工具调用=…` 的宿主判定 | `crates/trit-host/src/session_chat.rs` 的 `ToolTurnReport::facts` |
 | 工具批评（CRITIC） | verification 命令通过只读 `ToolRequest::verification` 执行；`read_only` 来自工具静态属性，模型参数不可自报 | `crates/trit-host/src/tools.rs`、`openai.rs` 的 `bash_read_only_argument_is_ignored` |
 | 引用定位 | `locator`（`Lx` / `Lx-Ly` / `text:<片段>`）校验证据文件的行号/片段；`sha256` 校验内容 | `crates/trit-orch/src/alignment.rs` |
@@ -73,8 +74,11 @@
 
 4. **低置信触发再验证**：`cache` 低命中、exact 样本 < 3、多回执不一致时返回 `Unknown`，
    并在 brief 里建议「再检索 / 再运行验证命令」（对应 FLARE / Self-RAG）。
-5. **criterion 级一致率**：同一 criterion 的多条回执做一致率统计，低于阈值不背书
-   （Self-Consistency 的廉价版，只对关键 criterion 做）。
+5. **criterion 级一致率**（已落地）：同一 criterion 的回执按 `call_id` 去重后统计；
+   只有全部通过且都有断言才背书，通过/失败混合返回 `Conflicted`。阈值是 100%，
+   不做“多数通过”——在完成声明上，一次真实失败不能被两次通过投票洗掉。测试见
+   `claim_backing_tests.rs` 的 `all_passing_receipts_prove_a_claim` /
+   `a_failed_and_a_passed_run_conflicts` / `a_passing_run_plus_an_in_doubt_run_stays_unknown`。
 6. **语义不确定性**：多回执的「结论」做语义聚类（而非 token 级），簇数 > 1 时返回
    `Conflicted`（semantic entropy 的工程近似）。
 

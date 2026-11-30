@@ -138,7 +138,7 @@ fn passed_run_with_assertions_backs_a_claim() {
 }
 
 #[test]
-fn a_single_failed_run_refutes_even_after_a_pass() {
+fn a_failed_and_a_passed_run_conflicts() {
     let receipts = vec![
         shell("a", "cargo test", true, 3, false),
         shell("b", "cargo test", false, 0, false),
@@ -153,6 +153,48 @@ fn a_single_failed_run_refutes_even_after_a_pass() {
     );
     assert!(claim.backed, "命令确实跑过");
     assert!(!claim.passed, "存在失败执行时不能算通过");
+    assert!(
+        claim.conflicted,
+        "一次通过一次失败是冲突证据，不能当成单纯的失败或通过"
+    );
+}
+
+#[test]
+fn all_passing_receipts_prove_a_claim() {
+    let receipts = vec![
+        shell("a", "cargo test", true, 3, false),
+        shell("b", "cargo test", true, 5, false),
+    ];
+    let claim = judged(
+        "c1",
+        CriterionKind::Verification {
+            command: "cargo test".to_owned(),
+            call_id: None,
+        },
+        &receipts,
+    );
+    assert!(claim.backed);
+    assert!(claim.passed);
+    assert!(!claim.conflicted);
+}
+
+#[test]
+fn a_passing_run_plus_an_in_doubt_run_stays_unknown() {
+    let receipts = vec![
+        shell("a", "cargo test", true, 3, false),
+        shell("b", "cargo test", true, 3, true),
+    ];
+    let claim = judged(
+        "c1",
+        CriterionKind::Verification {
+            command: "cargo test".to_owned(),
+            call_id: None,
+        },
+        &receipts,
+    );
+    assert!(!claim.backed, "存疑回执不能被通过回执掩盖");
+    assert!(!claim.passed);
+    assert!(!claim.conflicted);
 }
 
 #[test]
