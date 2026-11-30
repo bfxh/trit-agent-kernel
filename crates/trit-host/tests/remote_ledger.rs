@@ -86,7 +86,16 @@ fn request_status(address: &str, method: &str, path: &str, authorization: Option
     )
     .unwrap();
     let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
+    // Windows 上服务端 close 可能变成 RST；已读到的状态行仍然有效。
+    match stream.read_to_string(&mut response) {
+        Ok(_) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ) => {}
+        Err(error) => panic!("ledger response read failed: {error}"),
+    }
     response.lines().next().unwrap_or_default().to_string()
 }
 
@@ -1723,6 +1732,173 @@ fn renew_errors_classify_transient_and_lease_loss() {
         Err(RenewError::Completed)
     ));
     server.join().unwrap();
+}
+
+#[test]
+fn completed_replay_survives_exhausted_token_budget() {
+    let ledger = Arc::new(
+        LedgerServer::bind(
+            LedgerServerConfig::new("127.0.0.1:0")
+                .with_token("t")
+                .with_token_budget(10),
+        )
+        .unwrap(),
+    );
+    let address = ledger.addr().unwrap();
+    let running = Arc::clone(&ledger);
+    thread::spawn(move || running.serve_forever().unwrap());
+    let ledger_endpoint = endpoint(&format!("http://{address}"), Some("t"), 5);
+
+    let Claim::New { lease } = remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap() else {
+        panic!("expected first claim to win");
+    };
+    let frame = encode_frame(&SubagentResponse {
+        task: "t1".into(),
+        epoch: 0,
+        status: DelegationStatus::Completed,
+        content: b"done".to_vec(),
+        tokens: 12,
+        model: None,
+        usage: None,
+        dissent: None,
+    })
+    .unwrap();
+    remote_ledger::complete(&ledger_endpoint, "t1@0", &lease, &frame).unwrap();
+
+    // 新键被预算挡住。
+    let error = remote_ledger::claim(&ledger_endpoint, "t2@0").unwrap_err();
+    assert!(error.contains("503"), "{error}");
+
+    // 但已完成的键必须还能取回结果，否则恢复/重试会被预算卡死。
+    match remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap() {
+        Claim::Done(body) => {
+            let mut buffer = body;
+            let response: SubagentResponse = decode_frame(&mut buffer).unwrap().unwrap();
+            assert_eq!(response.task, "t1");
+            assert!(matches!(response.status, DelegationStatus::Completed));
+        }
+        other => panic!("expected Done replay, got {other:?}"),
+    }
+}
+
+#[test]
+fn corrupt_state_file_fails_closed_at_startup() {
+    let path = state_file("corrupt");
+    std::fs::write(&path, "{\"key\":\"t1@0\",\"lease\":\"abc\"\n").unwrap();
+    let error =
+        match LedgerServer::bind(LedgerServerConfig::new("127.0.0.1:0").with_state_path(&path)) {
+            Ok(_) => panic!("corrupt state must not start an empty ledger"),
+            Err(error) => error,
+        };
+    let message = error.to_string();
+    assert!(
+        message.contains(":1:") || message.contains("line 1"),
+        "error should point at the bad line, got {message}"
+    );
+}
+
+#[test]
+fn corrupt_tail_does_not_silently_keep_only_the_valid_prefix() {
+    let path = state_file("corrupt-tail");
+    std::fs::write(
+        &path,
+        "{\"key\":\"t1@0\",\"lease\":\"lease-1\",\"expires_unix_ms\":9999999999999}\nnot-json\n",
+    )
+    .unwrap();
+    let error =
+        match LedgerServer::bind(LedgerServerConfig::new("127.0.0.1:0").with_state_path(&path)) {
+            Ok(_) => panic!("a corrupt tail must not be ignored"),
+            Err(error) => error,
+        };
+    let message = error.to_string();
+    assert!(
+        message.contains(":2:") || message.contains("line 2"),
+        "error should point at the corrupt tail, got {message}"
+    );
+}
+
+#[test]
+fn pending_claims_do_not_spend_budget_before_completion() {
+    let ledger = Arc::new(
+        LedgerServer::bind(
+            LedgerServerConfig::new("127.0.0.1:0")
+                .with_token("t")
+                .with_token_budget(10)
+                .with_pending_ttl(Duration::from_secs(30)),
+        )
+        .unwrap(),
+    );
+    let address = ledger.addr().unwrap();
+    let running = Arc::clone(&ledger);
+    thread::spawn(move || running.serve_forever().unwrap());
+    let ledger_endpoint = endpoint(&format!("http://{address}"), Some("t"), 5);
+
+    // 只有完成帧计入预算；占位中的任务尚未花钱，不应挡住别的键。
+    let Claim::New { lease: lease_one } = remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap()
+    else {
+        panic!("expected t1 claim");
+    };
+    assert!(matches!(
+        remote_ledger::claim(&ledger_endpoint, "t2@0").unwrap(),
+        Claim::New { .. }
+    ));
+
+    let frame = encode_frame(&SubagentResponse {
+        task: "t1".into(),
+        epoch: 0,
+        status: DelegationStatus::Completed,
+        content: b"done".to_vec(),
+        tokens: 12,
+        model: None,
+        usage: None,
+        dissent: None,
+    })
+    .unwrap();
+    remote_ledger::complete(&ledger_endpoint, "t1@0", &lease_one, &frame).unwrap();
+    let error = remote_ledger::claim(&ledger_endpoint, "t3@0").unwrap_err();
+    assert!(error.contains("503"), "{error}");
+}
+
+#[test]
+fn all_pending_capacity_rejects_new_claims_until_something_completes() {
+    let ledger = Arc::new(
+        LedgerServer::bind(
+            LedgerServerConfig::new("127.0.0.1:0")
+                .with_max_entries(1)
+                .with_pending_ttl(Duration::from_secs(30)),
+        )
+        .unwrap(),
+    );
+    let address = ledger.addr().unwrap();
+    let running = Arc::clone(&ledger);
+    thread::spawn(move || running.serve_forever().unwrap());
+    let ledger_endpoint = endpoint(&format!("http://{address}"), None, 5);
+
+    let Claim::New { lease } = remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap() else {
+        panic!("expected t1 claim");
+    };
+    // 容量被未完成的占位占满：不能为了新键丢掉仍在执行中的租约。
+    let error = remote_ledger::claim(&ledger_endpoint, "t2@0").unwrap_err();
+    assert!(error.contains("503"), "{error}");
+
+    let frame = encode_frame(&SubagentResponse {
+        task: "t1".into(),
+        epoch: 0,
+        status: DelegationStatus::Completed,
+        content: b"done".to_vec(),
+        tokens: 0,
+        model: None,
+        usage: None,
+        dissent: None,
+    })
+    .unwrap();
+    remote_ledger::complete(&ledger_endpoint, "t1@0", &lease, &frame).unwrap();
+
+    // 完成记录可以被淘汰后，新键才能进来。
+    assert!(matches!(
+        remote_ledger::claim(&ledger_endpoint, "t2@0").unwrap(),
+        Claim::New { .. }
+    ));
 }
 
 #[test]
