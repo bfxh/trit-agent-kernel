@@ -166,4 +166,95 @@ mod tests {
         assert!(first.starts_with("id: 1\n"));
         assert!(second.starts_with("id: 2\n"));
     }
+
+    fn decode(frames: &str) -> Vec<crate::SseEvent> {
+        let mut events = Vec::new();
+        crate::read_sse_events(frames.as_bytes(), |event| {
+            events.push(event);
+            Ok(())
+        })
+        .unwrap();
+        events
+    }
+
+    #[test]
+    fn frames_round_trip_through_the_sse_reader() {
+        let event = LibraryEvent::StateUpdate {
+            session_id: "s1".into(),
+            tasks: Vec::new(),
+        };
+        let frame = encode_event(&event, 42).unwrap();
+        let events = decode(&frame);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event.as_deref(), Some("state_update"));
+        assert_eq!(events[0].id.as_deref(), Some("42"));
+        let value: Value = serde_json::from_str(&events[0].data).unwrap();
+        assert_eq!(value["session_id"], "s1");
+    }
+
+    #[test]
+    fn heartbeat_and_reconnect_frames_dispatch_no_events() {
+        let frames = format!("{}{}", heartbeat(), reconnect_hint("/api/s1/status-full"));
+        assert!(decode(&frames).is_empty());
+    }
+
+    #[test]
+    fn payload_with_newlines_stays_on_a_single_data_line() {
+        let message = ChatMessage {
+            msg_id: "m1".into(),
+            role: MessageRole::Model,
+            label: MessageLabel::ReviewInject,
+            content: "line1\nline2 \"quoted\" 🚀".into(),
+            ref_item_ids: Vec::new(),
+        };
+        let frame = encode_event(
+            &LibraryEvent::MessageNew {
+                session_id: "s1".into(),
+                message,
+            },
+            3,
+        )
+        .unwrap();
+        let data_lines: Vec<&str> = frame
+            .lines()
+            .filter(|line| line.starts_with("data: "))
+            .collect();
+        assert_eq!(data_lines.len(), 1);
+        let value: Value =
+            serde_json::from_str(data_lines[0].trim_start_matches("data: ")).unwrap();
+        assert_eq!(value["message"]["content"], "line1\nline2 \"quoted\" 🚀");
+        assert!(!frame.contains("line1\nline2"));
+    }
+
+    #[test]
+    fn id_zero_and_u64_max_are_encoded_verbatim() {
+        let event = LibraryEvent::StateUpdate {
+            session_id: "s1".into(),
+            tasks: Vec::new(),
+        };
+        assert!(encode_event(&event, 0).unwrap().starts_with("id: 0\n"));
+        assert!(
+            encode_event(&event, u64::MAX)
+                .unwrap()
+                .starts_with(&format!("id: {}\n", u64::MAX))
+        );
+    }
+
+    #[test]
+    fn event_name_falls_back_to_message_without_an_event_tag() {
+        let value = serde_json::json!({"session_id": "s1"});
+        assert_eq!(event_name(&value), "message");
+        let tagged = serde_json::json!({"event": "library_changed"});
+        assert_eq!(event_name(&tagged), "library_changed");
+    }
+
+    #[test]
+    fn empty_state_update_keeps_an_empty_tasks_array() {
+        let event = LibraryEvent::StateUpdate {
+            session_id: "s1".into(),
+            tasks: Vec::new(),
+        };
+        let frame = encode_event(&event, 1).unwrap();
+        assert!(frame.contains(r#""tasks":[]"#));
+    }
 }
