@@ -39,8 +39,9 @@
 | --- | --- | --- |
 | 证据绑定 | `CompletionClaim.criteria[].backed/passed/conflicted` 由宿主填写；`claim_rails` 映射为 `Passed/Refuted/Conflicted/Inconclusive` | `crates/trit-reasonix/src/lib.rs` |
 | 三值 / Belnap 裁决 | `EvidenceRails` 聚合；`is_complete()` 只在 `Proved`；`Neither` / `Conflicted` 都不算完成 | `crates/trit-orch/src/evidence_rails.rs`、`observation.judgment` |
-| 独立验证（CoVe） | `CriterionKind::Verification { command }` 的回执由宿主工具执行；同一 criterion 可有多条回执聚合 | `crates/trit-host/src/lib.rs` 的 `claim_backing` |
+| 独立验证（CoVe） | `CriterionKind::Verification { command, call_id }` 的回执由宿主工具执行；`call_id` 可把 criterion 绑定到指定那次调用，省略时退回按命令文本匹配；同一 criterion 可有多条回执聚合 | `crates/trit-host/src/lib.rs` 的 `claim_backing` |
 | 回执来源校验 | 无 `call_id` 的回执不进入背书；diff 只认 `passed && !in_doubt` 的写回执，失败但带路径的回执不能证明改完 | `crates/trit-host/src/lib.rs` 的 `verification_backing` / `diff_backing` |
+| 断言来源 | `assertions` 由宿主从简单 `cargo test` 输出的 `test result: ... N passed` 解析；命令含 shell 元字符、管道、`--nocapture` / `--show-output` 或不是 `cargo test` 时不计断言，`echo` 的假摘要无法充数 | `crates/trit-host/src/tools.rs` 的 `cargo_test_assertions` |
 | 模型自述与宿主判定分离 | 交互模型收到的 `facts` 即使采用干活模型的文本，也必须附带 `完成=…；步数=…；工具调用=…` 的宿主判定 | `crates/trit-host/src/session_chat.rs` 的 `ToolTurnReport::facts` |
 | 工具批评（CRITIC） | verification 命令通过只读 `ToolRequest::verification` 执行；`read_only` 来自工具静态属性，模型参数不可自报 | `crates/trit-host/src/tools.rs`、`openai.rs` 的 `bash_read_only_argument_is_ignored` |
 | 引用定位 | `locator`（`Lx` / `Lx-Ly` / `text:<片段>`）校验证据文件的行号/片段；`sha256` 校验内容 | `crates/trit-orch/src/alignment.rs` |
@@ -58,9 +59,15 @@
 2. **引用定位默认化**：对「文件存在 / 行号 / 片段」类证据，默认要求 `locator` 或 `sha256`，
    缺定位的 claim 降为 `Unknown`。
 3. **回执来源校验**（已落地）：claim 的 criterion 必须来自 `ToolRequest` 回执；
-   没有 `call_id` 的回执不进入背书，diff 只认成功且非存疑的写回执。测试见
+   没有 `call_id` 的回执不进入背书，diff 只认成功且非存疑的写回执。`Verification`
+   还可带可选 `call_id`，绑定到指定那次调用；省略时保持按命令文本匹配。默认本地工具
+   的 `assertions` 不再恒为 0：简单 `cargo test` 的真实摘要会转成断言数，带 shell 元字符、
+   管道、`--nocapture` / `--show-output` 或非 `cargo test` 的命令不计。测试见
    `claim_backing_tests.rs` 的 `receipt_without_a_call_id_is_not_evidence` /
-   `failed_write_receipt_with_a_path_cannot_back_a_diff`。
+   `verification_criterion_can_bind_to_a_specific_call` /
+   `failed_write_receipt_with_a_path_cannot_back_a_diff`，以及 `tools.rs` 的
+   `cargo_test_summaries_become_host_assertions` /
+   `fake_or_composite_commands_do_not_count_assertions`。
 
 ### P1：不确定性与再验证
 
@@ -83,7 +90,8 @@
 ### P3：评估
 
 10. **反幻觉 golden 集**：空 `Diff`、零断言、空 criterion、超时、断流、`conflicted`、低缓存命中、
-    工具输出与 claim 不一致、失败写回执带路径、无来源 `call_id`、错误上下文（PhD 风格）等反例，
+    工具输出与 claim 不一致、失败写回执带路径、无来源 `call_id`、`call_id` 绑定到别的调用、
+    `echo` 伪造的 `cargo test` 摘要、错误上下文（PhD 风格）等反例，
     断言 `Refuted` / `Unknown` / 未完成。
 11. **缓存命中测试**：命中率边界、窗口截断、置信阈值、空窗口、精确/估计样本分离
     （见 `crates/trit-host/tests/context_layers.rs`）。

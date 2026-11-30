@@ -139,6 +139,7 @@ fn turn_metrics_record_repeated_verifications() {
                     id: "c1".into(),
                     kind: CriterionKind::Verification {
                         command: "cargo test".into(),
+                        call_id: None,
                     },
                 }],
             }),

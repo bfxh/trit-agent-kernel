@@ -55,11 +55,51 @@ fn judged_scoped(
 }
 
 #[test]
+fn verification_criterion_can_bind_to_a_specific_call() {
+    let receipts = vec![
+        shell("call-a", "cargo test", true, 3, false),
+        shell("call-b", "cargo test", true, 4, false),
+    ];
+    let bound = judged(
+        "c1",
+        CriterionKind::Verification {
+            command: "cargo test".to_owned(),
+            call_id: Some("call-a".to_owned()),
+        },
+        &receipts,
+    );
+    assert!(bound.backed);
+    assert!(bound.passed);
+
+    let missing = judged(
+        "c2",
+        CriterionKind::Verification {
+            command: "cargo test".to_owned(),
+            call_id: Some("call-c".to_owned()),
+        },
+        &receipts,
+    );
+    assert!(!missing.backed, "绑定到不存在的回执时不能背书");
+    assert!(!missing.passed);
+
+    let wrong_command = judged(
+        "c3",
+        CriterionKind::Verification {
+            command: "cargo clippy".to_owned(),
+            call_id: Some("call-a".to_owned()),
+        },
+        &receipts,
+    );
+    assert!(!wrong_command.backed, "call_id 对但命令不符也不能背书");
+}
+
+#[test]
 fn verification_without_receipt_stays_unknown() {
     let claim = judged(
         "c1",
         CriterionKind::Verification {
             command: "cargo test".to_owned(),
+            call_id: None,
         },
         &[],
     );
@@ -74,6 +114,7 @@ fn zero_assertion_run_cannot_back_a_claim() {
         "c1",
         CriterionKind::Verification {
             command: "cargo test".to_owned(),
+            call_id: None,
         },
         &receipts,
     );
@@ -88,6 +129,7 @@ fn passed_run_with_assertions_backs_a_claim() {
         "c1",
         CriterionKind::Verification {
             command: "cargo test".to_owned(),
+            call_id: None,
         },
         &receipts,
     );
@@ -105,6 +147,7 @@ fn a_single_failed_run_refutes_even_after_a_pass() {
         "c1",
         CriterionKind::Verification {
             command: "cargo test".to_owned(),
+            call_id: None,
         },
         &receipts,
     );
@@ -119,6 +162,7 @@ fn in_doubt_run_stays_unknown() {
         "c1",
         CriterionKind::Verification {
             command: "cargo test".to_owned(),
+            call_id: None,
         },
         &receipts,
     );
@@ -208,6 +252,7 @@ fn verification_claim_is_unaffected_by_writes_outside_diff_scope() {
         "c1",
         CriterionKind::Verification {
             command: "cargo test".to_owned(),
+            call_id: None,
         },
         &receipts,
     );
@@ -343,6 +388,7 @@ fn verification_claim_ignores_journal_paths() {
         "c1",
         CriterionKind::Verification {
             command: "cargo test".to_owned(),
+            call_id: None,
         },
         &receipts,
         &journal,
@@ -465,6 +511,7 @@ fn receipt_without_a_call_id_is_not_evidence() {
         "c1",
         CriterionKind::Verification {
             command: "cargo test".to_owned(),
+            call_id: None,
         },
         &receipts,
     );

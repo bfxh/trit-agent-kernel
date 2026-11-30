@@ -1067,12 +1067,13 @@ impl LocalTools {
                 if in_doubt {
                     *guard = None;
                 }
+                let assertions = cargo_test_assertions(command, &output);
                 return Ok(ToolOutcome {
                     call_id: request.call_id.clone(),
                     tool: request.tool.clone(),
                     command: Some(command.to_owned()),
                     passed: status.unwrap_or(false),
-                    assertions: 0,
+                    assertions,
                     written_paths: Vec::new(),
                     in_doubt,
                     output,
@@ -1101,17 +1102,58 @@ impl LocalTools {
             .map_err(|error| AgentError::Io(format!("bash: {error}")))?;
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&output.stderr));
+        let assertions = cargo_test_assertions(command, &text);
         Ok(ToolOutcome {
             call_id: request.call_id.clone(),
             tool: request.tool.clone(),
             command: Some(command.to_owned()),
             passed: output.status.success(),
-            assertions: 0,
+            assertions,
             written_paths: Vec::new(),
             in_doubt: false,
             output: truncate(text, self.max_output_bytes),
         })
     }
+}
+
+/// 从 `cargo test` 的真实输出里取通过的测试数，作为宿主可核对的断言数。
+///
+/// 只解析简单的 `cargo test ...` 调用：含 shell 元字符、管道或别的命令一律返回 0，
+/// 避免把 `echo "test result: ok. 100 passed"` 这类自报摘要当成断言。
+fn cargo_test_assertions(command: &str, output: &str) -> u32 {
+    if !is_plain_cargo_test(command) {
+        return 0;
+    }
+    output
+        .lines()
+        .filter_map(passed_from_test_result)
+        .fold(0u32, u32::saturating_add)
+}
+
+fn is_plain_cargo_test(command: &str) -> bool {
+    let command = command.trim();
+    let Some(rest) = command.strip_prefix("cargo test") else {
+        return false;
+    };
+    if !rest.is_empty() && !rest.chars().next().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    // 测试自身输出默认被 libtest 捕获；放开捕获后，测试里的假摘要会混进真实输出。
+    if ["--nocapture", "--show-output", "--format"]
+        .iter()
+        .any(|flag| command.contains(flag))
+    {
+        return false;
+    }
+    !command
+        .chars()
+        .any(|ch| matches!(ch, ';' | '|' | '&' | '<' | '>' | '`' | '$' | '\n' | '\r'))
+}
+
+fn passed_from_test_result(line: &str) -> Option<u32> {
+    let rest = line.trim().strip_prefix("test result:")?;
+    let before_passed = rest.split(" passed").next()?;
+    before_passed.split_whitespace().last()?.parse().ok()
 }
 
 impl ToolExecutor for LocalTools {
@@ -1983,5 +2025,38 @@ mod tests {
         assert!(!outside.join("shot.png").exists());
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn cargo_test_summaries_become_host_assertions() {
+        let output = "\
+running 3 tests
+test result: ok. 3 passed; 0 failed; 0 ignored; finished in 0.01s
+running 5 tests
+test result: ok. 5 passed; 0 failed; 0 ignored; finished in 0.02s
+";
+        assert_eq!(cargo_test_assertions("cargo test", output), 8);
+        assert_eq!(
+            cargo_test_assertions("cargo test -p trit-host --test verification", output),
+            8
+        );
+        let failed = "test result: FAILED. 2 passed; 1 failed; finished in 0.01s\n";
+        assert_eq!(cargo_test_assertions("cargo test", failed), 2);
+        assert_eq!(cargo_test_assertions("cargo test", "0 passed"), 0);
+    }
+
+    #[test]
+    fn fake_or_composite_commands_do_not_count_assertions() {
+        let spoof = "test result: ok. 100 passed; 0 failed; finished in 0.01s\n";
+        assert_eq!(cargo_test_assertions("echo test result", spoof), 0);
+        assert_eq!(
+            cargo_test_assertions("cargo test; echo test result: ok. 100 passed", spoof),
+            0
+        );
+        assert_eq!(cargo_test_assertions("cargo test | tee out.txt", spoof), 0);
+        assert_eq!(cargo_test_assertions("cargo testx", spoof), 0);
+        assert_eq!(cargo_test_assertions("cargo test -- --nocapture", spoof), 0);
+        // 非 cargo 测试输出不能被顺手解析。
+        assert_eq!(cargo_test_assertions("pytest", spoof), 0);
     }
 }

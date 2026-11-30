@@ -52,6 +52,9 @@ impl HostUsage {
 pub enum CriterionKind {
     Verification {
         command: String,
+        /// 可选：把这条声明绑定到具体的工具回执；缺省时按命令文本匹配（旧行为）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
     },
     Diff {
         paths: Vec<String>,

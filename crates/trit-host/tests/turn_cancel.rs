@@ -34,6 +34,7 @@ fn verified_proposal(call_id: &str) -> Proposal {
                 id: "c1".into(),
                 kind: CriterionKind::Verification {
                     command: "cargo test".into(),
+                    call_id: None,
                 },
             }],
         }),

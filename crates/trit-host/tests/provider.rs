@@ -44,6 +44,7 @@ fn provider_model_receives_brief_tools_and_receipts() {
                     id: "c1".into(),
                     kind: CriterionKind::Verification {
                         command: "cargo test".into(),
+                        call_id: Some("call-1".into()),
                     },
                 }],
             }),
@@ -103,6 +104,67 @@ fn provider_model_receives_brief_tools_and_receipts() {
     assert_eq!(requests[1].usage.fresh, 2);
     assert_eq!(requests[1].usage.cached, 8);
     assert_eq!(requests[1].usage.output, 1);
+}
+
+#[test]
+fn verification_bound_to_another_call_stays_unproved() {
+    let provider = ScriptedProvider::new(vec![
+        ProviderResponse {
+            tool_calls: vec![ToolRequest::verification("call-1", "cargo test")],
+            completion: None,
+            usage: HostUsage {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                cache_hit_tokens: 0,
+                cache_miss_tokens: 1,
+                estimated: true,
+            },
+            prefix: None,
+            context: None,
+            text: None,
+            reasoning: None,
+        },
+        ProviderResponse {
+            tool_calls: vec![],
+            completion: Some(ClaimRequest {
+                criteria: vec![CriterionRequest {
+                    id: "c1".into(),
+                    kind: CriterionKind::Verification {
+                        command: "cargo test".into(),
+                        call_id: Some("call-2".into()),
+                    },
+                }],
+            }),
+            usage: HostUsage {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                cache_hit_tokens: 0,
+                cache_miss_tokens: 1,
+                estimated: true,
+            },
+            prefix: None,
+            context: None,
+            text: None,
+            reasoning: None,
+        },
+    ]);
+    let tools = ScriptedTools::new(vec![ToolOutcome {
+        call_id: "call-1".into(),
+        tool: "bash".into(),
+        command: Some("cargo test".into()),
+        passed: true,
+        assertions: 3,
+        written_paths: vec![],
+        in_doubt: false,
+        output: String::new(),
+    }]);
+    let mut host = AgentHost::new(ProviderModel::new(provider), tools);
+    let outcome = host.run_turn(&turn()).unwrap();
+    assert_ne!(
+        outcome.judgment.verdict,
+        EvidenceVerdict::Proved,
+        "绑定到别的调用不能背书"
+    );
 }
 
 #[test]
@@ -223,6 +285,7 @@ fn compacts_old_receipts_before_the_next_provider_call() {
                     id: "c3".into(),
                     kind: CriterionKind::Verification {
                         command: "test3".into(),
+                        call_id: None,
                     },
                 }],
             }),
@@ -289,6 +352,7 @@ fn compaction_epoch_invalidates_old_evidence() {
                     id: "c-old".into(),
                     kind: CriterionKind::Verification {
                         command: "test-old-1".into(),
+                        call_id: None,
                     },
                 }],
             }),
@@ -347,6 +411,7 @@ fn manual_freshness_recovery_keeps_completion_blocked() {
                     id: "c3".into(),
                     kind: CriterionKind::Verification {
                         command: "test3".into(),
+                        call_id: None,
                     },
                 }],
             }),
@@ -397,6 +462,7 @@ fn context_projection_replays_from_session_log() {
                     id: "c3".into(),
                     kind: CriterionKind::Verification {
                         command: "test3".into(),
+                        call_id: None,
                     },
                 }],
             }),

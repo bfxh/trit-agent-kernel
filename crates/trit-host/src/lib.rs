@@ -1576,8 +1576,9 @@ fn back_claim_with_journal(
             .map(|criterion| {
                 let (backed, passed, conflicted) = match &criterion.kind {
                     CriterionKind::Manual => (false, false, false),
-                    CriterionKind::Verification { command } => {
-                        let (backed, passed) = verification_backing(command, receipts);
+                    CriterionKind::Verification { command, call_id } => {
+                        let (backed, passed) =
+                            verification_backing(command, call_id.as_deref(), receipts);
                         (backed, passed, false)
                     }
                     CriterionKind::Diff { paths } => {
@@ -1608,10 +1609,15 @@ fn back_claim_with_journal(
 }
 
 /// 同一条命令可能被执行多次：任一次真实失败即否证；任一次存疑或零断言都不足以背书。
-fn verification_backing(command: &str, receipts: &[ToolOutcome]) -> (bool, bool) {
+fn verification_backing(
+    command: &str,
+    required_call_id: Option<&str>,
+    receipts: &[ToolOutcome],
+) -> (bool, bool) {
     let matches: Vec<&ToolOutcome> = receipts
         .iter()
         .filter(|outcome| !outcome.call_id.trim().is_empty())
+        .filter(|outcome| required_call_id.is_none_or(|id| outcome.call_id == id))
         .filter(|outcome| outcome.command.as_deref() == Some(command))
         .collect();
     if matches

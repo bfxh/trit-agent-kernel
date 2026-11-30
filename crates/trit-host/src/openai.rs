@@ -882,6 +882,7 @@ pub(crate) fn tool_schemas(tools: &[ToolSpec]) -> Vec<Value> {
                                             "enum": ["verification", "diff", "manual"]
                                         },
                                         "command": {"type": "string"},
+                                        "call_id": {"type": "string"},
                                         "paths": {
                                             "type": "array",
                                             "items": {"type": "string"}
@@ -1160,6 +1161,11 @@ fn parse_claim(arguments: &Value, call_id: &str) -> Result<ClaimRequest, AgentEr
             let kind = match kind {
                 "verification" => CriterionKind::Verification {
                     command: string_arg(criterion, "command")?,
+                    call_id: criterion
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .filter(|call_id| !call_id.trim().is_empty())
+                        .map(str::to_owned),
                 },
                 "diff" => {
                     let paths = criterion
@@ -1529,7 +1535,7 @@ mod tests {
             "choices": [{"message": {"tool_calls": [
                 {"id": "call-1", "function": {
                     "name": "complete_subtask",
-                    "arguments": "{\"criteria\":[{\"id\":\"c1\",\"kind\":\"verification\",\"command\":\"cargo test\"},{\"id\":\"c2\",\"kind\":\"diff\",\"paths\":[\"a.rs\"]},{\"id\":\"c3\",\"kind\":\"manual\"}]}"
+                    "arguments": "{\"criteria\":[{\"id\":\"c1\",\"kind\":\"verification\",\"command\":\"cargo test\",\"call_id\":\"call-1\"},{\"id\":\"c2\",\"kind\":\"diff\",\"paths\":[\"a.rs\"]},{\"id\":\"c3\",\"kind\":\"manual\"}]}"
                 }}
             ]}}]
         }"#;
@@ -1537,10 +1543,28 @@ mod tests {
         let completion = response.completion.unwrap();
         assert_eq!(completion.criteria.len(), 3);
         assert!(matches!(
-            completion.criteria[0].kind,
-            CriterionKind::Verification { .. }
+            &completion.criteria[0].kind,
+            CriterionKind::Verification { call_id: Some(call_id), .. } if call_id == "call-1"
         ));
         assert!(response.usage.estimated, "missing usage is estimated");
+    }
+
+    #[test]
+    fn blank_verification_call_id_is_none() {
+        let body = r#"{
+            "choices": [{"message": {"tool_calls": [
+                {"id": "call-1", "function": {
+                    "name": "complete_subtask",
+                    "arguments": "{\"criteria\":[{\"id\":\"c1\",\"kind\":\"verification\",\"command\":\"cargo test\",\"call_id\":\"  \"}]}"
+                }}
+            ]}}]
+        }"#;
+        let response = parse_response(body, &[]).unwrap();
+        let completion = response.completion.unwrap();
+        assert!(matches!(
+            &completion.criteria[0].kind,
+            CriterionKind::Verification { call_id: None, .. }
+        ));
     }
 
     #[test]
