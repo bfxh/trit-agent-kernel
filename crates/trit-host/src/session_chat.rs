@@ -253,15 +253,17 @@ pub struct ToolTurnReport {
 }
 
 impl ToolTurnReport {
-    /// 没有文本时给交互模型一句可解释的状态。
+    /// 没有文本时给交互模型一句可解释的状态；有文本时也必须附上宿主判定，
+    /// 否则干活模型的「已完成」自述会被下一轮原样当成事实复述。
     pub fn facts(&self) -> String {
-        if !self.text.trim().is_empty() {
-            return self.text.clone();
-        }
-        format!(
+        let status = format!(
             "完成={}；步数={}；工具调用={}",
             self.completed, self.steps, self.tool_calls
-        )
+        );
+        if self.text.trim().is_empty() {
+            return status;
+        }
+        format!("{}\n（宿主判定：{status}）", self.text)
     }
 }
 
@@ -561,7 +563,36 @@ mod tests {
         assert_eq!(*objectives.lock().unwrap(), vec!["现在怎么办"]);
         assert_eq!(
             facts.lock().unwrap().as_slice(),
-            &[Some("已改 3 个文件".to_string())]
+            &[Some(
+                "已改 3 个文件\n（宿主判定：完成=true；步数=2；工具调用=3）".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn supervisor_does_not_let_confident_text_override_the_host_verdict() {
+        let facts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let driver = SupervisorChatDriver::new(
+            Arc::new(FakeRunner {
+                report: Ok(ToolTurnReport {
+                    text: "全部完成，测试都过了".into(),
+                    steps: 1,
+                    completed: false,
+                    tool_calls: 1,
+                }),
+                objectives: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+            Arc::new(CaptureChat {
+                facts: Arc::clone(&facts),
+            }),
+        );
+
+        driver.respond(request(0)).unwrap();
+        let injected = facts.lock().unwrap()[0].clone().unwrap();
+        assert!(injected.contains("全部完成，测试都过了"));
+        assert!(
+            injected.contains("（宿主判定：完成=false；步数=1；工具调用=1）"),
+            "干活模型的自述不能盖掉宿主未完成的判定: {injected}"
         );
     }
 

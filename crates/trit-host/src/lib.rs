@@ -1611,6 +1611,7 @@ fn back_claim_with_journal(
 fn verification_backing(command: &str, receipts: &[ToolOutcome]) -> (bool, bool) {
     let matches: Vec<&ToolOutcome> = receipts
         .iter()
+        .filter(|outcome| !outcome.call_id.trim().is_empty())
         .filter(|outcome| outcome.command.as_deref() == Some(command))
         .collect();
     if matches
@@ -1666,11 +1667,16 @@ fn diff_backing(
                 .iter()
                 .any(|path| paths.contains(path))
     });
+    // 只有「宿主确认成功」的写回执才能证明文件已被正确改写；失败或来源缺失的
+    // 回执即使记录了路径，也可能只写了一半，不能背书完成声明。
     let backed = !in_doubt
         && paths.iter().all(|path| {
-            receipts
-                .iter()
-                .any(|outcome| outcome.written_paths.contains(path))
+            receipts.iter().any(|outcome| {
+                !outcome.call_id.trim().is_empty()
+                    && outcome.passed
+                    && !outcome.in_doubt
+                    && outcome.written_paths.contains(path)
+            })
         });
     (backed, backed)
 }
