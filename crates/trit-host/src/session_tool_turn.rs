@@ -84,7 +84,11 @@ mod tests {
                     id: "c1".into(),
                     kind: CriterionKind::Diff {
                         paths: vec!["a.txt".into()],
-                        evidence: Vec::new(),
+                        evidence: vec![trit_reasonix::DiffEvidence {
+                            path: "a.txt".into(),
+                            locator: Some("L1".into()),
+                            sha256: None,
+                        }],
                     },
                 }],
             }),
@@ -106,7 +110,8 @@ mod tests {
             tools,
             root.path().join("session.jsonl"),
         )
-        .unwrap();
+        .unwrap()
+        .with_evidence_root(Some(root.path().to_path_buf()));
         (SessionToolTurnRunner::new(session), root)
     }
 
@@ -192,7 +197,11 @@ mod tests {
                     id: "c1".into(),
                     kind: CriterionKind::Diff {
                         paths: vec!["a.txt".into()],
-                        evidence: Vec::new(),
+                        evidence: vec![trit_reasonix::DiffEvidence {
+                            path: "a.txt".into(),
+                            locator: Some("L1".into()),
+                            sha256: None,
+                        }],
                     },
                 }],
             }),

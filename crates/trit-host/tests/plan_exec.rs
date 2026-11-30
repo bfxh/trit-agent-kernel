@@ -4,7 +4,7 @@ use trit_host::{
     PLAN_TOOL, PlanExecuteConfig, Proposal, ScriptedModel, ScriptedTools, ToolOutcome, ToolRequest,
     run_plan_then_execute,
 };
-use trit_reasonix::{CriterionKind, CriterionRequest, HostUsage, TurnSpec};
+use trit_reasonix::{CriterionKind, CriterionRequest, DiffEvidence, HostUsage, TurnSpec};
 
 fn handoff_json() -> String {
     serde_json::json!({
@@ -39,6 +39,9 @@ fn turn() -> TurnSpec {
 
 #[test]
 fn plan_is_handed_to_a_fresh_executor_session() {
+    let workspace = trit_test_support::TempDir::new("plan-exec-evidence").unwrap();
+    std::fs::create_dir_all(workspace.path().join("src")).unwrap();
+    std::fs::write(workspace.path().join("src/a.txt"), "planned\n").unwrap();
     let planner_model = ScriptedModel::new(vec![Proposal {
         tool_calls: vec![ToolRequest {
             call_id: "p1".into(),
@@ -81,7 +84,11 @@ fn plan_is_handed_to_a_fresh_executor_session() {
                     id: "c1".into(),
                     kind: CriterionKind::Diff {
                         paths: vec!["src/a.txt".into()],
-                        evidence: Vec::new(),
+                        evidence: vec![DiffEvidence {
+                            path: "src/a.txt".into(),
+                            locator: Some("L1".into()),
+                            sha256: None,
+                        }],
                     },
                 }],
             }),
@@ -105,6 +112,7 @@ fn plan_is_handed_to_a_fresh_executor_session() {
         &PlanExecuteConfig {
             capsule_allowed: vec!["goal".into()],
             capsule_budget: 64,
+            workspace_root: Some(workspace.path().to_path_buf()),
             ..PlanExecuteConfig::default()
         },
     )

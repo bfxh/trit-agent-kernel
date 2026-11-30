@@ -105,7 +105,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
     let mut host = AgentHost::new(model, tools)
         .with_max_steps(max_steps)
-        .with_write_claim(claim_for_host);
+        .with_write_claim(claim_for_host)
+        .with_evidence_root(Some(workspace.clone()));
     let outcome = host.run_turn(&turn)?;
     let status = if outcome.judgment.is_complete() {
         trit_orch::DelegationStatus::Completed

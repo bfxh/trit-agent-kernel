@@ -51,7 +51,11 @@ fn proposal() -> Proposal {
                 id: "c1".into(),
                 kind: CriterionKind::Diff {
                     paths: vec!["a.txt".into()],
-                    evidence: Vec::new(),
+                    evidence: vec![trit_reasonix::DiffEvidence {
+                        path: "a.txt".into(),
+                        locator: Some("L1".into()),
+                        sha256: None,
+                    }],
                 },
             }],
         }),
@@ -90,7 +94,7 @@ fn config(root: &std::path::Path, session: Option<PathBuf>) -> HeadlessConfig {
         write_guard: None,
         resume: false,
         cancel: None,
-        evidence_root: None,
+        evidence_root: Some(root.to_path_buf()),
     }
 }
 
@@ -193,13 +197,16 @@ fn session_schema_mismatch_fails_closed() {
 
 #[test]
 fn session_recovers_history_and_usage() {
+    let root = temp_workspace("recover");
+    std::fs::write(root.join("a.txt"), "hello").unwrap();
     let path = temp_file("recover");
     let mut session = Session::open(
         ScriptedModel::new(vec![proposal(), proposal()]),
         ScriptedTools::new(vec![write_outcome(), write_outcome()]),
         &path,
     )
-    .unwrap();
+    .unwrap()
+    .with_evidence_root(Some(root.clone()));
     assert!(session.run_turn(&turn()).unwrap().judgment.is_complete());
     assert!(session.run_turn(&turn()).unwrap().judgment.is_complete());
 
@@ -342,13 +349,15 @@ fn legacy_compaction_event_defaults_char_counts() {
 #[test]
 fn recovery_context_rebuilds_from_session_log() {
     let root = temp_workspace("recovery-context");
+    std::fs::write(root.join("a.txt"), "hello").unwrap();
     let path = temp_file("recovery-context");
     let mut session = Session::open(
         ScriptedModel::new(vec![proposal()]),
         ScriptedTools::new(vec![write_outcome()]),
         &path,
     )
-    .unwrap();
+    .unwrap()
+    .with_evidence_root(Some(root.clone()));
     session.run_turn(&turn()).unwrap();
 
     let recovery = recovery_context_for_session(&path).unwrap();
@@ -369,13 +378,15 @@ fn recovery_context_rebuilds_from_session_log() {
 #[test]
 fn session_exposes_state_layer_and_validation() {
     let root = temp_workspace("state-layer");
+    std::fs::write(root.join("a.txt"), "hello").unwrap();
     let path = temp_file("state-layer");
     let mut session = Session::open(
         ScriptedModel::new(vec![proposal()]),
         ScriptedTools::new(vec![write_outcome()]),
         &path,
     )
-    .unwrap();
+    .unwrap()
+    .with_evidence_root(Some(root.clone()));
     session.run_turn(&turn()).unwrap();
     let state = session.state_layer().unwrap();
     assert_eq!(state.state, trit_host::AgentState::Finished);
@@ -518,6 +529,7 @@ fn finished_turn_is_not_resumable() {
 #[test]
 fn headless_resume_continues_without_a_new_turn_start() {
     let root = temp_workspace("resume-run");
+    std::fs::write(root.join("a.txt"), "hello").unwrap();
     let path = temp_file("resume-run");
     let mut log = SessionLog::open(&path).unwrap();
     log.append(SessionEvent::TurnStarted {
@@ -565,7 +577,11 @@ fn headless_resume_continues_without_a_new_turn_start() {
                     id: "c1".into(),
                     kind: CriterionKind::Diff {
                         paths: vec!["a.txt".into()],
-                        evidence: Vec::new(),
+                        evidence: vec![trit_reasonix::DiffEvidence {
+                            path: "a.txt".into(),
+                            locator: Some("L1".into()),
+                            sha256: None,
+                        }],
                     },
                 }],
             }),
@@ -634,7 +650,14 @@ fn completion(paths: &[&str]) -> Proposal {
                 id: "c1".into(),
                 kind: CriterionKind::Diff {
                     paths: paths.iter().map(|path| (*path).to_owned()).collect(),
-                    evidence: Vec::new(),
+                    evidence: paths
+                        .iter()
+                        .map(|path| trit_reasonix::DiffEvidence {
+                            path: (*path).to_owned(),
+                            locator: Some("L1".into()),
+                            sha256: None,
+                        })
+                        .collect(),
                 },
             }],
         }),

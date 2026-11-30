@@ -7,6 +7,7 @@
 //! 调用方仍负责把 `plan.profile.write_roots` 接成 executor 的 `WriteClaim`
 //! （见 `SubagentProfile` 与 `ToolWhitelist`），本函数只保证编排与隔离。
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use trit_orch::PlanHandoff;
@@ -23,6 +24,8 @@ pub struct PlanExecuteConfig {
     /// 允许从计划胶囊里带出的键。
     pub capsule_allowed: Vec<String>,
     pub capsule_budget: usize,
+    /// 执行侧完成声明的文件证据根；通常等于 workspace。
+    pub workspace_root: Option<PathBuf>,
 }
 
 impl Default for PlanExecuteConfig {
@@ -32,6 +35,7 @@ impl Default for PlanExecuteConfig {
             exec_max_steps: 8,
             capsule_allowed: vec!["goal".to_owned()],
             capsule_budget: 4096,
+            workspace_root: std::env::current_dir().ok(),
         }
     }
 }
@@ -107,6 +111,7 @@ where
     let (tools, captured) = crate::planner::planner_tools(planner_tools_inner);
     let mut planner = AgentHost::new(planner_model, tools)
         .with_max_steps(config.plan_max_steps)
+        .with_evidence_root(config.workspace_root.clone())
         .with_cache_ledger(Arc::new(Mutex::new(CacheLedger::default())));
     match planner.run_turn(turn) {
         Ok(_) => {}
@@ -137,6 +142,7 @@ where
     let mut executor = AgentHost::new(executor_model, setup.tools)
         .with_max_steps(config.exec_max_steps)
         .with_write_claim(setup.write_claim)
+        .with_evidence_root(config.workspace_root.clone())
         .with_cache_ledger(Arc::new(Mutex::new(CacheLedger::default())));
     let execution = executor.run_turn(&exec_turn)?;
 

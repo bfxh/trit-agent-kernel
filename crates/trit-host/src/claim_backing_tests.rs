@@ -81,6 +81,48 @@ fn diff_evidence(path: &str, locator: Option<&str>, sha256: Option<&str>) -> Dif
     }
 }
 
+/// 建一个包含指定路径的临时 workspace，并给每条路径一条行号证据。
+fn diff_fixture(paths: &[&str], prefix: &str) -> trit_test_support::TempDir {
+    let root = trit_test_support::TempDir::new(prefix).unwrap();
+    for path in paths {
+        let full = root.path().join(path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(full, "fixture\n").unwrap();
+    }
+    root
+}
+
+/// 单条 Diff criterion 在真实磁盘夹具上的裁决；scope 与 journal 走默认。
+fn judged_on_disk(
+    id: &str,
+    paths: &[&str],
+    receipts: &[ToolOutcome],
+    scope: Option<&crate::permissions::WriteClaim>,
+    prefix: &str,
+) -> CriterionClaim {
+    let root = diff_fixture(paths, prefix);
+    let evidence = paths
+        .iter()
+        .map(|path| diff_evidence(path, Some("L1"), None))
+        .collect();
+    let request = ClaimRequest {
+        criteria: vec![CriterionRequest {
+            id: id.to_owned(),
+            kind: CriterionKind::Diff {
+                paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+                evidence,
+            },
+        }],
+    };
+    back_claim_with_journal(&request, "task", receipts, scope, None, Some(root.path()))
+        .criteria
+        .into_iter()
+        .next()
+        .expect("criterion")
+}
+
 #[test]
 fn verification_criterion_can_bind_to_a_specific_call() {
     let receipts = vec![
@@ -266,13 +308,12 @@ fn written_paths_back_a_diff_claim() {
         write("a", "src/lib.rs", false),
         write("b", "src/b.rs", false),
     ];
-    let claim = judged(
+    let claim = judged_on_disk(
         "c1",
-        CriterionKind::Diff {
-            paths: vec!["src/lib.rs".to_owned(), "src/b.rs".to_owned()],
-            evidence: Vec::new(),
-        },
+        &["src/lib.rs", "src/b.rs"],
         &receipts,
+        None,
+        "claim-written-paths",
     );
     assert!(claim.backed);
     assert!(claim.passed);
@@ -378,6 +419,21 @@ fn diff_duplicate_evidence_cannot_cover_another_path() {
 }
 
 #[test]
+fn diff_without_root_is_unknown_even_with_write_receipts() {
+    let receipts = vec![write("a", "src/a.rs", false)];
+    let claim = judged(
+        "c1",
+        CriterionKind::Diff {
+            paths: vec!["src/a.rs".to_owned()],
+            evidence: Vec::new(),
+        },
+        &receipts,
+    );
+    assert!(!claim.backed, "没有 workspace 根时写回执也不能单独背书");
+    assert!(!claim.passed);
+}
+
+#[test]
 fn diff_evidence_without_root_is_unknown() {
     let receipts = vec![write("a", "src/a.rs", false)];
     let claim = judged(
@@ -395,14 +451,7 @@ fn diff_evidence_without_root_is_unknown() {
 #[test]
 fn underreported_write_refutes_a_passing_diff_claim() {
     let receipts = vec![write("a", "src/a.rs", false), write("b", "src/b.rs", false)];
-    let claim = judged(
-        "c1",
-        CriterionKind::Diff {
-            paths: vec!["src/a.rs".to_owned()],
-            evidence: Vec::new(),
-        },
-        &receipts,
-    );
+    let claim = judged_on_disk("c1", &["src/a.rs"], &receipts, None, "claim-underreported");
     assert!(claim.backed, "声明的文件确实写了");
     assert!(
         !claim.passed,
@@ -413,25 +462,26 @@ fn underreported_write_refutes_a_passing_diff_claim() {
 #[test]
 fn declaring_every_write_across_diff_criteria_still_passes() {
     let receipts = vec![write("a", "src/a.rs", false), write("b", "src/b.rs", false)];
+    let root = diff_fixture(&["src/a.rs", "src/b.rs"], "claim-two-diffs");
     let request = ClaimRequest {
         criteria: vec![
             CriterionRequest {
                 id: "c1".to_owned(),
                 kind: CriterionKind::Diff {
                     paths: vec!["src/a.rs".to_owned()],
-                    evidence: Vec::new(),
+                    evidence: vec![diff_evidence("src/a.rs", Some("L1"), None)],
                 },
             },
             CriterionRequest {
                 id: "c2".to_owned(),
                 kind: CriterionKind::Diff {
                     paths: vec!["src/b.rs".to_owned()],
-                    evidence: Vec::new(),
+                    evidence: vec![diff_evidence("src/b.rs", Some("L1"), None)],
                 },
             },
         ],
     };
-    let claim = back_claim(&request, "task", &receipts, None);
+    let claim = back_claim_with_journal(&request, "task", &receipts, None, None, Some(root.path()));
     assert_eq!(claim.criteria.len(), 2);
     assert!(claim.criteria.iter().all(|criterion| criterion.passed));
 }
@@ -466,14 +516,7 @@ fn move_receipts_are_not_treated_as_unreported() {
         in_doubt: false,
         output: String::new(),
     }];
-    let claim = judged(
-        "c1",
-        CriterionKind::Diff {
-            paths: vec!["src/b.rs".to_owned()],
-            evidence: Vec::new(),
-        },
-        &receipts,
-    );
+    let claim = judged_on_disk("c1", &["src/b.rs"], &receipts, None, "claim-move");
     assert!(claim.backed);
     assert!(
         claim.passed,
@@ -539,6 +582,41 @@ fn judged_with_journal(
         .expect("criterion")
 }
 
+fn judged_with_journal_on_disk(
+    id: &str,
+    paths: &[&str],
+    receipts: &[ToolOutcome],
+    journal: &JournalReport,
+    prefix: &str,
+) -> CriterionClaim {
+    let root = diff_fixture(paths, prefix);
+    let evidence = paths
+        .iter()
+        .map(|path| diff_evidence(path, Some("L1"), None))
+        .collect();
+    let request = ClaimRequest {
+        criteria: vec![CriterionRequest {
+            id: id.to_owned(),
+            kind: CriterionKind::Diff {
+                paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+                evidence,
+            },
+        }],
+    };
+    back_claim_with_journal(
+        &request,
+        "task",
+        receipts,
+        None,
+        Some(journal),
+        Some(root.path()),
+    )
+    .criteria
+    .into_iter()
+    .next()
+    .expect("criterion")
+}
+
 #[test]
 fn unclosed_journal_write_on_declared_path_conflicts() {
     let receipts = vec![write("a", "src/lib.rs", false)];
@@ -564,14 +642,12 @@ fn unclosed_journal_write_on_declared_path_conflicts() {
 fn unclosed_journal_write_elsewhere_does_not_block_other_paths() {
     let receipts = vec![write("a", "src/lib.rs", false)];
     let journal = journal_with_in_doubt("src/other.rs");
-    let claim = judged_with_journal(
+    let claim = judged_with_journal_on_disk(
         "c1",
-        CriterionKind::Diff {
-            paths: vec!["src/lib.rs".to_owned()],
-            evidence: Vec::new(),
-        },
+        &["src/lib.rs"],
         &receipts,
         &journal,
+        "claim-journal-elsewhere",
     );
     assert!(claim.backed);
     assert!(claim.passed, "与声明无关的历史残留不阻断本条完成");
@@ -614,14 +690,12 @@ fn scope(paths: &[&str]) -> crate::permissions::WriteClaim {
 fn diff_inside_write_scope_still_passes() {
     let write_scope = scope(&["src"]);
     let receipts = vec![write("a", "src/lib.rs", false)];
-    let claim = judged_scoped(
+    let claim = judged_on_disk(
         "c1",
-        CriterionKind::Diff {
-            paths: vec!["src/lib.rs".to_owned()],
-            evidence: Vec::new(),
-        },
+        &["src/lib.rs"],
         &receipts,
         Some(&write_scope),
+        "claim-in-scope",
     );
     assert!(claim.backed);
     assert!(claim.passed);
