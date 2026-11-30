@@ -681,6 +681,10 @@ impl LedgerServerView<'_> {
     fn claim(&self, key: &str) -> Result<Claim, ()> {
         let now = Instant::now();
         let mut state = self.state.lock().map_err(|_| ())?;
+        // 已完成键的回放不是新工作：预算耗尽后仍必须可读，否则恢复阶段取不回结果。
+        if let Some(Entry::Done { frame, .. }) = state.entries.get(key) {
+            return Ok(Claim::Done(frame.clone()));
+        }
         if let Some(budget) = self.config.token_budget
             && state.tokens_used >= budget
         {

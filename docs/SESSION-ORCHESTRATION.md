@@ -88,7 +88,7 @@ DelegationResult（parent 目录 delegations.jsonl）
 ## 5. 预算与成本
 
 - 本地：`--budget-tokens` 均分到 fleet 任务，预算小于任务数直接 fail closed。
-- 跨机：`remote-ledger` 累计 `/complete` 帧的 token 与美元（帧携带 `model + usage` 时按价目表折算）；达到 `--token-budget` 或 `--cny-budget` 后新 `/claim` 返回 503。
+- 跨机：`remote-ledger` 累计 `/complete` 帧的 token 与美元（帧携带 `model + usage` 时按价目表折算）；达到 `--token-budget` 或 `--cny-budget` 后新 `/claim` 返回 503；已完成键的 `Done` 回放不受预算影响，恢复期仍能取回结果。
 - 预算随状态文件回放，ledger 重启不清零。
 - 成本模型（`crates/trit-host/src/cost.rs`）：
   - `FleetRunOutcome` 汇总本次执行（含重试）的真实 `usage`，按模型单价折算 `cost.usd`；
@@ -138,7 +138,7 @@ cargo bench -p trit-host --bench session_scan
 
 `session_auto_cli` 覆盖 dry-run 不落盘、`--apply` 写出的 resume 会话（`turn_started` + `objective=resume <id>` + `max_steps=16`）、`--max-items` 截断与 0=不限、已完成会话不入选、目标被占用时顺延到 `.resume.N.jsonl` 而不覆盖、空根与缓存侧车。`session_callback_verify_cli` 覆盖未回填 `missing_delegation`、回填后 `ok`、child 重开后 `mismatch`（completed → incomplete）、parent 缺失只记 warning 不中断、默认 pretty / `--compact`、缓存参数与未知参数 fail closed。
 
-`remote_exec_protocol` 用原始 TCP 打 `remote-exec` 参考服务端，覆盖鉴权先于帧解码（缺/错 token 一律 401）、`/health` 同 Bearer 鉴权、非 POST 405、带 `Origin` 403、缺 `Content-Length` 411、声明超 `MAX_FRAME_BYTES` 413、单头行与头数量超限 431、慢滴流读超时 408、坏请求行/坏帧 400、幂等键必须等于帧里的 `task@epoch`、`/cancel` 需键且空体回 204、`--once` 只服务一个请求、宿主客户端带 token 可对接。`session_stream` 内联测试补 SSE 帧经 `read_sse_events` 回读、心跳/重连不下发事件、换行与引号只留在单行 `data`、`id=0` 与 `u64::MAX`、空 `tasks` 数组；`session_tool_turn` 补未满足判据不得报完成、同回合多工具调用计数、两轮共享同一会话。
+`remote_exec_protocol` 用原始 TCP 打 `remote-exec` 参考服务端，覆盖鉴权先于帧解码（缺/错 token 一律 401）、`/health` 同 Bearer 鉴权、非 POST 405、带 `Origin` 403、缺 `Content-Length` 411、声明超 `MAX_FRAME_BYTES` 413、单头行与头数量超限 431、慢滴流读超时 408、坏请求行/坏帧 400、幂等键必须等于帧里的 `task@epoch`、`/cancel` 需键且空体回 204、`--once` 只服务一个请求、宿主客户端带 token 可对接。`remote_ledger` 覆盖预算耗尽后 `Done` 回放仍可读（新键才 503）、占位租约不提前占预算、容量全被占位占满时拒绝新键而不丢在途租约、坏状态文件与坏尾部 fail closed 不启动空账本。`session_stream` 内联测试补 SSE 帧经 `read_sse_events` 回读、心跳/重连不下发事件、换行与引号只留在单行 `data`、`id=0` 与 `u64::MAX`、空 `tasks` 数组；`session_tool_turn` 补未满足判据不得报完成、同回合多工具调用计数、两轮共享同一会话。`session_chat` 补事实中的伪角色文本不越出单条 user 消息、事实正好 8000 字符不截断/多一字补省略号、历史被裁剪后事实仍在其后且前缀不变、`max_history=0` 只留 system 与本轮输入。
 
 ## 9. 当前边界
 
