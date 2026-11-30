@@ -208,6 +208,28 @@ mod tests {
     }
 
     #[test]
+    fn empty_completion_claim_is_not_reported_as_completed() {
+        let (runner, root) = runner(vec![Proposal {
+            tool_calls: vec![ToolRequest::write("w1", "write_file", "a.txt", "v1")],
+            completion: Some(ClaimRequest {
+                criteria: Vec::new(),
+            }),
+            usage: HostUsage::default(),
+            text: Some("都做完了".into()),
+            ..Proposal::default()
+        }]);
+        let report = runner.run_turn("write a.txt").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("a.txt")).unwrap(),
+            "v1"
+        );
+        assert_eq!(report.text, "都做完了");
+        assert_eq!(report.tool_calls, 1);
+        assert!(!report.completed, "零条 criterion 的完成声明不能被判为完成");
+    }
+
+    #[test]
     fn sequential_turns_share_one_session() {
         let (runner, root) = runner(vec![
             proposal("v1", Some("第一轮")),

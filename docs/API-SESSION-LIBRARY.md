@@ -243,7 +243,9 @@
    （`ToolTurnReport { text, steps, completed, tool_calls }`）；
 2. 交互模型：`ChatDriver` 收到 `ChatTurnRequest.facts`，把事实作为一条独立 user 消息
    放在最近历史之后、本轮输入之前（前缀保持稳定，供应商的前缀缓存不被每轮事实打断），
-   再生成回复并跑检测。事实超过 8000 字截断（`MAX_FACTS_CHARS`）。
+   再生成回复并跑检测。事实超过 8000 字截断（`MAX_FACTS_CHARS`）；即使事实采用
+   干活模型的自然语言文本，也附一行宿主判定（`完成=…；步数=…；工具调用=…`），
+   避免把模型自述当成完成状态。
 
 工具回合失败按 `chat_failed` 502 处理，不生成回复；交互话术不写进干活模型的回合上下文。
 

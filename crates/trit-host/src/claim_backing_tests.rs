@@ -419,3 +419,65 @@ fn out_of_scope_write_refutes_even_when_declared_paths_are_inside() {
         "回执里出现越界写入时，即使声明路径在范围内也不能通过"
     );
 }
+
+#[test]
+fn failed_write_receipt_with_a_path_cannot_back_a_diff() {
+    let receipts = vec![ToolOutcome {
+        call_id: "a".to_owned(),
+        tool: "write_file".to_owned(),
+        command: None,
+        passed: false,
+        assertions: 0,
+        written_paths: vec!["src/lib.rs".to_owned()],
+        in_doubt: false,
+        output: "partial write".into(),
+    }];
+    let claim = judged(
+        "c1",
+        CriterionKind::Diff {
+            paths: vec!["src/lib.rs".to_owned()],
+        },
+        &receipts,
+    );
+    assert!(
+        !claim.backed,
+        "工具失败却记录了路径时，只能说明可能写了一半，不能证明改完"
+    );
+    assert!(!claim.passed);
+}
+
+#[test]
+fn receipt_without_a_call_id_is_not_evidence() {
+    let receipts = vec![
+        shell("", "cargo test", true, 5, false),
+        ToolOutcome {
+            call_id: String::new(),
+            tool: "write_file".to_owned(),
+            command: None,
+            passed: true,
+            assertions: 0,
+            written_paths: vec!["src/lib.rs".to_owned()],
+            in_doubt: false,
+            output: String::new(),
+        },
+    ];
+    let verification = judged(
+        "c1",
+        CriterionKind::Verification {
+            command: "cargo test".to_owned(),
+        },
+        &receipts,
+    );
+    assert!(!verification.backed, "没有来源 call_id 的执行不算证据");
+    assert!(!verification.passed);
+
+    let diff = judged(
+        "c2",
+        CriterionKind::Diff {
+            paths: vec!["src/lib.rs".to_owned()],
+        },
+        &receipts,
+    );
+    assert!(!diff.backed, "没有来源 call_id 的写入不算证据");
+    assert!(!diff.passed);
+}
