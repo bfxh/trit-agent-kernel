@@ -660,6 +660,11 @@ impl ReasonixWireProvider {
 
 impl Provider for ReasonixWireProvider {
     fn complete(&mut self, _request: &ProviderRequest) -> Result<ProviderResponse, AgentError> {
+        if self.finished {
+            return Err(AgentError::Provider(
+                "reasonix wire replay is exhausted".into(),
+            ));
+        }
         let mut text = String::new();
         let mut reasoning = String::new();
         let mut tool_calls = Vec::new();
