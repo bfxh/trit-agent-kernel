@@ -872,6 +872,7 @@ mod tests {
             tool: "write_file".into(),
             command: None,
             passed,
+            exit_code: None,
             assertions: 0,
             written_paths: vec!["src/a.py".into()],
             in_doubt: false,

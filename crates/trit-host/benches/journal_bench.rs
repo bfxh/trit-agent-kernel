@@ -47,6 +47,7 @@ fn outcome(index: usize) -> ToolOutcome {
         tool: "write_file".into(),
         command: None,
         passed: true,
+        exit_code: None,
         assertions: 0,
         written_paths: vec![format!("file_{index:03}.txt")],
         in_doubt: false,

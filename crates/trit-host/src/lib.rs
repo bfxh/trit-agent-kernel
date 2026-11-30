@@ -17,7 +17,7 @@ use trit_orch::{
 };
 use trit_reasonix::{
     AdapterError, ClaimRequest, CompletionClaim, CompletionJudgment, CriterionClaim, CriterionKind,
-    DiffEvidence, HostToolCall, HostUsage, TurnSpec, judge_completion,
+    DiffEvidence, HostToolCall, HostUsage, TurnSpec, VerificationQuestion, judge_completion,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -235,6 +235,10 @@ pub struct ToolOutcome {
     pub passed: bool,
     #[serde(default)]
     pub assertions: u32,
+    /// 宿主观察到的进程退出码。非命令型工具、或宿主无法判定退出状态时为 `None`。
+    /// 完成声明只接受 `Some(0)` 作为「命令真的成功」的证据。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
     #[serde(default)]
     pub written_paths: Vec<String>,
     /// 执行结果不明（超时 / 断流）：既不能算成功，也不能算未发生。
@@ -930,6 +934,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                         tool: request.tool.clone(),
                         command: request.command.clone(),
                         passed: false,
+                        exit_code: None,
                         assertions: 0,
                         written_paths: Vec::new(),
                         in_doubt: true,
@@ -1281,6 +1286,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                             tool: request.tool.clone(),
                             command: request.command.clone(),
                             passed: false,
+                            exit_code: None,
                             assertions: 0,
                             written_paths: Vec::new(),
                             in_doubt: true,
@@ -1583,55 +1589,89 @@ fn back_claim_with_journal(
         .filter(|outcome| outcome.tool != "move_path")
         .flat_map(|outcome| outcome.written_paths.iter())
         .any(|path| !declared.contains(path.as_str()));
+    let mut used_verification_calls: BTreeSet<String> = BTreeSet::new();
+    let mut criteria = Vec::with_capacity(claim.criteria.len());
+    for criterion in &claim.criteria {
+        let mut question = None;
+        let (backed, passed, conflicted) = match &criterion.kind {
+            CriterionKind::Manual => (false, false, false),
+            CriterionKind::Verification { command, call_id } => {
+                // 一问一回执：已经回答过别的 criterion 的调用不再复用，避免同一次
+                // 执行的输出同时为多条声明自证。
+                let answer = verification_backing(
+                    command,
+                    call_id.as_deref(),
+                    receipts,
+                    &used_verification_calls,
+                );
+                used_verification_calls.extend(answer.answered_by.iter().cloned());
+                let (backed, passed, conflicted) =
+                    (answer.backed, answer.passed, answer.conflicted);
+                question = Some(VerificationQuestion {
+                    question: verification_question(command),
+                    answer: answer.answer,
+                    answered_by: answer.answered_by,
+                });
+                (backed, passed, conflicted)
+            }
+            CriterionKind::Diff { paths, evidence } => {
+                let (backed, passed) =
+                    diff_backing(paths, evidence, receipts, scope, evidence_root);
+                // 账本里还有未闭合的写操作压在声明路径上：完成声明与账本冲突，
+                // 必须进 Conflicted，不能靠其余通过项把整单裁决抬成 Complete。
+                if journal.is_some_and(|report| journal_conflicts(paths, report)) {
+                    (true, false, true)
+                } else if has_unreported_write && passed {
+                    // 漏报写入时，已经「通过」的 diff 降为冲突：文件确实写了，
+                    // 但完成声明不完整。
+                    (true, false, false)
+                } else {
+                    (backed, passed, false)
+                }
+            }
+        };
+        criteria.push(CriterionClaim {
+            id: criterion.id.clone(),
+            kind: criterion.kind.clone(),
+            backed,
+            passed,
+            conflicted,
+            question,
+        });
+    }
     CompletionClaim {
         task: task.to_owned(),
-        criteria: claim
-            .criteria
-            .iter()
-            .map(|criterion| {
-                let (backed, passed, conflicted) = match &criterion.kind {
-                    CriterionKind::Manual => (false, false, false),
-                    CriterionKind::Verification { command, call_id } => {
-                        verification_backing(command, call_id.as_deref(), receipts)
-                    }
-                    CriterionKind::Diff { paths, evidence } => {
-                        let (backed, passed) =
-                            diff_backing(paths, evidence, receipts, scope, evidence_root);
-                        // 账本里还有未闭合的写操作压在声明路径上：完成声明与账本冲突，
-                        // 必须进 Conflicted，不能靠其余通过项把整单裁决抬成 Complete。
-                        if journal.is_some_and(|report| journal_conflicts(paths, report)) {
-                            (true, false, true)
-                        } else if has_unreported_write && passed {
-                            // 漏报写入时，已经「通过」的 diff 降为冲突：文件确实写了，
-                            // 但完成声明不完整。
-                            (true, false, false)
-                        } else {
-                            (backed, passed, false)
-                        }
-                    }
-                };
-                CriterionClaim {
-                    id: criterion.id.clone(),
-                    kind: criterion.kind.clone(),
-                    backed,
-                    passed,
-                    conflicted,
-                }
-            })
-            .collect(),
+        criteria,
     }
 }
 
-/// 同一条命令可能被执行多次：按 `call_id` 去重后，全部回执都有真实断言且通过才背书。
-/// 既有通过又有失败时返回 `Conflicted`，不把失败洗成通过；只有失败则直接否证。
+/// 独立验证问题：不询问模型，只问宿主自己观察到的进程事实。
+fn verification_question(command: &str) -> String {
+    format!("命令「{command}」是否由宿主独立执行、以退出码 0 结束，并报告至少一条断言？")
+}
+
+/// `verification_backing` 的完整答案；`answer` 直接进入 criterion 的验证问题。
+struct VerificationBacking {
+    backed: bool,
+    passed: bool,
+    conflicted: bool,
+    answer: Ternary,
+    answered_by: Vec<String>,
+}
+
+/// 同一条命令可能被执行多次：按 `call_id` 去重后，全部回执都有真实断言、真实
+/// 退出码 0 且通过才背书。既有通过又有失败时返回 `Conflicted`，不把失败洗成通过；
+/// 只有失败则直接否证；缺少退出码（或退出码与 `passed` 不一致）保持未定。
 fn verification_backing(
     command: &str,
     required_call_id: Option<&str>,
     receipts: &[ToolOutcome],
-) -> (bool, bool, bool) {
+    used_call_ids: &BTreeSet<String>,
+) -> VerificationBacking {
     let matches: Vec<&ToolOutcome> = receipts
         .iter()
         .filter(|outcome| !outcome.call_id.trim().is_empty())
+        .filter(|outcome| !used_call_ids.contains(&outcome.call_id))
         .filter(|outcome| required_call_id.is_none_or(|id| outcome.call_id == id))
         .filter(|outcome| outcome.command.as_deref() == Some(command))
         .collect();
@@ -1642,19 +1682,65 @@ fn verification_backing(
             distinct.push(outcome);
         }
     }
+    let mut answered_by: Vec<String> = distinct
+        .iter()
+        .map(|outcome| outcome.call_id.clone())
+        .collect();
+    answered_by.sort();
+    answered_by.dedup();
+    if distinct.is_empty() {
+        return VerificationBacking {
+            backed: false,
+            passed: false,
+            conflicted: false,
+            answer: Ternary::Unknown,
+            answered_by,
+        };
+    }
+    // 通过必须是「进程真的以 0 退出 + 非存疑 + 至少一条断言」；光有
+    // `passed=true` 而没有退出码只是模型/适配层自述，不能进入通过计数。
     let passes = distinct
         .iter()
-        .filter(|outcome| outcome.passed && !outcome.in_doubt && outcome.assertions > 0)
+        .filter(|outcome| {
+            outcome.passed
+                && !outcome.in_doubt
+                && outcome.assertions > 0
+                && outcome.exit_code == Some(0)
+        })
         .count();
     let failures = distinct
         .iter()
-        .filter(|outcome| !outcome.in_doubt && !outcome.passed)
+        .filter(|outcome| {
+            !outcome.in_doubt
+                && (!outcome.passed || outcome.exit_code.is_some_and(|code| code != 0))
+        })
         .count();
+    let ambiguous = distinct.len().saturating_sub(passes + failures);
     if failures > 0 {
-        return (true, false, passes > 0);
+        return VerificationBacking {
+            backed: true,
+            passed: false,
+            conflicted: passes > 0,
+            answer: if passes > 0 {
+                Ternary::Unknown
+            } else {
+                Ternary::False
+            },
+            answered_by,
+        };
     }
-    let proved = passes > 0 && passes == distinct.len();
-    (proved, proved, false)
+    let proved = passes > 0 && ambiguous == 0;
+    VerificationBacking {
+        backed: proved,
+        passed: proved,
+        conflicted: false,
+        answer: if proved {
+            Ternary::True
+        } else {
+            Ternary::Unknown
+        },
+        answered_by,
+    }
 }
 
 /// journal 里未闭合的写操作是否压在这条声明路径上。

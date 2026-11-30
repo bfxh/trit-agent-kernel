@@ -495,6 +495,7 @@ mod tests {
                 tool: request.tool.clone(),
                 command: request.command.clone(),
                 passed: true,
+                exit_code: None,
                 assertions: 0,
                 written_paths: request.paths.clone(),
                 in_doubt: false,

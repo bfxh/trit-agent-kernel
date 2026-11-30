@@ -382,6 +382,7 @@ impl ToolExecutor for ProbeTools {
             tool: request.tool.clone(),
             command: None,
             passed: true,
+            exit_code: None,
             assertions: 0,
             written_paths: Vec::new(),
             in_doubt: false,

@@ -321,6 +321,7 @@ mod tests {
             tool: "bash".into(),
             command: None,
             passed: true,
+            exit_code: None,
             assertions: 0,
             written_paths: Vec::new(),
             in_doubt: false,

@@ -1526,6 +1526,7 @@ mod tests {
                 tool: "write_file".into(),
                 command: None,
                 passed: true,
+                exit_code: None,
                 assertions: 0,
                 written_paths: vec!["a.txt".into()],
                 in_doubt: false,

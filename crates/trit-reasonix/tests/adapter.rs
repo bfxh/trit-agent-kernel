@@ -57,6 +57,7 @@ fn criterion(id: &str, backed: bool, passed: bool) -> CriterionClaim {
         backed,
         passed,
         conflicted: false,
+        question: None,
     }
 }
 
@@ -152,6 +153,7 @@ fn unbacked_and_manual_criteria_never_prove() {
                 backed: true,
                 passed: true,
                 conflicted: false,
+                question: None,
             },
         ],
     };
