@@ -1577,9 +1577,7 @@ fn back_claim_with_journal(
                 let (backed, passed, conflicted) = match &criterion.kind {
                     CriterionKind::Manual => (false, false, false),
                     CriterionKind::Verification { command, call_id } => {
-                        let (backed, passed) =
-                            verification_backing(command, call_id.as_deref(), receipts);
-                        (backed, passed, false)
+                        verification_backing(command, call_id.as_deref(), receipts)
                     }
                     CriterionKind::Diff { paths } => {
                         let (backed, passed) = diff_backing(paths, receipts, scope);
@@ -1608,29 +1606,39 @@ fn back_claim_with_journal(
     }
 }
 
-/// 同一条命令可能被执行多次：任一次真实失败即否证；任一次存疑或零断言都不足以背书。
+/// 同一条命令可能被执行多次：按 `call_id` 去重后，全部回执都有真实断言且通过才背书。
+/// 既有通过又有失败时返回 `Conflicted`，不把失败洗成通过；只有失败则直接否证。
 fn verification_backing(
     command: &str,
     required_call_id: Option<&str>,
     receipts: &[ToolOutcome],
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     let matches: Vec<&ToolOutcome> = receipts
         .iter()
         .filter(|outcome| !outcome.call_id.trim().is_empty())
         .filter(|outcome| required_call_id.is_none_or(|id| outcome.call_id == id))
         .filter(|outcome| outcome.command.as_deref() == Some(command))
         .collect();
-    if matches
-        .iter()
-        .any(|outcome| !outcome.in_doubt && !outcome.passed)
-    {
-        return (true, false);
+    // 同一次调用在日志里出现多次仍然只算一次，避免重复回执抬高一致率。
+    let mut distinct: Vec<&ToolOutcome> = Vec::new();
+    for outcome in matches {
+        if !distinct.iter().any(|seen| seen.call_id == outcome.call_id) {
+            distinct.push(outcome);
+        }
     }
-    let proved = !matches.is_empty()
-        && matches
-            .iter()
-            .all(|outcome| outcome.passed && !outcome.in_doubt && outcome.assertions > 0);
-    (proved, proved)
+    let passes = distinct
+        .iter()
+        .filter(|outcome| outcome.passed && !outcome.in_doubt && outcome.assertions > 0)
+        .count();
+    let failures = distinct
+        .iter()
+        .filter(|outcome| !outcome.in_doubt && !outcome.passed)
+        .count();
+    if failures > 0 {
+        return (true, false, passes > 0);
+    }
+    let proved = passes > 0 && passes == distinct.len();
+    (proved, proved, false)
 }
 
 /// journal 里未闭合的写操作是否压在这条声明路径上。
