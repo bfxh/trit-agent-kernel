@@ -711,6 +711,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         write_guard: None,
         resume,
         cancel: Some(cancel),
+        evidence_root: Some(workspace_root.clone()),
     };
     let scripted = match provider.as_str() {
         "scripted" => {
@@ -931,6 +932,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             .with_max_steps(max_steps)
             .with_context(context)
             .with_write_claim(write_claim.clone())
+            .with_evidence_root(Some(workspace_root.clone()))
             .with_cache_ledger(Arc::clone(&shared_cache_ledger));
         let outcome = if resume {
             let records = session.log().load()?;
@@ -969,6 +971,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .with_max_steps(max_steps)
                 .with_context(context)
                 .with_write_claim(write_claim.clone())
+                .with_evidence_root(Some(workspace_root.clone()))
                 .with_cache_ledger(Arc::clone(&shared_cache_ledger));
             let outcome = session.run_turn(&turn)?;
             let ledger = session.cache_ledger();
@@ -978,6 +981,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .with_max_steps(max_steps)
                 .with_context(context)
                 .with_write_claim(write_claim.clone())
+                .with_evidence_root(Some(workspace_root.clone()))
                 .with_cache_ledger(Arc::clone(&shared_cache_ledger));
             let outcome = host.run_turn(&turn)?;
             let ledger = host.cache_ledger().clone();
@@ -1006,6 +1010,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     .with_max_steps(max_steps)
                     .with_context(context)
                     .with_write_claim(write_claim.clone())
+                    .with_evidence_root(Some(workspace_root.clone()))
                     .with_cache_ledger(Arc::clone(&shared_cache_ledger));
                 let outcome = session.run_turn(&turn)?;
                 let ledger = session.cache_ledger();
@@ -1015,6 +1020,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     .with_max_steps(max_steps)
                     .with_context(context)
                     .with_write_claim(write_claim.clone())
+                    .with_evidence_root(Some(workspace_root.clone()))
                     .with_cache_ledger(Arc::clone(&shared_cache_ledger));
                 let outcome = host.run_turn(&turn)?;
                 let ledger = host.cache_ledger().clone();

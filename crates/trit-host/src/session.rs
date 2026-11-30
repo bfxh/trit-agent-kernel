@@ -683,6 +683,12 @@ impl<M: Model, T: ToolExecutor> Session<M, T> {
         self
     }
 
+    /// 把 workspace 根透传给完成裁决的文件证据校验。
+    pub fn with_evidence_root(mut self, root: Option<PathBuf>) -> Self {
+        self.host = self.host.with_evidence_root(root);
+        self
+    }
+
     pub fn state(&self) -> &SessionState {
         &self.state
     }

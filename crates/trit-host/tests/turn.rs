@@ -31,6 +31,7 @@ fn diff(id: &str, paths: &[&str]) -> CriterionRequest {
         id: id.into(),
         kind: CriterionKind::Diff {
             paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+            evidence: Vec::new(),
         },
     }
 }

@@ -60,6 +60,7 @@ fn proposal(id: &str, file: &str) -> Proposal {
                 id: "c1".into(),
                 kind: CriterionKind::Diff {
                     paths: vec![file.into()],
+                    evidence: Vec::new(),
                 },
             }],
         }),

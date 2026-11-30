@@ -45,7 +45,7 @@
 | 多回执一致 | 同一 criterion 的回执按 `call_id` 去重；全部通过且都有断言才背书，通过/失败混合返回 `Conflicted`，不会把失败洗成通过 | `crates/trit-host/src/lib.rs` 的 `verification_backing` |
 | 模型自述与宿主判定分离 | 交互模型收到的 `facts` 即使采用干活模型的文本，也必须附带 `完成=…；步数=…；工具调用=…` 的宿主判定 | `crates/trit-host/src/session_chat.rs` 的 `ToolTurnReport::facts` |
 | 工具批评（CRITIC） | verification 命令通过只读 `ToolRequest::verification` 执行；`read_only` 来自工具静态属性，模型参数不可自报 | `crates/trit-host/src/tools.rs`、`openai.rs` 的 `bash_read_only_argument_is_ignored` |
-| 引用定位 | `locator`（`Lx` / `Lx-Ly` / `text:<片段>`）校验证据文件的行号/片段；`sha256` 校验内容 | `crates/trit-orch/src/alignment.rs` |
+| 引用定位 | `locator`（`Lx` / `Lx-Ly` / `text:<片段>`）校验证据文件的行号/片段；`sha256` 校验内容。完成声明的 `Diff` criterion 也走同一套规则：配置 workspace 根后，每条路径默认必须有 `evidence` 条目 | `crates/trit-orch/src/alignment.rs` 的 `check_file_evidence`、`crates/trit-host/src/lib.rs` 的 `diff_backing` |
 | 状态对账 | write claim / lease / mutation journal：声称写过的必须有 `begin/finish`，崩溃后 `in_doubt` fail-closed | `crates/trit-host/src/permissions.rs`、`journal.rs` |
 | 审计轨迹 | `TraceEvent` 双时间（`event_time` / `observed_at`）、因果边、缺口、重放；`TraceEventStore` 目录锁串行化 | `crates/trit-orch/src/trace.rs`、`trace_store.rs` |
 | 上下文复用信号 | `CacheLedger` 校准 prefix 命中率；`hit_potential` 三值化；低命中触发 `LowCacheHit` 选批压力 | `crates/trit-host/src/context_layers.rs` |
@@ -57,8 +57,17 @@
 
 1. **criterion 级回执强制**：每个 `Verification` / `Diff` criterion 至少一条宿主回执；`Manual`
    永远只进 `Inconclusive`（已有，保持）。
-2. **引用定位默认化**：对「文件存在 / 行号 / 片段」类证据，默认要求 `locator` 或 `sha256`，
-   缺定位的 claim 降为 `Unknown`。
+2. **引用定位默认化**（已落地，需配置 workspace 根）：`Diff` criterion 的每条 `paths`
+   必须在 `evidence` 里有对应条目，且至少给 `locator` 或 `sha256`；宿主按 workspace 根
+   复算行号/片段/哈希，缺失或与磁盘不符分别降为 `Unknown` / `Refuted`；重复的
+   `evidence` 不能顶替另一条路径的证据。CLI/headless/fleet 通过
+   `HeadlessConfig::evidence_root`、`Session::with_evidence_root` 或
+   `AgentHost::with_evidence_root` 传入 workspace；未配置根的纯内存宿主保留旧的
+   “只核对写入回执”行为，带 `evidence` 但没有根时保持 `Unknown`。测试见
+   `claim_backing_tests.rs` 的 `diff_locator_matching_disk_backs_claim` /
+   `diff_without_evidence_is_unknown_when_root_is_configured` /
+   `diff_with_wrong_sha_refutes_claim` / `diff_with_missing_text_locator_refutes_claim` /
+   `diff_duplicate_evidence_cannot_cover_another_path`。
 3. **回执来源校验**（已落地）：claim 的 criterion 必须来自 `ToolRequest` 回执；
    没有 `call_id` 的回执不进入背书，diff 只认成功且非存疑的写回执。`Verification`
    还可带可选 `call_id`，绑定到指定那次调用；省略时保持按命令文本匹配。默认本地工具
@@ -95,8 +104,8 @@
 
 10. **反幻觉 golden 集**：空 `Diff`、零断言、空 criterion、超时、断流、`conflicted`、低缓存命中、
     工具输出与 claim 不一致、失败写回执带路径、无来源 `call_id`、`call_id` 绑定到别的调用、
-    `echo` 伪造的 `cargo test` 摘要、错误上下文（PhD 风格）等反例，
-    断言 `Refuted` / `Unknown` / 未完成。
+    `echo` 伪造的 `cargo test` 摘要、Diff 缺 `evidence`、定位越界、哈希不符、错误上下文
+    （PhD 风格）等反例，断言 `Refuted` / `Unknown` / 未完成。
 11. **缓存命中测试**：命中率边界、窗口截断、置信阈值、空窗口、精确/估计样本分离
     （见 `crates/trit-host/tests/context_layers.rs`）。
 

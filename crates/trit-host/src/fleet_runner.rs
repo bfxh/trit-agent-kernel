@@ -93,6 +93,7 @@ where
             write_guard: None,
             resume: false,
             cancel: None,
+            evidence_root: Some(self.workspace.root.clone()),
         };
         let outcome = run_headless(turn_spec_from_task(task), (self.model)(task), config)
             .map_err(|error| error.to_string())?;

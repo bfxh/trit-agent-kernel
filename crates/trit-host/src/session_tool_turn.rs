@@ -84,6 +84,7 @@ mod tests {
                     id: "c1".into(),
                     kind: CriterionKind::Diff {
                         paths: vec!["a.txt".into()],
+                        evidence: Vec::new(),
                     },
                 }],
             }),
@@ -161,6 +162,7 @@ mod tests {
                     id: "c1".into(),
                     kind: CriterionKind::Diff {
                         paths: vec!["missing.txt".into()],
+                        evidence: Vec::new(),
                     },
                 }],
             }),
@@ -190,6 +192,7 @@ mod tests {
                     id: "c1".into(),
                     kind: CriterionKind::Diff {
                         paths: vec!["a.txt".into()],
+                        evidence: Vec::new(),
                     },
                 }],
             }),

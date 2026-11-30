@@ -18,7 +18,7 @@ use crate::{
     AgentError, CacheObservation, ContextReceipt, PrefixSignal, Provider, ProviderRequest,
     ProviderResponse, ToolRequest, ToolSpec,
 };
-use trit_reasonix::{ClaimRequest, CriterionKind, CriterionRequest, HostUsage};
+use trit_reasonix::{ClaimRequest, CriterionKind, CriterionRequest, DiffEvidence, HostUsage};
 
 /// 推理（thinking）控制。
 ///
@@ -744,6 +744,8 @@ pub(crate) fn build_request_body(config: &OpenAiConfig, request: &ProviderReques
         "{}\n\nYou are a headless coding agent. Use the provided tools. \
          Only claim completion with complete_subtask. Every criterion must be backed \
          by a tool result (a command that ran or paths that were written). \
+         For diff criteria, every path must also appear in `evidence` with a locator \
+         (`Lx`, `Lx-Ly` or `text:<snippet>`) or a sha256; the host checks it against the file.\
          Manual notes are never evidence.",
         request.brief.render()
     );
@@ -886,6 +888,18 @@ pub(crate) fn tool_schemas(tools: &[ToolSpec]) -> Vec<Value> {
                                         "paths": {
                                             "type": "array",
                                             "items": {"type": "string"}
+                                        },
+                                        "evidence": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "path": {"type": "string"},
+                                                    "locator": {"type": "string"},
+                                                    "sha256": {"type": "string"}
+                                                },
+                                                "required": ["path"]
+                                            }
                                         }
                                     },
                                     "required": ["id", "kind"]
@@ -1176,7 +1190,32 @@ fn parse_claim(arguments: &Value, call_id: &str) -> Result<ClaimRequest, AgentEr
                         .filter_map(Value::as_str)
                         .map(str::to_owned)
                         .collect();
-                    CriterionKind::Diff { paths }
+                    let evidence = criterion
+                        .get("evidence")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|item| {
+                                    let path = item.get("path")?.as_str()?.to_owned();
+                                    Some(DiffEvidence {
+                                        path,
+                                        locator: item
+                                            .get("locator")
+                                            .and_then(Value::as_str)
+                                            .filter(|value| !value.trim().is_empty())
+                                            .map(str::to_owned),
+                                        sha256: item
+                                            .get("sha256")
+                                            .and_then(Value::as_str)
+                                            .filter(|value| !value.trim().is_empty())
+                                            .map(str::to_owned),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    CriterionKind::Diff { paths, evidence }
                 }
                 "manual" => CriterionKind::Manual,
                 other => {
@@ -1535,7 +1574,7 @@ mod tests {
             "choices": [{"message": {"tool_calls": [
                 {"id": "call-1", "function": {
                     "name": "complete_subtask",
-                    "arguments": "{\"criteria\":[{\"id\":\"c1\",\"kind\":\"verification\",\"command\":\"cargo test\",\"call_id\":\"call-1\"},{\"id\":\"c2\",\"kind\":\"diff\",\"paths\":[\"a.rs\"]},{\"id\":\"c3\",\"kind\":\"manual\"}]}"
+                    "arguments": "{\"criteria\":[{\"id\":\"c1\",\"kind\":\"verification\",\"command\":\"cargo test\",\"call_id\":\"call-1\"},{\"id\":\"c2\",\"kind\":\"diff\",\"paths\":[\"a.rs\"],\"evidence\":[{\"path\":\"a.rs\",\"locator\":\"L1-L2\"}]},{\"id\":\"c3\",\"kind\":\"manual\"}]}"
                 }}
             ]}}]
         }"#;
@@ -1545,6 +1584,11 @@ mod tests {
         assert!(matches!(
             &completion.criteria[0].kind,
             CriterionKind::Verification { call_id: Some(call_id), .. } if call_id == "call-1"
+        ));
+        assert!(matches!(
+            &completion.criteria[1].kind,
+            CriterionKind::Diff { evidence, .. }
+                if evidence.len() == 1 && evidence[0].locator.as_deref() == Some("L1-L2")
         ));
         assert!(response.usage.estimated, "missing usage is estimated");
     }

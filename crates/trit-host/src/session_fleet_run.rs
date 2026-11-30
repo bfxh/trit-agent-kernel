@@ -348,6 +348,7 @@ fn execute_once(
             resume: matches!(action, SessionAction::Resume),
             // 运行中的任务也要响应 Ctrl-C：主循环在步骤与工具边界检查。
             cancel: Some(cancel.clone()),
+            evidence_root: Some(workspace.clone()),
         };
         let outcome = run_headless(turn_spec_from_task(task), model, headless)
             .map_err(|error| error.to_string())?;

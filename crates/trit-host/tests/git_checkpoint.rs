@@ -107,6 +107,7 @@ fn proposal() -> Proposal {
                 id: "c1".into(),
                 kind: CriterionKind::Diff {
                     paths: vec!["a.txt".into()],
+                    evidence: Vec::new(),
                 },
             }],
         }),

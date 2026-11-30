@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use trit_host::{ProcessSpec, Proposal, RestartPolicy, SupervisorConfig, ToolRequest};
-use trit_reasonix::{ClaimRequest, CriterionKind, CriterionRequest, HostUsage};
+use trit_reasonix::{ClaimRequest, CriterionKind, CriterionRequest, DiffEvidence, HostUsage};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let mut path = std::env::temp_dir();
@@ -104,6 +104,11 @@ fn cli_exposes_and_executes_mcp_tools() {
                     id: "c1".into(),
                     kind: CriterionKind::Diff {
                         paths: vec!["a.txt".into()],
+                        evidence: vec![DiffEvidence {
+                            path: "a.txt".into(),
+                            locator: Some("L1".into()),
+                            sha256: None,
+                        }],
                     },
                 }],
             }),
@@ -185,6 +190,11 @@ fn cli_executes_native_search_tools() {
                     id: "c1".into(),
                     kind: CriterionKind::Diff {
                         paths: vec!["a.txt".into()],
+                        evidence: vec![DiffEvidence {
+                            path: "a.txt".into(),
+                            locator: Some("L1".into()),
+                            sha256: None,
+                        }],
                     },
                 }],
             }),
@@ -267,6 +277,11 @@ fn cli_starts_supervised_gateway_and_reports_it() {
                 id: "c1".into(),
                 kind: CriterionKind::Diff {
                     paths: vec!["a.txt".into()],
+                    evidence: vec![DiffEvidence {
+                        path: "a.txt".into(),
+                        locator: Some("L1".into()),
+                        sha256: None,
+                    }],
                 },
             }],
         }),

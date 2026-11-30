@@ -1566,6 +1566,19 @@ impl HasId for NonGoal {
     }
 }
 
+/// 宿主验完成声明里的文件证据：路径必须在 root 内，sha256/locator 与磁盘一致。
+///
+/// 供 `trit-host` 在 Diff criterion 上复用同一套安全路径与定位规则；调用方拿到
+/// `(code, message)` 后按“证据与声明不符”处理，而不是静默放行。
+pub fn check_file_evidence(
+    root: &Path,
+    rel: &str,
+    sha256: Option<&str>,
+    locator: Option<&str>,
+) -> Result<(), (String, String)> {
+    checked_file(root, rel, sha256, locator, "evidence").map(|_| ())
+}
+
 fn checked_file(
     root: &Path,
     rel: &str,
