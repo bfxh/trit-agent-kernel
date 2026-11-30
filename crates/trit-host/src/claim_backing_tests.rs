@@ -54,6 +54,33 @@ fn judged_scoped(
         .expect("criterion")
 }
 
+fn judged_with_root(
+    id: &str,
+    kind: CriterionKind,
+    receipts: &[ToolOutcome],
+    root: &std::path::Path,
+) -> CriterionClaim {
+    let request = ClaimRequest {
+        criteria: vec![CriterionRequest {
+            id: id.to_owned(),
+            kind,
+        }],
+    };
+    back_claim_with_journal(&request, "task", receipts, None, None, Some(root))
+        .criteria
+        .into_iter()
+        .next()
+        .expect("criterion")
+}
+
+fn diff_evidence(path: &str, locator: Option<&str>, sha256: Option<&str>) -> DiffEvidence {
+    DiffEvidence {
+        path: path.to_owned(),
+        locator: locator.map(str::to_owned),
+        sha256: sha256.map(str::to_owned),
+    }
+}
+
 #[test]
 fn verification_criterion_can_bind_to_a_specific_call() {
     let receipts = vec![
@@ -221,7 +248,14 @@ fn manual_never_backs_itself() {
 
 #[test]
 fn empty_diff_paths_cannot_back_a_claim() {
-    let claim = judged("c1", CriterionKind::Diff { paths: Vec::new() }, &[]);
+    let claim = judged(
+        "c1",
+        CriterionKind::Diff {
+            paths: Vec::new(),
+            evidence: Vec::new(),
+        },
+        &[],
+    );
     assert!(!claim.backed, "空路径清单不能自证");
     assert!(!claim.passed);
 }
@@ -236,11 +270,126 @@ fn written_paths_back_a_diff_claim() {
         "c1",
         CriterionKind::Diff {
             paths: vec!["src/lib.rs".to_owned(), "src/b.rs".to_owned()],
+            evidence: Vec::new(),
         },
         &receipts,
     );
     assert!(claim.backed);
     assert!(claim.passed);
+}
+
+#[test]
+fn diff_locator_matching_disk_backs_claim() {
+    let root = trit_test_support::TempDir::new("claim-locator").unwrap();
+    std::fs::create_dir_all(root.path().join("src")).unwrap();
+    std::fs::write(root.path().join("src/a.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+    let receipts = vec![write("a", "src/a.rs", false)];
+    let claim = judged_with_root(
+        "c1",
+        CriterionKind::Diff {
+            paths: vec!["src/a.rs".to_owned()],
+            evidence: vec![diff_evidence("src/a.rs", Some("L2-L2"), None)],
+        },
+        &receipts,
+        root.path(),
+    );
+    assert!(claim.backed, "定位命中时应有证据");
+    assert!(claim.passed);
+}
+
+#[test]
+fn diff_without_evidence_is_unknown_when_root_is_configured() {
+    let root = trit_test_support::TempDir::new("claim-no-anchor").unwrap();
+    std::fs::create_dir_all(root.path().join("src")).unwrap();
+    std::fs::write(root.path().join("src/a.rs"), "fn a() {}\n").unwrap();
+    let receipts = vec![write("a", "src/a.rs", false)];
+    let claim = judged_with_root(
+        "c1",
+        CriterionKind::Diff {
+            paths: vec!["src/a.rs".to_owned()],
+            evidence: Vec::new(),
+        },
+        &receipts,
+        root.path(),
+    );
+    assert!(!claim.backed, "有 workspace 根时缺定位/哈希不能背书");
+    assert!(!claim.passed);
+}
+
+#[test]
+fn diff_with_wrong_sha_refutes_claim() {
+    let root = trit_test_support::TempDir::new("claim-bad-sha").unwrap();
+    std::fs::create_dir_all(root.path().join("src")).unwrap();
+    std::fs::write(root.path().join("src/a.rs"), "fn a() {}\n").unwrap();
+    let receipts = vec![write("a", "src/a.rs", false)];
+    let claim = judged_with_root(
+        "c1",
+        CriterionKind::Diff {
+            paths: vec!["src/a.rs".to_owned()],
+            evidence: vec![diff_evidence("src/a.rs", None, Some(&"0".repeat(64)))],
+        },
+        &receipts,
+        root.path(),
+    );
+    assert!(claim.backed, "写回执存在");
+    assert!(!claim.passed, "sha256 与磁盘不符必须否证");
+}
+
+#[test]
+fn diff_with_missing_text_locator_refutes_claim() {
+    let root = trit_test_support::TempDir::new("claim-bad-locator").unwrap();
+    std::fs::create_dir_all(root.path().join("src")).unwrap();
+    std::fs::write(root.path().join("src/a.rs"), "fn a() {}\n").unwrap();
+    let receipts = vec![write("a", "src/a.rs", false)];
+    let claim = judged_with_root(
+        "c1",
+        CriterionKind::Diff {
+            paths: vec!["src/a.rs".to_owned()],
+            evidence: vec![diff_evidence("src/a.rs", Some("text:not-there"), None)],
+        },
+        &receipts,
+        root.path(),
+    );
+    assert!(claim.backed);
+    assert!(!claim.passed, "片段未出现必须否证");
+}
+
+#[test]
+fn diff_duplicate_evidence_cannot_cover_another_path() {
+    let root = trit_test_support::TempDir::new("claim-dup-anchor").unwrap();
+    std::fs::create_dir_all(root.path().join("src")).unwrap();
+    std::fs::write(root.path().join("src/a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(root.path().join("src/b.rs"), "fn b() {}\n").unwrap();
+    let receipts = vec![write("a", "src/a.rs", false), write("b", "src/b.rs", false)];
+    let claim = judged_with_root(
+        "c1",
+        CriterionKind::Diff {
+            paths: vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()],
+            evidence: vec![
+                diff_evidence("src/a.rs", Some("L1"), None),
+                diff_evidence("src/a.rs", Some("L1"), None),
+            ],
+        },
+        &receipts,
+        root.path(),
+    );
+    assert!(!claim.backed, "重复锚点不能替代缺失路径的证据");
+    assert!(!claim.passed);
+}
+
+#[test]
+fn diff_evidence_without_root_is_unknown() {
+    let receipts = vec![write("a", "src/a.rs", false)];
+    let claim = judged(
+        "c1",
+        CriterionKind::Diff {
+            paths: vec!["src/a.rs".to_owned()],
+            evidence: vec![diff_evidence("src/a.rs", Some("L1"), None)],
+        },
+        &receipts,
+    );
+    assert!(!claim.backed, "没有根就复算不了，不能默认通过");
+    assert!(!claim.passed);
 }
 
 #[test]
@@ -250,6 +399,7 @@ fn underreported_write_refutes_a_passing_diff_claim() {
         "c1",
         CriterionKind::Diff {
             paths: vec!["src/a.rs".to_owned()],
+            evidence: Vec::new(),
         },
         &receipts,
     );
@@ -269,12 +419,14 @@ fn declaring_every_write_across_diff_criteria_still_passes() {
                 id: "c1".to_owned(),
                 kind: CriterionKind::Diff {
                     paths: vec!["src/a.rs".to_owned()],
+                    evidence: Vec::new(),
                 },
             },
             CriterionRequest {
                 id: "c2".to_owned(),
                 kind: CriterionKind::Diff {
                     paths: vec!["src/b.rs".to_owned()],
+                    evidence: Vec::new(),
                 },
             },
         ],
@@ -318,6 +470,7 @@ fn move_receipts_are_not_treated_as_unreported() {
         "c1",
         CriterionKind::Diff {
             paths: vec!["src/b.rs".to_owned()],
+            evidence: Vec::new(),
         },
         &receipts,
     );
@@ -335,6 +488,7 @@ fn in_doubt_write_keeps_diff_unknown() {
         "c1",
         CriterionKind::Diff {
             paths: vec!["src/lib.rs".to_owned()],
+            evidence: Vec::new(),
         },
         &receipts,
     );
@@ -378,7 +532,7 @@ fn judged_with_journal(
             kind,
         }],
     };
-    back_claim_with_journal(&request, "task", receipts, None, Some(journal))
+    back_claim_with_journal(&request, "task", receipts, None, Some(journal), None)
         .criteria
         .into_iter()
         .next()
@@ -393,6 +547,7 @@ fn unclosed_journal_write_on_declared_path_conflicts() {
         "c1",
         CriterionKind::Diff {
             paths: vec!["src/lib.rs".to_owned()],
+            evidence: Vec::new(),
         },
         &receipts,
         &journal,
@@ -413,6 +568,7 @@ fn unclosed_journal_write_elsewhere_does_not_block_other_paths() {
         "c1",
         CriterionKind::Diff {
             paths: vec!["src/lib.rs".to_owned()],
+            evidence: Vec::new(),
         },
         &receipts,
         &journal,
@@ -462,6 +618,7 @@ fn diff_inside_write_scope_still_passes() {
         "c1",
         CriterionKind::Diff {
             paths: vec!["src/lib.rs".to_owned()],
+            evidence: Vec::new(),
         },
         &receipts,
         Some(&write_scope),
@@ -478,6 +635,7 @@ fn diff_declared_outside_write_scope_is_refuted() {
         "c1",
         CriterionKind::Diff {
             paths: vec!["docs/x.md".to_owned()],
+            evidence: Vec::new(),
         },
         &receipts,
         Some(&write_scope),
@@ -497,6 +655,7 @@ fn out_of_scope_write_refutes_even_when_declared_paths_are_inside() {
         "c1",
         CriterionKind::Diff {
             paths: vec!["src/lib.rs".to_owned()],
+            evidence: Vec::new(),
         },
         &receipts,
         Some(&write_scope),
@@ -524,6 +683,7 @@ fn failed_write_receipt_with_a_path_cannot_back_a_diff() {
         "c1",
         CriterionKind::Diff {
             paths: vec!["src/lib.rs".to_owned()],
+            evidence: Vec::new(),
         },
         &receipts,
     );
@@ -564,6 +724,7 @@ fn receipt_without_a_call_id_is_not_evidence() {
         "c2",
         CriterionKind::Diff {
             paths: vec!["src/lib.rs".to_owned()],
+            evidence: Vec::new(),
         },
         &receipts,
     );

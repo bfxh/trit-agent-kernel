@@ -36,7 +36,7 @@ fn script(name: &str, path: &str) -> PathBuf {
         std::process::id()
     ));
     let body = format!(
-        r#"[{{"tool_calls":[{{"call_id":"w1","tool":"write_file","read_only":false,"paths":["{path}"],"content":"y"}}]}},{{"completion":{{"criteria":[{{"id":"c1","kind":{{"kind":"diff","paths":["{path}"]}}}}]}}}}]"#
+        r#"[{{"tool_calls":[{{"call_id":"w1","tool":"write_file","read_only":false,"paths":["{path}"],"content":"y"}}]}},{{"completion":{{"criteria":[{{"id":"c1","kind":{{"kind":"diff","paths":["{path}"],"evidence":[{{"path":"{path}","locator":"L1"}}]}}}}]}}}}]"#
     );
     fs::write(&file, body).unwrap();
     file
@@ -48,7 +48,7 @@ fn script_move(name: &str, from: &str, to: &str) -> PathBuf {
         std::process::id()
     ));
     let body = format!(
-        r#"[{{"tool_calls":[{{"call_id":"m1","tool":"move_path","read_only":false,"paths":["{from}","{to}"]}}]}},{{"completion":{{"criteria":[{{"id":"c1","kind":{{"kind":"diff","paths":["{to}"]}}}}]}}}}]"#
+        r#"[{{"tool_calls":[{{"call_id":"m1","tool":"move_path","read_only":false,"paths":["{from}","{to}"]}}]}},{{"completion":{{"criteria":[{{"id":"c1","kind":{{"kind":"diff","paths":["{to}"],"evidence":[{{"path":"{to}","locator":"L1"}}]}}}}]}}}}]"#
     );
     fs::write(&file, body).unwrap();
     file

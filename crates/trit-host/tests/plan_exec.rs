@@ -81,6 +81,7 @@ fn plan_is_handed_to_a_fresh_executor_session() {
                     id: "c1".into(),
                     kind: CriterionKind::Diff {
                         paths: vec!["src/a.txt".into()],
+                        evidence: Vec::new(),
                     },
                 }],
             }),

@@ -51,6 +51,7 @@ fn proposal() -> Proposal {
                 id: "c1".into(),
                 kind: CriterionKind::Diff {
                     paths: vec!["a.txt".into()],
+                    evidence: Vec::new(),
                 },
             }],
         }),
@@ -89,6 +90,7 @@ fn config(root: &std::path::Path, session: Option<PathBuf>) -> HeadlessConfig {
         write_guard: None,
         resume: false,
         cancel: None,
+        evidence_root: None,
     }
 }
 
@@ -563,6 +565,7 @@ fn headless_resume_continues_without_a_new_turn_start() {
                     id: "c1".into(),
                     kind: CriterionKind::Diff {
                         paths: vec!["a.txt".into()],
+                        evidence: Vec::new(),
                     },
                 }],
             }),
@@ -631,6 +634,7 @@ fn completion(paths: &[&str]) -> Proposal {
                 id: "c1".into(),
                 kind: CriterionKind::Diff {
                     paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+                    evidence: Vec::new(),
                 },
             }],
         }),

@@ -48,6 +48,17 @@ impl HostUsage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffEvidence {
+    pub path: String,
+    /// 行号/片段定位：`Lx`、`Lx-Ly` 或 `text:<片段>`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<String>,
+    /// 文件内容哈希；与 locator 至少给一个（宿主配置了 workspace 时强制）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum CriterionKind {
     Verification {
@@ -58,6 +69,9 @@ pub enum CriterionKind {
     },
     Diff {
         paths: Vec<String>,
+        /// 每条路径的定位/哈希证据；宿主有 workspace 根时逐条核对。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        evidence: Vec<DiffEvidence>,
     },
     /// 人工说明不能自证；只能作为 Inconclusive。
     Manual,

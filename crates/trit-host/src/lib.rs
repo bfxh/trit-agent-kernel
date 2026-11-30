@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -16,7 +17,7 @@ use trit_orch::{
 };
 use trit_reasonix::{
     AdapterError, ClaimRequest, CompletionClaim, CompletionJudgment, CriterionClaim, CriterionKind,
-    HostToolCall, HostUsage, TurnSpec, judge_completion,
+    DiffEvidence, HostToolCall, HostUsage, TurnSpec, judge_completion,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -738,6 +739,8 @@ pub struct AgentHost<M, T> {
     receipt_epochs: BTreeMap<String, u64>,
     freshness_recovery: crate::context_projection::FreshnessRecovery,
     write_claim: Option<crate::permissions::WriteClaim>,
+    /// 文件证据（locator/sha256）校验根；由 CLI 传入 workspace，未配置时保留旧行为。
+    evidence_root: Option<PathBuf>,
     /// 宿主取消令牌：在步骤与工具边界检查，已取消的 turn 不再产生新副作用。
     cancel: Option<trit_orch::CancelToken>,
     /// 事件观察者：每条 SessionEvent 先通知 observer，再（可选）落盘。
@@ -757,6 +760,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             receipt_epochs: BTreeMap::new(),
             freshness_recovery: crate::context_projection::FreshnessRecovery::default(),
             write_claim: None,
+            evidence_root: None,
             cancel: None,
             observer: None,
         }
@@ -798,6 +802,13 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
     /// claim 内，越界按冲突处理（`backed=true, passed=false`），不会默认通过。
     pub fn with_write_claim(mut self, claim: Option<crate::permissions::WriteClaim>) -> Self {
         self.write_claim = claim;
+        self
+    }
+
+    /// 绑定 workspace 根：完成声明里的 Diff 证据（locator/sha256）会按它校验。
+    /// 不绑定则保留旧的“只核对写入回执”行为，供纯内存宿主与测试使用。
+    pub fn with_evidence_root(mut self, root: Option<PathBuf>) -> Self {
+        self.evidence_root = root;
         self
     }
 
@@ -1455,6 +1466,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                     &evidence,
                     self.write_claim.as_ref(),
                     journal.as_ref(),
+                    self.evidence_root.as_deref(),
                 );
                 let judgment = judge_completion(&brief, &backed)?;
                 let complete = judgment.is_complete();
@@ -1535,7 +1547,7 @@ fn back_claim(
     receipts: &[ToolOutcome],
     scope: Option<&crate::permissions::WriteClaim>,
 ) -> CompletionClaim {
-    back_claim_with_journal(claim, task, receipts, scope, None)
+    back_claim_with_journal(claim, task, receipts, scope, None, None)
 }
 
 /// 带 mutation journal 对账的完成背书。
@@ -1549,6 +1561,7 @@ fn back_claim_with_journal(
     receipts: &[ToolOutcome],
     scope: Option<&crate::permissions::WriteClaim>,
     journal: Option<&JournalReport>,
+    evidence_root: Option<&std::path::Path>,
 ) -> CompletionClaim {
     // 所有 diff criterion 的并集就是任务愿意申报的写入面。回执里出现任何未被
     // 申报的写入（例如改了三个文件只声明一个），说明完成声明漏报，不能让
@@ -1559,7 +1572,9 @@ fn back_claim_with_journal(
         .criteria
         .iter()
         .flat_map(|criterion| match &criterion.kind {
-            CriterionKind::Diff { paths } => paths.iter().map(String::as_str).collect::<Vec<_>>(),
+            CriterionKind::Diff { paths, .. } => {
+                paths.iter().map(String::as_str).collect::<Vec<_>>()
+            }
             _ => Vec::new(),
         })
         .collect();
@@ -1579,8 +1594,9 @@ fn back_claim_with_journal(
                     CriterionKind::Verification { command, call_id } => {
                         verification_backing(command, call_id.as_deref(), receipts)
                     }
-                    CriterionKind::Diff { paths } => {
-                        let (backed, passed) = diff_backing(paths, receipts, scope);
+                    CriterionKind::Diff { paths, evidence } => {
+                        let (backed, passed) =
+                            diff_backing(paths, evidence, receipts, scope, evidence_root);
                         // 账本里还有未闭合的写操作压在声明路径上：完成声明与账本冲突，
                         // 必须进 Conflicted，不能靠其余通过项把整单裁决抬成 Complete。
                         if journal.is_some_and(|report| journal_conflicts(paths, report)) {
@@ -1656,8 +1672,10 @@ fn journal_conflicts(paths: &[String], report: &JournalReport) -> bool {
 /// 避免任务把范围外的改动写进完成声明。
 fn diff_backing(
     paths: &[String],
+    evidence: &[DiffEvidence],
     receipts: &[ToolOutcome],
     scope: Option<&crate::permissions::WriteClaim>,
+    evidence_root: Option<&std::path::Path>,
 ) -> (bool, bool) {
     if paths.is_empty() {
         return (false, false);
@@ -1692,7 +1710,45 @@ fn diff_backing(
                     && outcome.written_paths.contains(path)
             })
         });
-    (backed, backed)
+    if !backed {
+        return (false, false);
+    }
+    // 有 workspace 根时，文件证据默认化：每条声明路径必须给 locator 或 sha256，
+    // 并由宿主按磁盘内容复算。根未配置时不能验证，带证据的声明保持未定。
+    if let Some(root) = evidence_root {
+        // 每条声明路径必须恰好对应一条证据：重复的锚点会挤掉另一条路径，
+        // 让未验证的路径混过去，所以按「路径计数」而不是锚点总数判断。
+        if evidence.len() != paths.len()
+            || paths.iter().any(|path| {
+                evidence
+                    .iter()
+                    .filter(|anchor| &anchor.path == path)
+                    .count()
+                    != 1
+            })
+            || evidence.iter().any(|anchor| !paths.contains(&anchor.path))
+            || evidence
+                .iter()
+                .any(|anchor| anchor.locator.is_none() && anchor.sha256.is_none())
+        {
+            return (false, false);
+        }
+        for anchor in evidence {
+            let result = trit_orch::alignment::check_file_evidence(
+                root,
+                &anchor.path,
+                anchor.sha256.as_deref(),
+                anchor.locator.as_deref(),
+            );
+            if result.is_err() {
+                // 文件不存在、路径逃逸、哈希或定位不符，都是声明与磁盘冲突。
+                return (true, false);
+            }
+        }
+    } else if !evidence.is_empty() {
+        return (false, false);
+    }
+    (true, true)
 }
 
 fn declare_effect(
@@ -1772,6 +1828,8 @@ pub struct HeadlessConfig {
     pub resume: bool,
     /// 宿主取消令牌：主循环在步骤与工具边界检查，取消后不再产生新副作用。
     pub cancel: Option<trit_orch::CancelToken>,
+    /// 完成声明里文件证据（locator/sha256）的校验根；通常等于 workspace。
+    pub evidence_root: Option<std::path::PathBuf>,
 }
 
 impl HeadlessConfig {
@@ -1784,6 +1842,7 @@ impl HeadlessConfig {
             write_guard: None,
             resume: false,
             cancel: None,
+            evidence_root: None,
         }
     }
 }
@@ -1832,6 +1891,7 @@ pub fn run_headless_with_policy<M: Model>(
         .with_max_steps(config.max_steps)
         .with_context(config.context)
         .with_write_claim(claim)
+        .with_evidence_root(config.evidence_root)
         .with_cancel(config.cancel);
     if let Some(path) = config.session {
         let mut log = SessionLog::open(path)?;

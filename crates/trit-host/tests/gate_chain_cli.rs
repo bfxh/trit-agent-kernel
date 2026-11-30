@@ -354,7 +354,7 @@ fn script(name: &str, path: &str) -> PathBuf {
     let body = format!(
         r#"[
   {{"tool_calls":[{{"call_id":"w1","tool":"write_file","read_only":false,"paths":["{path}"],"content":"x"}}]}},
-  {{"completion":{{"criteria":[{{"id":"c1","kind":{{"kind":"diff","paths":["{path}"]}}}}]}}}}
+  {{"completion":{{"criteria":[{{"id":"c1","kind":{{"kind":"diff","paths":["{path}"],"evidence":[{{"path":"{path}","locator":"L1"}}]}}}}]}}}}
 ]"#
     );
     fs::write(&file, body).unwrap();

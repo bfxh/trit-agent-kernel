@@ -294,6 +294,7 @@ fn headless_run_writes_and_proves_from_local_receipts() {
                 id: "c1".into(),
                 kind: CriterionKind::Diff {
                     paths: vec!["a.txt".into()],
+                    evidence: Vec::new(),
                 },
             }],
         }),
@@ -313,6 +314,7 @@ fn headless_run_writes_and_proves_from_local_receipts() {
             write_guard: None,
             resume: false,
             cancel: None,
+            evidence_root: None,
         },
     )
     .unwrap();
@@ -351,6 +353,7 @@ fn headless_run_rejects_escape_before_writing() {
             write_guard: None,
             resume: false,
             cancel: None,
+            evidence_root: None,
         },
     )
     .unwrap_err();
@@ -649,6 +652,7 @@ fn cancelled_turn_stops_before_any_tool_runs() {
             write_guard: None,
             resume: false,
             cancel: Some(cancel),
+            evidence_root: None,
         },
     )
     .unwrap_err();
@@ -682,6 +686,7 @@ fn duplicate_call_id_cannot_reuse_an_old_receipt() {
             write_guard: None,
             resume: false,
             cancel: None,
+            evidence_root: None,
         },
     )
     .unwrap_err();
@@ -722,6 +727,7 @@ fn text_only_turn_is_not_an_empty_proposal() {
             write_guard: None,
             resume: false,
             cancel: None,
+            evidence_root: None,
         },
     )
     .unwrap();
@@ -746,6 +752,7 @@ fn observer_receives_events_even_without_a_session() {
                 id: "c1".into(),
                 kind: CriterionKind::Diff {
                     paths: vec!["a.txt".into()],
+                    evidence: Vec::new(),
                 },
             }],
         }),
@@ -801,6 +808,7 @@ fn cancelled_turn_records_turn_cancelled_in_session() {
             write_guard: None,
             resume: false,
             cancel: Some(cancel),
+            evidence_root: None,
         },
     )
     .unwrap_err();
@@ -861,6 +869,7 @@ fn cancel_after_model_response_stops_before_any_tool() {
             write_guard: None,
             resume: false,
             cancel: Some(cancel),
+            evidence_root: None,
         },
     )
     .unwrap_err();
