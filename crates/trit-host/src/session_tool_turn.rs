@@ -145,4 +145,87 @@ mod tests {
         let (runner, _root) = runner(vec![proposal("v1", None)]);
         assert_eq!(runner.with_max_tokens(0).max_tokens, 1);
     }
+
+    #[test]
+    fn positive_max_tokens_is_preserved() {
+        let (runner, _root) = runner(vec![proposal("v1", None)]);
+        assert_eq!(runner.with_max_tokens(7).max_tokens, 7);
+    }
+
+    #[test]
+    fn unmet_criterion_reports_an_incomplete_turn() {
+        let (runner, root) = runner(vec![Proposal {
+            tool_calls: vec![ToolRequest::write("w1", "write_file", "a.txt", "v1")],
+            completion: Some(ClaimRequest {
+                criteria: vec![CriterionRequest {
+                    id: "c1".into(),
+                    kind: CriterionKind::Diff {
+                        paths: vec!["missing.txt".into()],
+                    },
+                }],
+            }),
+            usage: HostUsage::default(),
+            ..Proposal::default()
+        }]);
+        let report = runner.run_turn("write a.txt").unwrap();
+
+        // 工具确实执行了，但判据未满足，不能对外宣称完成。
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("a.txt")).unwrap(),
+            "v1"
+        );
+        assert_eq!(report.tool_calls, 1);
+        assert!(!report.completed);
+    }
+
+    #[test]
+    fn every_tool_call_in_a_turn_is_counted() {
+        let (runner, root) = runner(vec![Proposal {
+            tool_calls: vec![
+                ToolRequest::write("w1", "write_file", "a.txt", "one"),
+                ToolRequest::write("w2", "write_file", "a.txt", "two"),
+            ],
+            completion: Some(ClaimRequest {
+                criteria: vec![CriterionRequest {
+                    id: "c1".into(),
+                    kind: CriterionKind::Diff {
+                        paths: vec!["a.txt".into()],
+                    },
+                }],
+            }),
+            usage: HostUsage::default(),
+            ..Proposal::default()
+        }]);
+        let report = runner.run_turn("write a.txt twice").unwrap();
+
+        assert_eq!(report.tool_calls, 2);
+        assert!(report.completed);
+        assert!(report.facts().contains("工具调用=2"));
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("a.txt")).unwrap(),
+            "two"
+        );
+    }
+
+    #[test]
+    fn sequential_turns_share_one_session() {
+        let (runner, root) = runner(vec![
+            proposal("v1", Some("第一轮")),
+            proposal("v2", Some("第二轮")),
+        ]);
+        let first = runner.run_turn("write a.txt").unwrap();
+        assert_eq!(first.text, "第一轮");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("a.txt")).unwrap(),
+            "v1"
+        );
+
+        let second = runner.run_turn("write a.txt again").unwrap();
+        assert_eq!(second.text, "第二轮");
+        assert!(second.completed);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("a.txt")).unwrap(),
+            "v2"
+        );
+    }
 }
