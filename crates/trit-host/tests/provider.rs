@@ -204,6 +204,7 @@ fn inclusion_receipt(fingerprint: &str) -> ContextReceipt {
             estimated_tokens: 10,
             hit_potential: trit_orch::Ternary::True,
         }),
+        delivery: None,
         cache: None,
     }
 }
@@ -572,6 +573,7 @@ fn context_receipt_is_logged_to_session() {
             estimated_tokens: 10,
             hit_potential: trit_orch::Ternary::True,
         }),
+        delivery: None,
         cache: Some(CacheObservation {
             provider: "https://example.test/v1".into(),
             model: "model-x".into(),

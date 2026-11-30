@@ -1099,8 +1099,47 @@ fn cache_entry_tokens(stat: &CacheStat) -> u64 {
 pub struct ContextReceipt {
     #[serde(default)]
     pub inclusion: Option<InclusionReceipt>,
+    /// 实际请求体里是否真的带上了计划中的上下文段与压缩摘要。
+    #[serde(default)]
+    pub delivery: Option<Box<ContextDelivery>>,
     #[serde(default)]
     pub cache: Option<CacheObservation>,
+}
+
+/// 对最终发出的请求体做的上下文交付回执。
+///
+/// `inclusion` 只描述计划（宿主“想给什么”）；这里描述实际请求体
+/// （协议适配完成、真正发给 provider 的 body“收到了什么”）。两者不一致
+/// 时，模型声称看过上下文就没有宿主侧依据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextDelivery {
+    #[serde(default)]
+    pub digest_expected: bool,
+    #[serde(default)]
+    pub digest_delivered: bool,
+    #[serde(default)]
+    pub prefix_expected: bool,
+    #[serde(default)]
+    pub prefix_delivered: bool,
+    #[serde(default)]
+    pub tail_expected: bool,
+    #[serde(default)]
+    pub tail_delivered: bool,
+    /// 所有非空预期段都出现在实际请求体时为 True，否则 False。
+    #[serde(default)]
+    pub delivered: Ternary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_fingerprint: Option<String>,
+    /// 实际出现在请求体里的上下文字符数（摘要 + 稳定前缀 + 动态尾段）。
+    #[serde(default)]
+    pub delivered_chars: u64,
+    /// 计划了但最终请求体里找不到的段：`digest` / `prefix` / `tail`。
+    #[serde(default)]
+    pub missing: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -123,7 +123,9 @@ parse -> resolve -> ACL/scope -> revision/freshness -> size/token cap
   `--context-catalog` 启用，`--context-read-budget` / `--context-read-max` 限流。
 - Provider 对接：`ContextPlan` 已进入 `ProviderRequest` 与 OpenAI-compatible 消息；
   `ContextPlanner` 每轮提供计划；`ProviderResponse.context` 与 session 的
-  `Proposal.context` 记录 inclusion receipt 和“前缀指纹 → 实际 cache hit/miss”的对照。
+  `Proposal.context` 记录 inclusion receipt、**实际请求体 delivery receipt** 和
+  “前缀指纹 → 实际 cache hit/miss”的对照。delivery 从协议适配后的最终 body 反查
+  稳定前缀、动态尾段与压缩摘要；计划里有但 body 里被裁掉时 `delivered=False`。
   CLI 用 `--context-catalog` 显式启用 planner/catalog；上下文工具只在有 `ContextPlan`
   时向模型暴露，避免默认广告不可执行工具；自主路径用 `AgentContextTools` 包装执行器
   （只读路径可用 `ContextReadTools`）。
@@ -389,7 +391,9 @@ TokUI（JBoltAI，MIT）提供了“后端 DSL → SSE/WebSocket → 前端增�
 > 稳定前缀/动态尾段、`PriorImpression` 对比、三值 autonomy 闸门与真实 usage 校准。
 > 语义分数仍由宿主传入（`ContextSelection.score`）。`ContextPlan` 已经进入
 > `ProviderRequest`/OpenAI provider；宿主可通过 `ContextPlanner` 每轮提供计划，
-> `ProviderResponse.context` 记录 inclusion receipt 与实际 cache 观察。CLI 已接
+> `ProviderResponse.context` 记录 inclusion receipt、实际请求体 delivery receipt 与
+> cache 观察。delivery 从协议适配后的最终 body 反查上下文段与摘要，缺失时
+> `delivered=False`。CLI 已接
 > `--context-catalog <json> [--context-project <id>] [--context-session-id <id>]`：
 > 传入后由 `AgentContext::assemble` 生成计划，并把 `context_read` 能力挂到
 > `AgentContextTools`；不传则保持"不自动组装"。这是显式开关而非缺口。语义判断仍是外部输入。

@@ -280,6 +280,7 @@ fn reopening_a_session_rebuilds_the_cache_ledger() {
     let mut proposal = proposal();
     proposal.context_receipt = Some(ContextReceipt {
         inclusion: None,
+        delivery: None,
         cache: Some(CacheObservation {
             provider: "provider".into(),
             model: "model-x".into(),
