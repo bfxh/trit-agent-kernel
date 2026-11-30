@@ -51,8 +51,14 @@ trit-host run --task "..." --workspace . \
 `--wire` 只能与 `--provider reasonix-wire` 同用；`--script` 与该 provider 互斥。MCP 动态
 工具会一并进入映射目录；`--skill` 的 `tools` 白名单仍会过滤内置目录。
 
+## 测试
+
+- `tests/reasonix_wire.rs`：44 项，覆盖事件格式、工具映射、步切分、usage/prefix、取消 / 失败关闭与 `ProviderModel` 映射。
+- `tests/wire_cli.rs`：12 项进程级用例，覆盖 JSONL / fixture 输入、写权限、hooks、技能只读 / 白名单、多步执行、步数上限与完成声明。
+
 ## 边界
 
 - 只做同步 `complete`，不产生流式增量；需要流式时使用 `openai` / `provider_stream`。
 - 不按 `ProviderRequest` 重新编排请求，也不改写录制里的工具参数。
+- `turn_done` 视为本轮回放终止；其后的帧不再读取，下一次调用直接报耗尽。
 - 事件流走完后的下一次调用返回错误，由 `--max-steps` / 宿主步数上限收口。

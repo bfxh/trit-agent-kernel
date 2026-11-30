@@ -18,8 +18,8 @@ fn workspace(tag: &str) -> PathBuf {
     path
 }
 
-fn write_events(path: &Path) -> PathBuf {
-    let events = serde_json::json!([
+fn events() -> serde_json::Value {
+    serde_json::json!([
         {"kind": "turn_started", "seq": 1},
         {"kind": "text", "seq": 2, "text": "writing a.txt"},
         {
@@ -43,12 +43,19 @@ fn write_events(path: &Path) -> PathBuf {
             }
         },
         {"kind": "turn_done", "seq": 5, "outcome": "success"}
-    ]);
-    std::fs::write(path, serde_json::to_string_pretty(&events).unwrap()).unwrap();
+    ])
+}
+
+fn write_json(path: &Path, value: &serde_json::Value) -> PathBuf {
+    std::fs::write(path, serde_json::to_string_pretty(value).unwrap()).unwrap();
     path.to_owned()
 }
 
-fn run(workspace: &Path, extra: &[&str]) -> Output {
+fn write_events(path: &Path) -> PathBuf {
+    write_json(path, &events())
+}
+
+fn run_with_steps(workspace: &Path, extra: &[&str], max_steps: usize) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_trit-host"));
     command
         .arg("run")
@@ -57,9 +64,13 @@ fn run(workspace: &Path, extra: &[&str]) -> Output {
         .arg("--task")
         .arg("replay a wire turn")
         .arg("--max-steps")
-        .arg("2");
+        .arg(max_steps.to_string());
     command.args(extra);
     command.output().expect("spawn trit-host run")
+}
+
+fn run(workspace: &Path, extra: &[&str]) -> Output {
+    run_with_steps(workspace, extra, 2)
 }
 
 fn stderr(output: &Output) -> String {
@@ -123,5 +134,355 @@ fn wire_path_is_rejected_with_other_providers() {
         stderr(&output).contains("--wire requires --provider reasonix-wire"),
         "{}",
         stderr(&output)
+    );
+}
+
+#[test]
+fn wire_provider_reads_jsonl_and_fixture_wrapped_events() {
+    let root = workspace("formats");
+
+    let jsonl = root.join("events.jsonl");
+    let lines = events()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&jsonl, format!("# recorded\n{lines}\n")).unwrap();
+    let output = run(
+        &root,
+        &[
+            "--provider",
+            "reasonix-wire",
+            "--wire",
+            jsonl.to_str().unwrap(),
+            "--allow-write",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "hello"
+    );
+
+    let fixture = root.join("events-fixture.json");
+    let wrapped = serde_json::Value::Array(
+        events()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|payload| {
+                serde_json::json!({
+                    "version": 1,
+                    "source": "wire-cli-test",
+                    "name": "turn",
+                    "payload": payload,
+                })
+            })
+            .collect(),
+    );
+    write_json(&fixture, &wrapped);
+    let output = run(
+        &root,
+        &[
+            "--provider",
+            "reasonix-wire",
+            "--wire",
+            fixture.to_str().unwrap(),
+            "--allow-write",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "hello"
+    );
+}
+
+#[test]
+fn wire_provider_without_allow_write_blocks_write() {
+    let root = workspace("no-write");
+    let wire = write_events(&root.join("events.json"));
+    let output = run(
+        &root,
+        &[
+            "--provider",
+            "reasonix-wire",
+            "--wire",
+            wire.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(!root.join("a.txt").exists(), "{}", stderr(&output));
+}
+
+#[test]
+fn wire_hooks_deny_and_skill_read_only_block_write() {
+    let root = workspace("hooks-skill");
+    let wire = write_events(&root.join("events.json"));
+    let hooks = write_json(
+        &root.join("hooks.json"),
+        &serde_json::json!([
+            {"name":"guard","event":"pre_tool","matcher":"write_*","action":"deny: locked"}
+        ]),
+    );
+    let output = run(
+        &root,
+        &[
+            "--provider",
+            "reasonix-wire",
+            "--wire",
+            wire.to_str().unwrap(),
+            "--allow-write",
+            "--hooks",
+            hooks.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(!root.join("a.txt").exists());
+
+    std::fs::write(
+        root.join("SKILL.md"),
+        "---\nname: note\ndescription: read only\nread_only: true\n---\n只读技能。\n",
+    )
+    .unwrap();
+    let output = run(
+        &root,
+        &[
+            "--provider",
+            "reasonix-wire",
+            "--wire",
+            wire.to_str().unwrap(),
+            "--allow-write",
+            "--skill",
+            "note",
+            "--skills-dir",
+            root.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(!root.join("a.txt").exists());
+}
+
+#[test]
+fn wire_skill_tool_whitelist_blocks_unlisted_write() {
+    let root = workspace("skill-whitelist");
+    let wire = write_events(&root.join("events.json"));
+    std::fs::write(
+        root.join("SKILL.md"),
+        "---\nname: reader\ntools: [read_file]\n---\n只能读。\n",
+    )
+    .unwrap();
+    let output = run(
+        &root,
+        &[
+            "--provider",
+            "reasonix-wire",
+            "--wire",
+            wire.to_str().unwrap(),
+            "--allow-write",
+            "--skill",
+            "reader",
+            "--skills-dir",
+            root.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(!root.join("a.txt").exists());
+}
+
+#[test]
+fn wire_malformed_json_and_bad_version_fail_before_model() {
+    let root = workspace("bad-input");
+    let malformed = root.join("malformed.json");
+    std::fs::write(&malformed, "[{\"kind\":\"text\"").unwrap();
+    let output = run(
+        &root,
+        &[
+            "--provider",
+            "reasonix-wire",
+            "--wire",
+            malformed.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("parse wire events"),
+        "{}",
+        stderr(&output)
+    );
+
+    let bad_version = root.join("bad-version.json");
+    write_json(
+        &bad_version,
+        &serde_json::json!({"version":99,"payload":{"kind":"text","seq":1}}),
+    );
+    let output = run(
+        &root,
+        &[
+            "--provider",
+            "reasonix-wire",
+            "--wire",
+            bad_version.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("version"), "{}", stderr(&output));
+}
+
+#[test]
+fn wire_unknown_tool_fails_before_execution() {
+    let root = workspace("unknown-tool");
+    let wire = write_json(
+        &root.join("events.json"),
+        &serde_json::json!([
+            {"kind":"turn_started","seq":1},
+            {
+                "kind":"tool_dispatch",
+                "seq":2,
+                "tool":{"id":"bad-1","name":"remote_shell","args":"{\"command\":\"id\"}"}
+            },
+            {"kind":"turn_done","seq":3,"outcome":"success"}
+        ]),
+    );
+    let output = run(
+        &root,
+        &[
+            "--provider",
+            "reasonix-wire",
+            "--wire",
+            wire.to_str().unwrap(),
+            "--allow-write",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("unknown tool"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!root.join("a.txt").exists());
+}
+
+#[test]
+fn wire_multi_step_executes_each_dispatched_write() {
+    let root = workspace("multi-step");
+    let wire = write_json(
+        &root.join("events.json"),
+        &serde_json::json!([
+            {"kind":"turn_started","seq":1},
+            {"kind":"text","seq":2,"text":"first"},
+            {
+                "kind":"tool_dispatch",
+                "seq":3,
+                "tool":{"id":"w1","name":"write_file","args":"{\"path\":\"a.txt\",\"content\":\"one\"}"}
+            },
+            {"kind":"tool_result","seq":4,"tool":{"id":"w1","name":"write_file","args":"{}","output":"ok"}},
+            {"kind":"text","seq":5,"text":"second"},
+            {
+                "kind":"tool_dispatch",
+                "seq":6,
+                "tool":{"id":"w2","name":"write_file","args":"{\"path\":\"b.txt\",\"content\":\"two\"}"}
+            },
+            {"kind":"tool_result","seq":7,"tool":{"id":"w2","name":"write_file","args":"{}","output":"ok"}},
+            {"kind":"turn_done","seq":8,"outcome":"success"}
+        ]),
+    );
+    let output = run_with_steps(
+        &root,
+        &[
+            "--provider",
+            "reasonix-wire",
+            "--wire",
+            wire.to_str().unwrap(),
+            "--allow-write",
+        ],
+        3,
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one");
+    assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "two");
+}
+
+#[test]
+fn wire_max_steps_limits_execution() {
+    let root = workspace("max-steps");
+    let wire = write_json(
+        &root.join("events.json"),
+        &serde_json::json!([
+            {"kind":"turn_started","seq":1},
+            {
+                "kind":"tool_dispatch",
+                "seq":2,
+                "tool":{"id":"w1","name":"write_file","args":"{\"path\":\"a.txt\",\"content\":\"one\"}"}
+            },
+            {"kind":"tool_result","seq":3,"tool":{"id":"w1","name":"write_file","args":"{}","output":"ok"}},
+            {
+                "kind":"tool_dispatch",
+                "seq":4,
+                "tool":{"id":"w2","name":"write_file","args":"{\"path\":\"b.txt\",\"content\":\"two\"}"}
+            },
+            {"kind":"tool_result","seq":5,"tool":{"id":"w2","name":"write_file","args":"{}","output":"ok"}},
+            {
+                "kind":"tool_dispatch",
+                "seq":6,
+                "tool":{"id":"w3","name":"write_file","args":"{\"path\":\"c.txt\",\"content\":\"three\"}"}
+            },
+            {"kind":"turn_done","seq":7,"outcome":"success"}
+        ]),
+    );
+    let output = run_with_steps(
+        &root,
+        &[
+            "--provider",
+            "reasonix-wire",
+            "--wire",
+            wire.to_str().unwrap(),
+            "--allow-write",
+        ],
+        2,
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one");
+    assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "two");
+    assert!(!root.join("c.txt").exists());
+}
+
+#[test]
+fn wire_complete_subtask_reaches_host_judgment() {
+    let root = workspace("completion");
+    let wire = write_json(
+        &root.join("events.json"),
+        &serde_json::json!([
+            {"kind":"turn_started","seq":1},
+            {"kind":"text","seq":2,"text":"claiming"},
+            {
+                "kind":"tool_dispatch",
+                "seq":3,
+                "tool":{
+                    "id":"claim-1",
+                    "name":"complete_subtask",
+                    "args":"{\"criteria\":[{\"id\":\"c1\",\"kind\":\"manual\"}]}"
+                }
+            },
+            {"kind":"turn_done","seq":4,"outcome":"success"}
+        ]),
+    );
+    let output = run_with_steps(
+        &root,
+        &[
+            "--provider",
+            "reasonix-wire",
+            "--wire",
+            wire.to_str().unwrap(),
+        ],
+        1,
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("未完成"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
     );
 }
