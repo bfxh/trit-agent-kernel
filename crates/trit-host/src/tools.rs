@@ -254,7 +254,7 @@ impl ShellSession {
         )))
     }
 
-    fn run(&mut self, command: &str, max: usize) -> Result<(Option<bool>, String), AgentError> {
+    fn run(&mut self, command: &str, max: usize) -> Result<(Option<i32>, String), AgentError> {
         self.counter = self.counter.saturating_add(1);
         let marker = format!(
             "__TRIT_SHELL_DONE_{}_{}__",
@@ -310,7 +310,7 @@ impl ShellSession {
                 break;
             }
         }
-        Ok((status.map(|status| status == 0), truncate(output, max)))
+        Ok((status, truncate(output, max)))
     }
 }
 
@@ -514,6 +514,7 @@ impl LocalTools {
             tool: request.tool.clone(),
             command: None,
             passed: true,
+            exit_code: None,
             assertions: 0,
             written_paths: Vec::new(),
             in_doubt: false,
@@ -673,6 +674,7 @@ impl LocalTools {
             tool: request.tool.clone(),
             command: None,
             passed: true,
+            exit_code: None,
             assertions: 0,
             written_paths: Vec::new(),
             in_doubt: false,
@@ -825,6 +827,7 @@ impl LocalTools {
             tool: request.tool.clone(),
             command: None,
             passed: true,
+            exit_code: None,
             assertions: 0,
             written_paths: Vec::new(),
             in_doubt: false,
@@ -891,6 +894,7 @@ impl LocalTools {
             tool: request.tool.clone(),
             command: None,
             passed: true,
+            exit_code: None,
             assertions: 0,
             written_paths: Vec::new(),
             in_doubt: false,
@@ -948,6 +952,7 @@ impl LocalTools {
             tool: request.tool.clone(),
             command: None,
             passed: true,
+            exit_code: None,
             assertions: 0,
             written_paths: vec![raw.to_owned()],
             in_doubt: false,
@@ -1011,6 +1016,7 @@ impl LocalTools {
             tool: request.tool.clone(),
             command: None,
             passed: true,
+            exit_code: None,
             assertions: 0,
             written_paths: vec![from_raw.clone(), to_raw.clone()],
             in_doubt: false,
@@ -1062,8 +1068,8 @@ impl LocalTools {
                 .as_mut()
                 .map(|session| session.run(command, self.max_output_bytes))
                 .transpose()?;
-            if let Some((status, output)) = run {
-                let in_doubt = status.is_none();
+            if let Some((exit_code, output)) = run {
+                let in_doubt = exit_code.is_none();
                 if in_doubt {
                     *guard = None;
                 }
@@ -1072,8 +1078,9 @@ impl LocalTools {
                     call_id: request.call_id.clone(),
                     tool: request.tool.clone(),
                     command: Some(command.to_owned()),
-                    passed: status.unwrap_or(false),
+                    passed: exit_code == Some(0),
                     assertions,
+                    exit_code,
                     written_paths: Vec::new(),
                     in_doubt,
                     output,
@@ -1109,6 +1116,7 @@ impl LocalTools {
             command: Some(command.to_owned()),
             passed: output.status.success(),
             assertions,
+            exit_code: output.status.code(),
             written_paths: Vec::new(),
             in_doubt: false,
             output: truncate(text, self.max_output_bytes),
@@ -1372,6 +1380,7 @@ impl LocalTools {
             tool: request.tool.clone(),
             command: None,
             passed: true,
+            exit_code: None,
             assertions: 0,
             written_paths,
             in_doubt: false,
@@ -1465,6 +1474,7 @@ impl LocalTools {
             tool: request.tool.clone(),
             command: None,
             passed,
+            exit_code: None,
             assertions: 0,
             written_paths: Vec::new(),
             in_doubt: false,
@@ -1514,6 +1524,7 @@ impl LocalTools {
             tool: request.tool.clone(),
             command: Some(format!("{command} add --local -- {trimmed}")),
             passed: true,
+            exit_code: None,
             assertions: 0,
             written_paths: Vec::new(),
             in_doubt: false,
@@ -2058,5 +2069,27 @@ test result: ok. 5 passed; 0 failed; 0 ignored; finished in 0.02s
         assert_eq!(cargo_test_assertions("cargo test -- --nocapture", spoof), 0);
         // 非 cargo 测试输出不能被顺手解析。
         assert_eq!(cargo_test_assertions("pytest", spoof), 0);
+    }
+
+    #[test]
+    fn shell_outcome_records_the_real_exit_code() {
+        let root = temp("exit-code");
+        let mut config = WorkspaceConfig::new(&root);
+        config.allow_shell = true;
+        config.allow_unsandboxed_shell = true;
+        // 强制逐条 `cmd /C` / `sh -c`，避免持久 shell 的 `exit` 语义差异。
+        config.persistent_shell = false;
+        let mut tools = LocalTools::new(config).unwrap();
+        #[cfg(windows)]
+        let (ok, bad) = ("exit /b 0", "exit /b 3");
+        #[cfg(not(windows))]
+        let (ok, bad) = ("exit 0", "exit 3");
+        let success = tools.bash(&ToolRequest::verification("c1", ok)).unwrap();
+        assert_eq!(success.exit_code, Some(0));
+        assert!(success.passed);
+        let failure = tools.bash(&ToolRequest::verification("c2", bad)).unwrap();
+        assert_eq!(failure.exit_code, Some(3));
+        assert!(!failure.passed);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -11,6 +11,7 @@ fn shell(call: &str, command: &str, passed: bool, assertions: u32, in_doubt: boo
         tool: "shell".to_owned(),
         command: Some(command.to_owned()),
         passed,
+        exit_code: (!in_doubt).then_some(if passed { 0 } else { 1 }),
         assertions,
         written_paths: Vec::new(),
         in_doubt,
@@ -24,6 +25,7 @@ fn write(call: &str, path: &str, in_doubt: bool) -> ToolOutcome {
         tool: "write_file".to_owned(),
         command: None,
         passed: !in_doubt,
+        exit_code: None,
         assertions: 0,
         written_paths: vec![path.to_owned()],
         in_doubt,
@@ -204,6 +206,135 @@ fn passed_run_with_assertions_backs_a_claim() {
     );
     assert!(claim.backed);
     assert!(claim.passed);
+    let question = claim
+        .question
+        .expect("verification criterion 必须带验证问题");
+    assert!(question.question.contains("cargo test"));
+    assert_eq!(question.answer, Ternary::True);
+    assert_eq!(question.answered_by, vec!["a".to_owned()]);
+}
+
+#[test]
+fn verification_without_a_real_exit_code_stays_unknown() {
+    let mut receipt = shell("a", "cargo test", true, 3, false);
+    receipt.exit_code = None;
+    let claim = judged(
+        "c1",
+        CriterionKind::Verification {
+            command: "cargo test".to_owned(),
+            call_id: None,
+        },
+        &[receipt],
+    );
+    assert!(!claim.backed, "没有宿主退出码时不能只凭 passed 自证");
+    assert!(!claim.passed);
+    assert_eq!(
+        claim.question.expect("still asks the question").answer,
+        Ternary::Unknown
+    );
+}
+
+#[test]
+fn nonzero_exit_refutes_even_when_passed_flag_says_true() {
+    let mut receipt = shell("a", "cargo test", true, 3, false);
+    receipt.exit_code = Some(1);
+    let claim = judged(
+        "c1",
+        CriterionKind::Verification {
+            command: "cargo test".to_owned(),
+            call_id: None,
+        },
+        &[receipt],
+    );
+    assert!(claim.backed, "命令确实跑过，只是失败");
+    assert!(!claim.passed);
+    assert!(!claim.conflicted);
+    assert_eq!(
+        claim.question.expect("still asks the question").answer,
+        Ternary::False
+    );
+}
+
+#[test]
+fn one_receipt_cannot_answer_two_verification_criteria() {
+    let receipts = vec![shell("a", "cargo test", true, 3, false)];
+    let request = ClaimRequest {
+        criteria: vec![
+            CriterionRequest {
+                id: "c1".to_owned(),
+                kind: CriterionKind::Verification {
+                    command: "cargo test".to_owned(),
+                    call_id: None,
+                },
+            },
+            CriterionRequest {
+                id: "c2".to_owned(),
+                kind: CriterionKind::Verification {
+                    command: "cargo test".to_owned(),
+                    call_id: None,
+                },
+            },
+        ],
+    };
+    let claim = back_claim(&request, "task", &receipts, None);
+    assert!(claim.criteria[0].passed);
+    assert!(
+        !claim.criteria[1].backed,
+        "同一次调用的输出不能回答第二条验证问题"
+    );
+    assert!(!claim.criteria[1].passed);
+    assert!(
+        claim.criteria[1]
+            .question
+            .as_ref()
+            .expect("question")
+            .answered_by
+            .is_empty()
+    );
+}
+
+#[test]
+fn two_independent_calls_can_answer_two_verification_criteria() {
+    let receipts = vec![
+        shell("a", "cargo test", true, 3, false),
+        shell("b", "cargo test", true, 4, false),
+    ];
+    let request = ClaimRequest {
+        criteria: vec![
+            CriterionRequest {
+                id: "c1".to_owned(),
+                kind: CriterionKind::Verification {
+                    command: "cargo test".to_owned(),
+                    call_id: Some("a".to_owned()),
+                },
+            },
+            CriterionRequest {
+                id: "c2".to_owned(),
+                kind: CriterionKind::Verification {
+                    command: "cargo test".to_owned(),
+                    call_id: Some("b".to_owned()),
+                },
+            },
+        ],
+    };
+    let claim = back_claim(&request, "task", &receipts, None);
+    assert!(claim.criteria.iter().all(|criterion| criterion.passed));
+    assert_eq!(
+        claim.criteria[0]
+            .question
+            .as_ref()
+            .expect("question")
+            .answer,
+        Ternary::True
+    );
+    assert_eq!(
+        claim.criteria[1]
+            .question
+            .as_ref()
+            .expect("question")
+            .answer,
+        Ternary::True
+    );
 }
 
 #[test]
@@ -511,6 +642,7 @@ fn move_receipts_are_not_treated_as_unreported() {
         tool: "move_path".to_owned(),
         command: None,
         passed: true,
+        exit_code: None,
         assertions: 0,
         written_paths: vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()],
         in_doubt: false,
@@ -748,6 +880,7 @@ fn failed_write_receipt_with_a_path_cannot_back_a_diff() {
         tool: "write_file".to_owned(),
         command: None,
         passed: false,
+        exit_code: None,
         assertions: 0,
         written_paths: vec!["src/lib.rs".to_owned()],
         in_doubt: false,
@@ -777,6 +910,7 @@ fn receipt_without_a_call_id_is_not_evidence() {
             tool: "write_file".to_owned(),
             command: None,
             passed: true,
+            exit_code: None,
             assertions: 0,
             written_paths: vec!["src/lib.rs".to_owned()],
             in_doubt: false,

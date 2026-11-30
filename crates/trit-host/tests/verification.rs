@@ -14,6 +14,7 @@ fn outcome(call_id: &str, command: Option<&str>) -> ToolOutcome {
         tool: "bash".into(),
         command: command.map(str::to_owned),
         passed: true,
+        exit_code: Some(0),
         assertions: 1,
         written_paths: Vec::new(),
         in_doubt: false,

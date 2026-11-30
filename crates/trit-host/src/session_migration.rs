@@ -429,6 +429,7 @@ mod tests {
                     tool: "bash".into(),
                     command: Some("cargo test".into()),
                     passed: true,
+                    exit_code: None,
                     assertions: 1,
                     written_paths: Vec::new(),
                     in_doubt: false,

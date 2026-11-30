@@ -39,12 +39,12 @@
 | --- | --- | --- |
 | 证据绑定 | `CompletionClaim.criteria[].backed/passed/conflicted` 由宿主填写；`claim_rails` 映射为 `Passed/Refuted/Conflicted/Inconclusive` | `crates/trit-reasonix/src/lib.rs` |
 | 三值 / Belnap 裁决 | `EvidenceRails` 聚合；`is_complete()` 只在 `Proved`；`Neither` / `Conflicted` 都不算完成 | `crates/trit-orch/src/evidence_rails.rs`、`observation.judgment` |
-| 独立验证（CoVe） | `CriterionKind::Verification { command, call_id }` 的回执由宿主工具执行；`call_id` 可把 criterion 绑定到指定那次调用，省略时退回按命令文本匹配；同一 criterion 可有多条回执聚合 | `crates/trit-host/src/lib.rs` 的 `claim_backing` |
-| 回执来源校验 | 无 `call_id` 的回执不进入背书；diff 只认 `passed && !in_doubt` 的写回执，失败但带路径的回执不能证明改完 | `crates/trit-host/src/lib.rs` 的 `verification_backing` / `diff_backing` |
+| 独立验证（CoVe） | `CriterionKind::Verification { command, call_id }` 的回执由宿主工具执行；`call_id` 可把 criterion 绑定到指定那次调用，省略时退回按命令文本匹配。宿主为每条 criterion 生成 `VerificationQuestion`（「是否由宿主独立执行、以退出码 0 结束，并报告至少一条断言？」），答案只来自回执；一条回执回答后即从候选池移除，同一次调用不能为第二条 criterion 自证 | `crates/trit-host/src/lib.rs` 的 `claim_backing` / `verification_backing`、`crates/trit-reasonix/src/lib.rs` 的 `VerificationQuestion` |
+| 回执来源校验 | 无 `call_id` 的回执不进入背书；diff 只认 `passed && !in_doubt` 的写回执，失败但带路径的回执不能证明改完；verification 通过必须有宿主观察到的 `exit_code == Some(0)`，缺退出码时 `passed=true` 也不能自证 | `crates/trit-host/src/lib.rs` 的 `verification_backing` / `diff_backing` |
 | 断言来源 | `assertions` 由宿主从简单 `cargo test` 输出的 `test result: ... N passed` 解析；命令含 shell 元字符、管道、`--nocapture` / `--show-output` 或不是 `cargo test` 时不计断言，`echo` 的假摘要无法充数 | `crates/trit-host/src/tools.rs` 的 `cargo_test_assertions` |
-| 多回执一致 | 同一 criterion 的回执按 `call_id` 去重；全部通过且都有断言才背书，通过/失败混合返回 `Conflicted`，不会把失败洗成通过 | `crates/trit-host/src/lib.rs` 的 `verification_backing` |
+| 多回执一致 | 同一 criterion 的回执按 `call_id` 去重；全部通过、都有断言且退出码为 0 才背书，通过/失败混合返回 `Conflicted`，不会把失败洗成通过；`passed=true` 但退出码缺失或非 0 时保持未定/否证 | `crates/trit-host/src/lib.rs` 的 `verification_backing` |
 | 模型自述与宿主判定分离 | 交互模型收到的 `facts` 即使采用干活模型的文本，也必须附带 `完成=…；步数=…；工具调用=…` 的宿主判定 | `crates/trit-host/src/session_chat.rs` 的 `ToolTurnReport::facts` |
-| 工具批评（CRITIC） | verification 命令通过只读 `ToolRequest::verification` 执行；`read_only` 来自工具静态属性，模型参数不可自报 | `crates/trit-host/src/tools.rs`、`openai.rs` 的 `bash_read_only_argument_is_ignored` |
+| 工具批评（CRITIC） | verification 命令通过只读 `ToolRequest::verification` 执行；`read_only` 来自工具静态属性，模型参数不可自报；`ToolOutcome.exit_code` 记录宿主观察到的真实退出码 | `crates/trit-host/src/tools.rs`、`openai.rs` 的 `bash_read_only_argument_is_ignored` |
 | 引用定位 | `locator`（`Lx` / `Lx-Ly` / `text:<片段>`）校验证据文件的行号/片段；`sha256` 校验内容。完成声明的 `Diff` criterion 也走同一套规则：每条路径必须有 `evidence` 条目，且没有 workspace 根时一律不背书 | `crates/trit-orch/src/alignment.rs` 的 `check_file_evidence`、`crates/trit-host/src/lib.rs` 的 `diff_backing` |
 | 状态对账 | write claim / lease / mutation journal：声称写过的必须有 `begin/finish`，崩溃后 `in_doubt` fail-closed | `crates/trit-host/src/permissions.rs`、`journal.rs` |
 | 审计轨迹 | `TraceEvent` 双时间（`event_time` / `observed_at`）、因果边、缺口、重放；`TraceEventStore` 目录锁串行化 | `crates/trit-orch/src/trace.rs`、`trace_store.rs` |
@@ -87,19 +87,28 @@
 4. **低置信触发再验证**：`cache` 低命中、exact 样本 < 3、多回执不一致时返回 `Unknown`，
    并在 brief 里建议「再检索 / 再运行验证命令」（对应 FLARE / Self-RAG）。
 5. **criterion 级一致率**（已落地）：同一 criterion 的回执按 `call_id` 去重后统计；
-   只有全部通过且都有断言才背书，通过/失败混合返回 `Conflicted`。阈值是 100%，
+   只有全部通过、都有断言且退出码为 0 才背书，通过/失败混合返回 `Conflicted`。阈值是 100%，
    不做“多数通过”——在完成声明上，一次真实失败不能被两次通过投票洗掉。测试见
    `claim_backing_tests.rs` 的 `all_passing_receipts_prove_a_claim` /
-   `a_failed_and_a_passed_run_conflicts` / `a_passing_run_plus_an_in_doubt_run_stays_unknown`。
+   `a_failed_and_a_passed_run_conflicts` / `a_passing_run_plus_an_in_doubt_run_stays_unknown` /
+   `verification_without_a_real_exit_code_stays_unknown` /
+   `nonzero_exit_refutes_even_when_passed_flag_says_true`。
 6. **语义不确定性**：多回执的「结论」做语义聚类（而非 token 级），簇数 > 1 时返回
    `Conflicted`（semantic entropy 的工程近似）。
 
 ### P2：自检与外部工具
 
-7. **CoVe 式独立验证问题**：宿主为每个 criterion 生成独立验证问题（例如「该命令是否真的
-   以 0 退出？」），用独立回执回答；禁止同一次调用的输出自证。
-8. **CRITIC 式工具反馈**：verification 必须记录 exit code / stderr 摘要；失败回执不能
-   被改写成通过。
+7. **CoVe 式独立验证问题**（已落地）：宿主为每条 `Verification` criterion 生成
+   `VerificationQuestion`（「该命令是否由宿主独立执行、以退出码 0 结束，并报告至少一条
+   断言？」），答案只来自 `ToolOutcome` 的 `exit_code` / `assertions` / `in_doubt`；
+   `answered_by` 记录实际回执 `call_id`。一条回执回答后即从候选池移除，同一次调用的输出
+   不能为第二条 criterion 自证。测试见 `claim_backing_tests.rs` 的
+   `passed_run_with_assertions_backs_a_claim` /
+   `one_receipt_cannot_answer_two_verification_criteria` /
+   `two_independent_calls_can_answer_two_verification_criteria`。
+8. **CRITIC 式工具反馈**：verification 记录真实 `exit code`（已落地，见
+   `ToolOutcome.exit_code` / `tools.rs` 的 `shell_outcome_records_the_real_exit_code`）；
+   stderr 摘要仍待补。
 9. **检索确实进入请求**（已落地）：`ContextReceipt.inclusion` 记录计划里的 item；
    `ContextReceipt.delivery` 不读计划结论，而是从协议适配后的最终请求体反查稳定前缀、
    动态尾段与 `context_digest` 是否真的存在，并给出各自指纹、字符数和 `missing`。

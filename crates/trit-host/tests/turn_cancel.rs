@@ -58,6 +58,7 @@ fn passed_outcome(call_id: &str) -> ToolOutcome {
         tool: "bash".into(),
         command: Some("cargo test".into()),
         passed: true,
+        exit_code: Some(0),
         assertions: 1,
         written_paths: vec![],
         in_doubt: false,

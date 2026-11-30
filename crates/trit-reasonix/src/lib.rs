@@ -89,6 +89,21 @@ pub struct CriterionClaim {
     /// 冲突不是「证据不足」：即使回执看起来通过，也不能算完成。
     #[serde(default)]
     pub conflicted: bool,
+    /// Verification criterion 的独立验证问题与宿主答案；不由模型填写。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<VerificationQuestion>,
+}
+
+/// 宿主为一条 Verification criterion 生成的独立验证问题。
+///
+/// `answer` 只来自回执（进程退出码、断言数、是否存疑），不来自模型自述；
+/// `answered_by` 记录实际回答该问题的调用，便于审计「一问一回执」。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationQuestion {
+    pub question: String,
+    pub answer: Ternary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answered_by: Vec<String>,
 }
 
 /// 模型提交的完成请求；`backed/passed` 由宿主回执填写，模型不能自证。

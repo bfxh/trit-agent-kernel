@@ -3367,6 +3367,7 @@ done
             tool: "local".into(),
             command: None,
             passed: true,
+            exit_code: None,
             assertions: 1,
             written_paths: Vec::new(),
             in_doubt: false,
