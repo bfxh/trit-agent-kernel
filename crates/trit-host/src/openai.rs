@@ -15,8 +15,8 @@ use crate::protocol::Protocol;
 use crate::provider_health::{ConnectionFailureKind, ConnectionHealth, ConnectionHealthPolicy};
 use crate::provider_stream::{ProviderStreamEvent, StreamingProvider, read_sse_events};
 use crate::{
-    AgentError, CacheObservation, ContextReceipt, PrefixSignal, Provider, ProviderRequest,
-    ProviderResponse, ToolRequest, ToolSpec,
+    AgentError, CacheObservation, ContextDelivery, ContextPlan, ContextReceipt, PrefixSignal,
+    Provider, ProviderRequest, ProviderResponse, ToolRequest, ToolSpec,
 };
 use trit_reasonix::{ClaimRequest, CriterionKind, CriterionRequest, DiffEvidence, HostUsage};
 
@@ -642,7 +642,10 @@ impl OpenAiProvider {
 
 impl Provider for OpenAiProvider {
     fn complete(&mut self, request: &ProviderRequest) -> Result<ProviderResponse, AgentError> {
-        let mut body = self.config.protocol.build_body(&self.config, request);
+        let (mut body, delivery) = self
+            .config
+            .protocol
+            .build_body_with_delivery(&self.config, request);
         // `task` 模式按请求结构现算档位；其他模式原样下发。
         let mode = match self.config.reasoning {
             ReasoningMode::TaskAuto => {
@@ -653,7 +656,7 @@ impl Provider for OpenAiProvider {
         mode.apply(&mut body, self.config.protocol);
         let text = self.post_chat(&body)?;
         let mut response = self.config.protocol.parse_body(&text, &request.tools)?;
-        attach_context_receipt(&mut response, request);
+        attach_context_receipt(&mut response, request, delivery);
         Ok(response)
     }
 
@@ -676,7 +679,10 @@ impl StreamingProvider for OpenAiProvider {
         // Bedrock 的流式是 `/converse-stream` 的二进制 event stream，不是 SSE：
         // 单独读帧，且不要走下面的 SSE 分支。
         if self.config.protocol == Protocol::BedrockConverse {
-            let body = self.config.protocol.build_body(&self.config, request);
+            let (body, delivery) = self
+                .config
+                .protocol
+                .build_body_with_delivery(&self.config, request);
             let response = self.post_raw(&body, true)?;
             let mut assembler = crate::bedrock_stream::BedrockStreamAssembler::new();
             crate::bedrock_stream::read_event_stream(response.into_reader(), |frame| {
@@ -687,10 +693,13 @@ impl StreamingProvider for OpenAiProvider {
             })?;
             let mut response = assembler.finish(&request.tools)?;
             on_event(ProviderStreamEvent::Done)?;
-            attach_context_receipt(&mut response, request);
+            attach_context_receipt(&mut response, request, delivery);
             return Ok(response);
         }
-        let mut body = self.config.protocol.build_body(&self.config, request);
+        let (mut body, delivery) = self
+            .config
+            .protocol
+            .build_body_with_delivery(&self.config, request);
         match self.config.protocol {
             // Chat 系（含 Azure 部署）用 body 里的 stream 开关；DeepSeek / 百炼
             // 之前漏了这一步，会拿到普通 JSON 却按 SSE 解析。
@@ -721,7 +730,7 @@ impl StreamingProvider for OpenAiProvider {
             Ok(())
         })?;
         let mut response = decoder.finish(&request.tools)?;
-        attach_context_receipt(&mut response, request);
+        attach_context_receipt(&mut response, request, delivery);
         Ok(response)
     }
 }
@@ -1072,7 +1081,137 @@ pub(crate) fn parse_message(
     Ok((tool_calls, completion))
 }
 
-fn attach_context_receipt(response: &mut ProviderResponse, request: &ProviderRequest) {
+/// 从最终请求体生成交付回执：只记录是否出现、指纹与字符数，不回写原文。
+///
+/// 协议适配可能把上下文从 system 挪到 systemInstruction / content block，
+/// 也可能把 user JSON 放进 text 字段；这里递归解析字符串里的 JSON 片段，
+/// 以最终 body 为准，而不是再读一遍上下文计划。
+pub(crate) fn context_delivery(
+    plan: Option<&ContextPlan>,
+    digest: Option<&str>,
+    body: &Value,
+) -> Option<ContextDelivery> {
+    let plan = plan?;
+    let prefix = if plan.cache.prefix_items > 0 {
+        plan.render_prefix()
+    } else {
+        String::new()
+    };
+    let tail = plan.render_tail();
+    let digest = digest.filter(|text| !text.is_empty());
+
+    let prefix_expected = !prefix.is_empty();
+    let tail_expected = !tail.is_empty();
+    let digest_expected = digest.is_some();
+
+    let prefix_delivered = !prefix_expected || body_contains_text(body, &prefix);
+    let tail_delivered = !tail_expected || body_contains_text(body, &tail);
+    let digest_delivered = digest.is_none_or(|text| body_contains_text(body, text));
+
+    let mut missing = Vec::new();
+    if !prefix_delivered {
+        missing.push("prefix".to_owned());
+    }
+    if !tail_delivered {
+        missing.push("tail".to_owned());
+    }
+    if !digest_delivered {
+        missing.push("digest".to_owned());
+    }
+
+    let delivered = if missing.is_empty() {
+        trit_orch::Ternary::True
+    } else {
+        trit_orch::Ternary::False
+    };
+    let mut delivered_chars = 0u64;
+    if prefix_delivered {
+        delivered_chars = delivered_chars.saturating_add(prefix.chars().count() as u64);
+    }
+    if tail_delivered {
+        delivered_chars = delivered_chars.saturating_add(tail.chars().count() as u64);
+    }
+    if digest_delivered && let Some(text) = digest {
+        delivered_chars = delivered_chars.saturating_add(text.chars().count() as u64);
+    }
+
+    Some(ContextDelivery {
+        digest_expected,
+        digest_delivered,
+        prefix_expected,
+        prefix_delivered,
+        tail_expected,
+        tail_delivered,
+        delivered,
+        digest_fingerprint: if digest_delivered {
+            digest.map(delivery_fingerprint)
+        } else {
+            None
+        },
+        prefix_fingerprint: if prefix_expected && prefix_delivered {
+            Some(delivery_fingerprint(&prefix))
+        } else {
+            None
+        },
+        tail_fingerprint: if tail_expected && tail_delivered {
+            Some(delivery_fingerprint(&tail))
+        } else {
+            None
+        },
+        delivered_chars,
+        missing,
+    })
+}
+
+/// 收集请求体里的所有字符串叶子；对内容本身是 JSON 字符串的字段再解析一层。
+fn body_contains_text(body: &Value, needle: &str) -> bool {
+    let mut strings = Vec::new();
+    collect_prompt_strings(body, &mut strings, 0);
+    strings.iter().any(|text| text.contains(needle))
+}
+
+fn collect_prompt_strings(value: &Value, out: &mut Vec<String>, depth: usize) {
+    if depth > 6 {
+        return;
+    }
+    match value {
+        Value::String(text) => {
+            out.push(text.clone());
+            let trimmed = text.trim_start();
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && let Ok(nested) = serde_json::from_str::<Value>(text)
+            {
+                collect_prompt_strings(&nested, out, depth + 1);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_prompt_strings(item, out, depth);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                collect_prompt_strings(item, out, depth);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn delivery_fingerprint(text: &str) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in text.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("fnv1a64:{hash:016x}")
+}
+
+fn attach_context_receipt(
+    response: &mut ProviderResponse,
+    request: &ProviderRequest,
+    delivery: Option<ContextDelivery>,
+) {
     let Some(plan) = &request.context else {
         return;
     };
@@ -1088,6 +1227,7 @@ fn attach_context_receipt(response: &mut ProviderResponse, request: &ProviderReq
     };
     response.context = Some(ContextReceipt {
         inclusion: Some(plan.inclusion_receipt()),
+        delivery: delivery.map(Box::new),
         cache: Some(cache),
     });
 }
@@ -1450,6 +1590,99 @@ mod tests {
     }
 
     #[test]
+    fn delivery_receipt_checks_final_body_not_plan() {
+        let mut request = provider_request();
+        request.context = Some(context_plan());
+        request.context_digest = Some("compacted 2 earlier receipts\nexcerpt".into());
+        let config = OpenAiConfig::new("https://example.test/v1", "sk-test", "model-x");
+        let body = build_request_body(&config, &request);
+        let delivery = context_delivery(
+            request.context.as_ref(),
+            request.context_digest.as_deref(),
+            &body,
+        )
+        .unwrap();
+        assert_eq!(delivery.delivered, Ternary::True, "{:?}", delivery.missing);
+        assert!(delivery.prefix_delivered);
+        assert!(delivery.tail_delivered);
+        assert!(delivery.digest_delivered);
+        assert!(delivery.prefix_fingerprint.is_some());
+        assert!(delivery.tail_fingerprint.is_some());
+        assert!(delivery.digest_fingerprint.is_some());
+        assert!(delivery.delivered_chars > 0);
+
+        // 模拟协议或上游裁掉 user 里的动态尾段与摘要：回执必须以最终 body 为准。
+        let user = body["messages"][1]["content"].as_str().unwrap();
+        let mut user_json: Value = serde_json::from_str(user).unwrap();
+        user_json.as_object_mut().unwrap().remove("context_tail");
+        user_json.as_object_mut().unwrap().remove("context_digest");
+        let mut truncated = body.clone();
+        truncated["messages"][1]["content"] = json!(user_json.to_string());
+        let delivery = context_delivery(
+            request.context.as_ref(),
+            request.context_digest.as_deref(),
+            &truncated,
+        )
+        .unwrap();
+        assert_eq!(delivery.delivered, Ternary::False);
+        assert!(!delivery.tail_delivered);
+        assert!(!delivery.digest_delivered);
+        assert!(delivery.prefix_delivered);
+        assert!(delivery.missing.contains(&"tail".to_owned()));
+        assert!(delivery.missing.contains(&"digest".to_owned()));
+    }
+
+    #[test]
+    fn delivery_receipt_survives_protocol_adapters() {
+        let mut request = provider_request();
+        request.context = Some(context_plan());
+        request.context_digest = Some("compacted 2 earlier receipts\nexcerpt".into());
+        for protocol in [
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            Protocol::AnthropicMessages,
+            Protocol::GeminiGenerateContent,
+            Protocol::BedrockConverse,
+        ] {
+            let config = OpenAiConfig::new("https://example.test/v1", "sk-test", "model-x")
+                .with_protocol(protocol);
+            let (_, delivery) = protocol.build_body_with_delivery(&config, &request);
+            let delivery = delivery.unwrap();
+            assert_eq!(
+                delivery.delivered,
+                Ternary::True,
+                "{protocol:?} missing {:?}",
+                delivery.missing
+            );
+            assert!(delivery.prefix_delivered);
+            assert!(delivery.tail_delivered);
+            assert!(delivery.digest_delivered);
+        }
+    }
+
+    #[test]
+    fn delivery_receipt_reports_missing_prefix() {
+        let mut request = provider_request();
+        request.context = Some(context_plan());
+        let config = OpenAiConfig::new("https://example.test/v1", "sk-test", "model-x");
+        let body = build_request_body(&config, &request);
+        let prefix = context_plan().render_prefix();
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        let mut truncated = body.clone();
+        truncated["messages"][0]["content"] = json!(system.replace(&prefix, ""));
+        let delivery = context_delivery(
+            request.context.as_ref(),
+            request.context_digest.as_deref(),
+            &truncated,
+        )
+        .unwrap();
+        assert_eq!(delivery.delivered, Ternary::False);
+        assert!(!delivery.prefix_delivered);
+        assert!(delivery.tail_delivered);
+        assert_eq!(delivery.missing, ["prefix"]);
+    }
+
+    #[test]
     fn attaches_context_inclusion_and_cache_observation() {
         let mut request = provider_request();
         request.context = Some(context_plan());
@@ -1468,7 +1701,16 @@ mod tests {
             text: None,
             reasoning: None,
         };
-        attach_context_receipt(&mut response, &request);
+        let body = build_request_body(
+            &OpenAiConfig::new("https://example.test/v1", "sk-test", "model-x"),
+            &request,
+        );
+        let delivery = context_delivery(
+            request.context.as_ref(),
+            request.context_digest.as_deref(),
+            &body,
+        );
+        attach_context_receipt(&mut response, &request, delivery);
         let receipt = response.context.unwrap();
         let inclusion = receipt.inclusion.unwrap();
         assert_eq!(inclusion.prefix_fingerprint, "fnv1a64:abc");

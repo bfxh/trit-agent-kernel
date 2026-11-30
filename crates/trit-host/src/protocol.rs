@@ -265,8 +265,20 @@ impl Protocol {
 
     /// 构造请求体；`stream` 只影响 OpenAI 与 Gemini 的字段（Anthropic 用端点区分）。
     pub fn build_body(&self, config: &OpenAiConfig, request: &ProviderRequest) -> Value {
+        self.build_body_with_delivery(config, request).0
+    }
+
+    /// 构造请求体并生成实际上下文交付回执。
+    ///
+    /// 回执从协议适配后的最终 body 反查上下文段，不信任上下文计划：
+    /// 计划里有但 body 里被协议转换丢掉时，`delivery.delivered = False`。
+    pub fn build_body_with_delivery(
+        &self,
+        config: &OpenAiConfig,
+        request: &ProviderRequest,
+    ) -> (Value, Option<crate::ContextDelivery>) {
         let base = openai::build_request_body(config, request);
-        match self {
+        let body = match self {
             Self::OpenAiChat | Self::DeepSeekChat | Self::DashScopeChat | Self::AzureOpenAi => base,
             Self::OpenAiResponses => responses_body(&base, config, request),
             Self::BedrockConverse => bedrock_body(&base, config, request),
@@ -274,7 +286,13 @@ impl Protocol {
             Self::VertexGenerateContent | Self::GeminiGenerateContent => {
                 gemini_body(&base, config, request)
             }
-        }
+        };
+        let delivery = openai::context_delivery(
+            request.context.as_ref(),
+            request.context_digest.as_deref(),
+            &body,
+        );
+        (body, delivery)
     }
 
     pub fn parse_body(

@@ -49,6 +49,7 @@
 | 状态对账 | write claim / lease / mutation journal：声称写过的必须有 `begin/finish`，崩溃后 `in_doubt` fail-closed | `crates/trit-host/src/permissions.rs`、`journal.rs` |
 | 审计轨迹 | `TraceEvent` 双时间（`event_time` / `observed_at`）、因果边、缺口、重放；`TraceEventStore` 目录锁串行化 | `crates/trit-orch/src/trace.rs`、`trace_store.rs` |
 | 上下文复用信号 | `CacheLedger` 校准 prefix 命中率；`hit_potential` 三值化；低命中触发 `LowCacheHit` 选批压力 | `crates/trit-host/src/context_layers.rs` |
+| 上下文交付回执 | `ContextReceipt.inclusion` 记录计划；`ContextReceipt.delivery` 从协议适配后的最终请求体反查稳定前缀、动态尾段与压缩摘要是否真的带上，缺失时给 `missing` 与 `delivered=False` | `crates/trit-host/src/openai.rs` 的 `context_delivery`、`crates/trit-host/src/protocol.rs` 的 `build_body_with_delivery` |
 | 反例测试 | 空 `Diff`、零断言、超时、断流、`conflicted`、故障注入等用例 | `crates/trit-host/tests/*`、`crates/trit-orch/tests/*` |
 
 ## 4. 还可落地的改进（按优先级）
@@ -99,8 +100,13 @@
    以 0 退出？」），用独立回执回答；禁止同一次调用的输出自证。
 8. **CRITIC 式工具反馈**：verification 必须记录 exit code / stderr 摘要；失败回执不能
    被改写成通过。
-9. **检索确实进入请求**：context receipt 记录哪些 item 进入请求、是否被裁剪；缓存命中只
-   说明「复用」，不说明「用到了」。
+9. **检索确实进入请求**（已落地）：`ContextReceipt.inclusion` 记录计划里的 item；
+   `ContextReceipt.delivery` 不读计划结论，而是从协议适配后的最终请求体反查稳定前缀、
+   动态尾段与 `context_digest` 是否真的存在，并给出各自指纹、字符数和 `missing`。
+   计划有、请求体没有时 `delivered=False`，缓存命中只说明「复用」，不说明「用到了」。
+   测试见 `openai.rs` 的 `delivery_receipt_checks_final_body_not_plan` /
+   `delivery_receipt_survives_protocol_adapters` /
+   `delivery_receipt_reports_missing_prefix`。
 
 ### P3：评估
 
