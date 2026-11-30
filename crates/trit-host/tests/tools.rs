@@ -294,7 +294,11 @@ fn headless_run_writes_and_proves_from_local_receipts() {
                 id: "c1".into(),
                 kind: CriterionKind::Diff {
                     paths: vec!["a.txt".into()],
-                    evidence: Vec::new(),
+                    evidence: vec![trit_reasonix::DiffEvidence {
+                        path: "a.txt".into(),
+                        locator: Some("L1".into()),
+                        sha256: None,
+                    }],
                 },
             }],
         }),
@@ -314,7 +318,7 @@ fn headless_run_writes_and_proves_from_local_receipts() {
             write_guard: None,
             resume: false,
             cancel: None,
-            evidence_root: None,
+            evidence_root: Some(root.clone()),
         },
     )
     .unwrap();
@@ -752,7 +756,11 @@ fn observer_receives_events_even_without_a_session() {
                 id: "c1".into(),
                 kind: CriterionKind::Diff {
                     paths: vec!["a.txt".into()],
-                    evidence: Vec::new(),
+                    evidence: vec![trit_reasonix::DiffEvidence {
+                        path: "a.txt".into(),
+                        locator: Some("L1".into()),
+                        sha256: None,
+                    }],
                 },
             }],
         }),
@@ -760,7 +768,9 @@ fn observer_receives_events_even_without_a_session() {
         ..Proposal::default()
     }]);
     let tools = make_tools(&root, true, false);
-    let mut host = AgentHost::new(model, tools).with_observer(Some(observer));
+    let mut host = AgentHost::new(model, tools)
+        .with_observer(Some(observer))
+        .with_evidence_root(Some(root.clone()));
     let outcome = host.run_turn(&turn()).unwrap();
     assert_eq!(outcome.judgment.verdict, EvidenceVerdict::Proved);
     let seen = seen.lock().unwrap();

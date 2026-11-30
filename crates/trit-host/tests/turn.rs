@@ -3,7 +3,9 @@ use trit_host::{
     effect_confirmed,
 };
 use trit_orch::{Effect, EvidenceVerdict, Ternary, TokenUsage};
-use trit_reasonix::{ClaimRequest, CriterionKind, CriterionRequest, HostUsage, TurnSpec};
+use trit_reasonix::{
+    ClaimRequest, CriterionKind, CriterionRequest, DiffEvidence, HostUsage, TurnSpec,
+};
 
 fn turn(min_assertions: u32) -> TurnSpec {
     TurnSpec {
@@ -31,7 +33,14 @@ fn diff(id: &str, paths: &[&str]) -> CriterionRequest {
         id: id.into(),
         kind: CriterionKind::Diff {
             paths: paths.iter().map(|path| (*path).to_owned()).collect(),
-            evidence: Vec::new(),
+            evidence: paths
+                .iter()
+                .map(|path| DiffEvidence {
+                    path: (*path).to_owned(),
+                    locator: Some("L1".into()),
+                    sha256: None,
+                })
+                .collect(),
         },
     }
 }
@@ -116,6 +125,9 @@ fn backed_verification_proves_and_usage_maps() {
 
 #[test]
 fn write_tool_goes_through_the_effect_ledger() {
+    let workspace = trit_test_support::TempDir::new("turn-write").unwrap();
+    std::fs::create_dir_all(workspace.path().join("src")).unwrap();
+    std::fs::write(workspace.path().join("src/a.rs"), "content\n").unwrap();
     let model = ScriptedModel::new(vec![Proposal {
         tool_calls: vec![write_tool("call-1", "src/a.rs")],
         completion: Some(ClaimRequest {
@@ -134,7 +146,8 @@ fn write_tool_goes_through_the_effect_ledger() {
         in_doubt: false,
         output: String::new(),
     }]);
-    let mut host = AgentHost::new(model, tools);
+    let mut host =
+        AgentHost::new(model, tools).with_evidence_root(Some(workspace.path().to_path_buf()));
 
     let outcome = host.run_turn(&turn(1)).unwrap();
     assert_eq!(outcome.judgment.verdict, EvidenceVerdict::Proved);

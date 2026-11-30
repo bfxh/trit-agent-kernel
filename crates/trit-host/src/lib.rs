@@ -739,7 +739,7 @@ pub struct AgentHost<M, T> {
     receipt_epochs: BTreeMap<String, u64>,
     freshness_recovery: crate::context_projection::FreshnessRecovery,
     write_claim: Option<crate::permissions::WriteClaim>,
-    /// 文件证据（locator/sha256）校验根；由 CLI 传入 workspace，未配置时保留旧行为。
+    /// 文件证据（locator/sha256）校验根；默认取进程当前目录，CLI 会显式传 workspace。
     evidence_root: Option<PathBuf>,
     /// 宿主取消令牌：在步骤与工具边界检查，已取消的 turn 不再产生新副作用。
     cancel: Option<trit_orch::CancelToken>,
@@ -760,7 +760,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             receipt_epochs: BTreeMap::new(),
             freshness_recovery: crate::context_projection::FreshnessRecovery::default(),
             write_claim: None,
-            evidence_root: None,
+            evidence_root: std::env::current_dir().ok(),
             cancel: None,
             observer: None,
         }
@@ -806,7 +806,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
     }
 
     /// 绑定 workspace 根：完成声明里的 Diff 证据（locator/sha256）会按它校验。
-    /// 不绑定则保留旧的“只核对写入回执”行为，供纯内存宿主与测试使用。
+    /// 未绑定（`None`）时无法复算文件证据，Diff 一律保持未定，不再只凭写回执通过。
     pub fn with_evidence_root(mut self, root: Option<PathBuf>) -> Self {
         self.evidence_root = root;
         self
@@ -1713,40 +1713,39 @@ fn diff_backing(
     if !backed {
         return (false, false);
     }
-    // 有 workspace 根时，文件证据默认化：每条声明路径必须给 locator 或 sha256，
-    // 并由宿主按磁盘内容复算。根未配置时不能验证，带证据的声明保持未定。
-    if let Some(root) = evidence_root {
-        // 每条声明路径必须恰好对应一条证据：重复的锚点会挤掉另一条路径，
-        // 让未验证的路径混过去，所以按「路径计数」而不是锚点总数判断。
-        if evidence.len() != paths.len()
-            || paths.iter().any(|path| {
-                evidence
-                    .iter()
-                    .filter(|anchor| &anchor.path == path)
-                    .count()
-                    != 1
-            })
-            || evidence.iter().any(|anchor| !paths.contains(&anchor.path))
-            || evidence
-                .iter()
-                .any(|anchor| anchor.locator.is_none() && anchor.sha256.is_none())
-        {
-            return (false, false);
-        }
-        for anchor in evidence {
-            let result = trit_orch::alignment::check_file_evidence(
-                root,
-                &anchor.path,
-                anchor.sha256.as_deref(),
-                anchor.locator.as_deref(),
-            );
-            if result.is_err() {
-                // 文件不存在、路径逃逸、哈希或定位不符，都是声明与磁盘冲突。
-                return (true, false);
-            }
-        }
-    } else if !evidence.is_empty() {
+    // 文件证据默认化：没有 workspace 根就无法复算 locator/sha256，一律保持未定；
+    // 有根时每条声明路径必须恰好对应一条证据，再逐条按磁盘核对。
+    let Some(root) = evidence_root else {
         return (false, false);
+    };
+    // 每条声明路径必须恰好对应一条证据：重复的锚点会挤掉另一条路径，
+    // 让未验证的路径混过去，所以按「路径计数」而不是锚点总数判断。
+    if evidence.len() != paths.len()
+        || paths.iter().any(|path| {
+            evidence
+                .iter()
+                .filter(|anchor| &anchor.path == path)
+                .count()
+                != 1
+        })
+        || evidence.iter().any(|anchor| !paths.contains(&anchor.path))
+        || evidence
+            .iter()
+            .any(|anchor| anchor.locator.is_none() && anchor.sha256.is_none())
+    {
+        return (false, false);
+    }
+    for anchor in evidence {
+        let result = trit_orch::alignment::check_file_evidence(
+            root,
+            &anchor.path,
+            anchor.sha256.as_deref(),
+            anchor.locator.as_deref(),
+        );
+        if result.is_err() {
+            // 文件不存在、路径逃逸、哈希或定位不符，都是声明与磁盘冲突。
+            return (true, false);
+        }
     }
     (true, true)
 }
@@ -1834,6 +1833,7 @@ pub struct HeadlessConfig {
 
 impl HeadlessConfig {
     pub fn new(workspace: crate::tools::WorkspaceConfig) -> Self {
+        let evidence_root = Some(workspace.root.clone());
         Self {
             workspace,
             max_steps: 8,
@@ -1842,7 +1842,7 @@ impl HeadlessConfig {
             write_guard: None,
             resume: false,
             cancel: None,
-            evidence_root: None,
+            evidence_root,
         }
     }
 }

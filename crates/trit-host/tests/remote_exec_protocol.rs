@@ -32,7 +32,14 @@ fn script(dir: &Path) -> PathBuf {
             "content": "hello-remote"
         }],
         "completion": {
-            "criteria": [{"id": "c1", "kind": {"kind": "diff", "paths": ["a.txt"]}}]
+            "criteria": [{
+                "id": "c1",
+                "kind": {
+                    "kind": "diff",
+                    "paths": ["a.txt"],
+                    "evidence": [{"path": "a.txt", "locator": "L1"}],
+                },
+            }]
         }
     }]);
     std::fs::write(&path, proposals.to_string()).unwrap();

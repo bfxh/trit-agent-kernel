@@ -10,7 +10,7 @@ use trit_host::{
 use trit_orch::{
     CancelToken, Dependency, EvidenceSpec, FleetConfig, Plan, Task, TaskGuidance, TaskSpec, Ternary,
 };
-use trit_reasonix::{ClaimRequest, CriterionKind, CriterionRequest, HostUsage};
+use trit_reasonix::{ClaimRequest, CriterionKind, CriterionRequest, DiffEvidence, HostUsage};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let mut path = std::env::temp_dir();
@@ -60,7 +60,11 @@ fn proposal(id: &str, file: &str) -> Proposal {
                 id: "c1".into(),
                 kind: CriterionKind::Diff {
                     paths: vec![file.into()],
-                    evidence: Vec::new(),
+                    evidence: vec![DiffEvidence {
+                        path: file.into(),
+                        locator: Some("L1".into()),
+                        sha256: None,
+                    }],
                 },
             }],
         }),

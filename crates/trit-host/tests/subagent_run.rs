@@ -71,7 +71,14 @@ fn script_for(dir: &Path, rel: &str) -> PathBuf {
             "content": "hello"
         }],
         "completion": {
-            "criteria": [{"id": "c1", "kind": {"kind": "diff", "paths": [rel]}}]
+            "criteria": [{
+                "id": "c1",
+                "kind": {
+                    "kind": "diff",
+                    "paths": [rel],
+                    "evidence": [{"path": rel, "locator": "L1"}],
+                },
+            }]
         },
         "usage": {
             "prompt_tokens": 10,

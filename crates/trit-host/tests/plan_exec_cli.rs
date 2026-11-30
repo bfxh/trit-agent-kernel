@@ -78,7 +78,14 @@ fn executor_script(name: &str, path: &str) -> PathBuf {
         },
         {
             "completion": {
-                "criteria": [{"id": "c1", "kind": {"kind": "diff", "paths": [path]}}],
+                "criteria": [{
+                    "id": "c1",
+                    "kind": {
+                        "kind": "diff",
+                        "paths": [path],
+                        "evidence": [{"path": path, "locator": "L1"}],
+                    },
+                }],
             },
         },
     ]);

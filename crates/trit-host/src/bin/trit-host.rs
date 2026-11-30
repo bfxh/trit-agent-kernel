@@ -4616,6 +4616,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         exec_max_steps,
         capsule_allowed: vec!["goal".to_owned()],
         capsule_budget,
+        workspace_root: Some(workspace.clone()),
     };
     let outcome = run_plan_then_execute_with(
         planner_model,
@@ -4964,7 +4965,8 @@ fn run_subagent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dy
     };
     let mut host = AgentHost::new(model, tools)
         .with_max_steps(max_steps)
-        .with_write_claim(claim_for_host);
+        .with_write_claim(claim_for_host)
+        .with_evidence_root(Some(workspace.clone()));
     let outcome = host.run_turn(&turn)?;
     let status = if outcome.judgment.is_complete() {
         trit_orch::DelegationStatus::Completed

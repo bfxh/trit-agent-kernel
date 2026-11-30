@@ -7,7 +7,9 @@ use trit_host::{
     AgentError, GitCheckpointStore, GitCheckpointingTools, Proposal, RewindScope, ScriptedModel,
     Session, ToolExecutor, ToolRequest, rewind_session_git, rewind_session_git_with_policy,
 };
-use trit_reasonix::{ClaimRequest, CriterionKind, CriterionRequest, HostUsage, TurnSpec};
+use trit_reasonix::{
+    ClaimRequest, CriterionKind, CriterionRequest, DiffEvidence, HostUsage, TurnSpec,
+};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let mut path = std::env::temp_dir();
@@ -107,7 +109,11 @@ fn proposal() -> Proposal {
                 id: "c1".into(),
                 kind: CriterionKind::Diff {
                     paths: vec!["a.txt".into()],
-                    evidence: Vec::new(),
+                    evidence: vec![DiffEvidence {
+                        path: "a.txt".into(),
+                        locator: Some("L1".into()),
+                        sha256: None,
+                    }],
                 },
             }],
         }),
@@ -254,8 +260,9 @@ fn git_checkpoint_commands_fail_closed_and_allow_override() {
     config.allow_unsandboxed_shell = true;
     let store = GitCheckpointStore::open(&checkpoint_dir, &root).unwrap();
     let wrapped = GitCheckpointingTools::new(store, LocalTools::new(config).unwrap());
-    let mut session =
-        Session::open(ScriptedModel::new(vec![proposal()]), wrapped, &session_path).unwrap();
+    let mut session = Session::open(ScriptedModel::new(vec![proposal()]), wrapped, &session_path)
+        .unwrap()
+        .with_evidence_root(Some(root.clone()));
     assert!(session.run_turn(&turn()).unwrap().judgment.is_complete());
     assert!(root.join("a.txt").exists());
     let audit = checkpoint_dir.join("commands-00000000.json");

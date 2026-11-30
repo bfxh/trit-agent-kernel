@@ -6,7 +6,9 @@ use trit_host::{
     ScriptedTools, Session, ToolExecutor, ToolRequest, rewind_session, rewind_session_with_policy,
 };
 use trit_orch::EvidenceVerdict;
-use trit_reasonix::{ClaimRequest, CriterionKind, CriterionRequest, HostUsage, TurnSpec};
+use trit_reasonix::{
+    ClaimRequest, CriterionKind, CriterionRequest, DiffEvidence, HostUsage, TurnSpec,
+};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let mut path = std::env::temp_dir();
@@ -50,7 +52,11 @@ fn proposal(content: &str) -> Proposal {
                 id: "c1".into(),
                 kind: CriterionKind::Diff {
                     paths: vec!["a.txt".into()],
-                    evidence: Vec::new(),
+                    evidence: vec![DiffEvidence {
+                        path: "a.txt".into(),
+                        locator: Some("L1".into()),
+                        sha256: None,
+                    }],
                 },
             }],
         }),
@@ -111,7 +117,8 @@ fn session_rewind_restores_code_and_truncates_conversation() {
         wrapped,
         &session_path,
     )
-    .unwrap();
+    .unwrap()
+    .with_evidence_root(Some(root.clone()));
     assert!(session.run_turn(&turn()).unwrap().judgment.is_complete());
     assert!(session.run_turn(&turn()).unwrap().judgment.is_complete());
     assert_eq!(session.state().turns.len(), 2);
