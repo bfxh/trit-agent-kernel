@@ -36,7 +36,7 @@
 
 | # | 能力 | Reasonix 证据 | 当前状态 | 缺口 / 目标 | 批次 |
 | --- | --- | --- | --- | --- | --- |
-| 1 | 事件 / 用量 wire 契约 | `contract/eventwire`、`BUDGET_USAGE_COMPLETENESS.md` | 部分 | 版本化 event/wire、usage/cost/cache 完整性、golden fixtures | B7.1 |
+| 1 | 事件 / 用量 wire 契约 | `contract/eventwire`、`BUDGET_USAGE_COMPLETENESS.md` | 部分（契约 + provider/工具回放） | 版本化 event/wire、usage/cost/cache 完整性、golden fixtures；`ReasonixWireProvider` 已把事件流接回 `ProviderResponse`，`WireTool::to_provider_parts` 经工具目录补全 command/paths/content，CLI `run --provider reasonix-wire --wire` 已通；缺多步中断恢复与成本明细 | B7.1 |
 | 2 | Provider 流式输出与工具增量 | `SPEC §3.1`、`provider.Stream` | 部分（首版） | SSE / tool delta 已有；缺多 provider、中断恢复、默认路径接入 | B7.2 |
 | 3 | 模型连接健康 / 别名 / 重试 | `MODEL_CONNECTION_HEALTH.md`、`MODEL_DISPLAY_ALIASES.md` | 部分（首版） | 纯健康状态机已有；缺自动探测、别名、超时分级 | B7.2 |
 | 4 | 工具契约 / 注册表 / schema 规范化 | `TOOL_CONTRACT.md`、`SPEC §3.2` | 部分 | `ToolSpec` 已有，缺 schema 规范化、契约对照测试、工具家族 | B7.1/B7.2 |
@@ -59,7 +59,7 @@
 | 21 | Tauri / 桌面 host | `desktop-tauri` | 阶段外 | 不进入本仓；只保留 `FeatureGate` 与宿主契约 | B7.8 |
 | 22 | Capability diagnostics | `CAPABILITY_DIAGNOSTICS.md` | 部分（静态 + live 启动探测） | 已有 `diagnostics` 只读 JSON（schema 版本、工具目录、journal 对账、会话/投影摘要）；`--live-mcp` 启动探测含超时、失败归类与脱敏 stderr tail（`--live-wait-ms` / `--live-max-stderr` 可调）；缺 shadowed / disabled / 启动失败的能力目录汇总 | B7.8 |
 | 23 | Remote SSH / worktree | `remote/*`、`SESSION_WORKTREES.md` | 阶段外 | 先不移植；等本地 host 稳定后单独立项 | — |
-| 24 | Golden fixture / wire parity | `RUST_MIGRATION.md` | 缺口 | 录制、回放、字段双向对齐、拒绝也是契约 | B7.1 |
+| 24 | Golden fixture / wire parity | `RUST_MIGRATION.md` | 部分（录制回放 + 契约测试） | 契约 fixture、真实 DeepSeek 工具流与 `ReasonixWireProvider` 回放已有；缺字段双向对齐全覆盖与拒绝样例矩阵 | B7.1 |
 | 25 | Metrics / usage catalog | `USAGE_CATALOG.md`、`SPEC §3.17` | 部分 | 已有 orch metrics 与单轮 `TurnOutcome.metrics`（步数预算、工具成功/失败/不确定、token/步、缓存命中、耗时；分母为 0 输出 `null`）；缺 catalog、成本、委派收益 counter | B7.1/B7.9 |
 | 26 | 许可 / 署名 / 移植记录 | MIT 仓库与文档 | 已有流程 | 每批记录来源提交、修改点、NOTICE | 全程 |
 
