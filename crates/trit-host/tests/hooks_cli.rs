@@ -123,3 +123,111 @@ fn tool_event_requires_tool_name() {
         stderr(&output)
     );
 }
+
+#[test]
+fn turn_event_rejects_a_tool_argument() {
+    let file = temp_file("turn-tool", r#"[{"name":"trace","event":"turn_start"}]"#);
+    let output = run(&file, &["--event", "turn_start", "--tool", "bash"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("does not take a tool name"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn turn_event_runs_without_a_tool() {
+    let file = temp_file(
+        "turn-run",
+        r#"[{"name":"trace","event":"turn_start","action":"warn: begin"}]"#,
+    );
+    let output = run(&file, &["--event", "turn-start", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(report["event"], "turn_start");
+    assert_eq!(report["tool"], serde_json::Value::Null);
+    assert_eq!(report["matched"][0], "trace");
+    assert_eq!(report["warnings"][0], "hook trace: begin");
+}
+
+#[test]
+fn default_warning_text_is_used_when_the_action_has_no_message() {
+    let file = temp_file(
+        "default-warn",
+        r#"[{"name":"w","event":"pre_tool","action":"warn"}]"#,
+    );
+    let output = run(&file, &["--event", "pre_tool", "--tool", "bash", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(report["warnings"][0], "hook w: pre_tool for bash");
+}
+
+#[test]
+fn empty_hook_file_evaluates_to_nothing() {
+    let file = temp_file("empty", "[]");
+    let output = run(&file, &["--event", "pre_tool", "--tool", "bash", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(report["matched"].as_array().unwrap().len(), 0);
+    assert!(report["denial"].is_null());
+}
+
+#[test]
+fn missing_config_file_and_bad_json_fail_with_code_two() {
+    let missing = std::env::temp_dir().join(format!(
+        "trit-hooks-cli-missing-{}-{:?}.json",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let output = run(&missing, &["--event", "pre_tool", "--tool", "bash"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("read"), "{}", stderr(&output));
+
+    let broken = temp_file("broken", "[{");
+    let output = run(&broken, &["--event", "pre_tool", "--tool", "bash"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("parse"), "{}", stderr(&output));
+}
+
+#[test]
+fn duplicate_names_and_invalid_globs_reject_the_whole_file() {
+    let duplicate = temp_file(
+        "duplicate",
+        r#"[{"name":"a","event":"pre_tool"},{"name":"a","event":"pre_tool"}]"#,
+    );
+    let output = run(&duplicate, &["--event", "pre_tool", "--tool", "bash"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("duplicate hook"),
+        "{}",
+        stderr(&output)
+    );
+
+    let bad_glob = temp_file(
+        "bad-glob",
+        r#"[{"name":"a","event":"pre_tool","matcher":"[unclosed"}]"#,
+    );
+    let output = run(&bad_glob, &["--event", "pre_tool", "--tool", "bash"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("invalid matcher"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn deny_on_a_turn_event_is_rejected_at_load_time() {
+    let file = temp_file(
+        "turn-deny",
+        r#"[{"name":"late","event":"turn_end","action":"deny"}]"#,
+    );
+    let output = run(&file, &["--event", "turn_end"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("only pre_tool can deny"),
+        "{}",
+        stderr(&output)
+    );
+}

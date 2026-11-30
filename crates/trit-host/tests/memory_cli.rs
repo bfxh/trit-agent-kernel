@@ -187,3 +187,155 @@ fn json_output_is_machine_readable() {
     assert_eq!(report["hits"][0]["entry"]["id"], "s");
     let _ = std::fs::remove_dir_all(&workspace);
 }
+
+#[test]
+fn update_changes_sensitivity_and_list_shows_it() {
+    let workspace = temp_workspace("scope");
+    assert!(run(&workspace, &["add", "--id", "a", "--text", "plain note"]).0);
+    let (ok, _, stderr) = run(
+        &workspace,
+        &[
+            "update",
+            "--id",
+            "a",
+            "--text",
+            "hidden note",
+            "--scope",
+            "secret",
+        ],
+    );
+    assert!(ok, "{stderr}");
+
+    let (ok, stdout, stderr) = run(&workspace, &["list"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("hidden note"), "{stdout}");
+    assert!(stdout.contains("Secret"), "{stdout}");
+
+    // 检索默认看不见，显式放行后可见。
+    let (_, stdout, _) = run(&workspace, &["search", "--query", "hidden"]);
+    assert!(stdout.contains("no memory matched"), "{stdout}");
+    let (_, stdout, _) = run(
+        &workspace,
+        &["search", "--query", "hidden", "--allow-secret"],
+    );
+    assert!(stdout.contains("hidden note"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn remove_of_a_missing_id_is_reported_but_not_fatal() {
+    let workspace = temp_workspace("remove-missing");
+    let (ok, stdout, stderr) = run(&workspace, &["remove", "--id", "ghost"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("not found"), "{stdout}");
+    assert!(!archive_file(&workspace).exists(), "无变更就不该建归档");
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn archive_counts_each_previous_value() {
+    let workspace = temp_workspace("archive-count");
+    assert!(run(&workspace, &["add", "--id", "a", "--text", "v1"]).0);
+    assert!(run(&workspace, &["update", "--id", "a", "--text", "v2"]).0);
+    assert!(run(&workspace, &["update", "--id", "a", "--text", "v3"]).0);
+
+    let (ok, stdout, stderr) = run(&workspace, &["archive"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("(2 lines)"), "{stdout}");
+
+    let (ok, stdout, stderr) = run(&workspace, &["archive", "--json"]);
+    assert!(ok, "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["lines"], 2);
+    assert_eq!(report["revision"], 3);
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn explicit_file_overrides_the_workspace_default() {
+    let workspace = temp_workspace("explicit");
+    let other = workspace.join("custom/memory.json");
+    let other_string = other.to_string_lossy().into_owned();
+    let (ok, _, stderr) = run(
+        &workspace,
+        &[
+            "add",
+            "--id",
+            "a",
+            "--text",
+            "custom location",
+            "--file",
+            &other_string,
+        ],
+    );
+    assert!(ok, "{stderr}");
+    assert!(other.is_file(), "显式路径应生效");
+    assert!(!memory_file(&workspace).exists(), "默认路径不应被创建");
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn blank_text_and_unknown_scope_fail_closed() {
+    let workspace = temp_workspace("invalid");
+    let (ok, _, stderr) = run(&workspace, &["add", "--id", "a", "--text", "   "]);
+    assert!(!ok, "空白文本应被拒绝");
+    assert!(stderr.contains("blank text"), "{stderr}");
+
+    let (ok, _, stderr) = run(
+        &workspace,
+        &["add", "--id", "a", "--text", "x", "--scope", "private"],
+    );
+    assert!(!ok);
+    assert!(stderr.contains("unknown --scope"), "{stderr}");
+    assert!(!memory_file(&workspace).exists(), "失败不应留下快照");
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn list_json_is_sorted_and_carries_the_revision() {
+    let workspace = temp_workspace("list-json");
+    for id in ["c", "a", "b"] {
+        assert!(run(&workspace, &["add", "--id", id, "--text", id]).0);
+    }
+    let (ok, stdout, stderr) = run(&workspace, &["list", "--json"]);
+    assert!(ok, "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["revision"], 3);
+    let ids: Vec<&str> = report["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["a", "b", "c"]);
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn limit_bounds_the_number_of_hits() {
+    let workspace = temp_workspace("limit");
+    for id in ["a", "b", "c"] {
+        assert!(run(&workspace, &["add", "--id", id, "--text", "shared token"]).0);
+    }
+    let (ok, stdout, stderr) = run(
+        &workspace,
+        &["search", "--query", "shared", "--limit", "2", "--json"],
+    );
+    assert!(ok, "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["limit"], 2);
+    assert_eq!(report["hits"].as_array().unwrap().len(), 2);
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn put_alias_creates_then_updates() {
+    let workspace = temp_workspace("put");
+    let (ok, _, stderr) = run(&workspace, &["put", "--id", "a", "--text", "first"]);
+    assert!(ok, "put 应能新建: {stderr}");
+    let (ok, _, stderr) = run(&workspace, &["put", "--id", "a", "--text", "second"]);
+    assert!(ok, "put 应能覆盖: {stderr}");
+    let (_, stdout, _) = run(&workspace, &["list"]);
+    assert!(stdout.contains("second"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&workspace);
+}

@@ -385,3 +385,11 @@
   但模型判定本质可被说服，解析校验只保证 JSON 与 ID/状态/理由结构合法。
 - 默认不配 token：loopback 信任模型，本机任意进程可读写；需要隔离时配置 `auth_token`。
 
+## 8. 测试覆盖
+
+- `crates/trit-host/tests/serve.rs`：loopback 绑定校验、Host / Origin 准入（大小写、
+  默认端口、白名单斜杠归一、null 与长 origin、header 注入字符）、bearer 常量时间比较、
+  golden 路由与 405 / 404、会话 ID 原样保留。
+- `crates/trit-host/tests/serve_cli.rs`：真实 HTTP 链路（`/health`、未知路由、方法不符、
+  缺失 / 错误 token、跨源拒绝与 CORS 回显、OPTIONS 预检）。
+

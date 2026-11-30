@@ -57,3 +57,13 @@
 - `Secret` 只控制检索可见性，不做输出脱敏；需要脱敏的场景由调用方处理。
 - 尚未接入 agent 工具循环与会话事件（`memory_*` 工具、session 里的记忆事件都不存在）；当前只有 CLI 与库级 API。
 - 不做自动遗忘 / TTL；归档只追加，不自动压缩。
+
+## 测试覆盖
+
+- `crates/trit-host/tests/memory.rs`：BM25 排序与分数单调性、token 化（大小写 / 下划线 /
+  CJK 连续段）、`Secret` 边界、upsert / 删除语义、tag 不参与检索。
+- `crates/trit-host/tests/memory_file.rs`：快照往返与 revision 连续性、归档只追加、
+  未知 schema / 坏 JSON / 重复 id / 空白字段 fail-closed、原子替换不留 tmp、
+  未保存变更不落盘。
+- `crates/trit-host/tests/memory_cli.rs`：进程级 CRUD、`--json` 形状、`--file` 覆盖、
+  只读命令无副作用、`archive` 行数与 `put` 别名。

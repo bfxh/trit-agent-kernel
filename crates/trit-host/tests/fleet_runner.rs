@@ -2,10 +2,13 @@
 
 use std::path::PathBuf;
 
+use trit_host::fleet_runner::{session_path, validate_session_task_id};
 use trit_host::tools::WorkspaceConfig;
-use trit_host::{HeadlessFleetRunner, Proposal, ScriptedModel, ToolRequest, run_fleet};
+use trit_host::{
+    HeadlessFleetRunner, Proposal, ScriptedModel, ToolRequest, run_fleet, turn_spec_from_task,
+};
 use trit_orch::{
-    CancelToken, Dependency, FleetConfig, Plan, Task, TaskGuidance, TaskSpec, Ternary,
+    CancelToken, Dependency, EvidenceSpec, FleetConfig, Plan, Task, TaskGuidance, TaskSpec, Ternary,
 };
 use trit_reasonix::{ClaimRequest, CriterionKind, CriterionRequest, HostUsage};
 
@@ -155,6 +158,223 @@ fn fleet_runner_maps_exhausted_model_to_failure_and_defers_downstream() {
     // 失败任务的 session 仍然落盘，便于复盘。
     assert!(session_dir.join("a.jsonl").is_file());
     assert!(!workspace_dir.join("b.txt").exists());
+
+    let _ = std::fs::remove_dir_all(&workspace_dir);
+    let _ = std::fs::remove_dir_all(&session_dir);
+}
+
+#[test]
+fn task_ids_become_plain_file_names_or_are_rejected() {
+    for good in [
+        "worker-1",
+        "a.b",
+        "COM10",
+        "console",
+        "con-artist",
+        "task_1",
+        "任务",
+    ] {
+        assert!(
+            validate_session_task_id(good).is_ok(),
+            "{good:?} should be a legal file name"
+        );
+        assert_eq!(
+            session_path(".", good).unwrap(),
+            PathBuf::from(".").join(format!("{good}.jsonl"))
+        );
+    }
+
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../escape",
+        "a/b",
+        "a\\b",
+        "C:escape",
+        "stream:ads",
+        "\0name",
+        "CON",
+        "com1.txt",
+        "AUX.log",
+        "lpt9",
+        "name.",
+        "name ",
+    ] {
+        assert!(
+            validate_session_task_id(bad).is_err(),
+            "{bad:?} must be rejected"
+        );
+        assert!(
+            session_path(".", bad).is_err(),
+            "session_path must not join {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn turn_spec_keeps_guidance_assertions_and_budget() {
+    let mut task = spec("t", Vec::new(), "t.txt");
+    task.guidance.constraints = vec!["no network".into(), "edit only src".into()];
+    task.guidance.stop_when = vec!["tests pass".into()];
+    task.produces = EvidenceSpec { min_assertions: 3 };
+    task.max_tokens = 777;
+
+    let spec = turn_spec_from_task(&task);
+    assert_eq!(spec.task, "t");
+    assert_eq!(spec.objective, "write t.txt");
+    assert_eq!(spec.constraints, vec!["no network", "edit only src"]);
+    assert_eq!(spec.stop_when, vec!["tests pass"]);
+    assert_eq!(spec.min_assertions, 3);
+    assert_eq!(spec.max_tokens, 777);
+}
+
+#[test]
+fn readonly_workspace_blocks_writes_and_fails_the_task() {
+    let workspace_dir = temp_dir("ws-readonly");
+    let session_dir = temp_dir("sessions-readonly");
+    let plan = Plan::new(
+        1,
+        vec![
+            spec("a", vec![], "a.txt"),
+            spec("b", vec![required("a")], "b.txt"),
+        ],
+    )
+    .unwrap();
+
+    // 默认 `WorkspaceConfig::new` 是只读：fleet 不得偷偷放宽权限。
+    let report = run_fleet(
+        &plan,
+        FleetConfig::new(1),
+        CancelToken::new(),
+        HeadlessFleetRunner::new(
+            WorkspaceConfig::new(&workspace_dir),
+            session_dir.as_path(),
+            |task: &TaskSpec| {
+                ScriptedModel::new(vec![proposal(
+                    &task.task.id,
+                    &format!("{}.txt", task.task.id),
+                )])
+            },
+        ),
+    )
+    .unwrap();
+
+    assert_eq!(report.failed.as_ref().unwrap().task, "a");
+    assert_eq!(report.deferred, vec!["b"]);
+    assert!(!workspace_dir.join("a.txt").exists());
+    assert!(!workspace_dir.join("b.txt").exists());
+
+    let _ = std::fs::remove_dir_all(&workspace_dir);
+    let _ = std::fs::remove_dir_all(&session_dir);
+}
+
+#[test]
+fn three_task_chain_runs_in_its_own_sessions() {
+    let workspace_dir = temp_dir("chain-ws");
+    let session_dir = temp_dir("chain-sessions");
+    let plan = Plan::new(
+        1,
+        vec![
+            spec("first", vec![], "first.txt"),
+            spec("second", vec![required("first")], "second.txt"),
+            spec("third", vec![required("second")], "third.txt"),
+        ],
+    )
+    .unwrap();
+
+    let report = run_fleet(
+        &plan,
+        FleetConfig::new(2),
+        CancelToken::new(),
+        HeadlessFleetRunner::new(
+            workspace(&workspace_dir),
+            session_dir.as_path(),
+            |task: &TaskSpec| {
+                ScriptedModel::new(vec![proposal(
+                    &task.task.id,
+                    &format!("{}.txt", task.task.id),
+                )])
+            },
+        ),
+    )
+    .unwrap();
+
+    assert_eq!(report.completed, vec!["first", "second", "third"]);
+    for id in ["first", "second", "third"] {
+        assert!(workspace_dir.join(format!("{id}.txt")).is_file(), "{id}");
+        assert!(session_dir.join(format!("{id}.jsonl")).is_file(), "{id}");
+        assert!(report.references().contains_key(id), "{id}");
+    }
+
+    let _ = std::fs::remove_dir_all(&workspace_dir);
+    let _ = std::fs::remove_dir_all(&session_dir);
+}
+
+#[test]
+fn max_steps_is_respected_by_the_headless_runner() {
+    let workspace_dir = temp_dir("steps-ws");
+    let session_dir = temp_dir("steps-sessions");
+    let plan = Plan::new(1, vec![spec("a", vec![], "a.txt")]).unwrap();
+
+    let report = run_fleet(
+        &plan,
+        FleetConfig::new(1),
+        CancelToken::new(),
+        HeadlessFleetRunner::new(
+            workspace(&workspace_dir),
+            session_dir.as_path(),
+            |_task: &TaskSpec| ScriptedModel::new(vec![proposal("a", "a.txt")]),
+        )
+        .with_max_steps(1),
+    )
+    .unwrap();
+
+    assert_eq!(report.completed, vec!["a"]);
+    assert!(workspace_dir.join("a.txt").is_file());
+    let session = std::fs::read_to_string(session_dir.join("a.jsonl")).unwrap();
+    assert!(session.contains("turn_started"), "{session}");
+    assert!(session.contains("max_steps"), "{session}");
+
+    let _ = std::fs::remove_dir_all(&workspace_dir);
+    let _ = std::fs::remove_dir_all(&session_dir);
+}
+
+#[test]
+fn independent_tasks_run_concurrently_and_stay_isolated() {
+    let workspace_dir = temp_dir("parallel-ws");
+    let session_dir = temp_dir("parallel-sessions");
+    let plan = Plan::new(
+        1,
+        vec![
+            spec("a", vec![], "a.txt"),
+            spec("b", vec![], "b.txt"),
+            spec("c", vec![], "c.txt"),
+        ],
+    )
+    .unwrap();
+
+    let report = run_fleet(
+        &plan,
+        FleetConfig::new(3),
+        CancelToken::new(),
+        HeadlessFleetRunner::new(
+            workspace(&workspace_dir),
+            session_dir.as_path(),
+            |task: &TaskSpec| {
+                ScriptedModel::new(vec![proposal(
+                    &task.task.id,
+                    &format!("{}.txt", task.task.id),
+                )])
+            },
+        ),
+    )
+    .unwrap();
+
+    assert_eq!(report.completed, vec!["a", "b", "c"]);
+    for id in ["a", "b", "c"] {
+        assert!(workspace_dir.join(format!("{id}.txt")).is_file(), "{id}");
+    }
 
     let _ = std::fs::remove_dir_all(&workspace_dir);
     let _ = std::fs::remove_dir_all(&session_dir);

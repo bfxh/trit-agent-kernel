@@ -96,3 +96,160 @@ fn non_loopback_bind_fails_closed() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("loopback"), "stderr: {stderr}");
 }
+
+fn send(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    host: &str,
+    extra: &[(&str, &str)],
+) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    for (name, value) in extra {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let status = response
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("no status line in {response:?}"));
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("no header terminator in {response:?}"));
+    (status, head.to_owned(), body.to_owned())
+}
+
+#[test]
+fn health_route_answers_ok() {
+    let root = temp_root("health");
+    let (mut child, _reader, addr) = spawn_once(&root, &["--no-store"]);
+    let (status, _head, body) = send(addr, "GET", "/health", &addr.to_string(), &[]);
+    assert_eq!(status, 200);
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["ok"], true);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn unknown_route_is_404_with_machine_code() {
+    let root = temp_root("unknown");
+    let (mut child, _reader, addr) = spawn_once(&root, &["--no-store"]);
+    let (status, _head, body) = send(addr, "GET", "/nope", &addr.to_string(), &[]);
+    assert_eq!(status, 404);
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["code"], "not_found");
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn method_mismatch_is_405() {
+    let root = temp_root("method");
+    let (mut child, _reader, addr) = spawn_once(&root, &["--no-store"]);
+    let (status, _head, body) = send(addr, "POST", "/health", &addr.to_string(), &[]);
+    assert_eq!(status, 405);
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["code"], "method_not_allowed");
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn foreign_host_is_forbidden() {
+    let root = temp_root("bad-host");
+    let (mut child, _reader, addr) = spawn_once(&root, &["--no-store"]);
+    let (status, _head, body) = send(addr, "GET", "/health", "evil.example.com", &[]);
+    assert_eq!(status, 403);
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["code"], "forbidden");
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn token_is_required_when_configured() {
+    let root = temp_root("token-missing");
+    let (mut child, _reader, addr) = spawn_once(&root, &["--no-store", "--token", "secret"]);
+    let (status, _head, body) = send(addr, "GET", "/health", &addr.to_string(), &[]);
+    assert_eq!(status, 401);
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["code"], "unauthorized");
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn correct_bearer_token_is_accepted() {
+    let root = temp_root("token-ok");
+    let (mut child, _reader, addr) = spawn_once(&root, &["--no-store", "--token", "secret"]);
+    let (status, _head, body) = send(
+        addr,
+        "GET",
+        "/health",
+        &addr.to_string(),
+        &[("Authorization", "Bearer secret")],
+    );
+    assert_eq!(status, 200);
+    assert!(body.contains("\"ok\""), "{body}");
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn cross_site_origin_is_forbidden() {
+    let root = temp_root("origin-evil");
+    let (mut child, _reader, addr) = spawn_once(&root, &["--no-store"]);
+    let (status, _head, body) = send(
+        addr,
+        "GET",
+        "/health",
+        &addr.to_string(),
+        &[("Origin", "https://evil.example.com")],
+    );
+    assert_eq!(status, 403);
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["code"], "forbidden");
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn allowlisted_origin_gets_cors_echo() {
+    let root = temp_root("origin-ok");
+    let (mut child, _reader, addr) =
+        spawn_once(&root, &["--no-store", "--origin", "http://localhost:5173"]);
+    let (status, head, _body) = send(
+        addr,
+        "GET",
+        "/health",
+        &addr.to_string(),
+        &[("Origin", "http://localhost:5173")],
+    );
+    assert_eq!(status, 200);
+    let lower = head.to_ascii_lowercase();
+    assert!(
+        lower.contains("access-control-allow-origin: http://localhost:5173"),
+        "{head}"
+    );
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn preflight_answers_204_before_routing() {
+    let root = temp_root("preflight");
+    let (mut child, _reader, addr) = spawn_once(&root, &["--no-store"]);
+    let origin = format!("http://{addr}");
+    let (status, head, body) = send(
+        addr,
+        "OPTIONS",
+        "/api/chat",
+        &addr.to_string(),
+        &[("Origin", origin.as_str())],
+    );
+    assert_eq!(status, 204);
+    let lower = head.to_ascii_lowercase();
+    assert!(lower.contains("access-control-allow-methods"), "{head}");
+    assert!(lower.contains("get, post, options"), "{head}");
+    assert!(body.is_empty(), "{body}");
+    assert!(child.wait().unwrap().success());
+}

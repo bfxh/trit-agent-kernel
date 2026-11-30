@@ -127,3 +127,11 @@ CLI 接线：
 - 不自动发现配置：CLI 只读显式 `--file`，不从 `.agent/` 或环境变量加载 hook。
 - `invalidate_on` 只做标记，不会自动重新注册；恢复 hook 需要宿主重新注册。
 - hook 失败不会回滚已发生的副作用；这也是 `deny` 只允许 `pre_tool` 的原因。
+
+## 8. 测试覆盖
+
+- `crates/trit-host/tests/hooks_actions.rs`：事件与动作解析（大小写、`-`/`_`、空参数）、
+  注册校验（重名 / 非法 glob / deny 仅限 `pre_tool`）、glob 匹配与 `invalidate_on`、
+  deny 短路后续 hook、`HookTools` 的 pre/post 与 turn 边界。
+- `crates/trit-host/tests/hooks_cli.rs`：加载期 fail-closed（未知动作 / 重名 / 坏 glob /
+  turn 事件 deny）、默认警告文案、turn 事件不接受 `--tool`、空配置与坏 JSON 退出码。
