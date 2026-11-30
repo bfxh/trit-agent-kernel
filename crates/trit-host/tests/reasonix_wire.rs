@@ -1,7 +1,8 @@
 use trit_host::{
-    REASONIX_WIRE_VERSION, WireContractError, WireEvent, WireFixture, WireTool, WireUsage,
-    parse_fixture,
+    Provider, ProviderRequest, REASONIX_WIRE_VERSION, ReasonixWireProvider, WireContractError,
+    WireEvent, WireFixture, WireTool, WireUsage, parse_fixture, parse_wire_events,
 };
+use trit_orch::{TaskBrief, Ternary, TokenUsage};
 
 const USAGE_FIXTURE: &str = include_str!("fixtures/reasonix/usage.json");
 const EVENT_FIXTURE: &str = include_str!("fixtures/reasonix/event.json");
@@ -99,4 +100,214 @@ fn malformed_fixture_json_is_a_typed_error() {
         parse_fixture::<WireUsage>("not json"),
         Err(WireContractError::InvalidJson { .. })
     ));
+}
+
+fn provider_request() -> ProviderRequest {
+    ProviderRequest {
+        brief: TaskBrief {
+            task: "wire-test".into(),
+            epoch: 0,
+            guidance: Default::default(),
+            resolves: Vec::new(),
+            produces: Default::default(),
+            effects: Vec::new(),
+            requirements: Default::default(),
+            max_tokens: 0,
+            admission: Ternary::True,
+            granted_tokens: 0,
+            blockers: Vec::new(),
+            obligations: Vec::new(),
+        },
+        tools: trit_host::default_tools(),
+        receipts: Vec::new(),
+        step: 0,
+        usage: TokenUsage::default(),
+        context_digest: None,
+        context: None,
+        projection: None,
+        verification: None,
+        assistant_history: Vec::new(),
+    }
+}
+
+fn wire_event(kind: &str, seq: i64) -> WireEvent {
+    WireEvent {
+        kind: kind.into(),
+        seq,
+        ..WireEvent::default()
+    }
+}
+
+fn dispatch(kind: &str, seq: i64, tool: WireTool) -> WireEvent {
+    WireEvent {
+        tool: Some(tool),
+        ..wire_event(kind, seq)
+    }
+}
+
+#[test]
+fn wire_events_parse_array_jsonl_and_fixture_entries() {
+    let array = format!(
+        "[{EVENT_FIXTURE},{}]",
+        r#"{"kind":"text","seq":1,"text":"hello"}"#
+    );
+    let events = parse_wire_events(&array).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].kind, "tool_result");
+    assert_eq!(events[1].text, "hello");
+
+    let jsonl = format!(
+        "# recorded stream\n{}\n\n",
+        serde_json::to_string(&parse_fixture::<WireEvent>(EVENT_FIXTURE).unwrap()).unwrap()
+    );
+    let events = parse_wire_events(&jsonl).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].seq, 42);
+
+    let single = parse_wire_events(EVENT_FIXTURE).unwrap();
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].kind, "tool_result");
+}
+
+#[test]
+fn wire_tool_dispatch_fills_local_request_fields_from_catalog() {
+    let write = WireTool {
+        id: "call-w".into(),
+        name: "write_file".into(),
+        args: r#"{"path":"a.txt","content":"hello"}"#.into(),
+        read_only: true,
+        ..WireTool::default()
+    };
+    let (requests, completion) = write
+        .to_provider_parts(&trit_host::default_tools())
+        .unwrap();
+    assert!(completion.is_none());
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.call_id, "call-w");
+    assert_eq!(request.tool, "write_file");
+    assert!(!request.read_only);
+    assert_eq!(request.paths, vec!["a.txt".to_owned()]);
+    assert_eq!(request.content.as_deref(), Some("hello"));
+
+    let shell = WireTool {
+        id: "call-s".into(),
+        name: "bash".into(),
+        args: r#"{"command":"cargo test"}"#.into(),
+        read_only: true,
+        ..WireTool::default()
+    };
+    let (requests, _) = shell
+        .to_provider_parts(&trit_host::default_tools())
+        .unwrap();
+    assert_eq!(requests[0].tool, "bash");
+    assert_eq!(requests[0].command.as_deref(), Some("cargo test"));
+    // 模型自报的 read_only 不能把 shell 变成只读工具。
+    assert!(!requests[0].read_only);
+}
+
+#[test]
+fn wire_tool_complete_subtask_maps_to_claim() {
+    let claim = WireTool {
+        id: "call-c".into(),
+        name: "complete_subtask".into(),
+        args: r#"{"criteria":[{"id":"c1","kind":"manual"}]}"#.into(),
+        ..WireTool::default()
+    };
+    let (requests, completion) = claim
+        .to_provider_parts(&trit_host::default_tools())
+        .unwrap();
+    assert!(requests.is_empty());
+    let completion = completion.expect("completion claim");
+    assert_eq!(completion.criteria.len(), 1);
+    assert_eq!(completion.criteria[0].id, "c1");
+}
+
+#[test]
+fn wire_provider_replays_steps_and_skips_recorded_results() {
+    let events = vec![
+        wire_event("turn_started", 1),
+        WireEvent {
+            text: "reading ".into(),
+            ..wire_event("text", 2)
+        },
+        dispatch(
+            "tool_dispatch",
+            3,
+            WireTool {
+                id: "call-1".into(),
+                name: "read_file".into(),
+                args: r#"{"path":"src/lib.rs"}"#.into(),
+                read_only: true,
+                ..WireTool::default()
+            },
+        ),
+        dispatch(
+            "tool_result",
+            4,
+            WireTool {
+                id: "call-1".into(),
+                name: "read_file".into(),
+                args: r#"{"path":"src/lib.rs"}"#.into(),
+                output: "pub fn main() {}".into(),
+                ..WireTool::default()
+            },
+        ),
+        WireEvent {
+            usage: Some(WireUsage {
+                prompt_tokens: 10,
+                completion_tokens: 2,
+                total_tokens: 12,
+                cache_hit_tokens: 8,
+                cache_miss_tokens: 2,
+                cache_diagnostics: Some(trit_host::WireCacheDiagnostics {
+                    prefix_changed: true,
+                    prefix_change_reasons: vec!["tools".into()],
+                    ..Default::default()
+                }),
+                ..WireUsage::default()
+            }),
+            ..wire_event("usage", 5)
+        },
+        WireEvent {
+            text: "done".into(),
+            ..wire_event("text", 6)
+        },
+        WireEvent {
+            usage: Some(WireUsage {
+                prompt_tokens: 20,
+                completion_tokens: 4,
+                total_tokens: 24,
+                ..WireUsage::default()
+            }),
+            ..wire_event("usage", 7)
+        },
+        WireEvent {
+            outcome: "success".into(),
+            ..wire_event("turn_done", 8)
+        },
+    ];
+    let mut provider = ReasonixWireProvider::new(events, trit_host::default_tools());
+
+    let first = provider.complete(&provider_request()).unwrap();
+    assert_eq!(first.text.as_deref(), Some("reading "));
+    assert_eq!(first.tool_calls.len(), 1);
+    assert_eq!(first.tool_calls[0].tool, "read_file");
+    assert_eq!(first.usage.prompt_tokens, 10);
+    assert!(!first.usage.estimated);
+    let prefix = first.prefix.expect("prefix signal");
+    assert!(prefix.changed);
+    assert_eq!(prefix.reasons, vec!["tools".to_owned()]);
+    assert_eq!(provider.remaining(), 3);
+
+    let second = provider.complete(&provider_request()).unwrap();
+    assert_eq!(second.text.as_deref(), Some("done"));
+    assert!(second.tool_calls.is_empty());
+    assert_eq!(second.usage.prompt_tokens, 20);
+    assert!(!second.usage.estimated);
+    assert!(second.prefix.is_none());
+    assert_eq!(provider.remaining(), 0);
+
+    let error = provider.complete(&provider_request()).unwrap_err();
+    assert!(error.to_string().contains("exhausted"));
 }

@@ -1,17 +1,23 @@
 //! Reasonix wire 兼容契约（B7.1）。
 //!
-//! 这里只做版本化解析与映射，不接入现有 provider / 工具执行路径。字段名、
-//! 省略规则以 `1012905/DeepSeek-Reasonix-rs@5edbda1` 的 `eventwire` 为基线；
-//! 未消费的字段放进 `extra` 原样保留，避免适配层吃掉上游新增字段。
+//! 两条路径：
+//! - 契约层：版本化解析与映射，保留上游未知字段；
+//! - 适配层：`ReasonixWireProvider` 把 `eventwire` 事件流还原成 `ProviderResponse`，
+//!   `WireTool` 经真实工具目录补全 `command/paths/content` 后交给工具循环。
+//!
+//! 字段名、省略规则以 `1012905/DeepSeek-Reasonix-rs@5edbda1` 的 `eventwire` 为基线。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::{PrefixSignal, ToolRequest};
+use crate::{
+    AgentError, ClaimRequest, PrefixSignal, Provider, ProviderRequest, ProviderResponse,
+    ToolRequest, ToolSpec,
+};
 use trit_orch::TokenUsage;
 use trit_reasonix::HostUsage;
 
@@ -72,6 +78,8 @@ pub enum WireContractError {
     InvalidJson { context: String, message: String },
     #[error("tool {tool} arguments are not valid JSON: {message}")]
     InvalidToolArguments { tool: String, message: String },
+    #[error("tool {tool} cannot map to a host request: {message}")]
+    ToolMapping { tool: String, message: String },
 }
 
 fn is_zero_i64(value: &i64) -> bool {
@@ -121,6 +129,61 @@ pub fn parse_fixture<T: DeserializeOwned>(json: &str) -> Result<WireFixture<T>, 
         })?;
     fixture.validate()?;
     Ok(fixture)
+}
+
+/// 读取 Reasonix 事件流：支持 JSON 数组、JSONL，以及带 `WireFixture` 外壳的条目。
+///
+/// JSONL 里的空行与 `#` 注释会跳过，便于直接喂录制文件。
+pub fn parse_wire_events(text: &str) -> Result<Vec<WireEvent>, WireContractError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        let values: Vec<Value> =
+            serde_json::from_str(trimmed).map_err(|error| WireContractError::InvalidJson {
+                context: "event stream".into(),
+                message: error.to_string(),
+            })?;
+        return values.into_iter().map(parse_wire_entry).collect();
+    }
+    if trimmed.starts_with('{') {
+        // 单个事件/单个 fixture 允许跨行；整段解析失败时再按 JSONL 逐行读。
+        if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+            return Ok(vec![parse_wire_entry(value)?]);
+        }
+    }
+    let mut events = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let value: Value =
+            serde_json::from_str(line).map_err(|error| WireContractError::InvalidJson {
+                context: format!("line {}", index + 1),
+                message: error.to_string(),
+            })?;
+        events.push(parse_wire_entry(value)?);
+    }
+    Ok(events)
+}
+
+fn parse_wire_entry(value: Value) -> Result<WireEvent, WireContractError> {
+    if value.get("version").is_some() && value.get("payload").is_some() {
+        let fixture: WireFixture<WireEvent> =
+            serde_json::from_value(value).map_err(|error| WireContractError::InvalidJson {
+                context: "fixture event".into(),
+                message: error.to_string(),
+            })?;
+        fixture.validate()?;
+        Ok(fixture.payload)
+    } else {
+        serde_json::from_value(value).map_err(|error| WireContractError::InvalidJson {
+            context: "event".into(),
+            message: error.to_string(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -431,6 +494,53 @@ impl WireTool {
             ..ToolRequest::default()
         })
     }
+
+    /// 按真实工具目录补全 command/paths/content/read_only。
+    ///
+    /// 复用 OpenAI 工具调用解析，避免为 `bash`、`write_file`、`context_*`、
+    /// `complete_subtask` 各写一套映射；未知工具仍按目录失败关闭。
+    /// `complete_subtask` 返回 completion（`tool_calls` 为空）。
+    pub fn to_provider_parts(
+        &self,
+        tools: &[ToolSpec],
+    ) -> Result<(Vec<ToolRequest>, Option<ClaimRequest>), WireContractError> {
+        self.validate()?;
+        let name = if self.resolved_name.is_empty() {
+            self.name.clone()
+        } else {
+            self.resolved_name.clone()
+        };
+        if name.trim().is_empty() {
+            return Err(WireContractError::ToolMapping {
+                tool: self.id.clone(),
+                message: "empty tool name".into(),
+            });
+        }
+        if self.id.trim().is_empty() {
+            return Err(WireContractError::ToolMapping {
+                tool: name,
+                message: "empty call id".into(),
+            });
+        }
+        let arguments = if self.args.trim().is_empty() {
+            "{}"
+        } else {
+            self.args.as_str()
+        };
+        let message = serde_json::json!({
+            "tool_calls": [{
+                "id": self.id,
+                "type": "function",
+                "function": {"name": name, "arguments": arguments},
+            }],
+        });
+        crate::openai::parse_message(&message, tools).map_err(|error| {
+            WireContractError::ToolMapping {
+                tool: name.clone(),
+                message: error.to_string(),
+            }
+        })
+    }
 }
 
 /// Reasonix `eventwire/event.Event` 的兼容子集。
@@ -489,6 +599,171 @@ impl WireEvent {
 
     pub fn prefix_signal(&self) -> Option<PrefixSignal> {
         self.usage.as_ref().and_then(WireUsage::prefix_signal)
+    }
+}
+
+/// 把 Reasonix 事件流还原成宿主 provider 响应。
+///
+/// 一个「模型步」从 `turn_started` 之后开始：累计 `text`/`reasoning`，收集
+/// `tool_dispatch`；遇到 `tool_result`（上一步的录制结果）或 `turn_done` 结束。
+/// `tool_result` 本身不参与执行：工具由宿主重新执行，录制结果只用于定位步边界。
+/// 事件里的 `usage` 与 `cacheDiagnostics` 映射到 `HostUsage`/`PrefixSignal`。
+///
+/// 这是回放适配器，不按 `ProviderRequest` 重新编排请求；事件流走完后再调用会
+/// 返回错误，由宿主按步数上限收口。
+#[derive(Debug, Clone)]
+pub struct ReasonixWireProvider {
+    events: VecDeque<WireEvent>,
+    tools: Vec<ToolSpec>,
+    finished: bool,
+}
+
+impl ReasonixWireProvider {
+    pub fn new(events: Vec<WireEvent>, tools: Vec<ToolSpec>) -> Self {
+        Self {
+            events: events.into(),
+            tools,
+            finished: false,
+        }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.events.len()
+    }
+
+    /// `tool_result` 之后的连续 `usage` 属于刚结束的这一步，先收进来再切步，
+    /// 避免把上一工具步的用量记到下一步。
+    fn absorb_trailing_usage(
+        &mut self,
+        step_usage: &mut Option<HostUsage>,
+        step_prefix: &mut Option<PrefixSignal>,
+    ) -> Result<(), AgentError> {
+        while self
+            .events
+            .front()
+            .is_some_and(|event| event.kind == "usage")
+        {
+            let event = self.events.pop_front().expect("front checked");
+            event
+                .validate()
+                .map_err(|error| AgentError::Provider(format!("reasonix wire: {error}")))?;
+            if let Some(usage) = &event.usage {
+                *step_usage = Some(usage.to_host_usage().map_err(|error| {
+                    AgentError::Provider(format!("reasonix wire usage: {error}"))
+                })?);
+                *step_prefix = event.prefix_signal();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Provider for ReasonixWireProvider {
+    fn complete(&mut self, _request: &ProviderRequest) -> Result<ProviderResponse, AgentError> {
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut tool_calls = Vec::new();
+        let mut completion = None;
+        let mut has_proposal = false;
+        let mut step_usage: Option<HostUsage> = None;
+        let mut step_prefix: Option<PrefixSignal> = None;
+
+        while let Some(event) = self.events.pop_front() {
+            event
+                .validate()
+                .map_err(|error| AgentError::Provider(format!("reasonix wire: {error}")))?;
+            let kind = event.kind.clone();
+            match kind.as_str() {
+                "turn_started" => {
+                    if has_proposal {
+                        // 上一步没有 turn_done 时，以新的 turn 边界切分。
+                        self.events.push_front(event);
+                        break;
+                    }
+                }
+                "reasoning" => {
+                    reasoning.push_str(&event.reasoning);
+                    if !event.reasoning.is_empty() {
+                        has_proposal = true;
+                    }
+                }
+                "text" => {
+                    text.push_str(&event.text);
+                    if !event.text.is_empty() {
+                        has_proposal = true;
+                    }
+                }
+                "message" => {
+                    // 完整消息替换增量文本，避免同一段话被拼两遍。
+                    text = event.text;
+                    has_proposal = true;
+                }
+                "tool_dispatch" => {
+                    let tool = event.tool.as_ref().ok_or_else(|| {
+                        AgentError::Provider("reasonix wire tool_dispatch without tool".into())
+                    })?;
+                    let (requests, claim) = tool
+                        .to_provider_parts(&self.tools)
+                        .map_err(|error| AgentError::Provider(format!("reasonix wire: {error}")))?;
+                    tool_calls.extend(requests);
+                    if claim.is_some() {
+                        completion = claim;
+                    }
+                    has_proposal = true;
+                }
+                "tool_result" => {
+                    if has_proposal {
+                        self.absorb_trailing_usage(&mut step_usage, &mut step_prefix)?;
+                        break;
+                    }
+                    // 上一步的录制结果：不重放，继续找下一步的 proposal。
+                }
+                "usage" => {
+                    if let Some(usage) = &event.usage {
+                        step_usage = Some(usage.to_host_usage().map_err(|error| {
+                            AgentError::Provider(format!("reasonix wire usage: {error}"))
+                        })?);
+                        step_prefix = event.prefix_signal();
+                    }
+                }
+                "turn_done" => {
+                    self.finished = true;
+                    if event.cancelled || event.outcome == "cancelled" {
+                        return Err(AgentError::Cancelled);
+                    }
+                    if !event.err.is_empty() {
+                        return Err(AgentError::Provider(format!(
+                            "reasonix wire turn failed: {}",
+                            event.err
+                        )));
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        if !has_proposal {
+            return Err(AgentError::Provider(if self.finished {
+                "reasonix wire replay is exhausted".into()
+            } else {
+                "reasonix wire has no remaining proposal".into()
+            }));
+        }
+
+        let usage = step_usage.unwrap_or(HostUsage {
+            estimated: true,
+            ..HostUsage::default()
+        });
+        Ok(ProviderResponse {
+            tool_calls,
+            completion,
+            usage,
+            prefix: step_prefix,
+            context: None,
+            text: (!text.is_empty()).then_some(text),
+            reasoning: (!reasoning.is_empty()).then_some(reasoning),
+        })
     }
 }
 

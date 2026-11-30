@@ -1993,8 +1993,9 @@ pub use reasoning::{
     DEFAULT_REASONING_POLICY, ReasoningPolicy, TaskSignals, TaskWeight, select_reasoning, weigh,
 };
 pub use reasonix_wire::{
-    REASONIX_EVENT_KINDS, REASONIX_WIRE_VERSION, WireCacheDiagnostics, WireContractError,
-    WireEvent, WireFixture, WireTool, WireUsage, parse_fixture,
+    REASONIX_EVENT_KINDS, REASONIX_WIRE_VERSION, ReasonixWireProvider, WireCacheDiagnostics,
+    WireContractError, WireEvent, WireFixture, WireTool, WireUsage, parse_fixture,
+    parse_wire_events,
 };
 pub use remote_fleet::{
     MAX_HEALTH_PROBE_CONCURRENCY, RemoteAttempt, RemoteHealthFlusher, RemoteHealthReport,

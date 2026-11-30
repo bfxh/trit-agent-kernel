@@ -50,7 +50,7 @@ Rust 三值（ternary）**智能体内核（Agent Kernel，含编排）**。**�
 - Supervisor：`ProcessSupervisor` 用 OS wait 线程检测退出并自动重启网关；`McpSupervisor` 做 stdio 握手、capability 协商、tools/resources/prompts 分页发现与调用、`McpToolExecutor` 把工具以 `mcp__server__tool` 暴露给模型工具循环（list_changed 动态增删、失败/超时回执）、内置 `OpenAiSamplingHandler`（text/image/audio、includeContext 并发实时读取资源正文）、roots/list_changed、`roots_watch` OS 文件事件监听、logging/setLevel、list_changed 自动刷新、断线重连，并发送含状态层/钩子/cache 的恢复包；采样上下文预取使用有界工作池（`resource_read_concurrency`，默认 8，不截断资源数量或正文长度）；`PortBridge` 保持前端端口常驻；`SupervisorRuntime` + CLI `--supervisor-config <json>` / `--mcp-sampling` 启动并守护 sidecar，运行结束刷新恢复包。
 - 会话迁移：`SessionMigrationBundle` 携带上下文版本、钩子契约、状态层和 cache ledger；缓存只在 provider/model/prefix 兼容时复用，旧上下文只保留已有摘要。
 - Provider 对接：`ContextPlan` 进入 `ProviderRequest`/OpenAI 消息；`context_search` / `context_add` / `context_read` 让 agent 自主搜索、加入动态上下文并读取句柄；inclusion receipt、实际 cache hit/miss 与按 prefix 聚合的 cache ledger 会被记录。
-- Reasonix wire 兼容层（B7.1）：`WireUsage` / `WireEvent` / `WireTool` 版本化契约，保留未知上游字段，映射 usage → `HostUsage` / `TokenUsage` 与 `cacheDiagnostics` → `PrefixSignal`；带契约 fixture harness，尚未接入现有 provider / 工具执行路径。
+- Reasonix wire 回放（B7.1）：`WireUsage` / `WireEvent` / `WireTool` 版本化契约，保留未知上游字段，映射 usage → `HostUsage` / `TokenUsage` 与 `cacheDiagnostics` → `PrefixSignal`；`ReasonixWireProvider` 把事件流还原成模型步，`WireTool::to_provider_parts` 经真实工具目录补全 `command/paths/content`，`trit-host run --provider reasonix-wire --wire <json|jsonl>` 已接入现有工具循环。录制 `tool_result` 只切步，工具由宿主重新执行。见 [docs/REASONIX-WIRE.md](docs/REASONIX-WIRE.md)。
 - 流式 Provider（B7.2，可选）：`StreamingProvider` / `OpenAiProvider::complete_stream` 支持 OpenAI-compatible SSE、文本 / reasoning / tool-call 增量累积、finish/usage 校验与 `[DONE]` 终止；默认 `Provider::complete` 同步路径不变。新增纯 `ConnectionHealth` 状态机；真实 DeepSeek 文本流与工具调用流 fixture 已纳入测试。
 - 助手文本入账与多轮上下文（交互宿主批次 1）：`Proposal` / `ProviderResponse` / `SessionEvent::proposal` / `TurnStepRecord` / `TurnOutcome` 记录 `text` / `reasoning`；`ProviderRequest.assistant_history` 把最近 8 步、单条 4096 字符带入下一轮 user JSON；四协议解析与三处流式 `finish()` 保留文本；纯文本回合不再报 `EmptyProposal`。文本只做展示与上下文，不参与完成裁决。见 [docs/INTERACTIVE-HOSTING-PLAN.md](docs/INTERACTIVE-HOSTING-PLAN.md)。
 - 流式增量与回合观察（交互宿主批次 2）：`ProviderModel::with_stream_sink` 在 provider 支持流式时转发 `TextDelta*` → `ToolCallDelta*` → `Usage` → `Finish` → `Done`，否则回退同步 `complete`；`AgentHost::with_observer` 在每条事件落盘前通知宿主，无 session 时仍收到。增量不写 JSONL，observer 回调无返回值（背压由宿主处理）。见 [docs/INTERACTIVE-HOSTING-PLAN.md](docs/INTERACTIVE-HOSTING-PLAN.md)。
@@ -154,6 +154,7 @@ cargo run -p trit-host -- rewind \
 - [RIGHTS.md](docs/RIGHTS.md)：分层许可、商业使用、贡献授权、Reasonix 移植与全仓权益清单。
 - [MERGE-POLICY.md](docs/MERGE-POLICY.md)：合并批次、顺序、门禁、停止条件、回退与当前队列。
 - [REASONIX-PORT-MATRIX.md](docs/REASONIX-PORT-MATRIX.md)：Reasonix 能力基线、当前落点、差距与 B7.1–B7.9 Rust 移植批次。
+- [REASONIX-WIRE.md](docs/REASONIX-WIRE.md)：Reasonix 事件流回放语义、工具映射、用量信号与 CLI。
 - [crates/trit-orch/docs/COORDINATION.md](crates/trit-orch/docs/COORDINATION.md)：协调/派发设计。
 
 ## 平台支持

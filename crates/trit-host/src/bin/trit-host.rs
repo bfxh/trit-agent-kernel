@@ -11,11 +11,12 @@ use trit_host::{
     ContextPolicy, ContextRequest, ExecutorSetup, GitCheckpointStore, GitCheckpointingTools,
     HeadlessConfig, InMemoryContext, LowHitPolicy, McpToolExecutor, Model, ModelProfile,
     MutationJournal, OpenAiConfig, OpenAiProvider, OpenAiSamplingHandler, OperationLease,
-    PlanExecuteConfig, Proposal, Protocol, ProviderModel, ReasoningEffort, RecoveryContext,
-    ResolvedContext, RewindScope, SamplingHandler, ScriptedModel, SearchOrder, SelectionPressure,
-    Sensitivity, Session, SupervisorConfig, SupervisorRuntime, ToolCatalog, ToolExecutor, ToolSpec,
-    WriteClaim, WriteGuard, default_tools, planner_catalog_specs, recovery_context_for_session,
-    rewind_session_git_with_policy, rewind_session_with_policy, run_plan_then_execute_with,
+    PlanExecuteConfig, Proposal, Protocol, ProviderModel, ReasoningEffort, ReasonixWireProvider,
+    RecoveryContext, ResolvedContext, RewindScope, SamplingHandler, ScriptedModel, SearchOrder,
+    SelectionPressure, Sensitivity, Session, SupervisorConfig, SupervisorRuntime, ToolCatalog,
+    ToolExecutor, ToolSpec, WireEvent, WriteClaim, WriteGuard, default_tools, parse_wire_events,
+    planner_catalog_specs, recovery_context_for_session, rewind_session_git_with_policy,
+    rewind_session_with_policy, run_plan_then_execute_with,
 };
 use trit_orch::alignment::AlignmentOptions;
 use trit_orch::gate_chain::{
@@ -165,6 +166,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut gate_chain_report: Option<PathBuf> = None;
     let mut gate_chain_post_report: Option<PathBuf> = None;
     let mut script = None;
+    let mut wire: Option<PathBuf> = None;
     let mut max_steps = 8usize;
     let mut allow_write = false;
     let mut allow_shell = false;
@@ -247,6 +249,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     Some(PathBuf::from(next(&mut args, "--gate-chain-post-report")?));
             }
             "--script" => script = Some(PathBuf::from(next(&mut args, "--script")?)),
+            "--wire" => wire = Some(PathBuf::from(next(&mut args, "--wire")?)),
             "--max-steps" => {
                 max_steps = next(&mut args, "--max-steps")?
                     .parse()
@@ -730,9 +733,29 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             None
         }
+        "reasonix-wire" => {
+            if script.is_some() {
+                return Err(fail("--script is not used with --provider reasonix-wire"));
+            }
+            None
+        }
         other => return Err(fail(format!("unknown provider: {other}"))),
     };
-    let openai_config = if provider == "scripted" {
+    let wire_events = if provider == "reasonix-wire" {
+        let path = wire
+            .as_ref()
+            .ok_or_else(|| fail("--provider reasonix-wire requires --wire <path>"))?;
+        Some(load_wire_events(path)?)
+    } else {
+        if wire.is_some() {
+            return Err(fail("--wire requires --provider reasonix-wire"));
+        }
+        None
+    };
+    let replay = scripted
+        .map(ModelReplay::Scripted)
+        .or_else(|| wire_events.map(ModelReplay::Wire));
+    let openai_config = if provider == "scripted" || provider == "reasonix-wire" {
         None
     } else {
         Some(OpenAiConfig::from_env_for(protocol)?)
@@ -861,7 +884,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             .ok_or_else(|| fail("--resume requires --session"))?
             .clone();
         let model = build_model(
-            scripted,
+            replay.clone(),
             openai_config.as_ref(),
             context_agent.as_ref(),
             &shared_cache_ledger,
@@ -924,7 +947,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         (outcome, Some(ledger))
     } else if let Some(shared) = context_agent.as_ref() {
         let model = build_model(
-            scripted,
+            replay.clone(),
             openai_config.as_ref(),
             Some(shared),
             &shared_cache_ledger,
@@ -963,7 +986,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     } else {
         config.write_guard = write_guard.take();
         let model = build_model(
-            scripted,
+            replay.clone(),
             openai_config.as_ref(),
             None,
             &shared_cache_ledger,
@@ -1107,8 +1130,14 @@ fn verification_signals_enabled() -> bool {
     }
 }
 
+#[derive(Clone)]
+enum ModelReplay {
+    Scripted(Vec<Proposal>),
+    Wire(Vec<WireEvent>),
+}
+
 fn build_model(
-    scripted: Option<Vec<Proposal>>,
+    replay: Option<ModelReplay>,
     config: Option<&OpenAiConfig>,
     context: Option<&Arc<Mutex<AgentContext<InMemoryContext>>>>,
     cache_ledger: &Arc<Mutex<CacheLedger>>,
@@ -1116,11 +1145,24 @@ fn build_model(
     tool_catalog: Option<Arc<dyn ToolCatalog>>,
     tool_policy: &trit_host::ToolPolicy,
 ) -> Result<Box<dyn Model>, Box<dyn Error>> {
-    if let Some(proposals) = scripted {
-        return Ok(Box::new(ScriptedModel::new(proposals)));
+    let specs = tool_policy.filter_catalog(default_tools());
+    if let Some(replay) = replay {
+        return match replay {
+            ModelReplay::Scripted(proposals) => Ok(Box::new(ScriptedModel::new(proposals))),
+            ModelReplay::Wire(events) => {
+                // 回放事件时按同一份工具目录补全 command/paths/content；MCP 动态工具也纳入。
+                let mut wire_tools = specs.clone();
+                if let Some(catalog) = tool_catalog.as_ref() {
+                    wire_tools.extend(catalog.tools());
+                }
+                Ok(Box::new(ProviderModel::with_tools(
+                    ReasonixWireProvider::new(events, wire_tools),
+                    specs,
+                )))
+            }
+        };
     }
     let config = config.ok_or_else(|| fail("--provider requires a configured provider"))?;
-    let specs = tool_policy.filter_catalog(default_tools());
     let mut model = ProviderModel::with_tools(OpenAiProvider::new(config.clone()), specs)
         .with_verification_signals(verification_signals_enabled());
     if let Some(catalog) = tool_catalog {
@@ -1137,6 +1179,13 @@ fn build_model(
         ));
     }
     Ok(Box::new(model))
+}
+
+fn load_wire_events(path: &Path) -> Result<Vec<WireEvent>, Box<dyn Error>> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| fail(format!("read wire events {}: {error}", path.display())))?;
+    parse_wire_events(&text)
+        .map_err(|error| fail(format!("parse wire events {}: {error}", path.display())))
 }
 
 fn load_context_catalog(path: &Path) -> Result<InMemoryContext, Box<dyn Error>> {
@@ -1498,7 +1547,7 @@ fn usage() {
          [--alignment-changed <path>] [--alignment-changed-set] \\\n    \
          [--alignment-no-git-changed] [--gate-chain-post] \\\n    \
          [--gate-chain-report <path>] [--gate-chain-post-report <path>]] \\\n    \
-         [--provider scripted|openai|anthropic|gemini|deepseek|dashscope|azure] [--protocol <name>] [--script <proposals.json>] \\\n    \
+         [--provider scripted|openai|anthropic|gemini|deepseek|dashscope|azure|reasonix-wire] [--protocol <name>] [--script <proposals.json>] [--wire <events.json|jsonl>] \\\n    \
          [--max-steps N] [--allow-write] [--session <jsonl>] [--resume] \\\n    \
          [--checkpoint-dir <dir> [--checkpoint-backend files|git] [--checkpoint-retain N]] \\\n    \
          [--allow-shell (--sandbox <program> [--sandbox-arg <arg>...] | --allow-unsandboxed-shell)] \\\n    \
@@ -1536,6 +1585,9 @@ fn usage() {
          azure:    Azure OpenAI deployments; AZURE_OPENAI_BASE_URL is required\n\
          (https://<resource>.openai.azure.com); set AZURE_OPENAI_API_KEY /\n\
          AZURE_OPENAI_MODEL (deployment name), optionally AZURE_OPENAI_API_VERSION.\n\
+         reasonix-wire: replay a recorded Reasonix event stream as model proposals;\n\
+         requires --wire <json|jsonl>. Recorded tool_result frames only bound steps;\n\
+         the host re-executes tool_dispatch frames (writes still need --allow-write).\n\
          --protocol also accepts openai-responses (OpenAI /v1/responses API)\n\
          and azure-openai; for Responses use --provider openai --protocol\n\
          openai-responses, since api.openai.com cannot be inferred.\n\
