@@ -52,6 +52,7 @@ fn criterion(id: &str, backed: bool, passed: bool) -> CriterionClaim {
         id: id.into(),
         kind: CriterionKind::Verification {
             command: "cargo test".into(),
+            call_id: None,
         },
         backed,
         passed,

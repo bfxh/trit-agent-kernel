@@ -21,6 +21,7 @@ fn verification(id: &str, command: &str) -> CriterionRequest {
         id: id.into(),
         kind: CriterionKind::Verification {
             command: command.into(),
+            call_id: None,
         },
     }
 }
