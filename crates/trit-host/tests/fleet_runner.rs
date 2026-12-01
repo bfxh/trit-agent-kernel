@@ -36,6 +36,7 @@ fn spec(id: &str, deps: Vec<Dependency>, file: &str) -> TaskSpec {
             priority: 0,
             deps,
         },
+        writes: vec![file.into()],
         guidance: TaskGuidance {
             objective: format!("write {file}"),
             ..TaskGuidance::default()
@@ -155,6 +156,45 @@ fn fleet_runner_executes_real_headless_turns_with_isolated_sessions() {
     assert!(report.references()["a"].starts_with("a@0#"));
     assert!(report.references()["b"].starts_with("b@0#"));
     assert!(report.reusable("a"));
+
+    let _ = std::fs::remove_dir_all(&workspace_dir);
+    let _ = std::fs::remove_dir_all(&session_dir);
+}
+
+#[test]
+fn empty_write_set_is_read_only_even_with_a_writable_workspace() {
+    let workspace_dir = temp_dir("ws-empty-write-set");
+    let session_dir = temp_dir("sessions-empty-write-set");
+    let mut task = spec("a", vec![], "a.txt");
+    task.writes.clear();
+    let plan = Plan::new(1, vec![task]).unwrap();
+
+    let report = run_fleet(
+        &plan,
+        FleetConfig::new(1),
+        CancelToken::new(),
+        HeadlessFleetRunner::new(
+            workspace(&workspace_dir),
+            session_dir.as_path(),
+            |_task: &TaskSpec| ScriptedModel::new(vec![proposal("a", "a.txt")]),
+        ),
+    )
+    .unwrap();
+
+    let failure = report.failed.as_ref().expect("空写集必须收紧为只读");
+    assert!(
+        matches!(failure.kind, FailureKind::Policy | FailureKind::Unverified),
+        "{failure:?}"
+    );
+    assert!(
+        !workspace_dir.join("a.txt").exists(),
+        "空写集不能再沿用 workspace 级写权限"
+    );
+    let session = std::fs::read_to_string(session_dir.join("a.jsonl")).unwrap();
+    assert!(
+        session.contains("write claim does not allow"),
+        "必须是工具层写声明拦截: {session}"
+    );
 
     let _ = std::fs::remove_dir_all(&workspace_dir);
     let _ = std::fs::remove_dir_all(&session_dir);

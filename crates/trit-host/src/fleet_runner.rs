@@ -150,9 +150,11 @@ impl<F> HeadlessFleetRunner<F> {
 
 /// 把任务声明的写集转成工具层 `WriteClaim`。
 ///
-/// 空写集表示“未声明”，返回 `None`，继续沿用 workspace 级写权限；非空写集
-/// 才收紧到声明路径。写集在 `Plan::new` 里已归一化并拒绝逃逸，这里仍走
-/// `WriteClaim::new` 的边界检查，保证手工构造的 `TaskSpec` 也不会越过 root。
+/// 空写集表示“这个任务不写文件”：默认收紧为只读 claim，不再沿用 workspace
+/// 级写权限。只有显式设置 `allow_workspace_writes` 的任务才返回 `None`，
+/// 沿用 workspace 级写权限；该开关在计划层同时会与任何其他可写任务判冲突。
+/// 写集在 `Plan::new` 里已归一化并拒绝逃逸，这里仍走 `WriteClaim::new` 的边界
+/// 检查，保证手工构造的 `TaskSpec` 也不会越过 root。
 fn write_guard_for(
     task: &TaskSpec,
     root: &Path,
@@ -166,7 +168,7 @@ fn write_guard_for(
             workspace_id
         )));
     }
-    if task.writes.is_empty() {
+    if task.allow_workspace_writes {
         return Ok(None);
     }
     let claim = WriteClaim::new(

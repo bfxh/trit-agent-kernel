@@ -1697,10 +1697,13 @@ fn usage() {
          turns resume items into a dependency-ordered task graph; prints workers and\n\
          topological layers (cycles are reported separately, never scheduled).\n\
          session-fleet-run: trit-host session-fleet-run --root <dir> [--workers N]\n\
-         [--max-concurrency N] [--workspace <dir>] [--max-steps N] [--retry N]\n\
-         [--budget-tokens N] [--budget-cny F] [--cache <path>] [--apply] [--compact]\n\
+         [--max-concurrency N] [--workspace <dir>] [--allow-workspace <dir>]...\n\
+         [--max-steps N] [--retry N] [--budget-tokens N] [--budget-cny F]\n\
+         [--cache <path>] [--apply] [--compact]\n\
          dry-run prints the plan; --apply runs tasks through trit-orch fleet with the\n\
          OpenAI-compatible provider from the environment and stops starting after a failure.\n\
+         Task workspaces from session metadata must stay under --workspace or an explicit\n\
+         --allow-workspace root.\n\
          session-fleet-remote: trit-host session-fleet-remote --root <dir> --nodes <node-table.json>\n\
          [--workers N] [--max-concurrency N] [--retry N] [--budget-tokens N] [--scope S] [--health-probe]\n\
          [--cache <path>] [--apply] [--compact]\n\
@@ -1929,6 +1932,7 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
     let mut workers_given = false;
     let mut budget_given = false;
     let mut workspace: Option<PathBuf> = None;
+    let mut allowed_workspaces: Vec<PathBuf> = Vec::new();
     let mut max_steps = 20usize;
     let mut retries = 0usize;
     let mut budget_tokens = 0u64;
@@ -1953,6 +1957,9 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
                 );
             }
             "--workspace" => workspace = Some(PathBuf::from(next(&mut args, "--workspace")?)),
+            "--allow-workspace" => {
+                allowed_workspaces.push(PathBuf::from(next(&mut args, "--allow-workspace")?))
+            }
             "--max-steps" => {
                 max_steps = next(&mut args, "--max-steps")?
                     .parse()
@@ -2057,6 +2064,7 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
             max_steps,
             retries,
             budget_usd,
+            allowed_workspaces,
         },
     )?;
     // 执行会话已写 `<task>.jsonl.meta`（parent），扫描后自动回填结果侧车。

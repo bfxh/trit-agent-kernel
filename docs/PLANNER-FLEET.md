@@ -119,12 +119,13 @@ PlanHandoff { revision, tasks, capsule, profile }
   计划层只比较字面路径/子树；glob 会与任意路径重叠而无法在这里求交，因此只保留给
   CLI 的 `--write-claim`。只有
   `required=True` 或 `Unknown` 的依赖构成先后顺序，`required=False` 不替写入排队；
-  空 write set 表示未声明，不能当成“这个任务不写”。非空写集在宿主
-  `HeadlessFleetRunner` 里会转成工具层 `WriteClaim`，`write_file`、`bash`、
-  `move_path`、`browser screenshot` 只能落在声明路径/子树内，越界回执直接
-  `blocked`；未声明时仍按 workspace 级权限。内置 runner 只绑定一个 workspace
-  标签，计划里出现其他标签会在执行前 fail closed；多 workspace 需要自定义
-  `FleetJob` 按标签路由 root；
+  空 write set 表示**这个任务不写文件**，不能当成“未声明、可写整个 workspace”。
+  非空写集在宿主 `HeadlessFleetRunner` 里会转成工具层 `WriteClaim`，
+  `write_file`、`bash`、`move_path`、`browser screenshot` 只能落在声明路径/子树内，
+  越界回执直接 `blocked`；空写集收紧为只读。确实需要写整个 workspace 的任务必须
+  显式设置 `TaskSpec.allow_workspace_writes`，该任务会与同一 workspace 内任何其他
+  可写任务判写冲突。内置 runner 只绑定一个 workspace 标签，计划里出现其他标签会在
+  执行前 fail closed；多 workspace 需要自定义 `FleetJob` 按标签路由 root；
 - `TaskSpec.output` 声明输出契约（`Text` / `Json`、`max_bytes` 与必填清单）；宿主
   在任务完成后、写入 handoff 前校验，空输出、超限、非法 JSON、缺少
   `required_json_keys` 或缺少 `required_text_sections` 都按 `Semantic` 失败处理，

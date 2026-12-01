@@ -62,6 +62,7 @@ fn brief_carries_guidance_and_evidence_contract() {
         effects: vec![EffectSpec::new("login.write")],
         workspace: DEFAULT_WORKSPACE.into(),
         writes: Vec::new(),
+        allow_workspace_writes: false,
         output: None,
         requirements: Resources::new(1, 1),
         max_tokens: 100,
