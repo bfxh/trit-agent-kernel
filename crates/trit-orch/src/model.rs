@@ -22,6 +22,13 @@ pub struct TaskSpec {
     /// 这个任务会产生的副作用；空表示沿用任务 ID 作为唯一操作。
     #[serde(default)]
     pub effects: Vec<EffectSpec>,
+    /// 这个任务会写的工作区相对路径；空表示未声明。
+    ///
+    /// 只是计划层的互斥声明，不替代工具层的写权限检查：构造 `Plan` 时会把路径
+    /// 归一化，并拒绝两个**可并发**任务写同一路径的组合；有依赖先后关系的任务
+    /// 可以写同一路径。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writes: Vec<String>,
     /// 面向执行智能体的引导；不参与准入判定。
     #[serde(default)]
     pub guidance: TaskGuidance,
@@ -57,6 +64,7 @@ impl Default for TaskSpec {
             resolves: Vec::new(),
             produces: EvidenceSpec::default(),
             effects: Vec::new(),
+            writes: Vec::new(),
             guidance: TaskGuidance::default(),
             requirements: Resources::default(),
             max_tokens: 0,

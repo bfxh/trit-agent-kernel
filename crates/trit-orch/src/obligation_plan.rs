@@ -74,6 +74,7 @@ impl ObligationTaskPolicy {
             resolves: vec![obligation.task.clone()],
             produces: self.produces,
             effects: Vec::new(),
+            writes: Vec::new(),
             guidance: TaskGuidance {
                 objective,
                 ..TaskGuidance::default()

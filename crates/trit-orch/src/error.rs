@@ -70,6 +70,18 @@ pub enum Error {
     EpochOverflow { id: String },
     #[error("task {task} declares effect operation {operation} more than once")]
     DuplicateEffectOperation { task: String, operation: String },
+    #[error("task {task} declares write path {path:?} outside the workspace: {reason}")]
+    InvalidWritePath {
+        task: String,
+        path: String,
+        reason: String,
+    },
+    #[error("tasks {first} and {second} can write {path:?} concurrently")]
+    WriteConflict {
+        path: String,
+        first: String,
+        second: String,
+    },
     #[error("effect {operation} is shared by tasks {first} and {second}")]
     SharedEffectOperation {
         operation: String,
@@ -305,6 +317,8 @@ impl Error {
             Error::EpochOverflow { .. } => "epoch_overflow",
             Error::DuplicateEffectOperation { .. } => "duplicate_effect_operation",
             Error::SharedEffectOperation { .. } => "shared_effect_operation",
+            Error::InvalidWritePath { .. } => "invalid_write_path",
+            Error::WriteConflict { .. } => "write_conflict",
             Error::RevisionOverflow => "revision_overflow",
             Error::EffectInDoubt { .. } => "effect_in_doubt",
             Error::EffectAlreadyApplied { .. } => "effect_already_applied",

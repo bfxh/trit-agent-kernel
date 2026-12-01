@@ -1,0 +1,116 @@
+//! 计划层的写集合：可并发任务不能写同一路径，有依赖先后的任务可以。
+
+use trit_orch::{Dependency, Error, Plan, Task, TaskSpec, Ternary};
+
+fn spec(id: &str, writes: &[&str], deps: Vec<Dependency>) -> TaskSpec {
+    TaskSpec {
+        task: Task {
+            id: id.into(),
+            priority: 0,
+            duration: 1,
+            deps,
+        },
+        writes: writes.iter().map(|path| path.to_string()).collect(),
+        ..TaskSpec::default()
+    }
+}
+
+fn after(task: &str) -> Dependency {
+    Dependency {
+        task: task.into(),
+        required: Ternary::True,
+    }
+}
+
+#[test]
+fn concurrent_tasks_writing_the_same_path_are_rejected() {
+    let error = Plan::new(
+        1,
+        vec![
+            spec("a", &["src/lib.rs"], vec![]),
+            spec("b", &["src/lib.rs"], vec![]),
+        ],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::WriteConflict { ref path, ref first, ref second }
+                if path == "src/lib.rs" && first == "a" && second == "b"
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn optional_dependency_does_not_order_writes() {
+    let optional = Dependency {
+        task: "a".into(),
+        required: Ternary::False,
+    };
+    let error = Plan::new(
+        1,
+        vec![
+            spec("a", &["src/lib.rs"], vec![]),
+            spec("b", &["src/lib.rs"], vec![optional]),
+        ],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, Error::WriteConflict { ref path, .. } if path == "src/lib.rs"),
+        "{error}"
+    );
+}
+
+#[test]
+fn dependent_tasks_may_write_the_same_path() {
+    let plan = Plan::new(
+        1,
+        vec![
+            spec("a", &["src/lib.rs"], vec![]),
+            spec("b", &["src/lib.rs"], vec![after("a")]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(plan.task("a").unwrap().writes, vec!["src/lib.rs"]);
+    assert_eq!(plan.task("b").unwrap().writes, vec!["src/lib.rs"]);
+}
+
+#[test]
+fn transitive_dependencies_also_order_writes() {
+    let plan = Plan::new(
+        1,
+        vec![
+            spec("a", &["src/lib.rs"], vec![]),
+            spec("b", &[], vec![after("a")]),
+            spec("c", &["src/lib.rs"], vec![after("b")]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(plan.task("c").unwrap().writes, vec!["src/lib.rs"]);
+}
+
+#[test]
+fn write_paths_are_normalized_and_deduplicated() {
+    let plan = Plan::new(
+        1,
+        vec![spec(
+            "a",
+            &["./src\\lib.rs", "src/lib.rs", "src//lib.rs"],
+            vec![],
+        )],
+    )
+    .unwrap();
+    assert_eq!(plan.task("a").unwrap().writes, vec!["src/lib.rs"]);
+}
+
+#[test]
+fn escaped_or_absolute_write_paths_are_rejected() {
+    for bad in ["", "   ", "../secret", "/etc/passwd", "\\root", "C:\\x"] {
+        let error = Plan::new(1, vec![spec("a", &[bad], vec![])]).unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidWritePath { .. }),
+            "{bad:?}: {error}"
+        );
+    }
+}
