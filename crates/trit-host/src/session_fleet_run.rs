@@ -6,7 +6,7 @@
 //!
 //! 失败语义沿用 fleet：第一个失败后不再启动新任务，未启动的进 `cancelled`/`deferred`。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -65,7 +65,8 @@ pub struct FleetRunOutcome {
     /// 本次执行（含重试）累计的真实 token 用量。
     #[serde(default)]
     pub usage: TokenUsage,
-    /// 每个任务累计消耗的 token（按 runner 汇报的 `usage.total()`）；用于看预算落在哪条支路，不会反向改预算。
+    /// 每个任务累计消耗的 token（按 runner 汇报的 `usage.total()`）；既用于看预算落在哪条支路，
+    /// 也作为运行时预算池的结算依据：未用完的额度会退给尚未启动的任务。
     #[serde(default)]
     pub task_tokens: BTreeMap<String, u64>,
     /// 按模型单价折算的预估费用；模型不在价目表时为 None。
@@ -77,6 +78,60 @@ pub struct FleetRunOutcome {
     /// 人读告警文本（预算告警、未知模型等）。
     #[serde(default)]
     pub warnings: Vec<String>,
+}
+
+/// 运行时 token 预算池。
+///
+/// 计划期的 `apply_budget` 仍给每个任务一个基线额度；执行时每个任务在启动前
+/// 从池里领取“基线 + 未启动任务可均分的结余”，完成后把没用完的额度退回池。
+/// 这样先完成的任务不会把预算锁死，后启动的任务能吃到上游省下的额度；领取和
+/// 结算都只持有短锁，不跨模型调用。
+#[derive(Debug, Default)]
+struct BudgetLedger {
+    base: BTreeMap<String, u64>,
+    pending: BTreeSet<String>,
+    bonus: u64,
+}
+
+impl BudgetLedger {
+    fn new(report: &SessionFleetReport) -> Self {
+        Self::from_budgets(
+            report
+                .tasks
+                .iter()
+                .map(|task| (task.id.clone(), task.max_tokens)),
+        )
+    }
+
+    fn from_budgets(budgets: impl IntoIterator<Item = (String, u64)>) -> Self {
+        let mut ledger = Self::default();
+        for (task, budget) in budgets {
+            if budget > 0 {
+                ledger.base.insert(task.clone(), budget);
+                ledger.pending.insert(task);
+            }
+        }
+        ledger
+    }
+
+    /// 任务启动时领取自己的基线额度，再均分当前结余中属于未启动任务的一份。
+    fn claim(&mut self, task: &str) -> u64 {
+        let base = self.base.get(task).copied().unwrap_or(0);
+        if !self.pending.remove(task) {
+            return base;
+        }
+        let pending = (self.pending.len() as u64).max(1);
+        let share = self.bonus / pending;
+        self.bonus -= share;
+        base.saturating_add(share)
+    }
+
+    /// 任务完成后，把 `claimed` 中没用完的部分退回池。
+    fn settle(&mut self, claimed: u64, used: u64) {
+        if used < claimed {
+            self.bonus = self.bonus.saturating_add(claimed - used);
+        }
+    }
 }
 
 /// 把调度报告映射成 `trit_orch::Plan`，依赖一律 `True`（必需）。
@@ -323,6 +378,8 @@ fn execute_once(
     let max_steps = options.max_steps;
     let usage_acc = Arc::new(Mutex::new(TokenUsage::default()));
     let usage_for_runner = Arc::clone(&usage_acc);
+    let budget_acc = Arc::new(Mutex::new(BudgetLedger::new(report)));
+    let budget_for_runner = Arc::clone(&budget_acc);
     let runner = move |task: &TaskSpec,
                        cancel: &CancelToken,
                        input: &FleetInput|
@@ -379,8 +436,13 @@ fn execute_once(
             cancel: Some(cancel.clone()),
             evidence_root: Some(workspace.clone()),
         };
-        let outcome = run_headless(turn_spec_from_task_with_input(task, input), model, headless)
-            .map_err(fleet_error_from_agent)?;
+        let claimed = budget_for_runner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .claim(&task.task.id);
+        let mut turn = turn_spec_from_task_with_input(task, input);
+        turn.max_tokens = claimed;
+        let outcome = run_headless(turn, model, headless).map_err(fleet_error_from_agent)?;
         let complete = outcome.judgment.is_complete();
         let verdict = outcome.judgment.verdict;
         let ternary = outcome.judgment.ternary;
@@ -397,6 +459,10 @@ fn execute_once(
             usage.output += outcome.usage.output;
             usage.estimated |= outcome.usage.estimated;
         }
+        budget_for_runner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .settle(claimed, tokens);
         if !complete {
             // 子任务可以返回文本、也可以让进程零退出；但没有宿主证实的完成声明，
             // orchestrator 就不能把这轮记成 Completed 交给下游。
@@ -539,6 +605,33 @@ mod tests {
         assert_eq!(child.task.deps[0].task, "parent");
         assert_eq!(child.task.deps[0].required, Ternary::True);
         assert_eq!(child.guidance.objective, "do child");
+    }
+
+    #[test]
+    fn unused_budget_is_redistributed_to_pending_tasks() {
+        let mut ledger = BudgetLedger::from_budgets(vec![
+            ("a".into(), 40),
+            ("b".into(), 60),
+            ("c".into(), 20),
+            ("d".into(), 20),
+        ]);
+
+        assert_eq!(ledger.claim("a"), 40);
+        // a 只用了 10，退回 30；剩下的 b/c/d 三个未启动任务先到先分。
+        ledger.settle(40, 10);
+        assert_eq!(ledger.claim("b"), 75);
+        assert_eq!(ledger.claim("c"), 35);
+        assert_eq!(ledger.claim("d"), 20);
+        assert!(ledger.pending.is_empty());
+        assert_eq!(ledger.bonus, 0);
+    }
+
+    #[test]
+    fn task_without_budget_does_not_join_the_pool() {
+        let mut ledger = BudgetLedger::from_budgets(vec![("a".into(), 0), ("b".into(), 10)]);
+        assert_eq!(ledger.claim("a"), 0);
+        assert_eq!(ledger.claim("b"), 10);
+        assert_eq!(ledger.bonus, 0);
     }
 
     #[test]
