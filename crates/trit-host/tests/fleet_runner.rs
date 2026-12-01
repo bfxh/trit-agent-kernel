@@ -45,6 +45,11 @@ fn spec(id: &str, deps: Vec<Dependency>, file: &str) -> TaskSpec {
     }
 }
 
+fn with_writes(mut spec: TaskSpec, writes: &[&str]) -> TaskSpec {
+    spec.writes = writes.iter().map(|path| (*path).to_string()).collect();
+    spec
+}
+
 fn required(task: &str) -> Dependency {
     Dependency {
         task: task.into(),
@@ -150,6 +155,49 @@ fn fleet_runner_executes_real_headless_turns_with_isolated_sessions() {
     assert!(report.references()["a"].starts_with("a@0#"));
     assert!(report.references()["b"].starts_with("b@0#"));
     assert!(report.reusable("a"));
+
+    let _ = std::fs::remove_dir_all(&workspace_dir);
+    let _ = std::fs::remove_dir_all(&session_dir);
+}
+
+#[test]
+fn declared_write_set_blocks_unlisted_paths_at_the_tool_layer() {
+    let workspace_dir = temp_dir("ws-write-set");
+    let session_dir = temp_dir("sessions-write-set");
+    let plan = Plan::new(1, vec![with_writes(spec("a", vec![], "a.txt"), &["a.txt"])]).unwrap();
+
+    let report = run_fleet(
+        &plan,
+        FleetConfig::new(1),
+        CancelToken::new(),
+        HeadlessFleetRunner::new(
+            workspace(&workspace_dir),
+            session_dir.as_path(),
+            |_task: &TaskSpec| {
+                let mut proposal = proposal("a", "a.txt");
+                proposal.tool_calls.push(ToolRequest::write(
+                    "a-bad",
+                    "write_file",
+                    "b.txt",
+                    "outside the declared write set",
+                ));
+                ScriptedModel::new(vec![proposal])
+            },
+        ),
+    )
+    .unwrap();
+
+    assert_eq!(report.completed, vec!["a"]);
+    assert!(workspace_dir.join("a.txt").is_file());
+    assert!(
+        !workspace_dir.join("b.txt").exists(),
+        "未声明的路径必须被工具层拦住"
+    );
+    let session = std::fs::read_to_string(session_dir.join("a.jsonl")).unwrap();
+    assert!(
+        session.contains("write claim does not allow"),
+        "session 里要留下阻塞回执: {session}"
+    );
 
     let _ = std::fs::remove_dir_all(&workspace_dir);
     let _ = std::fs::remove_dir_all(&session_dir);

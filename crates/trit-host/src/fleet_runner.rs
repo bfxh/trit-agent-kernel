@@ -8,6 +8,9 @@
 //!   在给定 workspace 里跑一轮，结果序列化成稳定引用内容；
 //! - 写权限仍由 `WorkspaceConfig`（`allow_write`）与可选 `WriteGuard` 约束，
 //!   与单任务 headless 路径完全一致，不存在“fleet 偷偷放宽权限”的旁路。
+//! - 任务声明了 `writes` 时，宿主把写集转成 `WriteClaim` 包在工具外层：
+//!   工具层只能写声明过的路径/子树，`bash`、`move_path`、`browser screenshot`
+//!   同样受检；空写集表示未声明，仍按 workspace 级写权限执行。
 //!
 //! 并发语义：`run_fleet` 只把 job 的共享引用交给 runtime 的 worker，不再串行化
 //! 调用；`FleetJob` 必须是 `Sync`，内部可变状态由实现自己用锁或分片保护。
@@ -21,6 +24,7 @@ use trit_orch::{
 };
 use trit_reasonix::TurnSpec;
 
+use crate::permissions::{WriteClaim, WriteGuard};
 use crate::tools::WorkspaceConfig;
 use crate::{AgentError, ContextPolicy, HeadlessConfig, Model, run_headless};
 
@@ -126,6 +130,27 @@ impl<F> HeadlessFleetRunner<F> {
     }
 }
 
+/// 把任务声明的写集转成工具层 `WriteClaim`。
+///
+/// 空写集表示“未声明”，返回 `None`，继续沿用 workspace 级写权限；非空写集
+/// 才收紧到声明路径。写集在 `Plan::new` 里已归一化并拒绝逃逸，这里仍走
+/// `WriteClaim::new` 的边界检查，保证手工构造的 `TaskSpec` 也不会越过 root。
+fn write_guard_for(task: &TaskSpec, root: &Path) -> Result<Option<WriteGuard>, FleetJobError> {
+    if task.writes.is_empty() {
+        return Ok(None);
+    }
+    let claim = WriteClaim::new(
+        root,
+        task.writes.iter().map(PathBuf::from).collect::<Vec<_>>(),
+    )
+    .map_err(|error| FleetJobError::policy(format!("task write claim: {error}")))?;
+    Ok(Some(WriteGuard {
+        claim,
+        lease: None,
+        journal: None,
+    }))
+}
+
 impl<M, F> FleetJob for HeadlessFleetRunner<F>
 where
     M: Model,
@@ -145,12 +170,13 @@ where
             .map_err(|error| FleetJobError::transient(format!("fleet session dir: {error}")))?;
         let path = session_path(&self.dir, &task.task.id)
             .map_err(|error| FleetJobError::semantic(format!("fleet session path: {error}")))?;
+        let write_guard = write_guard_for(task, &self.workspace.root)?;
         let config = HeadlessConfig {
             workspace: self.workspace.clone(),
             max_steps: self.max_steps,
             session: Some(path),
             context: ContextPolicy::default(),
-            write_guard: None,
+            write_guard,
             resume: false,
             cancel: None,
             evidence_root: Some(self.workspace.root.clone()),
