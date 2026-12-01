@@ -64,6 +64,9 @@ pub struct FleetRunOutcome {
     /// 本次执行（含重试）累计的真实 token 用量。
     #[serde(default)]
     pub usage: TokenUsage,
+    /// 每个任务累计消耗的 token（按 runner 汇报的 `usage.total()`）；用于看预算落在哪条支路，不会反向改预算。
+    #[serde(default)]
+    pub task_tokens: BTreeMap<String, u64>,
     /// 按模型单价折算的预估费用；模型不在价目表时为 None。
     #[serde(default)]
     pub cost: Option<CostEstimate>,
@@ -417,6 +420,12 @@ fn execute_once(
         .map(|(task, reference)| (task.to_owned(), reference))
         .collect();
     let failed_kind = report.failed.as_ref().map(|failure| failure.kind);
+    let task_tokens = report
+        .results
+        .iter()
+        .filter(|(_, result)| result.tokens > 0)
+        .map(|(task, result)| (task.clone(), result.tokens))
+        .collect();
     Ok(FleetRunOutcome {
         schema: SESSION_FLEET_RUN_SCHEMA,
         attempts: 1,
@@ -427,6 +436,7 @@ fn execute_once(
         cancelled: report.cancelled,
         references,
         usage,
+        task_tokens,
         cost: None,
         budget_alert: None,
         warnings: Vec::new(),
@@ -478,6 +488,9 @@ fn merge_outcomes(
     target.usage.cached += next.usage.cached;
     target.usage.output += next.usage.output;
     target.usage.estimated |= next.usage.estimated;
+    for (task, tokens) in next.task_tokens {
+        *target.task_tokens.entry(task).or_default() += tokens;
+    }
     target
 }
 
@@ -626,15 +639,23 @@ mod tests {
                 output,
                 estimated: false,
             },
+            task_tokens: BTreeMap::new(),
             cost: None,
             budget_alert: None,
             warnings: Vec::new(),
         };
-        let merged = merge_outcomes(outcome(10, 3, 7), outcome(5, 1, 2), 2);
+        let mut first = outcome(10, 3, 7);
+        first.task_tokens.insert("a".into(), 5);
+        let mut second = outcome(5, 1, 2);
+        second.task_tokens.insert("a".into(), 2);
+        second.task_tokens.insert("b".into(), 3);
+        let merged = merge_outcomes(first, second, 2);
         assert_eq!(merged.usage.fresh, 15);
         assert_eq!(merged.usage.cached, 4);
         assert_eq!(merged.usage.output, 9);
         assert_eq!(merged.attempts, 2);
+        assert_eq!(merged.task_tokens["a"], 7);
+        assert_eq!(merged.task_tokens["b"], 3);
     }
 
     #[test]
@@ -649,6 +670,7 @@ mod tests {
             cancelled: Vec::new(),
             references: BTreeMap::new(),
             usage: TokenUsage::default(),
+            task_tokens: BTreeMap::new(),
             cost: None,
             budget_alert: None,
             warnings: Vec::new(),

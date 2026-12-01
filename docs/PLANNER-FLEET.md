@@ -469,7 +469,7 @@ preflight 探测重新放行隔离节点并返回 `probes`、超龄健康快照�
 
 - `crates/trit-host/tests/session_fleet_plan.rs`：parent/child 与 planner/executor 依赖
   分层、自环与外部依赖忽略、重复链接去重、多父节点、环上报（不排层）、跳过规则、
-  workers 归零与 token 预算均分 / fail-closed。
+  workers 归零与 token 预算“每任务 1 份保底 + 按 1 + 传递下游数分配剩余”、余数补齐与 fail-closed。
 - `crates/trit-host/tests/fleet_runner.rs`：真实 headless 轮次与每任务独立 session、
   只读 workspace 拒绝写入（fleet 不放宽权限）、任务 ID 文件名校验、`max_steps` 透传、
   失败传播与 deferred 下游、独立任务并发执行。
