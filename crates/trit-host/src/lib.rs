@@ -2114,6 +2114,7 @@ pub use extensions::{
 };
 pub use fleet_runner::{
     FleetJob, HeadlessFleetRunner, run_fleet, session_path, turn_spec_from_task,
+    turn_spec_from_task_with_input,
 };
 pub use frontend_compat::{
     FeatureDecision, FeatureGate, FeatureGroupDecision, FeatureGroupSpec, FeatureNotice,

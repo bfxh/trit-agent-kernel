@@ -1,5 +1,6 @@
 //! Fleet 执行层的端到端不变量：依赖顺序、并发上限、失败传播、取消归类与稳定引用。
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -7,7 +8,8 @@ use std::time::Duration;
 
 use trit_core::value::Ternary;
 use trit_orch::{
-    DelegationStatus, Dependency, FleetConfig, FleetOutput, Plan, Task, TaskSpec, execute,
+    DelegationStatus, Dependency, FleetArtifact, FleetConfig, FleetInput, FleetOutput, Plan, Task,
+    TaskSpec, execute, execute_with_handoff,
 };
 use trit_schedule::runtime::CancelToken;
 
@@ -73,6 +75,66 @@ fn fleet_runs_dependency_chain_in_order() {
         assert_eq!(result.tokens, 3);
     }
     assert_eq!(report.references().len(), 3);
+}
+
+#[test]
+fn downstream_receives_only_its_direct_proved_upstream() {
+    let plan = Plan::new(
+        9,
+        vec![
+            spec("a", vec![]),
+            spec("b", vec![required("a")]),
+            spec("c", vec![required("b")]),
+        ],
+    )
+    .unwrap();
+    let seen = Arc::new(Mutex::new(BTreeMap::new()));
+    let recorded = Arc::clone(&seen);
+    let report = execute_with_handoff(
+        &plan,
+        FleetConfig::new(1),
+        CancelToken::new(),
+        move |spec, _cancel, input: &FleetInput| {
+            recorded.lock().unwrap().insert(
+                spec.task.id.clone(),
+                input
+                    .upstream
+                    .iter()
+                    .map(|artifact| artifact.task.clone())
+                    .collect::<Vec<_>>(),
+            );
+            Ok(FleetOutput {
+                content: format!("out {}", spec.task.id).into_bytes(),
+                tokens: 1,
+                proved: true,
+            })
+        },
+    )
+    .unwrap();
+
+    assert!(seen.lock().unwrap()["a"].is_empty());
+    assert_eq!(seen.lock().unwrap()["b"], vec!["a"]);
+    assert_eq!(seen.lock().unwrap()["c"], vec!["b"]);
+    let artifact = report.handoff("b").expect("b 已证实完成");
+    assert_eq!(artifact.content, b"out b");
+    assert!(artifact.reference().starts_with("b@0#"));
+    assert!(report.handoff("missing").is_none());
+}
+
+#[test]
+fn handoff_render_is_budgeted() {
+    let input = FleetInput {
+        upstream: vec![FleetArtifact {
+            task: "a".into(),
+            epoch: 0,
+            digest: "d".into(),
+            content: "x".repeat(100).into_bytes(),
+        }],
+    };
+    let rendered = input.render(10);
+    assert_eq!(rendered.chars().count(), 10);
+    assert!(!rendered.contains(&"x".repeat(5)));
+    assert!(rendered.starts_with("\n### 上游"));
 }
 
 #[test]
