@@ -29,6 +29,12 @@ pub struct TaskSpec {
     /// 可以写同一路径。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writes: Vec<String>,
+    /// 这个任务承诺交付的输出格式与大小；`None` 表示未声明。
+    ///
+    /// 计划层只声明契约，宿主在任务完成后、写入 handoff 前校验；校验失败按
+    /// `Semantic` 失败处理，产出不会交给下游。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<OutputContract>,
     /// 面向执行智能体的引导；不参与准入判定。
     #[serde(default)]
     pub guidance: TaskGuidance,
@@ -36,6 +42,51 @@ pub struct TaskSpec {
     pub max_tokens: u64,
     #[serde(default)]
     pub epoch: u64,
+}
+
+/// 任务输出格式。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputFormat {
+    /// 任意非空文本；大小仍受 `max_bytes` 限制。
+    #[default]
+    Text,
+    /// 必须是单个合法 JSON 值；不接受前后缀说明文字。
+    Json,
+}
+
+/// 任务声明的输出契约：只描述宿主能机械核验的结构边界。
+///
+/// 它不是语义验收：JSON 合法只证明可解析，不证明内容正确；语义仍由断言和完成
+/// 闸门负责。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputContract {
+    #[serde(default)]
+    pub format: OutputFormat,
+    /// 字节上限；0 表示不限制大小。
+    #[serde(default)]
+    pub max_bytes: usize,
+}
+
+impl OutputContract {
+    /// 按声明的格式与大小校验产出；错误文本会进入 `Semantic` 失败记录。
+    pub fn validate(&self, content: &[u8]) -> Result<(), String> {
+        if content.is_empty() {
+            return Err("输出为空".into());
+        }
+        if self.max_bytes > 0 && content.len() > self.max_bytes {
+            return Err(format!(
+                "输出 {} 字节，超过上限 {} 字节",
+                content.len(),
+                self.max_bytes
+            ));
+        }
+        if self.format == OutputFormat::Json {
+            serde_json::from_slice::<serde_json::Value>(content)
+                .map_err(|error| format!("输出不是合法 JSON: {error}"))?;
+        }
+        Ok(())
+    }
 }
 
 /// 任务引导契约：给执行智能体的目标、硬约束与停止条件。
@@ -65,6 +116,7 @@ impl Default for TaskSpec {
             produces: EvidenceSpec::default(),
             effects: Vec::new(),
             writes: Vec::new(),
+            output: None,
             guidance: TaskGuidance::default(),
             requirements: Resources::default(),
             max_tokens: 0,

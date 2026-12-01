@@ -75,6 +75,7 @@ impl ObligationTaskPolicy {
             produces: self.produces,
             effects: Vec::new(),
             writes: Vec::new(),
+            output: None,
             guidance: TaskGuidance {
                 objective,
                 ..TaskGuidance::default()
