@@ -2023,6 +2023,7 @@ pub mod mcp_http;
 pub mod mcp_tools;
 pub mod memory;
 pub mod memory_file;
+pub mod model_catalog;
 pub mod openai;
 pub mod permissions;
 pub mod plan_exec;
@@ -2096,8 +2097,9 @@ pub use context_layers::{
     Sensitivity, UsageCalibration, assemble_context, estimate_tokens,
 };
 pub use context_projection::{
-    CompactionBoundary, CompactionInput, ContextProjection, FreshnessRecovery, ProjectionEntry,
-    ProjectionError, ProjectionView, replay as replay_projection,
+    CONTEXT_PROJECTION_SCHEMA, CompactionBoundary, CompactionInput, ContextProjection,
+    ContextStore, FreshnessRecovery, ProjectionEntry, ProjectionError, ProjectionView,
+    replay as replay_projection,
 };
 pub use context_tools::{
     AgentContextPlanner, AgentContextTools, CachePressurePolicy, ContextAddRecord,
@@ -2132,11 +2134,12 @@ pub use lease::{LEASE_PATH, LeaseError, OperationLease, SingleInstanceLock};
 pub use mcp_tools::{McpToolClient, McpToolExecutor, McpToolRoute};
 pub use memory::{MemoryEntry, MemoryHit, MemoryStore};
 pub use memory_file::{MEMORY_PATH, MEMORY_SCHEMA, MemoryFile};
+pub use model_catalog::{ModelSpec, builtin as model_catalog, find as find_model};
 pub use openai::{OpenAiConfig, OpenAiProvider, ReasoningMode};
 pub use permissions::{
     ApprovalHost, ChannelApprover, ClaimingTools, PendingApproval, PermissionApprover,
     PermissionDecision, PermissionGate, PermissionMode, PermissionPolicy, PermissionRule,
-    ToolWhitelist, WriteClaim, WriteGuard, wrap_claim,
+    TerminalApprover, ToolWhitelist, WriteClaim, WriteGuard, tool_matches, wrap_claim,
 };
 pub use plan_exec::{
     ExecutorSetup, PlanExecuteConfig, PlanExecuteOutcome, run_plan_then_execute,
@@ -2151,7 +2154,7 @@ pub use provider::{
 };
 pub use provider_health::{
     ConnectionFailure, ConnectionFailureKind, ConnectionHealth, ConnectionHealthPolicy,
-    ConnectionState,
+    ConnectionState, RetryPolicy, classify_http_status,
 };
 pub use provider_stream::{
     OpenAiStreamAssembler, ProviderStreamEvent, SseEvent, StreamingProvider, read_sse_events,
@@ -2238,7 +2241,8 @@ pub use session_library_store::{
 pub use session_migration::{
     CacheDropReason, ContextConflictPolicy, ContextVersion, HookDescriptor, MigrationPlan,
     MigrationPolicy, MigrationReport, MigrationTarget, SESSION_MIGRATION_SCHEMA,
-    SessionMigrationBundle, SessionRole, plan_migration,
+    SessionMigrationBundle, SessionRole, TASK_GRAPH_MIGRATION_SCHEMA, TaskGraphMigration,
+    TaskGraphMigrationItem, plan_migration, plan_task_graph,
 };
 pub use session_plan::{
     SESSION_PLAN_SCHEMA, SessionAction, SessionPlanItem, SessionPlanReport, plan_sessions,
@@ -2255,9 +2259,9 @@ pub use session_verify::{
     CallbackVerifyReport, CheckVerdict, DelegationCheck, SESSION_VERIFY_SCHEMA, verify_callbacks,
 };
 pub use skills::{
-    DEFAULT_MAX_DEPTH, DEFAULT_MAX_PROMPT_CHARS, DisabledSkill, ParsedSkillFile, ShadowedSkill,
-    SkillScan, SkillScanError, SkillScanOptions, SkillSource, discover_skills,
-    discover_skills_with, parse_skill_file,
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_PROMPT_CHARS, DisabledSkill, ParsedSkillFile, SelectedSkill,
+    ShadowedSkill, SkillPlan, SkillScan, SkillScanError, SkillScanOptions, SkillSource,
+    discover_skills, discover_skills_with, parse_skill_file, plan_skills,
 };
 pub use state_layer::{
     AgentState, CompactionState, InProgressState, StateIssue, StateIssueCode, StateIssueSeverity,

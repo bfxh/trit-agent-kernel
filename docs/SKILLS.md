@@ -94,7 +94,7 @@ trit-host run ... --skill <name> [--skills-dir <dir>]
 - `tools` 非空时：执行侧用 `ToolWhitelist` 只放行列出的工具，同时过滤模型看到的内置工具目录。
 - `read_only: true` 时：执行侧套 `ReadOnlyTools`；即使命令行给了 `--allow-write`，写调用也会被拒绝。
 - `--hooks` 与技能策略可同时使用；包装顺序是 hook → 白名单 → 只读 → 工具。
-- 多技能、触发词自动选择、技能间依赖暂不支持：一次只显式调用一个。
+- 多技能、触发词自动选择、技能间依赖已支持：`--skill` 可重复；只给 `--skills-dir` 时按 objective 的触发词自动选择（最长触发词优先）。技能可声明 `depends: [name]`，按依赖拓扑排序并检测循环；工具白名单取并集（任一技能未声明 tools 则保持不限制），仅当所有选中技能都是 `read_only` 时才把整体降为只读。
 
 ## 边界
 

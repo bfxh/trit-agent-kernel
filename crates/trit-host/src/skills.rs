@@ -17,7 +17,7 @@
 //! - 正文作为 `prompt` 截断到 `max_prompt_chars`，截断状态记在 `prompt_truncated`；
 //! - 这一层**不授予工具、不执行任何东西**，只产出清单与诊断。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -200,6 +200,7 @@ pub fn parse_skill_file(
     }
 
     let tools = field_list(&fields, &["tools"]).unwrap_or_default();
+    let depends = field_list(&fields, &["depends", "requires"]).unwrap_or_default();
 
     let read_only = match field_scalar(&fields, &["read_only", "read-only"]) {
         Some(value) => parse_bool(&value).map_err(|error| format!("read_only: {error}"))?,
@@ -226,6 +227,7 @@ pub fn parse_skill_file(
             description: description.trim().to_owned(),
             triggers,
             tools,
+            depends,
             read_only,
             prompt,
         },
@@ -536,6 +538,143 @@ fn field_list(fields: &BTreeMap<String, YamlField>, keys: &[&str]) -> Option<Vec
         }
     }
     None
+}
+
+/// 已选中的技能及其来源。
+#[derive(Debug, Clone)]
+pub struct SelectedSkill {
+    pub spec: SkillSpec,
+    pub path: PathBuf,
+    pub prompt_truncated: bool,
+}
+
+/// 一次技能选择的结果：按依赖拓扑排序后的技能、合并工具白名单与只读标志。
+#[derive(Debug, Clone)]
+pub struct SkillPlan {
+    pub skills: Vec<SelectedSkill>,
+    pub tools: Vec<String>,
+    /// 所有选中技能都是只读时才为 true；任一可写技能会把整体降为可写。
+    pub read_only: bool,
+}
+
+impl SkillPlan {
+    pub fn prompt_suffix(&self) -> String {
+        let mut out = String::new();
+        for skill in &self.skills {
+            out.push_str(&format!(
+                "\n\n--- skill: {} ---\n{}",
+                skill.spec.name, skill.spec.prompt
+            ));
+        }
+        out
+    }
+}
+
+/// 选择技能：显式名字优先；没有显式名字时按 objective 的触发词自动匹配。
+/// 依赖递归展开，依赖先于调用者；重复名字去重；未知/循环依赖失败关闭。
+pub fn plan_skills(
+    scan: &SkillScan,
+    requested: &[String],
+    objective: &str,
+) -> Result<SkillPlan, String> {
+    let mut initial: Vec<String> = Vec::new();
+    if requested.is_empty() {
+        if objective.trim().is_empty() {
+            return Err("automatic skill selection requires a non-empty task".to_owned());
+        }
+        initial.extend(
+            scan.index
+                .match_input(objective)
+                .into_iter()
+                .map(|skill| skill.name.clone()),
+        );
+        if initial.is_empty() {
+            return Err(format!(
+                "no skill trigger matched task under {}",
+                scan.root.display()
+            ));
+        }
+    } else {
+        initial.extend(requested.iter().cloned());
+    }
+
+    let mut sources: BTreeMap<&str, &SkillSource> = BTreeMap::new();
+    for source in &scan.sources {
+        sources.insert(source.spec.name.as_str(), source);
+    }
+
+    let mut order: Vec<String> = Vec::new();
+    let mut done: BTreeSet<String> = BTreeSet::new();
+    let mut visiting: BTreeSet<String> = BTreeSet::new();
+    let mut stack: Vec<(String, bool)> = initial
+        .into_iter()
+        .rev()
+        .map(|name| (name, false))
+        .collect();
+    while let Some((name, expanded)) = stack.pop() {
+        if done.contains(&name) {
+            continue;
+        }
+        let source = sources.get(name.as_str()).ok_or_else(|| {
+            format!(
+                "skill {name} not found under {} (scanned {})",
+                scan.root.display(),
+                scan.index.len()
+            )
+        })?;
+        if expanded {
+            visiting.remove(&name);
+            done.insert(name.clone());
+            order.push(name);
+            continue;
+        }
+        if visiting.contains(&name) {
+            return Err(format!("skill dependency cycle at {name}"));
+        }
+        visiting.insert(name.clone());
+        stack.push((name.clone(), true));
+        for dependency in source.spec.depends.iter().rev() {
+            if visiting.contains(dependency) {
+                return Err(format!("skill dependency cycle: {name} -> {dependency}"));
+            }
+            if !done.contains(dependency) {
+                stack.push((dependency.clone(), false));
+            }
+        }
+    }
+
+    let mut tools = BTreeSet::new();
+    let mut unrestricted = false;
+    let mut read_only = true;
+    let mut skills = Vec::new();
+    for name in order {
+        let source = sources
+            .get(name.as_str())
+            .ok_or_else(|| format!("skill {name} disappeared during selection"))?;
+        if source.spec.prompt.trim().is_empty() {
+            return Err(format!("skill {name} has an empty prompt"));
+        }
+        if source.spec.tools.is_empty() {
+            unrestricted = true;
+        }
+        tools.extend(source.spec.tools.iter().cloned());
+        read_only &= source.spec.read_only;
+        skills.push(SelectedSkill {
+            spec: source.spec.clone(),
+            path: source.path.clone(),
+            prompt_truncated: source.prompt_truncated,
+        });
+    }
+
+    Ok(SkillPlan {
+        skills,
+        tools: if unrestricted {
+            Vec::new()
+        } else {
+            tools.into_iter().collect()
+        },
+        read_only,
+    })
 }
 
 #[cfg(test)]

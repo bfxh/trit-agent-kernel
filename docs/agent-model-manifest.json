@@ -1,10 +1,14 @@
 {
   "schema": "trit.agent-model-manifest/v1",
-  "note": "模板，不是已接入清单。接入真实 provider 时替换 id、status 和可验收能力，保留 owner / must_not / modalities。",
+  "note": "内置 provider 协议目录与模型角色模板并列：provider 条目是可用协议面，模板条目是尚未绑定的角色。",
   "surfaces": {
     "human": {
       "audience": "human",
-      "entrypoints": ["README.md", "docs/panel", "release-notes"],
+      "entrypoints": [
+        "README.md",
+        "docs/panel",
+        "release-notes"
+      ],
       "order": [
         "name",
         "usage-and-purpose",
@@ -24,7 +28,11 @@
     },
     "agent": {
       "audience": "agent",
-      "entrypoints": ["agent-model-manifest.json", "receipts", "GateReport"],
+      "entrypoints": [
+        "agent-model-manifest.json",
+        "receipts",
+        "GateReport"
+      ],
       "rules": [
         "stable ids and owners only; no personal accounts",
         "MODALITIES and MUST_NOT are hard gates",
@@ -42,7 +50,9 @@
       "owner": "agent.kernel",
       "surface": "agent",
       "status": "required",
-      "modalities": ["text"],
+      "modalities": [
+        "text"
+      ],
       "capabilities": [
         "task-brief",
         "capability-gate",
@@ -68,7 +78,10 @@
       "surface": "agent",
       "status": "required",
       "eligible": true,
-      "modalities": ["text", "image"],
+      "modalities": [
+        "text",
+        "image"
+      ],
       "capabilities": [
         "complex-engineering",
         "high-risk-engineering",
@@ -102,7 +115,11 @@
       "surface": "human",
       "status": "planned",
       "eligible": false,
-      "modalities": ["text", "image", "video"],
+      "modalities": [
+        "text",
+        "image",
+        "video"
+      ],
       "capabilities": [
         "human-panel",
         "visual-comparison",
@@ -119,6 +136,270 @@
       ],
       "deferred": [],
       "note": "Not yet configured; planned collaboration endpoint."
+    },
+    {
+      "id": "provider.openai-chat",
+      "language_behavior": "follow-project-language-policy",
+      "display_name": "OpenAI Chat",
+      "role": "provider",
+      "owner": "provider.openai-chat",
+      "surface": "agent",
+      "status": "available",
+      "eligible": true,
+      "provider": "openai",
+      "protocol": "openai-chat",
+      "modalities": [
+        "text"
+      ],
+      "capabilities": [
+        "chat",
+        "tools",
+        "streaming"
+      ],
+      "must_not": [
+        "invent-credentials",
+        "assume-provider-configured",
+        "vendor-specific-output-shape"
+      ],
+      "deferred": [],
+      "required_envs": [
+        "OPENAI_API_KEY"
+      ]
+    },
+    {
+      "id": "provider.deepseek-chat",
+      "language_behavior": "follow-project-language-policy",
+      "display_name": "DeepSeek Chat",
+      "role": "provider",
+      "owner": "provider.deepseek-chat",
+      "surface": "agent",
+      "status": "available",
+      "eligible": true,
+      "provider": "deepseek",
+      "protocol": "deepseek-chat",
+      "modalities": [
+        "text"
+      ],
+      "capabilities": [
+        "chat",
+        "tools",
+        "streaming"
+      ],
+      "must_not": [
+        "invent-credentials",
+        "assume-provider-configured",
+        "vendor-specific-output-shape"
+      ],
+      "deferred": [],
+      "required_envs": [
+        "DEEPSEEK_API_KEY"
+      ]
+    },
+    {
+      "id": "provider.dashscope-chat",
+      "language_behavior": "follow-project-language-policy",
+      "display_name": "阿里百炼 DashScope",
+      "role": "provider",
+      "owner": "provider.dashscope-chat",
+      "surface": "agent",
+      "status": "available",
+      "eligible": true,
+      "provider": "dashscope",
+      "protocol": "dashscope-chat",
+      "modalities": [
+        "text"
+      ],
+      "capabilities": [
+        "chat",
+        "tools",
+        "streaming"
+      ],
+      "must_not": [
+        "invent-credentials",
+        "assume-provider-configured",
+        "vendor-specific-output-shape"
+      ],
+      "deferred": [],
+      "required_envs": [
+        "DASHSCOPE_API_KEY"
+      ]
+    },
+    {
+      "id": "provider.openai-responses",
+      "language_behavior": "follow-project-language-policy",
+      "display_name": "OpenAI Responses",
+      "role": "provider",
+      "owner": "provider.openai-responses",
+      "surface": "agent",
+      "status": "available",
+      "eligible": true,
+      "provider": "openai-responses",
+      "protocol": "openai-responses",
+      "modalities": [
+        "text"
+      ],
+      "capabilities": [
+        "chat",
+        "tools",
+        "streaming"
+      ],
+      "must_not": [
+        "invent-credentials",
+        "assume-provider-configured",
+        "vendor-specific-output-shape"
+      ],
+      "deferred": [],
+      "required_envs": [
+        "OPENAI_API_KEY"
+      ]
+    },
+    {
+      "id": "provider.azure-openai",
+      "language_behavior": "follow-project-language-policy",
+      "display_name": "Azure OpenAI",
+      "role": "provider",
+      "owner": "provider.azure-openai",
+      "surface": "agent",
+      "status": "available",
+      "eligible": true,
+      "provider": "azure",
+      "protocol": "azure-openai",
+      "modalities": [
+        "text"
+      ],
+      "capabilities": [
+        "chat",
+        "tools",
+        "streaming"
+      ],
+      "must_not": [
+        "invent-credentials",
+        "assume-provider-configured",
+        "vendor-specific-output-shape"
+      ],
+      "deferred": [],
+      "required_envs": [
+        "AZURE_OPENAI_API_KEY",
+        "AZURE_OPENAI_BASE_URL"
+      ]
+    },
+    {
+      "id": "provider.bedrock-converse",
+      "language_behavior": "follow-project-language-policy",
+      "display_name": "AWS Bedrock Converse",
+      "role": "provider",
+      "owner": "provider.bedrock-converse",
+      "surface": "agent",
+      "status": "available",
+      "eligible": true,
+      "provider": "bedrock",
+      "protocol": "bedrock-converse",
+      "modalities": [
+        "text"
+      ],
+      "capabilities": [
+        "chat",
+        "tools",
+        "streaming"
+      ],
+      "must_not": [
+        "invent-credentials",
+        "assume-provider-configured",
+        "vendor-specific-output-shape"
+      ],
+      "deferred": [],
+      "required_envs": [
+        "BEDROCK_REGION",
+        "BEDROCK_MODEL"
+      ]
+    },
+    {
+      "id": "provider.vertex-generate-content",
+      "language_behavior": "follow-project-language-policy",
+      "display_name": "Google Vertex AI",
+      "role": "provider",
+      "owner": "provider.vertex-generate-content",
+      "surface": "agent",
+      "status": "available",
+      "eligible": true,
+      "provider": "vertex",
+      "protocol": "vertex-generate-content",
+      "modalities": [
+        "text"
+      ],
+      "capabilities": [
+        "chat",
+        "tools",
+        "streaming"
+      ],
+      "must_not": [
+        "invent-credentials",
+        "assume-provider-configured",
+        "vendor-specific-output-shape"
+      ],
+      "deferred": [],
+      "required_envs": [
+        "VERTEX_PROJECT",
+        "VERTEX_ACCESS_TOKEN"
+      ]
+    },
+    {
+      "id": "provider.anthropic-messages",
+      "language_behavior": "follow-project-language-policy",
+      "display_name": "Anthropic Messages",
+      "role": "provider",
+      "owner": "provider.anthropic-messages",
+      "surface": "agent",
+      "status": "available",
+      "eligible": true,
+      "provider": "anthropic",
+      "protocol": "anthropic-messages",
+      "modalities": [
+        "text"
+      ],
+      "capabilities": [
+        "chat",
+        "tools",
+        "streaming"
+      ],
+      "must_not": [
+        "invent-credentials",
+        "assume-provider-configured",
+        "vendor-specific-output-shape"
+      ],
+      "deferred": [],
+      "required_envs": [
+        "ANTHROPIC_API_KEY"
+      ]
+    },
+    {
+      "id": "provider.gemini-generate-content",
+      "language_behavior": "follow-project-language-policy",
+      "display_name": "Google Gemini",
+      "role": "provider",
+      "owner": "provider.gemini-generate-content",
+      "surface": "agent",
+      "status": "available",
+      "eligible": true,
+      "provider": "gemini",
+      "protocol": "gemini-generate-content",
+      "modalities": [
+        "text"
+      ],
+      "capabilities": [
+        "chat",
+        "tools",
+        "streaming"
+      ],
+      "must_not": [
+        "invent-credentials",
+        "assume-provider-configured",
+        "vendor-specific-output-shape"
+      ],
+      "deferred": [],
+      "required_envs": [
+        "GEMINI_API_KEY"
+      ]
     }
   ],
   "plugins": [
@@ -131,7 +412,11 @@
       "surface": "human",
       "status": "reference",
       "eligible": true,
-      "modalities": ["text", "image", "video"],
+      "modalities": [
+        "text",
+        "image",
+        "video"
+      ],
       "capabilities": [
         "benchmark-comparison",
         "paper-style-summary",
@@ -208,5 +493,199 @@
       "strict default applies to code quality, not scope expansion",
       "if comparison is deferred, mark comparison pending instead of inventing data"
     ]
-  }
+  },
+  "provider_models": [
+    {
+      "id": "provider.openai-chat",
+      "display_name": "OpenAI Chat",
+      "provider": "openai",
+      "protocol": "openai-chat",
+      "model_env": "OPENAI_MODEL",
+      "api_key_env": "OPENAI_API_KEY",
+      "base_url_env": "OPENAI_BASE_URL",
+      "requires": [
+        "OPENAI_API_KEY"
+      ],
+      "modalities": [
+        "text"
+      ],
+      "capabilities": [
+        "chat",
+        "tools",
+        "streaming"
+      ],
+      "status": "supported"
+    },
+    {
+      "id": "provider.deepseek-chat",
+      "display_name": "DeepSeek Chat",
+      "provider": "deepseek",
+      "protocol": "deepseek-chat",
+      "model_env": "DEEPSEEK_MODEL",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "base_url_env": "DEEPSEEK_BASE_URL",
+      "requires": [
+        "DEEPSEEK_API_KEY"
+      ],
+      "modalities": [
+        "text"
+      ],
+      "capabilities": [
+        "chat",
+        "tools",
+        "streaming"
+      ],
+      "status": "supported"
+    },
+    {
+      "id": "provider.dashscope-chat",
+      "display_name": "阿里百炼 DashScope",
+      "provider": "dashscope",
+      "protocol": "dashscope-chat",
+      "model_env": "DASHSCOPE_MODEL",
+      "api_key_env": "DASHSCOPE_API_KEY",
+      "base_url_env": "DASHSCOPE_BASE_URL",
+      "requires": [
+        "DASHSCOPE_API_KEY"
+      ],
+      "modalities": [
+        "text"
+      ],
+      "capabilities": [
+        "chat",
+        "tools",
+        "streaming"
+      ],
+      "status": "supported"
+    },
+    {
+      "id": "provider.openai-responses",
+      "display_name": "OpenAI Responses",
+      "provider": "openai-responses",
+      "protocol": "openai-responses",
+      "model_env": "OPENAI_MODEL",
+      "api_key_env": "OPENAI_API_KEY",
+      "base_url_env": "OPENAI_BASE_URL",
+      "requires": [
+        "OPENAI_API_KEY"
+      ],
+      "modalities": [
+        "text"
+      ],
+      "capabilities": [
+        "chat",
+        "tools",
+        "streaming"
+      ],
+      "status": "supported"
+    },
+    {
+      "id": "provider.azure-openai",
+      "display_name": "Azure OpenAI",
+      "provider": "azure",
+      "protocol": "azure-openai",
+      "model_env": "AZURE_OPENAI_MODEL",
+      "api_key_env": "AZURE_OPENAI_API_KEY",
+      "base_url_env": "AZURE_OPENAI_BASE_URL",
+      "requires": [
+        "AZURE_OPENAI_API_KEY",
+        "AZURE_OPENAI_BASE_URL"
+      ],
+      "modalities": [
+        "text"
+      ],
+      "capabilities": [
+        "chat",
+        "tools",
+        "streaming"
+      ],
+      "status": "supported"
+    },
+    {
+      "id": "provider.bedrock-converse",
+      "display_name": "AWS Bedrock Converse",
+      "provider": "bedrock",
+      "protocol": "bedrock-converse",
+      "model_env": "BEDROCK_MODEL",
+      "api_key_env": "AWS_BEARER_TOKEN_BEDROCK",
+      "base_url_env": "BEDROCK_BASE_URL",
+      "requires": [
+        "BEDROCK_REGION",
+        "BEDROCK_MODEL"
+      ],
+      "modalities": [
+        "text"
+      ],
+      "capabilities": [
+        "chat",
+        "tools",
+        "streaming"
+      ],
+      "status": "supported"
+    },
+    {
+      "id": "provider.vertex-generate-content",
+      "display_name": "Google Vertex AI",
+      "provider": "vertex",
+      "protocol": "vertex-generate-content",
+      "model_env": "VERTEX_MODEL",
+      "api_key_env": "VERTEX_ACCESS_TOKEN",
+      "base_url_env": "VERTEX_BASE_URL",
+      "requires": [
+        "VERTEX_PROJECT",
+        "VERTEX_ACCESS_TOKEN"
+      ],
+      "modalities": [
+        "text"
+      ],
+      "capabilities": [
+        "chat",
+        "tools",
+        "streaming"
+      ],
+      "status": "supported"
+    },
+    {
+      "id": "provider.anthropic-messages",
+      "display_name": "Anthropic Messages",
+      "provider": "anthropic",
+      "protocol": "anthropic-messages",
+      "model_env": "ANTHROPIC_MODEL",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "base_url_env": "ANTHROPIC_BASE_URL",
+      "requires": [
+        "ANTHROPIC_API_KEY"
+      ],
+      "modalities": [
+        "text"
+      ],
+      "capabilities": [
+        "chat",
+        "tools",
+        "streaming"
+      ],
+      "status": "supported"
+    },
+    {
+      "id": "provider.gemini-generate-content",
+      "display_name": "Google Gemini",
+      "provider": "gemini",
+      "protocol": "gemini-generate-content",
+      "model_env": "GEMINI_MODEL",
+      "api_key_env": "GEMINI_API_KEY",
+      "base_url_env": "GEMINI_BASE_URL",
+      "requires": [
+        "GEMINI_API_KEY"
+      ],
+      "modalities": [
+        "text"
+      ],
+      "capabilities": [
+        "chat",
+        "tools",
+        "streaming"
+      ],
+      "status": "supported"
+    }
+  ]
 }

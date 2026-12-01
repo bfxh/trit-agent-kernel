@@ -90,6 +90,15 @@ fn run() -> Result<(), Box<dyn Error>> {
     if command == "tools" {
         return run_tools(args);
     }
+    if command == "models" {
+        return run_models(args);
+    }
+    if command == "context-migrate" {
+        return run_context_migrate(args);
+    }
+    if command == "health" {
+        return run_health(args);
+    }
     if command == "settings" {
         return run_settings(args);
     }
@@ -209,11 +218,13 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut mcp_sampling = false;
     let mut mcp_sampling_model: Option<String> = None;
     let mut hooks_path: Option<PathBuf> = None;
-    let mut skill_name: Option<String> = None;
+    let mut skill_names: Vec<String> = Vec::new();
     let mut skills_dir = PathBuf::from(".");
     let mut skills_dir_set = false;
     let mut skill_tools: Vec<String> = Vec::new();
     let mut skill_read_only = false;
+    let mut approval = String::from("auto");
+    let mut permission_policy_path: Option<PathBuf> = None;
     // 人类面默认输出 Markdown；需要机器消费时显式 `--output-format json`。
     let mut output_format = String::from("md");
 
@@ -398,7 +409,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                 mcp_sampling_model = Some(next(&mut args, "--mcp-sampling-model")?);
             }
             "--hooks" => hooks_path = Some(PathBuf::from(next(&mut args, "--hooks")?)),
-            "--skill" => skill_name = Some(next(&mut args, "--skill")?),
+            "--skill" => skill_names.push(next(&mut args, "--skill")?),
+            "--approval" => approval = next(&mut args, "--approval")?,
+            "--permission-policy" => {
+                permission_policy_path =
+                    Some(PathBuf::from(next(&mut args, "--permission-policy")?));
+            }
             "--skills-dir" => {
                 skills_dir = PathBuf::from(next(&mut args, "--skills-dir")?);
                 skills_dir_set = true;
@@ -411,55 +427,64 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    if skills_dir_set && skill_name.is_none() {
-        return Err(fail("--skills-dir requires --skill"));
-    }
     // hook 配置在装配工具前加载；非法动作/越界 deny 在注册期失败关闭。
     let hook_registry = hooks_path
         .as_ref()
         .map(|path| load_hook_registry(path))
         .transpose()?;
     let mut objective = task.unwrap_or_else(|| "headless task".into());
-    if let Some(name) = skill_name.as_deref() {
+    if !skill_names.is_empty() || skills_dir_set {
         let scan =
             trit_host::discover_skills_with(&skills_dir, &trit_host::SkillScanOptions::default());
-        let source = scan
-            .sources
-            .iter()
-            .find(|source| source.spec.name == name)
-            .ok_or_else(|| {
+        let plan = trit_host::plan_skills(&scan, &skill_names, &objective).map_err(fail)?;
+        skill_tools = plan.tools.clone();
+        skill_read_only = plan.read_only;
+        for skill in &plan.skills {
+            if skill.prompt_truncated {
+                eprintln!(
+                    "skill: {} prompt truncated at {} chars (from {})",
+                    skill.spec.name,
+                    trit_host::DEFAULT_MAX_PROMPT_CHARS,
+                    skill.path.display()
+                );
+            } else {
+                eprintln!(
+                    "skill: {} ({} chars, from {})",
+                    skill.spec.name,
+                    skill.spec.prompt.chars().count(),
+                    skill.path.display()
+                );
+            }
+        }
+        objective.push_str(&plan.prompt_suffix());
+    }
+    let mut permission = match permission_policy_path.as_ref() {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).map_err(|error| {
                 fail(format!(
-                    "skill {name} not found under {} (scanned {}, {} parse error(s))",
-                    skills_dir.display(),
-                    scan.index.len(),
-                    scan.errors.len()
+                    "read permission policy {}: {error}",
+                    path.display()
                 ))
             })?;
-        if source.spec.prompt.trim().is_empty() {
-            return Err(fail(format!("skill {name} has an empty prompt")));
+            serde_json::from_str::<trit_host::PermissionPolicy>(&text)
+                .map_err(|error| fail(format!("parse permission policy: {error}")))?
         }
-        skill_tools = source.spec.tools.clone();
-        skill_read_only = source.spec.read_only;
-        if source.prompt_truncated {
-            eprintln!(
-                "skill: {} prompt truncated at {} chars (from {})",
-                source.spec.name,
-                trit_host::DEFAULT_MAX_PROMPT_CHARS,
-                source.path.display()
-            );
-        } else {
-            eprintln!(
-                "skill: {} ({} chars, from {})",
-                source.spec.name,
-                source.spec.prompt.chars().count(),
-                source.path.display()
-            );
+        None => trit_host::PermissionPolicy::new(trit_host::PermissionMode::Auto),
+    };
+    permission.mode = match approval.as_str() {
+        "ask" => trit_host::PermissionMode::Ask,
+        "auto" => trit_host::PermissionMode::Auto,
+        "yolo" => trit_host::PermissionMode::Yolo,
+        "deny" => {
+            permission.rules.push(trit_host::PermissionRule {
+                tool: "*".into(),
+                subject: None,
+                decision: trit_host::PermissionDecision::Deny,
+            });
+            trit_host::PermissionMode::Auto
         }
-        objective.push_str(&format!(
-            "\n\n--- skill: {} ---\n{}",
-            source.spec.name, source.spec.prompt
-        ));
-    }
+        other => return Err(fail(format!("bad --approval: {other}"))),
+    };
     let turn = TurnSpec {
         task: "headless".into(),
         objective,
@@ -472,6 +497,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         hooks: hook_registry,
         allowed_tools: skill_tools,
         read_only: skill_read_only,
+        permission,
     };
     if allow_shell && sandbox.is_none() && !allow_unsandboxed_shell {
         return Err(fail(
@@ -499,6 +525,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             "deepseek" => Protocol::DeepSeekChat,
             "dashscope" => Protocol::DashScopeChat,
             "azure" => Protocol::AzureOpenAi,
+            "bedrock" | "aws-bedrock" => Protocol::BedrockConverse,
+            "vertex" | "vertex-ai" => Protocol::VertexGenerateContent,
+            "openai-responses" | "responses" => Protocol::OpenAiResponses,
             _ => Protocol::OpenAiChat,
         },
     };
@@ -726,7 +755,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .map_err(|error| fail(format!("parse script: {error}")))?,
             )
         }
-        "openai" | "anthropic" | "gemini" | "deepseek" | "dashscope" | "azure" => {
+        "openai" | "anthropic" | "gemini" | "deepseek" | "dashscope" | "azure" | "bedrock"
+        | "aws-bedrock" | "vertex" | "vertex-ai" | "openai-responses" | "responses" => {
             if script.is_some() {
                 return Err(fail(format!(
                     "--script is not used with --provider {provider}"
@@ -1553,7 +1583,7 @@ fn usage() {
          [--alignment-changed <path>] [--alignment-changed-set] \\\n    \
          [--alignment-no-git-changed] [--gate-chain-post] \\\n    \
          [--gate-chain-report <path>] [--gate-chain-post-report <path>]] \\\n    \
-         [--provider scripted|openai|anthropic|gemini|deepseek|dashscope|azure|reasonix-wire] [--protocol <name>] [--script <proposals.json>] [--wire <events.json|jsonl>] \\\n    \
+         [--provider scripted|openai|openai-responses|anthropic|gemini|deepseek|dashscope|azure|bedrock|vertex|reasonix-wire] [--protocol <name>] [--script <proposals.json>] [--wire <events.json|jsonl>] \\\n    \
          [--max-steps N] [--allow-write] [--session <jsonl>] [--resume] \\\n    \
          [--checkpoint-dir <dir> [--checkpoint-backend files|git] [--checkpoint-retain N]] \\\n    \
          [--allow-shell (--sandbox <program> [--sandbox-arg <arg>...] | --allow-unsandboxed-shell)] \\\n    \
@@ -1571,7 +1601,8 @@ fn usage() {
          [--cache-search-order keep|dynamic-first] \\\n    \
          [--cache-task-selection normal|low-cost] [--cache-ledger <json>] \\\n    \
          [--supervisor-config <json>] [--mcp-sampling [--mcp-sampling-model <name>]]] \\\n    \
-         [--hooks <json>] [--skill <name> [--skills-dir <dir>]]\n\n\
+         [--hooks <json>] [--skill <name> [--skill <name> ...]] [--skills-dir <dir>]\n\
+         [--approval auto|ask|yolo|deny] [--permission-policy <json>]\n\n\
          trit-host plan-exec --task <text> --workspace <dir> \\\n    \
          --planner-script <proposals.json> --script <proposals.json> \\\n    \
          [--allow-write [--write-journal]] [--hooks <json>] \\\n    \
@@ -1591,6 +1622,13 @@ fn usage() {
          azure:    Azure OpenAI deployments; AZURE_OPENAI_BASE_URL is required\n\
          (https://<resource>.openai.azure.com); set AZURE_OPENAI_API_KEY /\n\
          AZURE_OPENAI_MODEL (deployment name), optionally AZURE_OPENAI_API_VERSION.\n\
+         bedrock: AWS Bedrock Converse; set BEDROCK_REGION and either\n\
+         AWS_BEARER_TOKEN_BEDROCK or AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY\n\
+         (optionally AWS_SESSION_TOKEN), plus BEDROCK_MODEL.\n\
+         vertex:  Google Vertex AI generateContent; VERTEX_PROJECT is required;\n\
+         set VERTEX_ACCESS_TOKEN / GOOGLE_ACCESS_TOKEN, VERTEX_LOCATION and VERTEX_MODEL.\n\
+         openai-responses: OpenAI /v1/responses; set OPENAI_API_KEY / OPENAI_MODEL\n\
+         (optionally OPENAI_BASE_URL); it is not inferred from the host, so select it explicitly.\n\
          reasonix-wire: replay a recorded Reasonix event stream as model proposals;\n\
          requires --wire <json|jsonl>. Recorded tool_result frames only bound steps;\n\
          the host re-executes tool_dispatch frames (writes still need --allow-write).\n\
@@ -1627,8 +1665,18 @@ fn usage() {
          (requires --write-journal).\n\
          --hooks: JSON array of hook specs; pre_tool deny fails the tool call, other\n\
          events only emit warnings (see docs/EXTENSIONS.md).\n\
-         --skill: load SKILL.md under --skills-dir (default .) by name and append its\n\
-         prompt to the objective; tools/read_only are enforced by ToolPolicy.\n\
+         --approval: auto (default) allows host read-only tools and ordinary writes;
+         ask prompts on stdin/stderr for every non-host-read-only call; yolo skips
+         ordinary approval; deny rejects every non-host-read-only call. Explicit
+         allow/ask/deny rules always win. --permission-policy loads a JSON
+         PermissionPolicy; rule tool names accept `*` and `prefix*` (for MCP use
+         `mcp__<server>__*` to map a server to allow/ask/deny).
+         --skill: repeatable; load SKILL.md under --skills-dir (default .) by name and
+         append its prompt to the objective. Multiple skills are loaded in dependency
+         (`depends: [name]`) order; tool allowlists are unioned and the result is
+         read-only only when every selected skill is read-only. Without --skill but with
+         --skills-dir, all skills whose trigger matches the task are selected; no match
+         fails closed. tools/read_only are enforced by ToolPolicy.\n\
          --resume reloads prior turns from --session and appends one new turn.\n\
          checkpoint: files (per-file snapshots) or git (shadow bare repo of the workspace).\n\
          context-catalog: JSON array of {{reference, document}} entries; enables agent-driven\n\
@@ -1711,6 +1759,17 @@ fn usage() {
          tools: trit-host tools [--mcp-config <json>] [--compact]\n\
          lists built-in tools; with --mcp-config starts MCP servers and lists external tools\n\
          (server/tool/description/read_only_hint) without entering the tool loop.\n\
+         models: trit-host models [--json] [--provider <id|protocol|provider>]\n\
+         health: trit-host health [--provider <protocol>] [--json]\n\
+         sends a minimal chat request, records connection health and exits 1 when
+         the probe fails (auth/quota/protocol errors are not retried).\n\
+         context-migrate: trit-host context-migrate --bundle <bundle.json> [--bundle ...]\n\
+         --target <target.json> [--out <plan.json>] [--policy <policy.json>] [--json] [--graph]\n\
+         loads persisted cross-device bundles and a target, plans context/cache/state
+         migration. Multiple bundles (or --graph) produce a task graph with one plan
+         per session; output is written atomically.\n\
+         lists the 9 supported provider/protocol entries, their model env vars and\n\
+         required credentials; --provider accepts aliases such as bedrock / vertex.\n\
          settings: trit-host settings [--root <dir>] [--get KEY] [--set KEY=VALUE] [--compact]\n\
          reads/writes <root>/.agent/settings.json; keys follow docs/FRONTEND-CONTRACT.md §10.\n\
          diagnostics: trit-host diagnostics --workspace <dir> [--session <jsonl>] [--db <path>]\n\
@@ -2678,6 +2737,163 @@ fn run_session_archive(mut args: impl Iterator<Item = String>) -> Result<(), Box
     println!("{output}");
     if !report.failures.is_empty() {
         std::process::exit(2);
+    }
+    Ok(())
+}
+
+/// `models [--json] [--provider <id|protocol|provider>]`：列出 9 种模型/协议。
+fn run_health(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut protocol = trit_host::Protocol::OpenAiChat;
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--provider" | "--protocol" => {
+                protocol = trit_host::Protocol::parse(&next(&mut args, "--provider")?)?;
+            }
+            "--json" => json = true,
+            "--help" | "-h" => {
+                println!("health: trit-host health [--provider <protocol>] [--json]");
+                return Ok(());
+            }
+            other => return Err(fail(format!("unknown health argument: {other}"))),
+        }
+    }
+    let provider = trit_host::OpenAiProvider::new(trit_host::OpenAiConfig::from_env_for(protocol)?);
+    let probe = provider.probe();
+    let health = provider.health();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&health)?);
+    } else {
+        println!("protocol: {}", protocol.as_str());
+        println!("state: {:?}", health.state);
+        println!("consecutive_failures: {}", health.consecutive_failures);
+        println!("last_failure: {:?}", health.last_failure);
+    }
+    if let Err(error) = probe {
+        eprintln!("probe failed: {error}");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn run_context_migrate(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut bundles: Vec<PathBuf> = Vec::new();
+    let mut target: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut policy_path: Option<PathBuf> = None;
+    let mut json = false;
+    let mut graph = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--bundle" => bundles.push(PathBuf::from(next(&mut args, "--bundle")?)),
+            "--target" => target = Some(PathBuf::from(next(&mut args, "--target")?)),
+            "--out" => out = Some(PathBuf::from(next(&mut args, "--out")?)),
+            "--policy" => policy_path = Some(PathBuf::from(next(&mut args, "--policy")?)),
+            "--json" => json = true,
+            "--graph" => graph = true,
+            "--help" | "-h" => {
+                println!(
+                    "context-migrate: trit-host context-migrate --bundle <bundle.json> [--bundle ...] --target <target.json> [--out <plan.json>] [--policy <policy.json>] [--json] [--graph]"
+                );
+                return Ok(());
+            }
+            other => return Err(fail(format!("unknown context-migrate argument: {other}"))),
+        }
+    }
+    let bundle_paths = if bundles.is_empty() {
+        return Err(fail("context-migrate requires --bundle"));
+    } else {
+        bundles
+    };
+    let target_path = target.ok_or_else(|| fail("context-migrate requires --target"))?;
+    let sources: Vec<_> = bundle_paths
+        .iter()
+        .map(trit_host::SessionMigrationBundle::load_from)
+        .collect::<Result<_, _>>()?;
+    let target = trit_host::MigrationTarget::load_from(&target_path)?;
+    let policy = match policy_path.as_ref() {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).map_err(|error| {
+                fail(format!("read migration policy {}: {error}", path.display()))
+            })?;
+            serde_json::from_str::<trit_host::MigrationPolicy>(&text)
+                .map_err(|error| fail(format!("parse migration policy: {error}")))?
+        }
+        None => trit_host::MigrationPolicy::default(),
+    };
+    if graph || sources.len() > 1 {
+        let graph = trit_host::plan_task_graph(&sources, &target, &policy);
+        if let Some(path) = out.as_ref() {
+            graph.save_to(path)?;
+            eprintln!("task graph migration: {}", path.display());
+        }
+        if json {
+            println!("{}", serde_json::to_string_pretty(&graph)?);
+        } else {
+            println!("tasks: {}", graph.tasks.len());
+            for task in &graph.tasks {
+                println!(
+                    "{}: imported={:?} replaced={:?} rejected={:?}",
+                    task.session_id,
+                    task.plan.report.imported,
+                    task.plan.report.replaced,
+                    task.plan.report.rejected
+                );
+            }
+        }
+        return Ok(());
+    }
+    let source = &sources[0];
+    let plan = trit_host::plan_migration(source, &target, &policy);
+    if let Some(path) = out.as_ref() {
+        plan.save_to(path)?;
+        eprintln!("context migration plan: {}", path.display());
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+    } else {
+        println!("session: {}", source.session_id);
+        println!("imported: {:?}", plan.report.imported);
+        println!("replaced: {:?}", plan.report.replaced);
+        println!("kept_target: {:?}", plan.report.kept_target);
+        println!("rejected: {:?}", plan.report.rejected);
+        println!("migrated_hooks: {:?}", plan.report.migrated_hooks);
+        println!("projection_epoch: {:?}", plan.report.projection_epoch);
+    }
+    Ok(())
+}
+
+fn run_models(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut json = false;
+    let mut query: Option<String> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--provider" | "--match" => {
+                query = Some(next(&mut args, "--provider")?);
+            }
+            other => return Err(fail(format!("unknown models argument: {other}"))),
+        }
+    }
+    let specs: Vec<&trit_host::ModelSpec> = match query.as_deref() {
+        Some(query) => vec![trit_host::find_model(query).map_err(|error| fail(error.to_string()))?],
+        None => trit_host::model_catalog().iter().collect(),
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&specs)?);
+        return Ok(());
+    }
+    println!("id\tprovider\tprotocol\tmodel_env\trequires");
+    for spec in specs {
+        let requires = if spec.requires.is_empty() {
+            "-".to_owned()
+        } else {
+            spec.requires.join("+")
+        };
+        println!(
+            "{}\t{}\t{}\t{}\t{}",
+            spec.id, spec.provider, spec.protocol, spec.model_env, requires
+        );
     }
     Ok(())
 }
@@ -4510,6 +4726,12 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         && provider != "deepseek"
         && provider != "dashscope"
         && provider != "azure"
+        && provider != "bedrock"
+        && provider != "aws-bedrock"
+        && provider != "vertex"
+        && provider != "vertex-ai"
+        && provider != "openai-responses"
+        && provider != "responses"
     {
         return Err(fail(format!("plan-exec: bad --provider {provider}")));
     }
@@ -4526,6 +4748,9 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             "deepseek" => Protocol::DeepSeekChat,
             "dashscope" => Protocol::DashScopeChat,
             "azure" => Protocol::AzureOpenAi,
+            "bedrock" | "aws-bedrock" => Protocol::BedrockConverse,
+            "vertex" | "vertex-ai" => Protocol::VertexGenerateContent,
+            "openai-responses" | "responses" => Protocol::OpenAiResponses,
             _ => Protocol::OpenAiChat,
         },
     };

@@ -38,14 +38,14 @@
 | --- | --- | --- | --- | --- | --- |
 | 1 | 事件 / 用量 wire 契约 | `contract/eventwire`、`BUDGET_USAGE_COMPLETENESS.md` | 部分（契约 + provider/工具回放） | 版本化 event/wire、usage/cost/cache 完整性、golden fixtures；`ReasonixWireProvider` 已把事件流接回 `ProviderResponse`，`WireTool::to_provider_parts` 经工具目录补全 command/paths/content，CLI `run --provider reasonix-wire --wire` 已通；缺多步中断恢复与成本明细 | B7.1 |
 | 2 | Provider 流式输出与工具增量 | `SPEC §3.1`、`provider.Stream` | 部分（首版） | SSE / tool delta 已有；缺多 provider、中断恢复、默认路径接入 | B7.2 |
-| 3 | 模型连接健康 / 别名 / 重试 | `MODEL_CONNECTION_HEALTH.md`、`MODEL_DISPLAY_ALIASES.md` | 部分（首版） | 纯健康状态机已有；缺自动探测、别名、超时分级 | B7.2 |
+| 3 | 模型连接健康 / 别名 / 重试 | `MODEL_CONNECTION_HEALTH.md`、`MODEL_DISPLAY_ALIASES.md` | 已补齐（首版） | 纯健康状态机 + 主动 `trit-host health` 探测、模型目录别名（`gpt`/`claude`/`bedrock` 等）、connect/total 超时分档、按错误分类的指数退避重试（鉴权/配额/协议不重试） | B7.2 |
 | 4 | 工具契约 / 注册表 / schema 规范化 | `TOOL_CONTRACT.md`、`SPEC §3.2` | 部分 | `ToolSpec` 已有，缺 schema 规范化、契约对照测试、工具家族 | B7.1/B7.2 |
-| 5 | 缓存优先、追加式上下文 | `SPEC §3.6`、cache-prefix 基准 | 部分（投影+prompt+迁移） | `ContextProjection` 进入 prompt、迁移 bundle 携带投影；缺跨设备/跨存储实际落盘 | B7.3 |
-| 6 | 压缩 → Rebasis / freshness | `SPEC §3.6`、`CacheLedger` | 部分（epoch+恢复+Plan 联动） | 完成裁决要求当前 epoch + freshness True；新证据恢复、Manual 策略、Plan/Observation epoch 已联动；缺跨设备落盘与多任务图迁移 | B7.3 |
+| 5 | 缓存优先、追加式上下文 | `SPEC §3.6`、cache-prefix 基准 | 已补齐（首版） | `ContextProjection` 进入 prompt、迁移 bundle 携带投影；`ContextProjection::save_to/load_from`、`ContextStore`、`SessionMigrationBundle/MigrationTarget/MigrationPlan` 均已原子落盘，复制目录/文件即可跨设备迁移 | B7.3 |
+| 6 | 压缩 → Rebasis / freshness | `SPEC §3.6`、`CacheLedger` | 已补齐（首版） | 完成裁决要求当前 epoch + freshness True；新证据恢复、Manual 策略、Plan/Observation epoch 已联动；跨设备落盘与 `plan_task_graph` 多任务图迁移已补 | B7.3 |
 | 7 | 会话 JSONL / sidecar / 迁移 | `state/store`、`RUST_MIGRATION.md` | 部分 | 本仓已有 session + migration；三类 JSONL 的布局矩阵与 byte parity 已落地（`JSONL-COMPAT.md`），SQLite 投影可删库重建（`SESSION-INDEX.md`）；缺 sidecar 布局与 history 归档 | B7.7 |
 | 8 | Checkpoint / rewind | `CHECKPOINTS.md`、`SPEC §3.4` | 已有（有界） | files/git 均已接持久 rewind journal、pre-rewind 备份与自动恢复；files 备份在成功路径即时回收、失败保留，git backup commit 等 `gc` | B7.7 |
-| 9 | per-call 权限（ask/auto/yolo） | `SPEC §3.7`、`TOOL_APPROVAL_MODES.md` | 部分（首版） | `PermissionGate` 已有 ask/auto/yolo、deny 优先、无 approver fail-closed；缺交互审批 UI 与 MCP 策略映射 | B7.4 |
-| 10 | Write claim / 路径范围强制 | `SPEC §3.12`、`OPAQUE_WRITE_ADMISSION_SECURITY.md` | 部分（首版） | `WriteClaim` + `ClaimingTools` 限制 write_file 路径子树，shell 写入 fail-closed；缺 move 双端、mutation journal 对账 | B7.4 |
+| 9 | per-call 权限（ask/auto/yolo） | `SPEC §3.7`、`TOOL_APPROVAL_MODES.md` | 已补齐（首版） | `PermissionGate` 的 ask/auto/yolo、deny 优先、无 approver fail-closed 已接入 `ToolPolicy`；`TerminalApprover` 提供交互审批 UI，`--approval` / `--permission-policy` 可配置，MCP 路由支持 `mcp__<server>__*` 前缀映射 allow/ask/deny | B7.4 |
+| 10 | Write claim / 路径范围强制 | `SPEC §3.12`、`OPAQUE_WRITE_ADMISSION_SECURITY.md` | 已补齐（首版） | `WriteClaim` + `ClaimingTools` 限制 write_file 路径子树，shell 写入 fail-closed；`move_path` 双端均校验祖先符号链接，已有 `write_claim_checks_both_move_endpoints` 测试 | B7.4 |
 | 11 | Mutation journal / OS lease | `MUTATION_COORDINATOR_SECURITY.md`、`ISOLATION_OPERATION_LEASE_SECURITY.md` | 部分（对账 + 租约恢复边界） | mutation journal 记录 begin/finish/rollback 与 pre-image，`journal-status` 对账并回滚；begin 记录 lease 锁，回滚前重取锁，活租约持有者会 blocked；内核不复制文件锁 | B7.7 |
 | 12 | 沙箱 / isolation runner | `ISOLATION_*`、`SPEC §3.7` | 已有内置后端（bwrap / sandbox-exec / AppContainer） | 缺 runner 生命周期、fail-closed 矩阵 | B7.4 |
 | 13 | 宿主裁决完成声明 | `SPEC §3.11`、`complete_subtask` | 已有（PR #11–#20） | EvidenceRails / 义务已接入；write scope 与 mutation journal in_doubt 已联动；剩余“criterion → 回执”逐条降级与更多证据类型 | B7.5 |
@@ -357,8 +357,8 @@ B7.3 首版已落地：
 
 1. 真实工具调用流 fixture 已录制（`deepseek_stream_tool_call.sse`）并接入 HTTP 回放测试。
 2. 补模型别名、超时分级、可重试错误分类，以及可选的 provider 健康接线。
-3. B7.3 剩余：跨设备/跨存储实际落盘、多任务 Plan 的批量 rebase。
-4. B7.4 继续：交互审批 UI、MCP 工具策略映射、move 双端与 mutation journal 对账。
+3. B7.3 剩余：跨设备/跨存储实际落盘、多任务 Plan 的批量 rebase 已补（ContextStore + context-migrate 图）；后续可做自动 rebase 调度。
+4. B7.4 继续：交互审批 UI、MCP 工具策略映射、move 双端与 mutation journal 对账已补；后续可做 journal 自动对账策略。
 5. B7.5 首版与后续 write scope / journal 对账已合并（#11–#20）：同一 criterion 的全部回执
    聚合裁决，任一次真实失败即否证，零断言 / 存疑（超时、断流）不再背书，空 `Diff` 路径
    清单不能自证；`Manual` 仍只进 `Inconclusive`。write claim / path claim 已与完成裁决

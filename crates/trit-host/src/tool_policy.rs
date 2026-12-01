@@ -6,11 +6,12 @@
 use crate::extensions::HookRegistry;
 use crate::hook_tools::HookTools;
 use crate::permissions::ToolWhitelist;
+use crate::permissions::{PermissionGate, PermissionPolicy, TerminalApprover};
 use crate::separation::ReadOnlyTools;
 use crate::{ToolExecutor, ToolSpec};
 
 /// 一次运行的工具策略；默认值表示不包装、不过滤。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ToolPolicy {
     /// `pre_tool` / `post_tool` / turn 边界求值；`None` 表示不启用 hook。
     pub hooks: Option<HookRegistry>,
@@ -18,17 +19,39 @@ pub struct ToolPolicy {
     pub allowed_tools: Vec<String>,
     /// 只允许只读工具执行；即使外层给了写权限也会被拒绝。
     pub read_only: bool,
+    /// 逐调用审批策略；默认 auto，保持既有 allow-write 行为。
+    pub permission: PermissionPolicy,
+}
+
+impl Default for ToolPolicy {
+    fn default() -> Self {
+        Self {
+            hooks: None,
+            allowed_tools: Vec::new(),
+            read_only: false,
+            permission: PermissionPolicy::new(crate::permissions::PermissionMode::Auto),
+        }
+    }
 }
 
 impl ToolPolicy {
     /// 是否有任何限制；没有时调用方可以省掉一层装箱。
     pub fn is_unrestricted(&self) -> bool {
-        self.hooks.is_none() && self.allowed_tools.is_empty() && !self.read_only
+        self.hooks.is_none()
+            && self.allowed_tools.is_empty()
+            && !self.read_only
+            && self.permission.mode == crate::permissions::PermissionMode::Auto
+            && self.permission.rules.is_empty()
     }
 
     /// 把策略包到工具执行器外层。
     pub fn apply(&self, tools: Box<dyn ToolExecutor>) -> Box<dyn ToolExecutor> {
         let mut tools = tools;
+        let mut gate = PermissionGate::new(tools, self.permission.clone());
+        if self.permission.mode == crate::permissions::PermissionMode::Ask {
+            gate = gate.with_approver(TerminalApprover);
+        }
+        tools = Box::new(gate);
         if self.read_only {
             tools = Box::new(ReadOnlyTools::new(tools));
         }
