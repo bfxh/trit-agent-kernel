@@ -112,6 +112,10 @@ PlanHandoff { revision, tasks, capsule, profile }
 
 - 构造时保存排序后的规范形式：同一组任务不同输入顺序得到同一 digest；
 - 未知依赖、环、只读 profile 带写根都在构造期拒绝，失败不产生交接物；
+- `TaskSpec.writes` 声明工作区相对写路径；`Plan::new` 统一分隔符、拒绝绝对路径/
+  `..`/空段，并拒绝两个**可并发**任务写同一路径。只有 `required=True` 或
+  `Unknown` 的依赖构成先后顺序，`required=False` 不替写入排队；空 write set 表示
+  未声明，不能当成“这个任务不写”；
 - JSON 往返后 digest 不变，可直接作为交接产物落盘或跨进程传递。
 
 planner 侧的组合方式：`ReadOnlyTools` 包执行器、`ReadOnlyCatalog` 包工具目录、

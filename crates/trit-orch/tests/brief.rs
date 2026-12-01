@@ -60,6 +60,7 @@ fn brief_carries_guidance_and_evidence_contract() {
         resolves: vec!["auth".into()],
         produces: EvidenceSpec { min_assertions: 2 },
         effects: vec![EffectSpec::new("login.write")],
+        writes: Vec::new(),
         requirements: Resources::new(1, 1),
         max_tokens: 100,
         epoch: 0,

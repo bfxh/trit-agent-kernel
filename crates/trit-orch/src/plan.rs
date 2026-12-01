@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::{
     ClaimSet, Error, Ledger, Limits, MAX_TASKS, Observation, Phase, PlanPatch, Selection,
-    SelectionPressure, Snapshot, TaskSpec, selection,
+    SelectionPressure, Snapshot, TaskSpec, Ternary, selection,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,7 +27,9 @@ impl Plan {
                 .deps
                 .sort_unstable_by(|left, right| left.task.cmp(&right.task));
         }
+        normalize_write_sets(&mut tasks)?;
         let predecessors = validate_graph(&tasks)?;
+        validate_write_conflicts(&tasks)?;
         validate_effects(&tasks)?;
         let mut order: Vec<usize> = (0..tasks.len()).collect();
         order.sort_unstable_by(|&left, &right| {
@@ -349,6 +351,127 @@ fn task_index(tasks: &[TaskSpec]) -> Result<BTreeMap<&str, usize>, Error> {
         }
     }
     Ok(index)
+}
+
+/// 归一化任务声明的 write set：统一分隔符、去掉 `.` 段、拒绝绝对路径与 `..`。
+fn normalize_write_sets(tasks: &mut [TaskSpec]) -> Result<(), Error> {
+    for spec in tasks.iter_mut() {
+        let mut normalized = BTreeSet::new();
+        for raw in &spec.writes {
+            normalized.insert(normalize_write_path(raw, &spec.task.id)?);
+        }
+        spec.writes = normalized.into_iter().collect();
+    }
+    Ok(())
+}
+
+fn normalize_write_path(raw: &str, task: &str) -> Result<String, Error> {
+    let trimmed = raw.trim();
+    let reason = if trimmed.is_empty() {
+        Some("empty path")
+    } else if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        Some("absolute path")
+    } else if trimmed.as_bytes().get(1) == Some(&b':') {
+        Some("windows drive or alternate stream")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        return Err(Error::InvalidWritePath {
+            task: task.to_string(),
+            path: raw.to_string(),
+            reason: reason.to_string(),
+        });
+    }
+    let mut parts = Vec::new();
+    for segment in trimmed.split(['/', '\\']) {
+        match segment {
+            "" | "." => continue,
+            ".." => {
+                return Err(Error::InvalidWritePath {
+                    task: task.to_string(),
+                    path: raw.to_string(),
+                    reason: "parent traversal".to_string(),
+                });
+            }
+            _ if segment.contains('\0') => {
+                return Err(Error::InvalidWritePath {
+                    task: task.to_string(),
+                    path: raw.to_string(),
+                    reason: "NUL byte".to_string(),
+                });
+            }
+            _ => parts.push(segment),
+        }
+    }
+    if parts.is_empty() {
+        return Err(Error::InvalidWritePath {
+            task: task.to_string(),
+            path: raw.to_string(),
+            reason: "empty path".to_string(),
+        });
+    }
+    Ok(parts.join("/"))
+}
+
+/// 拒绝“可并发且写同一路径”的任务组合。
+///
+/// 只有 `required=True` 或 `Unknown` 的依赖会阻止下游启动；`required=False`
+/// 的依赖不构成执行顺序，因此不能用来给同一个路径“排队”。有真实先后关系的
+/// 任务可以先后写同一路径；没有关系的任务可能同时落在 runtime 的 worker 上，
+/// 计划不能替它们假设串行。
+fn validate_write_conflicts(tasks: &[TaskSpec]) -> Result<(), Error> {
+    let index: BTreeMap<&str, usize> = tasks
+        .iter()
+        .enumerate()
+        .map(|(position, spec)| (spec.task.id.as_str(), position))
+        .collect();
+    let ordering: Vec<Vec<usize>> = tasks
+        .iter()
+        .map(|spec| {
+            spec.task
+                .deps
+                .iter()
+                .filter(|dependency| dependency.required != Ternary::False)
+                .filter_map(|dependency| index.get(dependency.task.as_str()).copied())
+                .collect()
+        })
+        .collect();
+    let ancestors: Vec<BTreeSet<usize>> = (0..tasks.len())
+        .map(|position| transitive_predecessors(position, &ordering))
+        .collect();
+    for left in 0..tasks.len() {
+        for right in (left + 1)..tasks.len() {
+            if ancestors[right].contains(&left) || ancestors[left].contains(&right) {
+                continue;
+            }
+            let left_paths: BTreeSet<&str> =
+                tasks[left].writes.iter().map(String::as_str).collect();
+            if let Some(path) = tasks[right]
+                .writes
+                .iter()
+                .find(|path| left_paths.contains(path.as_str()))
+            {
+                return Err(Error::WriteConflict {
+                    path: path.clone(),
+                    first: tasks[left].task.id.clone(),
+                    second: tasks[right].task.id.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn transitive_predecessors(position: usize, predecessors: &[Vec<usize>]) -> BTreeSet<usize> {
+    let mut seen = BTreeSet::new();
+    let mut stack = predecessors[position].clone();
+    while let Some(previous) = stack.pop() {
+        if seen.insert(previous) {
+            stack.extend(predecessors[previous].iter().copied());
+        }
+    }
+    seen
 }
 
 fn validate_effects(tasks: &[TaskSpec]) -> Result<(), Error> {
