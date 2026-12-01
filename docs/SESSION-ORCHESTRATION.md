@@ -92,10 +92,11 @@ DelegationResult（parent 目录 delegations.jsonl）
 ## 5. 预算与成本
 
 - 本地：`--budget-tokens` 只分给可执行任务；每个任务先拿 1 份保底，剩余按 `1 + 传递下游数` 的权重分配，上游多拿以生产 handoff，叶子不会被饿死；环成员不占预算，比例余数按计划顺序补齐，分配总额恰好等于预算。预算小于可执行任务数时 fail closed，不写半截预算。
+- 运行时重排：计划期额度只是基线；`BudgetLedger` 在任务启动时发放“基线 + 当前结余中未启动任务可均分的一份”，完成后把 `claim - 实际 tokens` 退回结余，后启动的任务能吃到上游省下的额度。领取/结算只持短锁，不跨模型调用；重试按子集重建额度池，不把上一轮余额串进来。
 - 跨机：`remote-ledger` 累计 `/complete` 帧的 token 与美元（帧携带 `model + usage` 时按价目表折算）；达到 `--token-budget` 或 `--cny-budget` 后新 `/claim` 返回 503；已完成键的 `Done` 回放不受预算影响，恢复期仍能取回结果。
 - 预算随状态文件回放，ledger 重启不清零。
 - 成本模型（`crates/trit-host/src/cost.rs`）：
-  - `FleetRunOutcome` 汇总本次执行（含重试）的真实 `usage`，按模型单价折算 `cost.usd`；`task_tokens` 给出每个任务累计的 token，能看到预算实际落在哪条支路，但不会反向改预算；`failed_kind` 记录首个失败类别，`--retry` 只对 `transient` 生效；
+  - `FleetRunOutcome` 汇总本次执行（含重试）的真实 `usage`，按模型单价折算 `cost.usd`；`task_tokens` 给出每个任务累计的 token，能看到预算实际落在哪条支路，并作为运行时重排的结算依据（只影响尚未启动的任务）；`failed_kind` 记录首个失败类别，`--retry` 只对 `transient` 生效；
   - 内置常见模型价目表（美元 / 百万 token，cache 命中单独计价）；`TRIT_MODEL_PRICES=<json>` 可覆盖或补充，文件读不到/非法时 fail closed；
   - 未知模型返回 `null` 并写 warning，绝不按 0 计价；
   - `--budget-cny F` 在已花达到 80% 时写 `warnings` 与结构化 `budget_alert`，不改变执行行为；超过预算时 `exceeded = true`。
