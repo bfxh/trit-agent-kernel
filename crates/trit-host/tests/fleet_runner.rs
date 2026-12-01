@@ -1,8 +1,11 @@
 //! fleet 执行器接线：真实 headless 轮次、每任务独立 session、失败传播。
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-use trit_host::fleet_runner::{session_path, validate_session_task_id};
+use trit_host::fleet_runner::{FleetJob, session_path, validate_session_task_id};
 use trit_host::tools::WorkspaceConfig;
 use trit_host::{
     HeadlessFleetRunner, Proposal, ScriptedModel, ToolRequest, run_fleet, turn_spec_from_task,
@@ -10,7 +13,7 @@ use trit_host::{
 };
 use trit_orch::{
     CancelToken, Dependency, EvidenceSpec, FailureKind, FleetArtifact, FleetConfig, FleetInput,
-    Plan, Task, TaskGuidance, TaskSpec, Ternary,
+    FleetJobError, FleetOutput, Plan, Task, TaskGuidance, TaskSpec, Ternary,
 };
 use trit_reasonix::{ClaimRequest, CriterionKind, CriterionRequest, DiffEvidence, HostUsage};
 
@@ -477,4 +480,51 @@ fn independent_tasks_run_concurrently_and_stay_isolated() {
 
     let _ = std::fs::remove_dir_all(&workspace_dir);
     let _ = std::fs::remove_dir_all(&session_dir);
+}
+
+struct ConcurrencyProbe {
+    live: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+}
+
+impl FleetJob for ConcurrencyProbe {
+    fn run(&self, _task: &TaskSpec, _cancel: &CancelToken) -> Result<FleetOutput, FleetJobError> {
+        let now = self.live.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(150));
+        self.live.fetch_sub(1, Ordering::SeqCst);
+        Ok(FleetOutput {
+            content: b"ok".to_vec(),
+            tokens: 0,
+            proved: true,
+        })
+    }
+}
+
+#[test]
+fn workers_call_the_job_concurrently() {
+    let plan = Plan::new(
+        1,
+        vec![
+            spec("a", vec![], "a.txt"),
+            spec("b", vec![], "b.txt"),
+            spec("c", vec![], "c.txt"),
+        ],
+    )
+    .unwrap();
+    let live = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let job = ConcurrencyProbe {
+        live: live.clone(),
+        peak: peak.clone(),
+    };
+
+    let report = run_fleet(&plan, FleetConfig::new(3), CancelToken::new(), job).unwrap();
+
+    assert_eq!(report.completed, vec!["a", "b", "c"]);
+    assert!(
+        peak.load(Ordering::SeqCst) >= 2,
+        "peak={}",
+        peak.load(Ordering::SeqCst)
+    );
 }
