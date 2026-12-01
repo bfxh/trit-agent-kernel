@@ -115,7 +115,9 @@ PlanHandoff { revision, tasks, capsule, profile }
 - `TaskSpec.writes` 声明工作区相对写路径；`Plan::new` 统一分隔符、拒绝绝对路径/
   `..`/空段，并拒绝两个**可并发**任务写同一路径。只有 `required=True` 或
   `Unknown` 的依赖构成先后顺序，`required=False` 不替写入排队；空 write set 表示
-  未声明，不能当成“这个任务不写”；
+  未声明，不能当成“这个任务不写”。非空写集在宿主 `HeadlessFleetRunner` 里会转成
+  工具层 `WriteClaim`，`write_file`、`bash`、`move_path`、`browser screenshot` 只能
+  落在声明路径/子树内，越界回执直接 `blocked`；未声明时仍按 workspace 级权限；
 - `TaskSpec.output` 声明输出契约（`Text` / `Json` 与 `max_bytes`）；宿主在任务
   完成后、写入 handoff 前校验，空输出、超限或非法 JSON 按 `Semantic` 失败处理，
   不写 `Completed`，下游也拿不到这段产出。它只证明结构可消费，不证明语义正确；
@@ -472,4 +474,4 @@ preflight 探测重新放行隔离节点并返回 `probes`、超龄健康快照�
   workers 归零与 token 预算“每任务 1 份保底 + 按 1 + 传递下游数分配剩余”、余数补齐与 fail-closed。
 - `crates/trit-host/tests/fleet_runner.rs`：真实 headless 轮次与每任务独立 session、
   只读 workspace 拒绝写入（fleet 不放宽权限）、任务 ID 文件名校验、`max_steps` 透传、
-  失败传播与 deferred 下游、独立任务并发执行。
+  失败传播与 deferred 下游、独立任务并发执行、任务写集在工具层拦截未声明路径。

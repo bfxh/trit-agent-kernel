@@ -24,9 +24,11 @@ pub struct TaskSpec {
     pub effects: Vec<EffectSpec>,
     /// 这个任务会写的工作区相对路径；空表示未声明。
     ///
-    /// 只是计划层的互斥声明，不替代工具层的写权限检查：构造 `Plan` 时会把路径
-    /// 归一化，并拒绝两个**可并发**任务写同一路径的组合；有依赖先后关系的任务
-    /// 可以写同一路径。
+    /// 构造 `Plan` 时会把路径归一化，并拒绝两个**可并发**任务写同一路径的组合；
+    /// 有依赖先后关系的任务可以写同一路径。非空写集在宿主
+    /// `HeadlessFleetRunner` 里还会转成工具层 `WriteClaim`：任务只能写声明过的
+    /// 路径/子树，`bash` 与 `move_path` 同样受检；空写集不收紧，仍按 workspace
+    /// 级写权限执行。自定义 `FleetJob` 需要自行执行同等约束。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writes: Vec<String>,
     /// 这个任务承诺交付的输出格式与大小；`None` 表示未声明。
