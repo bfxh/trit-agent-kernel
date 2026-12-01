@@ -366,6 +366,54 @@ fn build_default_tools() -> Vec<ToolSpec> {
             input_schema: None,
         },
         ToolSpec {
+            name: "memory_add".into(),
+            description: "Store or update a durable memory entry in .agent/memory/memory.json; requires allow-write. Secret entries are excluded from search unless explicitly allowed.".into(),
+            read_only: false,
+            input_schema: Some(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "text": {"type": "string"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "sensitivity": {"type": "string", "enum": ["public", "internal", "secret"]}
+                },
+                "required": ["id", "text"]
+            })),
+        },
+        ToolSpec {
+            name: "memory_remove".into(),
+            description: "Remove a durable memory entry by id; requires allow-write.".into(),
+            read_only: false,
+            input_schema: Some(serde_json::json!({
+                "type": "object",
+                "properties": {"id": {"type": "string"}},
+                "required": ["id"]
+            })),
+        },
+        ToolSpec {
+            name: "memory_search".into(),
+            description: "Search durable memory with BM25; Secret entries are excluded unless allow_secret is true.".into(),
+            read_only: true,
+            input_schema: Some(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "allow_secret": {"type": "boolean"}
+                },
+                "required": ["query"]
+            })),
+        },
+        ToolSpec {
+            name: "memory_list".into(),
+            description: "List durable memory entries; Secret entries are excluded unless allow_secret is true.".into(),
+            read_only: true,
+            input_schema: Some(serde_json::json!({
+                "type": "object",
+                "properties": {"allow_secret": {"type": "boolean"}}
+            })),
+        },
+        ToolSpec {
             name: "complete_subtask".into(),
             description: "Submit a completion claim with criteria backed by tool receipts.".into(),
             read_only: true,

@@ -12,7 +12,10 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::protocol::Protocol;
-use crate::provider_health::{ConnectionFailureKind, ConnectionHealth, ConnectionHealthPolicy};
+use crate::provider_health::{
+    ConnectionFailureKind, ConnectionHealth, ConnectionHealthPolicy, RetryPolicy,
+    classify_http_status,
+};
 use crate::provider_stream::{ProviderStreamEvent, StreamingProvider, read_sse_events};
 use crate::{
     AgentError, CacheObservation, ContextDelivery, ContextPlan, ContextReceipt, PrefixSignal,
@@ -183,6 +186,8 @@ pub struct OpenAiConfig {
     pub max_output_tokens: Option<u64>,
     /// 流式请求是否发送 `stream_options.include_usage`；不支持该字段的兼容网关可关闭。
     pub stream_include_usage: bool,
+    /// 可重试错误的退避策略。
+    pub retry: RetryPolicy,
 }
 
 impl fmt::Debug for OpenAiConfig {
@@ -201,6 +206,7 @@ impl fmt::Debug for OpenAiConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("max_output_tokens", &self.max_output_tokens)
             .field("stream_include_usage", &self.stream_include_usage)
+            .field("retry", &self.retry)
             .finish()
     }
 }
@@ -222,11 +228,22 @@ impl OpenAiConfig {
             connect_timeout: Duration::from_secs(10),
             max_output_tokens: None,
             stream_include_usage: true,
+            retry: RetryPolicy::default(),
         }
     }
 
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = timeout;
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
         self
     }
 
@@ -452,12 +469,31 @@ impl OpenAiConfig {
             .and_then(|value| value.trim().parse::<u64>().ok())
             .map(Duration::from_secs)
             .unwrap_or(Duration::from_secs(10));
+        let request_timeout = std::env::var("TRIT_OPENAI_TIMEOUT_SECS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map(Duration::from_secs)
+            .unwrap_or(Duration::from_secs(120));
+        let retry = RetryPolicy {
+            max_attempts: std::env::var("TRIT_OPENAI_RETRY_ATTEMPTS")
+                .ok()
+                .and_then(|value| value.trim().parse::<u32>().ok())
+                .unwrap_or(3),
+            base_delay_ms: std::env::var("TRIT_OPENAI_RETRY_BASE_MS")
+                .ok()
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .unwrap_or(200),
+            max_delay_ms: 5_000,
+        };
         let model = Self::resolve_model(model);
-        Ok(Self::new(base_url, api_key, model)
+        let config = Self::new(base_url, api_key, model)
             .with_connect_timeout(connect_timeout)
+            .with_timeout(request_timeout)
             .with_aws_credentials(aws_credentials)
             .with_protocol(protocol)
-            .with_reasoning(reasoning))
+            .with_reasoning(reasoning)
+            .with_retry_policy(retry);
+        Ok(config)
     }
 
     /// `TRIT_MODEL_ALIASES`（JSON 对象）命中时替换模型名；非法 JSON 保持原名。
@@ -478,6 +514,7 @@ pub struct OpenAiProvider {
     agent: ureq::Agent,
     health: Arc<Mutex<ConnectionHealth>>,
     health_policy: ConnectionHealthPolicy,
+    retry: RetryPolicy,
 }
 
 /// 单次 HTTP 响应的读取上限；超过时 fail closed，避免恶意/异常网关拖垮进程。
@@ -502,20 +539,7 @@ fn apply_model_alias(aliases: &BTreeMap<String, String>, model: &str) -> String 
 
 /// 把 HTTP 状态码映射到连接失败类型；配额文案优先按 Quota 处理。
 fn classify_status(code: u16, body: &str) -> ConnectionFailureKind {
-    match code {
-        429 => ConnectionFailureKind::RateLimit,
-        401 | 403 => ConnectionFailureKind::Auth,
-        402 => ConnectionFailureKind::Quota,
-        500..=599 => ConnectionFailureKind::Server,
-        400..=499 => {
-            if body.to_ascii_lowercase().contains("quota") {
-                ConnectionFailureKind::Quota
-            } else {
-                ConnectionFailureKind::Protocol
-            }
-        }
-        _ => ConnectionFailureKind::Unknown,
-    }
+    classify_http_status(code, body)
 }
 
 fn read_response_text(response: ureq::Response) -> Result<String, AgentError> {
@@ -535,6 +559,7 @@ fn read_response_text(response: ureq::Response) -> Result<String, AgentError> {
 
 impl OpenAiProvider {
     pub fn new(config: OpenAiConfig) -> Self {
+        let config_retry = config.retry;
         let agent = ureq::AgentBuilder::new()
             .timeout(config.timeout)
             .timeout_connect(config.connect_timeout)
@@ -546,7 +571,13 @@ impl OpenAiProvider {
             agent,
             health: Arc::new(Mutex::new(ConnectionHealth::new())),
             health_policy: ConnectionHealthPolicy::default(),
+            retry: config_retry,
         }
+    }
+
+    pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 
     /// 当前连接健康快照。
@@ -612,8 +643,60 @@ impl OpenAiProvider {
         }
     }
 
+    /// 只对可重试错误退避；鉴权 / 协议 / 配额错误立即返回。
+    fn post_raw_with_retry(
+        &self,
+        body: &Value,
+        stream: bool,
+    ) -> Result<ureq::Response, AgentError> {
+        let mut attempts = 0u32;
+        loop {
+            match self.post_raw(body, stream) {
+                Ok(response) => return Ok(response),
+                Err(error) => {
+                    attempts = attempts.saturating_add(1);
+                    let kind = match &error {
+                        AgentError::Provider(message) => {
+                            if let Some(rest) = message.strip_prefix("HTTP ") {
+                                let code = rest
+                                    .split(|ch: char| !ch.is_ascii_digit())
+                                    .next()
+                                    .and_then(|value| value.parse::<u16>().ok())
+                                    .unwrap_or(0);
+                                classify_status(code, rest)
+                            } else if message.starts_with("transport:") {
+                                ConnectionFailureKind::Transport
+                            } else {
+                                ConnectionFailureKind::Unknown
+                            }
+                        }
+                        _ => ConnectionFailureKind::Unknown,
+                    };
+                    if !kind.is_retryable() || !self.retry.allows_another(attempts) {
+                        return Err(error);
+                    }
+                    std::thread::sleep(self.retry.delay_after(attempts - 1));
+                }
+            }
+        }
+    }
+
     fn post_chat(&self, body: &Value) -> Result<String, AgentError> {
-        read_response_text(self.post_raw(body, false)?)
+        read_response_text(self.post_raw_with_retry(body, false)?)
+    }
+
+    /// 主动探测：发一条最小 chat 请求，返回探测后的健康快照。
+    /// 失败时仍记录健康状态，再把错误交给调用方。
+    pub fn probe(&self) -> Result<ConnectionHealth, AgentError> {
+        let body = serde_json::json!({
+            "model": self.config.model,
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 1,
+            "stream": false
+        });
+        let converted = crate::protocol::convert_chat_body(self.config.protocol, &body);
+        self.post_chat(&converted)?;
+        Ok(self.health())
     }
 
     /// 原始 chat completion：供 MCP sampling 等非工具循环调用。
@@ -683,7 +766,7 @@ impl StreamingProvider for OpenAiProvider {
                 .config
                 .protocol
                 .build_body_with_delivery(&self.config, request);
-            let response = self.post_raw(&body, true)?;
+            let response = self.post_raw_with_retry(&body, true)?;
             let mut assembler = crate::bedrock_stream::BedrockStreamAssembler::new();
             crate::bedrock_stream::read_event_stream(response.into_reader(), |frame| {
                 for delta in assembler.push_frame(&frame)? {
@@ -721,7 +804,7 @@ impl StreamingProvider for OpenAiProvider {
         if self.config.protocol == Protocol::OpenAiChat && self.config.stream_include_usage {
             body["stream_options"] = json!({"include_usage": true});
         }
-        let response = self.post_raw(&body, true)?;
+        let response = self.post_raw_with_retry(&body, true)?;
         let mut decoder = self.config.protocol.stream_decoder();
         read_sse_events(BufReader::new(response.into_reader()), |event| {
             for delta in decoder.push(&event)? {
@@ -1585,6 +1668,10 @@ mod tests {
                 "context_search",
                 "context_add",
                 "context_read",
+                "memory_add",
+                "memory_remove",
+                "memory_search",
+                "memory_list",
                 "complete_subtask"
             ]
         );

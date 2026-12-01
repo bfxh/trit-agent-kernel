@@ -235,3 +235,66 @@ fn deepseek_provider_names_the_missing_key() {
     );
     let _ = std::fs::remove_dir_all(&workspace);
 }
+
+#[test]
+fn bedrock_provider_name_reaches_bedrock_config() {
+    let workspace = temp_workspace("bedrock-provider");
+    let (ok, _stdout, stderr) = run(
+        &workspace,
+        &[
+            "run",
+            "--task",
+            "t",
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--provider",
+            "bedrock",
+        ],
+    );
+    assert!(!ok, "缺凭据必须 fail closed");
+    assert!(stderr.contains("AWS_BEARER_TOKEN_BEDROCK"), "{stderr}");
+    assert!(!stderr.contains("unknown provider"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn vertex_provider_name_reaches_vertex_config() {
+    let workspace = temp_workspace("vertex-provider");
+    let (ok, _stdout, stderr) = run(
+        &workspace,
+        &[
+            "run",
+            "--task",
+            "t",
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--provider",
+            "vertex",
+        ],
+    );
+    assert!(!ok, "缺 project 必须 fail closed");
+    assert!(stderr.contains("VERTEX_PROJECT"), "{stderr}");
+    assert!(!stderr.contains("unknown provider"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn responses_provider_name_reaches_responses_config() {
+    let workspace = temp_workspace("responses-provider");
+    let (ok, _stdout, stderr) = run(
+        &workspace,
+        &[
+            "run",
+            "--task",
+            "t",
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--provider",
+            "openai-responses",
+        ],
+    );
+    assert!(!ok, "缺 key 必须 fail closed");
+    assert!(stderr.contains("OPENAI_API_KEY"), "{stderr}");
+    assert!(!stderr.contains("unknown provider"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&workspace);
+}
