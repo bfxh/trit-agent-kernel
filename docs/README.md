@@ -47,7 +47,11 @@
 | [GATE-CHAIN.md](GATE-CHAIN.md) | 已实现 | `trit-orch::gate_chain`、`trit-orch gate-chain` CLI |
 | [AGENT-MODEL-MANIFEST.md](AGENT-MODEL-MANIFEST.md) | 契约草案，清单为模板 | [`agent-model-manifest.json`](agent-model-manifest.json)；运行时门禁仍归 `FeatureGate` |
 | [SESSION-ORCHESTRATION.md](SESSION-ORCHESTRATION.md) | 已实现 | `session_scan` / `session_plan` / `session_dispatch` / `session_fleet` / `session_run` / `session_callback` / `session_verify`、`remote_ledger` 预算 |
-| [SESSION-ARCHIVE.md](SESSION-ARCHIVE.md) | 已实现 | `crates/trit-host/src/session_archive.rs`、`trit-host session-archive` |
+| [SESSION-ARCHIVE.md](SESSION-ARCHIVE.md) | 已实现（含 `.meta` sidecar 原子搬移） | `crates/trit-host/src/session_archive.rs`、`trit-host session-archive` |
+| [TOOL-CONTRACT.md](TOOL-CONTRACT.md) | 已实现（schema 规范化 + 契约检查） | `provider.rs::normalize_tool_schema` / `validate_tool_specs`、`diagnostics.tool_contract` |
+| [DIAGNOSTICS.md](DIAGNOSTICS.md) | 已实现（静态 + live + skills/hooks 摘要） | `crates/trit-host/src/diagnostics.rs`、`trit-host diagnostics` |
+| [SKILLS.md](SKILLS.md) | 已实现（发现 + 显式/自动选择 + 依赖 + fleet 接线） | `skills.rs::plan_skills`、`fleet_runner::with_skills` |
+| [MEMORY.md](MEMORY.md) | 已实现（持久化 + 工具循环） | `memory.rs`、`LocalTools` 的 `memory_*` |
 | [HALLUCINATION-REDUCTION.md](HALLUCINATION-REDUCTION.md) | 设计文档 + 已实现映射 | 证据 rails / 完成裁决 / trace / cache ledger |
 
 ## 维护规则

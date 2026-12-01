@@ -84,6 +84,43 @@ fn unknown_arguments_fail_closed() {
 }
 
 #[test]
+fn dry_run_reports_skill_scan_without_planning_per_task() {
+    let dir = temp_dir("skills-dry");
+    open_session(&dir.join("parent.jsonl"), "parent");
+    let skills = dir.join("skills");
+    fs::create_dir_all(&skills).unwrap();
+    fs::write(
+        skills.join("SKILL.md"),
+        "---\nname: writer\ntriggers: [parent]\ntools: [write_file]\n---\nwriter body\n",
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .args([
+            "session-fleet-run",
+            "--root",
+            dir.to_str().unwrap(),
+            "--skills-dir",
+            skills.to_str().unwrap(),
+            "--skill",
+            "writer",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["skills"]["count"], 1);
+    assert_eq!(report["skills"]["requested"][0], "writer");
+    assert_eq!(report["skills"]["errors"], 0);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn budget_usd_is_echoed_and_validated() {
     let dir = temp_dir("budget-usd");
     let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))

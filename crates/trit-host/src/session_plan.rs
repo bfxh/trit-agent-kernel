@@ -262,6 +262,7 @@ mod tests {
         let mut child = entry("child");
         child.format = SessionFormat::Unknown;
         child.meta = Some(SessionMeta {
+            schema: crate::session_scan::SESSION_META_SCHEMA,
             id: Some("child".into()),
             parent: Some("parent".into()),
             project: None,

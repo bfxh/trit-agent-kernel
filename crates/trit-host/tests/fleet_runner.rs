@@ -115,6 +115,15 @@ fn workspace(root: &std::path::Path) -> WorkspaceConfig {
     config
 }
 
+fn write_skill(root: &std::path::Path, frontmatter: &str, body: &str) {
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::write(
+        root.join("SKILL.md"),
+        format!("---\n{frontmatter}\n---\n{body}\n"),
+    )
+    .unwrap();
+}
+
 #[test]
 fn fleet_runner_executes_real_headless_turns_with_isolated_sessions() {
     let workspace_dir = temp_dir("ws");
@@ -159,6 +168,93 @@ fn fleet_runner_executes_real_headless_turns_with_isolated_sessions() {
 
     let _ = std::fs::remove_dir_all(&workspace_dir);
     let _ = std::fs::remove_dir_all(&session_dir);
+}
+
+#[test]
+fn fleet_runner_auto_plans_skills_from_the_task_objective() {
+    let workspace_dir = temp_dir("ws-skills");
+    let session_dir = temp_dir("sessions-skills");
+    let skill_dir = temp_dir("skills");
+    write_skill(
+        &skill_dir,
+        "name: writer\ntriggers: [write]\ntools: [write_file]\nread_only: false",
+        "writer-skill-sentinel",
+    );
+    let scan = trit_host::discover_skills(&skill_dir);
+    let plan = Plan::new(1, vec![spec("a", vec![], "a.txt")]).unwrap();
+
+    let report = run_fleet(
+        &plan,
+        FleetConfig::new(1),
+        CancelToken::new(),
+        HeadlessFleetRunner::new(
+            workspace(&workspace_dir),
+            session_dir.as_path(),
+            |_task: &TaskSpec| ScriptedModel::new(vec![proposal("a", "a.txt")]),
+        )
+        .with_skills(scan, Vec::new()),
+    )
+    .unwrap();
+
+    assert_eq!(report.completed, vec!["a"]);
+    assert!(workspace_dir.join("a.txt").is_file());
+    let session = std::fs::read_to_string(session_dir.join("a.jsonl")).unwrap();
+    assert!(
+        session.contains("writer-skill-sentinel"),
+        "自动选择的技能正文必须进入 objective: {session}"
+    );
+    assert!(
+        session.contains("--- skill: writer ---"),
+        "技能标记必须可审计: {session}"
+    );
+
+    let _ = std::fs::remove_dir_all(&workspace_dir);
+    let _ = std::fs::remove_dir_all(&session_dir);
+    let _ = std::fs::remove_dir_all(&skill_dir);
+}
+
+#[test]
+fn fleet_runner_skill_tool_whitelist_blocks_unlisted_writes() {
+    let workspace_dir = temp_dir("ws-skill-policy");
+    let session_dir = temp_dir("sessions-skill-policy");
+    let skill_dir = temp_dir("skills-policy");
+    write_skill(
+        &skill_dir,
+        "name: reader\ntriggers: [write]\ntools: [read_file]\nread_only: true",
+        "read-only-skill",
+    );
+    let scan = trit_host::discover_skills(&skill_dir);
+    let plan = Plan::new(1, vec![spec("a", vec![], "a.txt")]).unwrap();
+
+    let report = run_fleet(
+        &plan,
+        FleetConfig::new(1),
+        CancelToken::new(),
+        HeadlessFleetRunner::new(
+            workspace(&workspace_dir),
+            session_dir.as_path(),
+            |_task: &TaskSpec| ScriptedModel::new(vec![proposal("a", "a.txt")]),
+        )
+        .with_skills(scan, Vec::new()),
+    )
+    .unwrap();
+
+    let failure = report.failed.as_ref().expect("只读技能必须拦住写");
+    assert_eq!(failure.task, "a");
+    assert!(
+        matches!(failure.kind, FailureKind::Policy | FailureKind::Unverified),
+        "{failure:?}"
+    );
+    assert!(!workspace_dir.join("a.txt").exists());
+    let session = std::fs::read_to_string(session_dir.join("a.jsonl")).unwrap();
+    assert!(
+        session.contains("not allowed by this profile"),
+        "必须留下技能白名单回执: {session}"
+    );
+
+    let _ = std::fs::remove_dir_all(&workspace_dir);
+    let _ = std::fs::remove_dir_all(&session_dir);
+    let _ = std::fs::remove_dir_all(&skill_dir);
 }
 
 #[test]

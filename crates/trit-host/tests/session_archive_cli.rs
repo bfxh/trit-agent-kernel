@@ -85,6 +85,42 @@ fn dry_run_apply_and_manifest() {
 }
 
 #[test]
+fn apply_moves_meta_sidecar_with_the_session() {
+    let base = temp("sidecar");
+    let sessions = base.join("sessions");
+    let archive = base.join("archive");
+    std::fs::create_dir_all(&sessions).unwrap();
+    write_session(&sessions, "a.jsonl");
+    std::fs::write(
+        sessions.join("a.jsonl.meta"),
+        r#"{"schema":1,"project":"proj-a"}"#,
+    )
+    .unwrap();
+
+    let output = run(&[
+        "session-archive",
+        "--root",
+        sessions.to_str().unwrap(),
+        "--archive",
+        archive.to_str().unwrap(),
+        "--keep-days",
+        "0",
+        "--apply",
+        "--compact",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["moved"].as_array().unwrap().len(), 1);
+    assert!(report["candidates"][0]["sidecar"].as_str().is_some());
+    assert!(!sessions.join("a.jsonl").exists());
+    assert!(!sessions.join("a.jsonl.meta").exists());
+    assert!(archive.join("a.jsonl").exists());
+    assert!(archive.join("a.jsonl.meta").exists());
+
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn summary_only_counts_sessions() {
     let base = temp("summary");
     let sessions = base.join("sessions");

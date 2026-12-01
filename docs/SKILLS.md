@@ -87,14 +87,30 @@ read_only: true
 trit-host run ... --skill <name> [--skills-dir <dir>]
 ```
 
-- 用与 `skills` 命令相同的扫描器解析目录；`--skills-dir` 缺省 `.`，只能与 `--skill` 一起使用。
-- 按**精确名字**取技能，不做触发词匹配；找不到、正文为空都是用法错误（退出 2）。
+- 用与 `skills` 命令相同的扫描器解析目录；`--skills-dir` 缺省 `.`。只给 `--skills-dir`
+  或重复 `--skill` 时进入技能规划：显式名字优先，没有显式名字则按本轮 objective 的
+  触发词自动选择（最长触发词优先；无命中失败关闭）。
 - 正文追加到本轮 objective 末尾（`--- skill: <name> ---` 标题 + 原文），
   截断状态会写一条 stderr 诊断；不改 system prompt，也不改 `TurnSpec` 结构。
 - `tools` 非空时：执行侧用 `ToolWhitelist` 只放行列出的工具，同时过滤模型看到的内置工具目录。
 - `read_only: true` 时：执行侧套 `ReadOnlyTools`；即使命令行给了 `--allow-write`，写调用也会被拒绝。
 - `--hooks` 与技能策略可同时使用；包装顺序是 hook → 白名单 → 只读 → 工具。
 - 多技能、触发词自动选择、技能间依赖已支持：`--skill` 可重复；只给 `--skills-dir` 时按 objective 的触发词自动选择（最长触发词优先）。技能可声明 `depends: [name]`，按依赖拓扑排序并检测循环；工具白名单取并集（任一技能未声明 tools 则保持不限制），仅当所有选中技能都是 `read_only` 时才把整体降为只读。
+
+## Fleet 自动接线
+
+`HeadlessFleetRunner::with_skills(scan, names)` 与 `session-fleet-run
+--skills-dir <dir> [--skill <name>]...` 把同一套规划接到每个子任务：
+
+- **每任务重新规划**：用该任务的 `guidance.objective` 匹配触发词，不复用上一个任务的
+  技能计划；显式 `--skill` 名字对所有任务生效。
+- **注入方式**：技能正文按依赖顺序追加到 `TurnSpec.objective`，带
+  `--- skill: <name> ---` 标题，便于会话日志审计。
+- **策略**：`tools` 并集交给 `ToolWhitelist`，全只读时再套 `ReadOnlyTools`；未列出的
+  工具会留下 `not allowed by this profile` 回执。
+- **失败关闭**：未命中触发词、依赖缺失/循环、空正文都让该任务以 `Policy` 失败，
+  不静默退回“无技能”执行。
+- **写权限不放大**：技能策略只收紧工具，不修改任务 `writes` / `WriteClaim`。
 
 ## 边界
 

@@ -58,6 +58,9 @@ pub struct ArchiveSummary {
 pub struct ArchiveCandidate {
     pub path: String,
     pub target: String,
+    /// 同名 `.meta` sidecar 的源路径；不存在时为 None。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidecar: Option<String>,
     pub bytes: u64,
     pub modified_ms: u64,
 }
@@ -149,9 +152,12 @@ pub fn run_archive(options: ArchiveOptions) -> Result<ArchiveReport, AgentError>
                 continue;
             }
             let relative = relative_to_any_root(&source, &roots);
+            let sidecar =
+                sidecar_path(&source).filter(|path| std::fs::symlink_metadata(path).is_ok());
             candidates.push(ArchiveCandidate {
                 path: source.display().to_string(),
                 target: dir.join(relative).display().to_string(),
+                sidecar: sidecar.map(|path| path.display().to_string()),
                 bytes: entry.bytes,
                 modified_ms: entry.modified_ms,
             });
@@ -207,7 +213,26 @@ fn apply_moves(dir: &Path, report: &mut ArchiveReport) {
                 .push(format!("refusing symlink session {}", source.display()));
             continue;
         }
-        if target.exists() {
+        let sidecar = candidate.sidecar.as_ref().map(PathBuf::from);
+        if let Some(sidecar) = sidecar.as_deref()
+            && std::fs::symlink_metadata(sidecar)
+                .map(|metadata| metadata.file_type().is_symlink() || !metadata.is_file())
+                .unwrap_or(false)
+        {
+            report.failures.push(format!(
+                "refusing non-regular session sidecar {}",
+                sidecar.display()
+            ));
+            continue;
+        }
+        let sidecar_target = sidecar
+            .as_ref()
+            .map(|_| target.with_extension("jsonl.meta"));
+        if target.exists()
+            || sidecar_target
+                .as_ref()
+                .is_some_and(|target| target.exists())
+        {
             report.failures.push(format!(
                 "refusing to overwrite existing {}",
                 target.display()
@@ -231,31 +256,56 @@ fn apply_moves(dir: &Path, report: &mut ArchiveReport) {
                 continue;
             }
         }
-        match std::fs::rename(&source, &target) {
-            Ok(()) => {
-                let line = serde_json::json!({
-                    "source": candidate.path,
-                    "target": candidate.target,
-                    "bytes": candidate.bytes,
-                    "modified_ms": candidate.modified_ms,
-                    "archived_at_ms": SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|elapsed| elapsed.as_millis() as u64)
-                        .unwrap_or(0),
-                });
-                if let Err(error) = append_manifest(&manifest, &line.to_string()) {
-                    report
-                        .failures
-                        .push(format!("write manifest {}: {error}", manifest.display()));
-                }
-                report.moved.push(candidate.path.clone());
-            }
-            Err(error) => report.failures.push(format!(
+        if let Err(error) = std::fs::rename(&source, &target) {
+            report.failures.push(format!(
                 "move {} -> {}: {error}",
                 source.display(),
                 target.display()
-            )),
+            ));
+            continue;
         }
+        if let (Some(sidecar), Some(sidecar_target)) =
+            (sidecar.as_deref(), sidecar_target.as_deref())
+            && let Err(error) = std::fs::rename(sidecar, sidecar_target)
+        {
+            // sidecar 与 JSONL 是一个整体：后半步失败就把前半步退回去，
+            // 不留“会话已归档、meta 还在原目录”的半状态。
+            let rollback = std::fs::rename(&target, &source);
+            let detail = match rollback {
+                Ok(()) => format!(
+                    "move sidecar {} -> {}: {error}; session rolled back",
+                    sidecar.display(),
+                    sidecar_target.display()
+                ),
+                Err(rollback) => format!(
+                    "move {} -> {}: {error}; rollback {} failed: {rollback}",
+                    sidecar.display(),
+                    sidecar_target.display(),
+                    target.display()
+                ),
+            };
+            report.failures.push(detail);
+            continue;
+        }
+        let mut line = serde_json::json!({
+            "source": candidate.path,
+            "target": candidate.target,
+            "bytes": candidate.bytes,
+            "modified_ms": candidate.modified_ms,
+            "archived_at_ms": SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as u64)
+                .unwrap_or(0),
+        });
+        if let Some(sidecar_target) = sidecar_target.as_ref() {
+            line["sidecar"] = serde_json::json!(sidecar_target.display().to_string());
+        }
+        if let Err(error) = append_manifest(&manifest, &line.to_string()) {
+            report
+                .failures
+                .push(format!("write manifest {}: {error}", manifest.display()));
+        }
+        report.moved.push(candidate.path.clone());
     }
 }
 
@@ -303,6 +353,14 @@ fn reject_symlink_ancestors(base: &Path, path: &Path) -> std::io::Result<()> {
 
 fn is_session_log(path: &Path) -> bool {
     path.extension().and_then(|extension| extension.to_str()) == Some("jsonl")
+}
+
+/// `<session>.jsonl` 的同名 sidecar：`<session>.jsonl.meta`。
+fn sidecar_path(session: &Path) -> Option<PathBuf> {
+    session
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| session.with_file_name(format!("{name}.meta")))
 }
 
 /// 目标相对路径：优先保留相对扫描根的结构；不在任何根下时退回文件名。
@@ -424,6 +482,70 @@ mod tests {
         assert!(archive.join("a.jsonl").exists());
         let manifest = std::fs::read_to_string(archive.join(MANIFEST)).unwrap();
         assert_eq!(manifest.lines().count(), 1);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn apply_moves_meta_sidecar_with_the_session() {
+        let base = root("apply-meta");
+        let sessions = base.join("sessions");
+        let archive = base.join("archive");
+        std::fs::create_dir_all(&sessions).unwrap();
+        write_session(&sessions, "a.jsonl", "alpha", Some("proj-a"));
+
+        let report = run_archive(ArchiveOptions {
+            roots: vec![sessions.clone()],
+            archive_dir: Some(archive.clone()),
+            keep_days: 0,
+            apply: true,
+            cache: None,
+        })
+        .unwrap();
+        assert_eq!(report.candidates.len(), 1);
+        assert!(report.candidates[0].sidecar.is_some(), "{report:?}");
+        assert_eq!(report.moved.len(), 1, "{report:?}");
+        assert!(report.failures.is_empty(), "{report:?}");
+        assert!(!sessions.join("a.jsonl").exists());
+        assert!(!sessions.join("a.jsonl.meta").exists());
+        assert!(archive.join("a.jsonl").exists());
+        assert!(archive.join("a.jsonl.meta").exists());
+        let manifest = std::fs::read_to_string(archive.join(MANIFEST)).unwrap();
+        let line: serde_json::Value =
+            serde_json::from_str(manifest.lines().next().unwrap()).unwrap();
+        assert_eq!(
+            line["sidecar"],
+            archive.join("a.jsonl.meta").display().to_string()
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn sidecar_target_conflict_refuses_whole_session() {
+        let base = root("sidecar-overwrite");
+        let sessions = base.join("sessions");
+        let archive = base.join("archive");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
+        write_session(&sessions, "a.jsonl", "alpha", Some("proj-a"));
+        std::fs::write(archive.join("a.jsonl.meta"), "occupied").unwrap();
+
+        let report = run_archive(ArchiveOptions {
+            roots: vec![sessions.clone()],
+            archive_dir: Some(archive.clone()),
+            keep_days: 0,
+            apply: true,
+            cache: None,
+        })
+        .unwrap();
+        assert!(report.moved.is_empty(), "{report:?}");
+        assert_eq!(report.failures.len(), 1, "{report:?}");
+        assert!(sessions.join("a.jsonl").exists());
+        assert!(sessions.join("a.jsonl.meta").exists());
+        assert!(!archive.join("a.jsonl").exists());
+        assert_eq!(
+            std::fs::read_to_string(archive.join("a.jsonl.meta")).unwrap(),
+            "occupied"
+        );
         let _ = std::fs::remove_dir_all(base);
     }
 

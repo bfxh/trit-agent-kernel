@@ -2150,7 +2150,7 @@ pub use port_bridge::{PortBridge, PortBridgeSpec};
 pub use protocol::{Protocol, ProtocolStream};
 pub use provider::{
     ContextPlanner, Provider, ProviderModel, ProviderRequest, ProviderResponse, ScriptedProvider,
-    ToolCatalog, ToolSpec, default_tools,
+    ToolCatalog, ToolSpec, default_tools, normalize_tool_schema, validate_tool_specs,
 };
 pub use provider_health::{
     ConnectionFailure, ConnectionFailureKind, ConnectionHealth, ConnectionHealthPolicy,
@@ -2249,8 +2249,8 @@ pub use session_plan::{
 };
 pub use session_run::{ResumeSpec, read_resume_spec, resume_command, resume_target};
 pub use session_scan::{
-    LinkKind, SESSION_SCAN_SCHEMA, SessionEntry, SessionFormat, SessionGate, SessionLink,
-    SessionMeta, SessionScanReport, SessionTask, scan_sessions, scan_sessions_cached,
+    LinkKind, SESSION_META_SCHEMA, SESSION_SCAN_SCHEMA, SessionEntry, SessionFormat, SessionGate,
+    SessionLink, SessionMeta, SessionScanReport, SessionTask, scan_sessions, scan_sessions_cached,
     scan_sessions_roots, scan_sessions_roots_cached,
 };
 pub use session_stream::{encode_event, heartbeat, reconnect_hint};
