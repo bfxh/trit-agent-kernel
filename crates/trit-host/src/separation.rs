@@ -72,7 +72,7 @@ impl<T> ReadOnlyTools<T> {
 
 impl<T: ToolExecutor> ToolExecutor for ReadOnlyTools<T> {
     fn execute(&mut self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
-        if !request.read_only || !is_read_only_tool(&request.tool) {
+        if !is_read_only_tool(&request.tool) {
             return Err(AgentError::ToolDenied {
                 tool: request.tool.clone(),
                 reason: "planner is read-only".into(),

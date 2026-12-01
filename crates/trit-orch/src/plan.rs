@@ -382,6 +382,11 @@ fn normalize_write_path(raw: &str, task: &str) -> Result<String, Error> {
         Some("absolute path")
     } else if trimmed.as_bytes().get(1) == Some(&b':') {
         Some("windows drive or alternate stream")
+    } else if trimmed.chars().any(|ch| matches!(ch, '*' | '?' | '[')) {
+        // 计划层的写冲突只做字面路径/子树比较，不能把 glob 当写集：
+        // `**` 会与任意路径重叠，而这里看不到交集。glob 仅保留给 CLI 的
+        // `--write-claim`（运行时 WriteClaim 自己编译并匹配）。
+        Some("glob pattern is not allowed in TaskSpec.writes")
     } else {
         None
     };

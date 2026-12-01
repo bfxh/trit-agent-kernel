@@ -1140,8 +1140,8 @@ impl<T: ToolExecutor> ToolExecutor for CheckpointingTools<T> {
             {
                 recorder.record_command(command);
             }
-            // shell 的 read_only 不可信：只要它可能写，就必须先拍快照。
-            if !request.read_only || request.tool == "bash" {
+            // 模型自报的 read_only 不可信：只有宿主静态只读工具才不拍快照。
+            if !crate::permissions::request_is_host_read_only(request) {
                 for path in &request.paths {
                     recorder.snapshot(&self.root, path)?;
                 }

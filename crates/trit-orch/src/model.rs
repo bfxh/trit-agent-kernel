@@ -46,7 +46,9 @@ pub struct TaskSpec {
     pub effects: Vec<EffectSpec>,
     /// 这个任务会写的工作区相对路径；空表示未声明。
     ///
-    /// 构造 `Plan` 时会把路径归一化，并拒绝两个**同一 workspace 内可并发**任务
+    /// 构造 `Plan` 时会把路径归一化，并拒绝绝对路径、`..`、空段和 glob
+    /// （`*` / `?` / `[`）：计划层只比较字面路径/子树，不能把 `**` 当成写集。
+    /// 同时拒绝两个**同一 workspace 内可并发**任务
     /// 写同一路径或重叠子树（`out` 与 `out/file`）的组合；有依赖先后关系的任务
     /// 可以写重叠范围，不同 workspace 的同名路径不互相比较。非空写集在宿主
     /// `HeadlessFleetRunner` 里还会转成工具层 `WriteClaim`：任务只能写声明过的
@@ -153,11 +155,40 @@ impl OutputContract {
 }
 
 /// 只认 Markdown ATX 标题：去掉行首 `#` 与空白后，与声明章节逐字相等。
+///
+/// 代码围栏（``` / ~~~）内的 `# 结论` 只是代码内容，不是章节；缩进 4 空格
+/// 或 tab 的 Markdown 代码块同样跳过。否则模型可以把不存在的章节写进围栏
+/// 来通过输出契约。
 fn text_has_section(content: &str, section: &str) -> bool {
-    content.lines().any(|line| {
-        let line = line.trim();
-        line.starts_with('#') && line.trim_start_matches('#').trim() == section
-    })
+    let mut fence: Option<char> = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        match fence {
+            Some(marker) => {
+                // 只有同一种围栏字符才能关闭；``` 里的 ~~~ 仍是代码内容。
+                if trimmed.starts_with(marker) {
+                    fence = None;
+                }
+                continue;
+            }
+            None if trimmed.starts_with("```") => {
+                fence = Some('`');
+                continue;
+            }
+            None if trimmed.starts_with("~~~") => {
+                fence = Some('~');
+                continue;
+            }
+            None => {}
+        }
+        if line.starts_with("    ") || line.starts_with('\t') {
+            continue;
+        }
+        if trimmed.starts_with('#') && trimmed.trim_start_matches('#').trim() == section {
+            return true;
+        }
+    }
+    false
 }
 
 /// 任务引导契约：给执行智能体的目标、硬约束与停止条件。

@@ -46,10 +46,10 @@ fn planner_denies_writes_before_reaching_inner() {
 }
 
 #[test]
-fn planner_rejects_mislabelled_read_only_requests() {
+fn planner_rejects_write_tools_even_when_they_claim_read_only() {
     let mut tools = ReadOnlyTools::new(ScriptedTools::new(vec![]));
-    let mut disguised = ToolRequest::read("r2", "a.txt");
-    disguised.read_only = false;
+    let mut disguised = ToolRequest::write("w2", "write_file", "a.txt", "x");
+    disguised.read_only = true;
     let error = tools.execute(&disguised).unwrap_err();
     assert!(matches!(error, AgentError::ToolDenied { .. }));
 }

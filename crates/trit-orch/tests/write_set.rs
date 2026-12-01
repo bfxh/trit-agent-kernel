@@ -259,3 +259,22 @@ fn escaped_or_absolute_write_paths_are_rejected() {
         );
     }
 }
+
+#[test]
+fn glob_write_paths_are_rejected_at_plan_level() {
+    for bad in [
+        "*",
+        "**",
+        "src/*.rs",
+        "src/**/*.rs",
+        "src/a?.rs",
+        "src/[ab].rs",
+    ] {
+        let error = Plan::new(1, vec![spec("a", &[bad], vec![])]).unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidWritePath { .. }),
+            "{bad:?}: {error}"
+        );
+        assert!(error.to_string().contains("glob"), "{bad:?}: {error}");
+    }
+}
