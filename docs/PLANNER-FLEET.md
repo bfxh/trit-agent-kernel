@@ -123,9 +123,12 @@ PlanHandoff { revision, tasks, capsule, profile }
   `blocked`；未声明时仍按 workspace 级权限。内置 runner 只绑定一个 workspace
   标签，计划里出现其他标签会在执行前 fail closed；多 workspace 需要自定义
   `FleetJob` 按标签路由 root；
-- `TaskSpec.output` 声明输出契约（`Text` / `Json` 与 `max_bytes`）；宿主在任务
-  完成后、写入 handoff 前校验，空输出、超限或非法 JSON 按 `Semantic` 失败处理，
-  不写 `Completed`，下游也拿不到这段产出。它只证明结构可消费，不证明语义正确；
+- `TaskSpec.output` 声明输出契约（`Text` / `Json`、`max_bytes` 与必填清单）；宿主
+  在任务完成后、写入 handoff 前校验，空输出、超限、非法 JSON、缺少
+  `required_json_keys` 或缺少 `required_text_sections` 都按 `Semantic` 失败处理，
+  不写 `Completed`，下游也拿不到这段产出。它证明结构可消费且声明的字段/章节存在，
+  仍不证明内容本身正确；`Json` 只检查顶层字段，`Text` 只认 Markdown ATX 标题，
+  两种清单各按对应格式生效；
 - JSON 往返后 digest 不变，可直接作为交接产物落盘或跨进程传递。
 
 planner 侧的组合方式：`ReadOnlyTools` 包执行器、`ReadOnlyCatalog` 包工具目录、

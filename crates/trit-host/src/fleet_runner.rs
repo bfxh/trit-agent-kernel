@@ -266,6 +266,14 @@ pub fn turn_spec_from_task(task: &TaskSpec) -> TurnSpec {
         if contract.max_bytes > 0 {
             objective.push_str(&format!("；字节上限：{}", contract.max_bytes));
         }
+        if contract.format == OutputFormat::Json && !contract.required_json_keys.is_empty() {
+            objective.push_str("；必填顶层字段：");
+            objective.push_str(&contract.required_json_keys.join("、"));
+        }
+        if contract.format == OutputFormat::Text && !contract.required_text_sections.is_empty() {
+            objective.push_str("；必含 Markdown 标题：");
+            objective.push_str(&contract.required_text_sections.join("、"));
+        }
         objective.push('\n');
     }
     TurnSpec {
