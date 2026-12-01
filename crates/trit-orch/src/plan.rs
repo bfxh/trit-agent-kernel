@@ -27,6 +27,7 @@ impl Plan {
                 .deps
                 .sort_unstable_by(|left, right| left.task.cmp(&right.task));
         }
+        normalize_workspaces(&mut tasks);
         normalize_write_sets(&mut tasks)?;
         let predecessors = validate_graph(&tasks)?;
         validate_write_conflicts(&tasks)?;
@@ -353,6 +354,14 @@ fn task_index(tasks: &[TaskSpec]) -> Result<BTreeMap<&str, usize>, Error> {
     Ok(index)
 }
 
+/// 归一化 workspace 标签：去首尾空白，空标签落到默认 workspace。
+fn normalize_workspaces(tasks: &mut [TaskSpec]) {
+    for spec in tasks {
+        let label = spec.workspace_label().to_string();
+        spec.workspace = label;
+    }
+}
+
 /// 归一化任务声明的 write set：统一分隔符、去掉 `.` 段、拒绝绝对路径与 `..`。
 fn normalize_write_sets(tasks: &mut [TaskSpec]) -> Result<(), Error> {
     for spec in tasks.iter_mut() {
@@ -469,6 +478,11 @@ fn validate_write_conflicts(tasks: &[TaskSpec]) -> Result<(), Error> {
     for left in 0..tasks.len() {
         for right in (left + 1)..tasks.len() {
             if ancestors[right].contains(&left) || ancestors[left].contains(&right) {
+                continue;
+            }
+            // 相对写路径只在同一个 workspace 里有意义；不同 workspace 的同名
+            // 路径可能落在不同 root，不能互相判冲突。
+            if tasks[left].workspace != tasks[right].workspace {
                 continue;
             }
             if let Some(path) = overlapping_write_path(&tasks[left].writes, &tasks[right].writes) {

@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AdmissionObligation, ClaimSet, Dependency, EvidenceSpec, ObligationKind, Phase, Plan,
-    PlanPatch, Resources, Snapshot, Task, TaskGuidance, TaskSpec, Ternary,
+    AdmissionObligation, ClaimSet, DEFAULT_WORKSPACE, Dependency, EvidenceSpec, ObligationKind,
+    Phase, Plan, PlanPatch, Resources, Snapshot, Task, TaskGuidance, TaskSpec, Ternary,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +74,7 @@ impl ObligationTaskPolicy {
             resolves: vec![obligation.task.clone()],
             produces: self.produces,
             effects: Vec::new(),
+            workspace: DEFAULT_WORKSPACE.to_string(),
             writes: Vec::new(),
             output: None,
             guidance: TaskGuidance {

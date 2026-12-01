@@ -564,6 +564,50 @@ impl FleetJob for ConcurrencyProbe {
 }
 
 #[test]
+fn runner_rejects_task_from_a_different_workspace_before_tools_run() {
+    let workspace_dir = temp_dir("ws-other-workspace");
+    let session_dir = temp_dir("sessions-other-workspace");
+    let mut task = with_writes(spec("a", vec![], "a.txt"), &["a.txt"]);
+    task.workspace = "other".into();
+
+    let runner = HeadlessFleetRunner::new(
+        workspace(&workspace_dir),
+        session_dir.as_path(),
+        |_task: &TaskSpec| ScriptedModel::new(vec![proposal("a", "a.txt")]),
+    );
+    let error = runner.run(&task, &CancelToken::new()).unwrap_err();
+
+    assert_eq!(error.kind, FailureKind::Policy, "{error:?}");
+    assert!(error.message.contains("workspace"), "{error:?}");
+    assert!(!workspace_dir.join("a.txt").exists());
+
+    let _ = std::fs::remove_dir_all(&workspace_dir);
+    let _ = std::fs::remove_dir_all(&session_dir);
+}
+
+#[test]
+fn runner_accepts_task_bound_to_its_workspace() {
+    let workspace_dir = temp_dir("ws-matching-workspace");
+    let session_dir = temp_dir("sessions-matching-workspace");
+    let mut task = with_writes(spec("a", vec![], "a.txt"), &["a.txt"]);
+    task.workspace = "  repo-a  ".into();
+
+    let runner = HeadlessFleetRunner::new(
+        workspace(&workspace_dir),
+        session_dir.as_path(),
+        |_task: &TaskSpec| ScriptedModel::new(vec![proposal("a", "a.txt")]),
+    )
+    .with_workspace_id("repo-a");
+    let output = runner.run(&task, &CancelToken::new()).unwrap();
+
+    assert!(output.proved);
+    assert!(workspace_dir.join("a.txt").is_file());
+
+    let _ = std::fs::remove_dir_all(&workspace_dir);
+    let _ = std::fs::remove_dir_all(&session_dir);
+}
+
+#[test]
 fn workers_call_the_job_concurrently() {
     let plan = Plan::new(
         1,

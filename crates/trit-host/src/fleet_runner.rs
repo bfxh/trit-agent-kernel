@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use trit_orch::{
-    CancelToken, FailureKind, FleetConfig, FleetInput, FleetJobError, FleetOutput, FleetReport,
-    OutputFormat, Plan, TaskSpec, execute_with_handoff,
+    CancelToken, DEFAULT_WORKSPACE, FailureKind, FleetConfig, FleetInput, FleetJobError,
+    FleetOutput, FleetReport, OutputFormat, Plan, TaskSpec, execute_with_handoff,
 };
 use trit_reasonix::TurnSpec;
 
@@ -105,9 +105,12 @@ pub(crate) fn fleet_error_from_agent(error: AgentError) -> FleetJobError {
 /// 每个子任务一个独立 executor session 的 headless runner。
 ///
 /// session 文件是 `<dir>/<task-id>.jsonl`；workspace 与写权限沿用调用方给的
-/// `WorkspaceConfig`，不额外放大。
+/// `WorkspaceConfig`，不额外放大。runner 只绑定一个 workspace 标签；计划里出现
+/// 其他标签的任务会在执行前 fail closed，避免把不同 workspace 的相对路径写进
+/// 同一个 root。
 pub struct HeadlessFleetRunner<F> {
     workspace: WorkspaceConfig,
+    workspace_id: String,
     dir: PathBuf,
     max_steps: usize,
     model: Mutex<F>,
@@ -118,10 +121,25 @@ impl<F> HeadlessFleetRunner<F> {
     pub fn new(workspace: WorkspaceConfig, dir: impl Into<PathBuf>, model: F) -> Self {
         Self {
             workspace,
+            workspace_id: DEFAULT_WORKSPACE.to_string(),
             dir: dir.into(),
             max_steps: 20,
             model: Mutex::new(model),
         }
+    }
+
+    /// 声明 runner 绑定的 workspace 标签；默认是 [`DEFAULT_WORKSPACE`]。
+    ///
+    /// 空白标签归一到默认；任务标签与它不一致时，`run` 返回 `Policy` 失败。
+    pub fn with_workspace_id(mut self, workspace: impl Into<String>) -> Self {
+        let workspace = workspace.into();
+        let trimmed = workspace.trim();
+        self.workspace_id = if trimmed.is_empty() {
+            DEFAULT_WORKSPACE.to_string()
+        } else {
+            trimmed.to_string()
+        };
+        self
     }
 
     pub fn with_max_steps(mut self, max_steps: usize) -> Self {
@@ -135,7 +153,19 @@ impl<F> HeadlessFleetRunner<F> {
 /// 空写集表示“未声明”，返回 `None`，继续沿用 workspace 级写权限；非空写集
 /// 才收紧到声明路径。写集在 `Plan::new` 里已归一化并拒绝逃逸，这里仍走
 /// `WriteClaim::new` 的边界检查，保证手工构造的 `TaskSpec` 也不会越过 root。
-fn write_guard_for(task: &TaskSpec, root: &Path) -> Result<Option<WriteGuard>, FleetJobError> {
+fn write_guard_for(
+    task: &TaskSpec,
+    root: &Path,
+    workspace_id: &str,
+) -> Result<Option<WriteGuard>, FleetJobError> {
+    if task.workspace_label() != workspace_id {
+        return Err(FleetJobError::policy(format!(
+            "task {} belongs to workspace {:?}, runner is bound to {:?}",
+            task.task.id,
+            task.workspace_label(),
+            workspace_id
+        )));
+    }
     if task.writes.is_empty() {
         return Ok(None);
     }
@@ -170,7 +200,7 @@ where
             .map_err(|error| FleetJobError::transient(format!("fleet session dir: {error}")))?;
         let path = session_path(&self.dir, &task.task.id)
             .map_err(|error| FleetJobError::semantic(format!("fleet session path: {error}")))?;
-        let write_guard = write_guard_for(task, &self.workspace.root)?;
+        let write_guard = write_guard_for(task, &self.workspace.root, &self.workspace_id)?;
         let config = HeadlessConfig {
             workspace: self.workspace.clone(),
             max_steps: self.max_steps,
