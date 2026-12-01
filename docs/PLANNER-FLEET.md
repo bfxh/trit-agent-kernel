@@ -53,6 +53,8 @@
 - 每个任务的产出映射为 `DelegationResult`，`FleetReport::references()` 给出
   `task -> task@epoch#digest` 的稳定视图；`FleetReport::reusable(task)` 只对
   `Completed` 返回 true；
+- `FleetOutput.proved` 是完成闸门：runner 返回 `Ok` 但 `proved=false` 时，fleet 记
+  `Failed`、下游延迟，不把「进程零退出 / 返回一段文本」当成完成；
 - `FleetReport::metrics` 携带 runtime 统计（started/completed/failed/deferred/
   cancelled/peak_usage），作为并发与成本基线。
 
@@ -136,6 +138,9 @@ HeadlessFleetRunner::new(workspace, dir, model_factory)
   runtime 决定；
 - `HeadlessFleetRunner` 给每个子任务一个 `<dir>/<task-id>.jsonl`，用 `run_headless`
   在调用方给的 `WorkspaceConfig` 里跑真实一轮（模型 + 本地工具）；
+- `HeadlessFleetRunner` 只在该轮 `CompletionJudgment::is_complete()` 时返回
+  `proved=true`；`Neither` / `Refuted` / `Conflicted` 一律返回错误，session 仍落盘供复盘。
+  这样 fleet 的 `Completed` 与宿主完成闸门是同一个事实，不是 runner 的自述；
 - `FleetOutput.content` 是该轮 `TurnOutcome::render_markdown()` 的 Markdown 报告，
   含状态、步数预算、单轮指标与工具回执；结构化数据仍在 `FleetOutput.tokens` 与
   每任务 session JSONL 中；

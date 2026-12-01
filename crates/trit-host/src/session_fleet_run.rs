@@ -352,6 +352,9 @@ fn execute_once(
         };
         let outcome = run_headless(turn_spec_from_task(task), model, headless)
             .map_err(|error| error.to_string())?;
+        let complete = outcome.judgment.is_complete();
+        let verdict = outcome.judgment.verdict;
+        let ternary = outcome.judgment.ternary;
         let tokens = outcome.usage.total().map_err(|error| error.to_string())?;
         {
             let mut usage = usage_for_runner
@@ -362,9 +365,17 @@ fn execute_once(
             usage.output += outcome.usage.output;
             usage.estimated |= outcome.usage.estimated;
         }
+        if !complete {
+            // 子任务可以返回文本、也可以让进程零退出；但没有宿主证实的完成声明，
+            // orchestrator 就不能把这轮记成 Completed 交给下游。
+            return Err(format!(
+                "subtask ended without host-proved completion: {verdict:?} / {ternary:?}"
+            ));
+        }
         Ok(FleetOutput {
             content: outcome.render_markdown().into_bytes(),
             tokens,
+            proved: true,
         })
     };
     let report = execute(

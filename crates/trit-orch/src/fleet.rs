@@ -28,6 +28,11 @@ pub struct FleetOutput {
     pub content: Vec<u8>,
     /// 实际消耗的 token。
     pub tokens: u64,
+    /// 这个结果是否已由宿主证实为完成。
+    ///
+    /// `false` 不是「内容不完整」，而是「没有可核验的完成证据」：fleet 会把该任务
+    /// 记为失败，下游依赖随之延迟。进程零退出、返回了一段文本，都不等于完成。
+    pub proved: bool,
 }
 
 /// Fleet 执行配置。
@@ -139,13 +144,26 @@ where
                 }
             };
             match job_runner(&job_spec, cancel) {
-                Ok(output) => {
+                Ok(output) if output.proved => {
                     record(
                         DelegationStatus::Completed,
                         digest_hex(&output.content),
                         output.tokens,
                     );
                     Ok(())
+                }
+                Ok(output) => {
+                    // 产出不是证据：没有宿主证实的完成，不能记 Completed，也不能
+                    // 让下游把这段内容当成可复用输入。
+                    let message = "subtask returned without host-proved completion".to_string();
+                    record(
+                        DelegationStatus::Failed {
+                            message: message.clone(),
+                        },
+                        digest_hex(message.as_bytes()),
+                        output.tokens,
+                    );
+                    Err(message)
                 }
                 Err(message) => {
                     record(

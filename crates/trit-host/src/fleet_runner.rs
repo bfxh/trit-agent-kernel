@@ -97,9 +97,19 @@ where
         };
         let outcome = run_headless(turn_spec_from_task(task), (self.model)(task), config)
             .map_err(|error| error.to_string())?;
+        if !outcome.judgment.is_complete() {
+            return Err(format!(
+                "subtask ended without host-proved completion: {:?} / {:?}",
+                outcome.judgment.verdict, outcome.judgment.ternary
+            ));
+        }
         let tokens = outcome.usage.total().map_err(|error| error.to_string())?;
         let content = outcome.render_markdown().into_bytes();
-        Ok(FleetOutput { content, tokens })
+        Ok(FleetOutput {
+            content,
+            tokens,
+            proved: true,
+        })
     }
 }
 
