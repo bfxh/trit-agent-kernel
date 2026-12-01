@@ -9,8 +9,8 @@ use trit_host::{
     turn_spec_from_task_with_input,
 };
 use trit_orch::{
-    CancelToken, Dependency, EvidenceSpec, FleetArtifact, FleetConfig, FleetInput, Plan, Task,
-    TaskGuidance, TaskSpec, Ternary,
+    CancelToken, Dependency, EvidenceSpec, FailureKind, FleetArtifact, FleetConfig, FleetInput,
+    Plan, Task, TaskGuidance, TaskSpec, Ternary,
 };
 use trit_reasonix::{ClaimRequest, CriterionKind, CriterionRequest, DiffEvidence, HostUsage};
 
@@ -178,6 +178,11 @@ fn fleet_runner_maps_exhausted_model_to_failure_and_defers_downstream() {
     .unwrap();
 
     assert_eq!(report.failed.as_ref().unwrap().task, "a");
+    assert_eq!(
+        report.failed.as_ref().unwrap().kind,
+        FailureKind::Semantic,
+        "模型脚本耗尽不是瞬时故障"
+    );
     assert_eq!(report.deferred, vec!["b"]);
     assert!(!report.reusable("a"));
     assert!(!report.reusable("b"));
@@ -216,6 +221,8 @@ fn fleet_runner_refuses_unproved_completion_and_defers_downstream() {
 
     let failure = report.failed.as_ref().expect("未证实完成必须记失败");
     assert_eq!(failure.task, "a");
+    assert_eq!(failure.kind, FailureKind::Unverified);
+    assert!(!failure.retryable());
     assert!(
         failure.message.contains("host-proved completion"),
         "{}",
@@ -348,6 +355,11 @@ fn readonly_workspace_blocks_writes_and_fails_the_task() {
     .unwrap();
 
     assert_eq!(report.failed.as_ref().unwrap().task, "a");
+    assert_eq!(
+        report.failed.as_ref().unwrap().kind,
+        FailureKind::Policy,
+        "只读工作区拒绝写不是瞬时故障"
+    );
     assert_eq!(report.deferred, vec!["b"]);
     assert!(!workspace_dir.join("a.txt").exists());
     assert!(!workspace_dir.join("b.txt").exists());

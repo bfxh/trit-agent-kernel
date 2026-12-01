@@ -13,11 +13,12 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use trit_orch::{
-    CancelToken, Dependency, FleetConfig, FleetInput, FleetOutput, Plan, Task, TaskGuidance,
-    TaskSpec, Ternary, TokenUsage, execute_with_handoff,
+    CancelToken, Dependency, FailureKind, FleetConfig, FleetInput, FleetJobError, FleetOutput,
+    Plan, Task, TaskGuidance, TaskSpec, Ternary, TokenUsage, execute_with_handoff,
 };
 
 use crate::cost::{self, BudgetAlert, CostEstimate, PriceTable};
+use crate::fleet_runner::fleet_error_from_agent;
 
 use crate::openai::{OpenAiConfig, OpenAiProvider};
 use crate::provider::{ProviderModel, default_tools};
@@ -51,6 +52,9 @@ pub struct FleetRunOutcome {
     pub completed: Vec<String>,
     #[serde(default)]
     pub failed: Option<String>,
+    /// 失败类别；只有 `transient` 会进入自动重试。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_kind: Option<FailureKind>,
     #[serde(default)]
     pub deferred: Vec<String>,
     #[serde(default)]
@@ -122,7 +126,9 @@ pub fn execute_fleet(
         cancel.clone(),
     )?;
     let mut attempts = 1usize;
-    while outcome.failed.is_some() && attempts <= options.retries {
+    // 只有宿主判定为瞬时（Transient）的失败才值得重跑；语义矛盾、策略拒绝、
+    // 未证实完成重跑同一任务只会重复同一个错误。
+    while retry_allowed(&outcome) && attempts <= options.retries {
         let mut ids = std::collections::BTreeSet::new();
         ids.extend(outcome.deferred.iter().cloned());
         if let Some(failed) = &outcome.failed {
@@ -172,6 +178,11 @@ pub fn execute_fleet(
         }
     }
     Ok(outcome)
+}
+
+/// 是否允许把整轮失败重跑一次：失败存在且类别确实是宿主判定的瞬时故障。
+fn retry_allowed(outcome: &FleetRunOutcome) -> bool {
+    outcome.failed.is_some() && outcome.failed_kind.is_some_and(FailureKind::retryable)
 }
 
 /// 续跑：跳过上次已经完成（session 文件最后一条 `TurnFinished.complete=true`）的任务。
@@ -306,9 +317,9 @@ fn execute_once(
     let runner = move |task: &TaskSpec,
                        cancel: &CancelToken,
                        input: &FleetInput|
-          -> Result<FleetOutput, String> {
+          -> Result<FleetOutput, FleetJobError> {
         if cancel.is_cancelled() {
-            return Err("cancelled before start".to_owned());
+            return Err(FleetJobError::unknown("cancelled before start"));
         }
         let provider = provider.clone();
         let model = ProviderModel::with_tools(provider, default_tools());
@@ -317,28 +328,32 @@ fn execute_once(
             .cloned()
             .unwrap_or_else(|| fallback_workspace.clone());
         let session = safe_task_path(&session_dir, &task.task.id);
-        reject_symlink(&session)?;
+        reject_symlink(&session).map_err(FleetJobError::policy)?;
         // 只有文件不存在才允许新起；中断 turn 可恢复；损坏、任务不匹配或已收尾
         // 一律 fail closed，不能静默归档后重放副作用。
         let action = classify_session(&session_dir, &task.task.id);
         match action {
             SessionAction::Missing | SessionAction::Resume => {}
             SessionAction::Corrupt => {
-                return Err("session log is corrupt; refusing to archive or rerun".into());
+                return Err(FleetJobError::policy(
+                    "session log is corrupt; refusing to archive or rerun",
+                ));
             }
             SessionAction::TaskMismatch => {
-                return Err(
-                    "session log belongs to another task; refusing to archive or rerun".into(),
-                );
+                return Err(FleetJobError::policy(
+                    "session log belongs to another task; refusing to archive or rerun",
+                ));
             }
             SessionAction::NoOpenTurn => {
-                return Err("session has no open turn; refusing to archive or rerun".into());
+                return Err(FleetJobError::policy(
+                    "session has no open turn; refusing to archive or rerun",
+                ));
             }
         }
         if let Some(parent) = parents.get(&task.task.id) {
             let mut meta_path = session.as_os_str().to_os_string();
             meta_path.push(".meta");
-            reject_symlink(Path::new(&meta_path))?;
+            reject_symlink(Path::new(&meta_path)).map_err(FleetJobError::policy)?;
             let meta = serde_json::json!({"id": task.task.id, "parent": parent});
             if let Ok(bytes) = serde_json::to_vec(&meta) {
                 let _ = std::fs::write(meta_path, bytes);
@@ -356,11 +371,14 @@ fn execute_once(
             evidence_root: Some(workspace.clone()),
         };
         let outcome = run_headless(turn_spec_from_task_with_input(task, input), model, headless)
-            .map_err(|error| error.to_string())?;
+            .map_err(fleet_error_from_agent)?;
         let complete = outcome.judgment.is_complete();
         let verdict = outcome.judgment.verdict;
         let ternary = outcome.judgment.ternary;
-        let tokens = outcome.usage.total().map_err(|error| error.to_string())?;
+        let tokens = outcome
+            .usage
+            .total()
+            .map_err(|error| FleetJobError::semantic(format!("token usage: {error}")))?;
         {
             let mut usage = usage_for_runner
                 .lock()
@@ -373,9 +391,9 @@ fn execute_once(
         if !complete {
             // 子任务可以返回文本、也可以让进程零退出；但没有宿主证实的完成声明，
             // orchestrator 就不能把这轮记成 Completed 交给下游。
-            return Err(format!(
+            return Err(FleetJobError::unverified(format!(
                 "subtask ended without host-proved completion: {verdict:?} / {ternary:?}"
-            ));
+            )));
         }
         Ok(FleetOutput {
             content: outcome.render_markdown().into_bytes(),
@@ -398,11 +416,13 @@ fn execute_once(
         .into_iter()
         .map(|(task, reference)| (task.to_owned(), reference))
         .collect();
+    let failed_kind = report.failed.as_ref().map(|failure| failure.kind);
     Ok(FleetRunOutcome {
         schema: SESSION_FLEET_RUN_SCHEMA,
         attempts: 1,
         completed: report.completed,
         failed: report.failed.map(|failure| failure.task),
+        failed_kind,
         deferred: report.deferred,
         cancelled: report.cancelled,
         references,
@@ -450,6 +470,7 @@ fn merge_outcomes(
     target.completed.sort();
     target.completed.dedup();
     target.failed = next.failed;
+    target.failed_kind = next.failed_kind;
     target.deferred = next.deferred;
     target.cancelled = next.cancelled;
     target.references.extend(next.references);
@@ -595,6 +616,7 @@ mod tests {
             attempts: 1,
             completed: Vec::new(),
             failed: None,
+            failed_kind: None,
             deferred: Vec::new(),
             cancelled: Vec::new(),
             references: BTreeMap::new(),
@@ -613,6 +635,30 @@ mod tests {
         assert_eq!(merged.usage.cached, 4);
         assert_eq!(merged.usage.output, 9);
         assert_eq!(merged.attempts, 2);
+    }
+
+    #[test]
+    fn only_transient_failures_are_retried() {
+        let outcome = |kind: Option<FailureKind>| FleetRunOutcome {
+            schema: SESSION_FLEET_RUN_SCHEMA,
+            attempts: 1,
+            completed: Vec::new(),
+            failed: kind.map(|_| "a".to_string()),
+            failed_kind: kind,
+            deferred: Vec::new(),
+            cancelled: Vec::new(),
+            references: BTreeMap::new(),
+            usage: TokenUsage::default(),
+            cost: None,
+            budget_alert: None,
+            warnings: Vec::new(),
+        };
+        assert!(retry_allowed(&outcome(Some(FailureKind::Transient))));
+        assert!(!retry_allowed(&outcome(Some(FailureKind::Semantic))));
+        assert!(!retry_allowed(&outcome(Some(FailureKind::Policy))));
+        assert!(!retry_allowed(&outcome(Some(FailureKind::Unverified))));
+        assert!(!retry_allowed(&outcome(Some(FailureKind::Unknown))));
+        assert!(!retry_allowed(&outcome(None)));
     }
 
     #[test]

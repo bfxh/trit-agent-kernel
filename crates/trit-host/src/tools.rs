@@ -904,7 +904,10 @@ impl LocalTools {
 
     fn write_file(&self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
         if !self.allow_write {
-            return Err(AgentError::Tool("write_file is not allowed".into()));
+            return Err(AgentError::ToolDenied {
+                tool: "write_file".into(),
+                reason: "workspace is read-only".into(),
+            });
         }
         let raw = self.first_path(request)?;
         let relative = self.resolve_relative(raw)?;
@@ -962,7 +965,10 @@ impl LocalTools {
 
     fn move_path(&self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
         if !self.allow_write {
-            return Err(AgentError::Tool("move_path is not allowed".into()));
+            return Err(AgentError::ToolDenied {
+                tool: "move_path".into(),
+                reason: "workspace is read-only".into(),
+            });
         }
         if request.paths.len() != 2 {
             return Err(AgentError::Tool(
@@ -1046,7 +1052,10 @@ impl LocalTools {
 
     fn bash(&mut self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
         if !self.allow_shell {
-            return Err(AgentError::Tool("bash is not allowed".into()));
+            return Err(AgentError::ToolDenied {
+                tool: "bash".into(),
+                reason: "shell is disabled for this workspace".into(),
+            });
         }
         let command = request
             .command
@@ -1347,9 +1356,10 @@ impl LocalTools {
             }
             "screenshot" => {
                 if !self.allow_write {
-                    return Err(AgentError::Tool(
-                        "browser screenshot requires allow-write".into(),
-                    ));
+                    return Err(AgentError::ToolDenied {
+                        tool: "screenshot".into(),
+                        reason: "screenshot requires a writable workspace".into(),
+                    });
                 }
                 if let Some(index) = args["tab"].as_u64() {
                     browser.select(index as usize)?;

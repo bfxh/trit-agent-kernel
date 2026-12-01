@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use trit_core::value::Ternary;
 use trit_orch::{
-    DelegationStatus, Dependency, FleetArtifact, FleetConfig, FleetInput, FleetOutput, Plan, Task,
-    TaskSpec, execute, execute_with_handoff,
+    DelegationStatus, Dependency, FailureKind, FleetArtifact, FleetConfig, FleetInput,
+    FleetJobError, FleetOutput, Plan, Task, TaskSpec, execute, execute_with_handoff,
 };
 use trit_schedule::runtime::CancelToken;
 
@@ -160,6 +160,8 @@ fn unproved_output_is_failed_and_downstream_deferred() {
     assert_eq!(*started.lock().unwrap(), vec!["a"], "下游不能开始");
     let failure = report.failed.as_ref().expect("unproved 必须记失败");
     assert_eq!(failure.task, "a");
+    assert_eq!(failure.kind, FailureKind::Unverified);
+    assert!(!failure.retryable(), "没有完成证据不能自动重试");
     assert!(
         failure.message.contains("host-proved completion"),
         "{}",
@@ -168,6 +170,33 @@ fn unproved_output_is_failed_and_downstream_deferred() {
     assert_eq!(report.deferred, vec!["b"]);
     assert!(!report.reusable("a"));
     assert!(!report.reusable("b"));
+}
+
+#[test]
+fn only_transient_failures_are_marked_retryable() {
+    let plan = Plan::new(15, vec![spec("a", vec![])]).unwrap();
+    for (kind, retryable) in [
+        (FailureKind::Transient, true),
+        (FailureKind::Policy, false),
+        (FailureKind::Semantic, false),
+        (FailureKind::Unverified, false),
+        (FailureKind::Unknown, false),
+    ] {
+        let report = execute_with_handoff(
+            &plan,
+            FleetConfig::new(1),
+            CancelToken::new(),
+            move |_spec, _cancel, _input: &FleetInput| {
+                Err(FleetJobError::new(kind, "classified failure"))
+            },
+        )
+        .unwrap();
+        let failure = report.failed.as_ref().expect("必须记录失败");
+        assert_eq!(failure.task, "a");
+        assert_eq!(failure.kind, kind);
+        assert_eq!(failure.retryable(), retryable, "{kind:?}");
+        assert_eq!(report.failed_is_retryable(), retryable, "{kind:?}");
+    }
 }
 
 #[test]

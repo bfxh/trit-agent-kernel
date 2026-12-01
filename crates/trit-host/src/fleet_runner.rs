@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use trit_orch::{
-    CancelToken, FleetConfig, FleetInput, FleetOutput, FleetReport, Plan, TaskSpec,
-    execute_with_handoff,
+    CancelToken, FailureKind, FleetConfig, FleetInput, FleetJobError, FleetOutput, FleetReport,
+    Plan, TaskSpec, execute_with_handoff,
 };
 use trit_reasonix::TurnSpec;
 
@@ -30,8 +30,8 @@ const HANDOFF_BUDGET_CHARS: usize = 16_000;
 
 /// 宿主实现的子任务执行动作。
 pub trait FleetJob: Send {
-    /// 执行一个子任务；`Ok` 内容会成为稳定引用，`Err` 说明会进入 fleet 失败传播。
-    fn run(&mut self, task: &TaskSpec, cancel: &CancelToken) -> Result<FleetOutput, String>;
+    /// 执行一个子任务；`Ok` 内容会成为稳定引用，`Err` 带类别说明会进入失败传播。
+    fn run(&mut self, task: &TaskSpec, cancel: &CancelToken) -> Result<FleetOutput, FleetJobError>;
 
     /// 同 [`FleetJob::run`]，但带有直接上游产出。
     ///
@@ -41,7 +41,7 @@ pub trait FleetJob: Send {
         task: &TaskSpec,
         cancel: &CancelToken,
         _input: &FleetInput,
-    ) -> Result<FleetOutput, String> {
+    ) -> Result<FleetOutput, FleetJobError> {
         self.run(task, cancel)
     }
 }
@@ -62,9 +62,40 @@ where
     let job = Arc::new(Mutex::new(job));
     let runner = move |task: &TaskSpec, cancel: &CancelToken, input: &FleetInput| match job.lock() {
         Ok(mut job) => job.run_with_handoff(task, cancel, input),
-        Err(_) => Err("fleet job lock poisoned".to_string()),
+        Err(_) => Err(FleetJobError::unknown("fleet job lock poisoned")),
     };
     execute_with_handoff(plan, config, cancel, runner).map_err(AgentError::from)
+}
+
+/// 把宿主错误归类成 fleet 可路由的失败类别。
+///
+/// 只根据错误类型判断，不读错误文案：超时/断连/IO 归为瞬时；拒绝执行归为策略；
+/// 协议、步骤上限与模型没有给出可执行结果归为语义；工具结果不明默认不重试
+/// （调用可能已经产生副作用，重试前必须先对账）。
+pub(crate) fn classify_agent_error(error: &AgentError) -> FailureKind {
+    match error {
+        AgentError::Provider(_) | AgentError::Io(_) | AgentError::SessionIo { .. } => {
+            FailureKind::Transient
+        }
+        AgentError::Tool(_) => FailureKind::Transient,
+        AgentError::ToolDenied { .. } => FailureKind::Policy,
+        AgentError::ModelExhausted
+        | AgentError::ToolExhausted
+        | AgentError::ToolMismatch { .. }
+        | AgentError::EmptyProposal
+        | AgentError::StepLimit { .. }
+        | AgentError::NoBrief { .. }
+        | AgentError::DuplicateCallId { .. }
+        | AgentError::PlanProtocol { .. }
+        | AgentError::SessionParse { .. }
+        | AgentError::SessionState(_) => FailureKind::Semantic,
+        _ => FailureKind::Unknown,
+    }
+}
+
+/// 把 [`AgentError`] 转成带类别的 fleet 失败。
+pub(crate) fn fleet_error_from_agent(error: AgentError) -> FleetJobError {
+    FleetJobError::new(classify_agent_error(&error), error.to_string())
 }
 
 /// 每个子任务一个独立 executor session 的 headless runner。
@@ -100,7 +131,7 @@ where
     M: Model,
     F: FnMut(&TaskSpec) -> M + Send,
 {
-    fn run(&mut self, task: &TaskSpec, cancel: &CancelToken) -> Result<FleetOutput, String> {
+    fn run(&mut self, task: &TaskSpec, cancel: &CancelToken) -> Result<FleetOutput, FleetJobError> {
         self.run_with_handoff(task, cancel, &FleetInput::default())
     }
 
@@ -109,9 +140,11 @@ where
         task: &TaskSpec,
         _cancel: &CancelToken,
         input: &FleetInput,
-    ) -> Result<FleetOutput, String> {
-        std::fs::create_dir_all(&self.dir).map_err(|error| error.to_string())?;
-        let path = session_path(&self.dir, &task.task.id)?;
+    ) -> Result<FleetOutput, FleetJobError> {
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|error| FleetJobError::transient(format!("fleet session dir: {error}")))?;
+        let path = session_path(&self.dir, &task.task.id)
+            .map_err(|error| FleetJobError::semantic(format!("fleet session path: {error}")))?;
         let config = HeadlessConfig {
             workspace: self.workspace.clone(),
             max_steps: self.max_steps,
@@ -127,14 +160,17 @@ where
             (self.model)(task),
             config,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(fleet_error_from_agent)?;
         if !outcome.judgment.is_complete() {
-            return Err(format!(
+            return Err(FleetJobError::unverified(format!(
                 "subtask ended without host-proved completion: {:?} / {:?}",
                 outcome.judgment.verdict, outcome.judgment.ternary
-            ));
+            )));
         }
-        let tokens = outcome.usage.total().map_err(|error| error.to_string())?;
+        let tokens = outcome
+            .usage
+            .total()
+            .map_err(|error| FleetJobError::semantic(format!("token usage: {error}")))?;
         let content = outcome.render_markdown().into_bytes();
         Ok(FleetOutput {
             content,
@@ -240,6 +276,34 @@ mod tests {
         assert_eq!(
             path.file_name().and_then(|name| name.to_str()),
             Some("worker-1.jsonl")
+        );
+    }
+
+    #[test]
+    fn classifies_host_errors_by_type_not_by_message() {
+        assert_eq!(
+            classify_agent_error(&AgentError::Provider("timeout".into())),
+            FailureKind::Transient
+        );
+        assert_eq!(
+            classify_agent_error(&AgentError::ToolDenied {
+                tool: "write".into(),
+                reason: "read-only workspace".into(),
+            }),
+            FailureKind::Policy
+        );
+        assert_eq!(
+            classify_agent_error(&AgentError::StepLimit { limit: 3 }),
+            FailureKind::Semantic
+        );
+        // 结果不明可能已经产生了副作用：不能仅凭“像超时”就自动重试。
+        assert_eq!(
+            classify_agent_error(&AgentError::ToolInDoubt("connection reset".into())),
+            FailureKind::Unknown
+        );
+        assert_eq!(
+            classify_agent_error(&AgentError::Cancelled),
+            FailureKind::Unknown
         );
     }
 }

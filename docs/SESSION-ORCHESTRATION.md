@@ -67,7 +67,7 @@ DelegationResult（parent 目录 delegations.jsonl）
 - 调度复用 `trit_orch::fleet::execute_with_handoff` + `trit-schedule` runtime；每个任务只把直接上游已证实产出的内容附到 objective，失败/未执行上游不进入子任务上下文。
 - `workers` 是并发上限；依赖来自 `parent_child` / `planner_executor` 链接。
 - 第一个任务失败后不再启动新任务；未启动项进 `cancelled` / `deferred`。
-- `--retry N` 只重跑 `deferred + failed` 子集，移除集合外依赖后重新分层。
+- `--retry N` 只重跑 `deferred + failed` 子集，移除集合外依赖后重新分层；且只在该轮失败类别为 `Transient` 时生效。`Policy` / `Semantic` / `Unverified` / `Unknown` 不自动重跑——同一输入只会重复同一个错误，应先换路径、补证据或问人。
 - Ctrl-C 接 `CancelToken`（Unix SIGINT / Windows SetConsoleCtrlHandler），协作式取消。
 - 每个任务独立 provider/model，但共享 `ureq::Agent` 连接池。
 - 内核并发：同一 proposal 内全是只读工具（`read_file`/`search_code`/`glob`）时走 `ToolExecutor::execute_batch` 并行执行，写工具与 `bash` 保持串行；多任务并发由 `trit_orch::fleet` 的 `workers` 控制。
@@ -91,7 +91,7 @@ DelegationResult（parent 目录 delegations.jsonl）
 - 跨机：`remote-ledger` 累计 `/complete` 帧的 token 与美元（帧携带 `model + usage` 时按价目表折算）；达到 `--token-budget` 或 `--cny-budget` 后新 `/claim` 返回 503；已完成键的 `Done` 回放不受预算影响，恢复期仍能取回结果。
 - 预算随状态文件回放，ledger 重启不清零。
 - 成本模型（`crates/trit-host/src/cost.rs`）：
-  - `FleetRunOutcome` 汇总本次执行（含重试）的真实 `usage`，按模型单价折算 `cost.usd`；
+  - `FleetRunOutcome` 汇总本次执行（含重试）的真实 `usage`，按模型单价折算 `cost.usd`；`failed_kind` 记录首个失败类别，`--retry` 只对 `transient` 生效；
   - 内置常见模型价目表（美元 / 百万 token，cache 命中单独计价）；`TRIT_MODEL_PRICES=<json>` 可覆盖或补充，文件读不到/非法时 fail closed；
   - 未知模型返回 `null` 并写 warning，绝不按 0 计价；
   - `--budget-cny F` 在已花达到 80% 时写 `warnings` 与结构化 `budget_alert`，不改变执行行为；超过预算时 `exceeded = true`。

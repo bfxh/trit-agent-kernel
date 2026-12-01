@@ -15,11 +15,101 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
+
 use trit_schedule::runtime::{
-    CancelToken, RuntimeConfig, RuntimeMetrics, RuntimeTask, TaskFailure, run_with_config,
+    CancelToken, RuntimeConfig, RuntimeMetrics, RuntimeTask, run_with_config,
 };
 
 use crate::{DelegationResult, DelegationStatus, Error, Plan, Resources, TaskSpec, digest_hex};
+
+/// 失败的处置类别。
+///
+/// 调度只该根据这个类别决定下一步，而不是从错误文案里猜：
+/// - [`FailureKind::Transient`]：宿主侧瞬时故障，重试可能恢复；
+/// - [`FailureKind::Policy`]：权限、写保护或策略拒绝，重试不会改变结论；
+/// - [`FailureKind::Semantic`]：语义矛盾、协议不成立或模型没有给出可执行结果，
+///   重试同一输入只会重复同一个错误；
+/// - [`FailureKind::Unverified`]：任务返回了内容，但没有宿主可核验的完成证据；
+/// - [`FailureKind::Unknown`]：宿主无法归类，默认不自动重试。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    Transient,
+    Policy,
+    Semantic,
+    Unverified,
+    Unknown,
+}
+
+impl FailureKind {
+    /// 只有瞬时段允许自动重试；其余类别需要换路径、补证据或问人。
+    pub const fn retryable(self) -> bool {
+        matches!(self, Self::Transient)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Transient => "transient",
+            Self::Policy => "policy",
+            Self::Semantic => "semantic",
+            Self::Unverified => "unverified",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// runner 返回的失败：只有类别与说明，任务身份由 fleet 在写入报告时补上。
+///
+/// 不提供从任意字符串构造的默认转换，避免把「错误文案像超时」误当成可重试。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetJobError {
+    pub kind: FailureKind,
+    pub message: String,
+}
+
+impl FleetJobError {
+    pub fn new(kind: FailureKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub fn transient(message: impl Into<String>) -> Self {
+        Self::new(FailureKind::Transient, message)
+    }
+
+    pub fn policy(message: impl Into<String>) -> Self {
+        Self::new(FailureKind::Policy, message)
+    }
+
+    pub fn semantic(message: impl Into<String>) -> Self {
+        Self::new(FailureKind::Semantic, message)
+    }
+
+    pub fn unverified(message: impl Into<String>) -> Self {
+        Self::new(FailureKind::Unverified, message)
+    }
+
+    pub fn unknown(message: impl Into<String>) -> Self {
+        Self::new(FailureKind::Unknown, message)
+    }
+}
+
+/// 报告里的失败：任务身份取自计划，不取自 runner 自述。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetFailure {
+    pub task: String,
+    pub kind: FailureKind,
+    pub message: String,
+}
+
+impl FleetFailure {
+    pub fn retryable(&self) -> bool {
+        self.kind.retryable()
+    }
+}
 
 /// 子任务执行器的产出。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,7 +158,10 @@ pub struct FleetReport {
     /// 成功完成的任务（按 ID 排序）。
     pub completed: Vec<String>,
     /// 第一个失败任务（与 runtime 一致，只记第一个）。
-    pub failed: Option<TaskFailure>,
+    ///
+    /// 任务名以计划为准，类别来自宿主 runner；runner 没有给出类别时记 Unknown，
+    /// 不从错误文案推断。
+    pub failed: Option<FleetFailure>,
     /// 因上游失败或 Unknown 依赖而未执行的任务。
     pub deferred: Vec<String>,
     /// 被取消或未启动的任务。
@@ -88,6 +181,11 @@ impl FleetReport {
         self.results
             .get(task)
             .is_some_and(DelegationResult::reusable)
+    }
+
+    /// 本轮失败是否属于宿主判定可重试的类别（只对 Transient 为真）。
+    pub fn failed_is_retryable(&self) -> bool {
+        self.failed.as_ref().is_some_and(FleetFailure::retryable)
     }
 
     /// 取某个已证实任务的完整产出（内容 + 稳定引用）。
@@ -162,8 +260,8 @@ impl FleetArtifact {
 /// 按 `plan` 的三元依赖图执行子任务。
 ///
 /// `runner` 是宿主动作（模型调用、工具调用等），按任务定义执行并返回内容；
-/// 返回 `Err(message)` 表示该任务失败。失败后 runtime 不再启动新任务，fleet 把
-/// 未执行的任务标记为 Aborted / Deferred，二者都不可复用。
+/// 返回 `Err(message)` 表示该任务失败。这是不携带失败类别、也不传上游的兼容入口；
+/// 需要分类或 handoff 时用 [`execute_with_handoff`]。
 pub fn execute<F>(
     plan: &Plan,
     config: FleetConfig,
@@ -174,11 +272,11 @@ where
     F: Fn(&TaskSpec, &CancelToken) -> Result<FleetOutput, String> + Send + Sync + 'static,
 {
     execute_with_handoff(plan, config, cancel, move |task, cancel, _input| {
-        runner(task, cancel)
+        runner(task, cancel).map_err(FleetJobError::unknown)
     })
 }
 
-/// 同 [`execute`]，但 runner 会收到该任务的直接上游产出。
+/// 同 [`execute`]，但 runner 会收到该任务的直接上游产出，并返回带类别的失败。
 ///
 /// 上游只包含 `Completed` 且 `proved=true` 的结果；依赖顺序是准入条件，内容才是
 /// handoff 的输入。没有上游时 `FleetInput` 为空，不改变旧 runner 的行为。
@@ -189,7 +287,7 @@ pub fn execute_with_handoff<F>(
     runner: F,
 ) -> Result<FleetReport, Error>
 where
-    F: Fn(&TaskSpec, &CancelToken, &FleetInput) -> Result<FleetOutput, String>
+    F: Fn(&TaskSpec, &CancelToken, &FleetInput) -> Result<FleetOutput, FleetJobError>
         + Send
         + Sync
         + 'static,
@@ -202,6 +300,8 @@ where
         Arc::new(Mutex::new(BTreeMap::new()));
     let handoffs: Arc<Mutex<BTreeMap<String, FleetArtifact>>> =
         Arc::new(Mutex::new(BTreeMap::new()));
+    // 失败类别由 runner 给出，任务身份由 fleet 补；runtime 只保留第一条失败文案。
+    let failures: Arc<Mutex<Vec<(String, FleetJobError)>>> = Arc::new(Mutex::new(Vec::new()));
 
     let mut tasks = Vec::with_capacity(plan.tasks().len());
     for spec in plan.tasks() {
@@ -214,6 +314,7 @@ where
         let job_runner = Arc::clone(&runner);
         let job_results = Arc::clone(&results);
         let job_handoffs = Arc::clone(&handoffs);
+        let job_failures = Arc::clone(&failures);
         let task = RuntimeTask::new(id, deps, move |cancel| {
             let record = |status: DelegationStatus, digest: String, tokens: u64| {
                 if let Ok(mut map) = job_results.lock() {
@@ -227,6 +328,11 @@ where
                             tokens,
                         },
                     );
+                }
+            };
+            let remember_failure = |failure: &FleetJobError| {
+                if let Ok(mut list) = job_failures.lock() {
+                    list.push((job_spec.task.id.clone(), failure.clone()));
                 }
             };
             // 只取直接依赖的已完成产出；非直接上游不会隐式进入 context。
@@ -265,25 +371,29 @@ where
                 Ok(output) => {
                     // 产出不是证据：没有宿主证实的完成，不能记 Completed，也不能
                     // 让下游把这段内容当成可复用输入。
-                    let message = "subtask returned without host-proved completion".to_string();
+                    let failure = FleetJobError::unverified(
+                        "subtask returned without host-proved completion",
+                    );
+                    remember_failure(&failure);
                     record(
                         DelegationStatus::Failed {
-                            message: message.clone(),
+                            message: failure.message.clone(),
                         },
-                        digest_hex(message.as_bytes()),
+                        digest_hex(failure.message.as_bytes()),
                         output.tokens,
                     );
-                    Err(message)
+                    Err(failure.message)
                 }
-                Err(message) => {
+                Err(failure) => {
+                    remember_failure(&failure);
                     record(
                         DelegationStatus::Failed {
-                            message: message.clone(),
+                            message: failure.message.clone(),
                         },
-                        digest_hex(message.as_bytes()),
+                        digest_hex(failure.message.as_bytes()),
                         0,
                     );
-                    Err(message)
+                    Err(failure.message)
                 }
             }
         })
@@ -311,6 +421,24 @@ where
         Ok(mutex) => mutex.into_inner().unwrap_or_default(),
         Err(shared) => shared.lock().map(|map| map.clone()).unwrap_or_default(),
     };
+    let failures = match Arc::try_unwrap(failures) {
+        Ok(mutex) => mutex.into_inner().unwrap_or_default(),
+        Err(shared) => shared.lock().map(|list| list.clone()).unwrap_or_default(),
+    };
+    let failed = report.failed.as_ref().map(|runtime| {
+        let classified = failures
+            .iter()
+            .rev()
+            .find(|(task, _)| task == &runtime.task)
+            .map(|(_, failure)| failure);
+        FleetFailure {
+            task: runtime.task.clone(),
+            kind: classified
+                .map(|failure| failure.kind)
+                .unwrap_or(FailureKind::Unknown),
+            message: runtime.message.clone(),
+        }
+    });
 
     let epoch_of = |task: &str| plan.task(task).map(|spec| spec.epoch).unwrap_or(0);
     let cancelled_by_user = cancel.is_cancelled();
@@ -341,7 +469,7 @@ where
                 tokens: 0,
             });
     }
-    if let Some(failure) = &report.failed {
+    if let Some(failure) = &failed {
         results
             .entry(failure.task.clone())
             .or_insert_with(|| DelegationResult {
@@ -375,7 +503,7 @@ where
         results,
         handoffs,
         completed: report.completed,
-        failed: report.failed,
+        failed,
         deferred,
         cancelled,
         metrics: report.metrics,
