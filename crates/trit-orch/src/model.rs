@@ -80,21 +80,28 @@ pub enum OutputFormat {
     Json,
 }
 
-/// 任务声明的输出契约：只描述宿主能机械核验的结构边界。
+/// 任务声明的输出契约：描述宿主能机械核验的结构与存在性边界。
 ///
-/// 它不是语义验收：JSON 合法只证明可解析，不证明内容正确；语义仍由断言和完成
-/// 闸门负责。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// 它不是完整的语义验收：JSON 合法只证明可解析，必填字段只证明存在；内容是否
+/// 正确仍由断言和完成闸门负责。但“字段/章节缺失”属于可机械否决的硬缺口，不能
+/// 只看 JSON 语法。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputContract {
     #[serde(default)]
     pub format: OutputFormat,
     /// 字节上限；0 表示不限制大小。
     #[serde(default)]
     pub max_bytes: usize,
+    /// `Json` 格式必填的顶层字段；空表示不检查。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_json_keys: Vec<String>,
+    /// `Text` 格式必含的 Markdown 标题（`#` 后的文字，逐行精确匹配）；空表示不检查。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_text_sections: Vec<String>,
 }
 
 impl OutputContract {
-    /// 按声明的格式与大小校验产出；错误文本会进入 `Semantic` 失败记录。
+    /// 按声明的格式、大小与必填清单校验产出；错误文本会进入 `Semantic` 失败记录。
     pub fn validate(&self, content: &[u8]) -> Result<(), String> {
         if content.is_empty() {
             return Err("输出为空".into());
@@ -106,12 +113,51 @@ impl OutputContract {
                 self.max_bytes
             ));
         }
-        if self.format == OutputFormat::Json {
-            serde_json::from_slice::<serde_json::Value>(content)
-                .map_err(|error| format!("输出不是合法 JSON: {error}"))?;
+        match self.format {
+            OutputFormat::Json => {
+                let value = serde_json::from_slice::<serde_json::Value>(content)
+                    .map_err(|error| format!("输出不是合法 JSON: {error}"))?;
+                if !self.required_json_keys.is_empty() {
+                    let object = value
+                        .as_object()
+                        .ok_or_else(|| "输出 JSON 不是对象，无法检查必填字段".to_string())?;
+                    for raw in &self.required_json_keys {
+                        let key = raw.trim();
+                        if key.is_empty() {
+                            return Err("输出契约包含空 JSON 字段名".into());
+                        }
+                        if !object.contains_key(key) {
+                            return Err(format!("输出缺少必填 JSON 字段: {key}"));
+                        }
+                    }
+                }
+            }
+            OutputFormat::Text => {
+                if !self.required_text_sections.is_empty() {
+                    let text = std::str::from_utf8(content)
+                        .map_err(|_| "输出不是 UTF-8 文本".to_string())?;
+                    for raw in &self.required_text_sections {
+                        let section = raw.trim();
+                        if section.is_empty() {
+                            return Err("输出契约包含空文本章节名".into());
+                        }
+                        if !text_has_section(text, section) {
+                            return Err(format!("输出缺少必含章节: {section}"));
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
+}
+
+/// 只认 Markdown ATX 标题：去掉行首 `#` 与空白后，与声明章节逐字相等。
+fn text_has_section(content: &str, section: &str) -> bool {
+    content.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with('#') && line.trim_start_matches('#').trim() == section
+    })
 }
 
 /// 任务引导契约：给执行智能体的目标、硬约束与停止条件。

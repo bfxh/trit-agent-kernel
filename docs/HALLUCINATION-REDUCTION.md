@@ -30,7 +30,7 @@
 | RAG survey | [arXiv:2312.10997](https://arxiv.org/abs/2312.10997) | 检索增强的边界与失败模式 | 检索到 ≠ 用到；上下文是否真的进入请求要有 receipt |
 | PhD | [arXiv:2403.11116](https://arxiv.org/abs/2403.11116) | 用「似是而非 / 错误上下文」构造幻觉评估集 | 反例集要包含「上下文看起来对、实际错」的样本 |
 | MAST | [arXiv:2503.13657](https://arxiv.org/abs/2503.13657) | 1,600+ 条多智能体轨迹归纳出 14 种失败模式，含「任务验证与终止」一类 | 子任务返回文本/零退出不等于完成；orchestrator 的 `Completed` 必须复用宿主的完成闸门 |
-| VeriMAP | [arXiv:2510.17109](https://arxiv.org/abs/2510.17109) | 规划时就为每个子任务声明结构化 I/O 与验证函数，handoff 按验收标准检查 | fleet 的 `FleetOutput.proved` 只是第一步；下一步是每任务输出契约与 handoff 验证 |
+| VeriMAP | [arXiv:2510.17109](https://arxiv.org/abs/2510.17109) | 规划时就为每个子任务声明结构化 I/O 与验证函数，handoff 按验收标准检查 | fleet 已用 `FleetOutput.proved` 闸门、输出契约与 handoff 校验落地第一层；内容级验证函数仍由断言和完成闸门承担 |
 
 共同点：**外部可验证信号**（检索、工具、独立验证、投票/一致性）比「让模型反思」可靠；
 反思本身也可能编造理由。
@@ -47,7 +47,7 @@
 | 多回执一致 | 同一 criterion 的回执按 `call_id` 去重；全部通过、都有断言且退出码为 0 才背书，通过/失败混合返回 `Conflicted`，不会把失败洗成通过；`passed=true` 但退出码缺失或非 0 时保持未定/否证 | `crates/trit-host/src/lib.rs` 的 `verification_backing` |
 | 模型自述与宿主判定分离 | 交互模型收到的 `facts` 即使采用干活模型的文本，也必须附带 `完成=…；步数=…；工具调用=…` 的宿主判定 | `crates/trit-host/src/session_chat.rs` 的 `ToolTurnReport::facts` |
 | 工具批评（CRITIC） | verification 命令通过只读 `ToolRequest::verification` 执行；`read_only` 来自工具静态属性，模型参数不可自报；`ToolOutcome.exit_code` 记录宿主观察到的真实退出码 | `crates/trit-host/src/tools.rs`、`openai.rs` 的 `bash_read_only_argument_is_ignored` |
-| 输出契约 | `TaskSpec.output` 声明 `Text` / `Json` 与字节上限；宿主在写 handoff 前校验，空输出、超限或非法 JSON 记 `Semantic` 失败，产出不进入 `Completed` / `handoffs`。JSON 合法只证明可解析，不证明语义正确 | `crates/trit-orch/src/model.rs` 的 `OutputContract::validate`、`crates/trit-orch/src/fleet.rs` 的完成分支、`crates/trit-host/src/fleet_runner.rs` 的 `output_content` |
+| 输出契约 | `TaskSpec.output` 声明 `Text` / `Json`、字节上限与必填清单；宿主在写 handoff 前校验，空输出、超限、非法 JSON、缺少 `required_json_keys` 或 `required_text_sections` 记 `Semantic` 失败，产出不进入 `Completed` / `handoffs`。JSON 合法只证明可解析，字段/章节存在只证明结构齐全，不证明内容正确 | `crates/trit-orch/src/model.rs` 的 `OutputContract::validate`、`crates/trit-orch/src/fleet.rs` 的完成分支、`crates/trit-host/src/fleet_runner.rs` 的 `turn_spec_from_task` / `output_content` |
 | 写集双层强制 | `TaskSpec.writes` 在 `Plan::new` 拒绝同一 workspace 内可并发任务写同一路径或重叠子树（`out` 与 `out/file`），不同 workspace 不互相判冲突；非空写集再由 `HeadlessFleetRunner` 转成工具层 `WriteClaim`，`write_file` / `bash` / `move_path` / `browser screenshot` 只能写声明路径/子树，越界直接 `blocked`，不靠模型自述 | `crates/trit-orch/src/plan.rs` 的 `validate_write_conflicts`、`crates/trit-host/src/fleet_runner.rs` 的 `write_guard_for`、`crates/trit-host/src/permissions.rs` 的 `WriteClaim` |
 | 失败分类与重试依据 | `FleetReport.failed` 带 `FailureKind`（`Transient` / `Policy` / `Semantic` / `Unverified` / `Unknown`），任务名取自计划；只有 `Transient` 允许自动重试。只读工作区、shell 禁用、截图写盘等策略拒绝返回 `ToolDenied`，不再混成普通工具错误 | `crates/trit-orch/src/fleet.rs` 的 `FleetJobError` / `FleetFailure`、`crates/trit-host/src/fleet_runner.rs` 的 `classify_agent_error`、`crates/trit-host/src/tools.rs` |
 | 引用定位 | `locator`（`Lx` / `Lx-Ly` / `text:<片段>`）校验证据文件的行号/片段；`sha256` 校验内容。完成声明的 `Diff` criterion 也走同一套规则：每条路径必须有 `evidence` 条目，且没有 workspace 根时一律不背书 | `crates/trit-orch/src/alignment.rs` 的 `check_file_evidence`、`crates/trit-host/src/lib.rs` 的 `diff_backing` |

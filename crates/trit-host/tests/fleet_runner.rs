@@ -381,11 +381,14 @@ fn output_contract_is_declared_in_the_turn_spec() {
     task.output = Some(trit_orch::OutputContract {
         format: trit_orch::OutputFormat::Json,
         max_bytes: 128,
+        required_json_keys: vec!["answer".into()],
+        ..trit_orch::OutputContract::default()
     });
     let spec = turn_spec_from_task(&task);
     assert!(spec.objective.contains("输出契约（宿主机械校验）"));
     assert!(spec.objective.contains("JSON"));
     assert!(spec.objective.contains("128"));
+    assert!(spec.objective.contains("answer"));
 }
 
 #[test]

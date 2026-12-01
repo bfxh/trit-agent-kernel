@@ -145,6 +145,7 @@ fn output_contract_rejects_malformed_json_before_handoff() {
     producer.output = Some(OutputContract {
         format: OutputFormat::Json,
         max_bytes: 256,
+        ..OutputContract::default()
     });
     let plan = Plan::new(9, vec![producer, spec("b", vec![required("a")])]).unwrap();
     let report = execute_with_handoff(
@@ -179,11 +180,95 @@ fn output_contract_rejects_malformed_json_before_handoff() {
 }
 
 #[test]
+fn output_contract_rejects_missing_json_key() {
+    let mut producer = spec("a", vec![]);
+    producer.output = Some(OutputContract {
+        format: OutputFormat::Json,
+        required_json_keys: vec!["answer".into(), "evidence".into()],
+        ..OutputContract::default()
+    });
+    let plan = Plan::new(12, vec![producer]).unwrap();
+    let report = execute_with_handoff(
+        &plan,
+        FleetConfig::new(1),
+        CancelToken::new(),
+        |_task: &TaskSpec, _cancel, _input| {
+            Ok(FleetOutput {
+                content: br#"{"answer":42}"#.to_vec(),
+                tokens: 1,
+                proved: true,
+            })
+        },
+    )
+    .unwrap();
+
+    let failure = report.failed.expect("缺少必填字段必须进入报告");
+    assert_eq!(failure.kind, FailureKind::Semantic);
+    assert!(failure.message.contains("evidence"), "{}", failure.message);
+}
+
+#[test]
+fn output_contract_rejects_missing_text_section() {
+    let mut producer = spec("a", vec![]);
+    producer.output = Some(OutputContract {
+        format: OutputFormat::Text,
+        required_text_sections: vec!["结论".into(), "证据".into()],
+        ..OutputContract::default()
+    });
+    let plan = Plan::new(13, vec![producer]).unwrap();
+    let report = execute_with_handoff(
+        &plan,
+        FleetConfig::new(1),
+        CancelToken::new(),
+        |_task: &TaskSpec, _cancel, _input| {
+            Ok(FleetOutput {
+                content: "# 结论\n完成".as_bytes().to_vec(),
+                tokens: 1,
+                proved: true,
+            })
+        },
+    )
+    .unwrap();
+
+    let failure = report.failed.expect("缺少必含章节必须进入报告");
+    assert_eq!(failure.kind, FailureKind::Semantic);
+    assert!(failure.message.contains("证据"), "{}", failure.message);
+}
+
+#[test]
+fn output_contract_accepts_declared_text_sections() {
+    let mut producer = spec("a", vec![]);
+    producer.output = Some(OutputContract {
+        format: OutputFormat::Text,
+        required_text_sections: vec!["结论".into()],
+        ..OutputContract::default()
+    });
+    let plan = Plan::new(14, vec![producer]).unwrap();
+    let report = execute_with_handoff(
+        &plan,
+        FleetConfig::new(1),
+        CancelToken::new(),
+        |_task: &TaskSpec, _cancel, _input| {
+            Ok(FleetOutput {
+                content: "# 结论\n完成".as_bytes().to_vec(),
+                tokens: 1,
+                proved: true,
+            })
+        },
+    )
+    .unwrap();
+
+    assert_eq!(report.completed, vec!["a".to_string()]);
+    assert!(report.handoff("a").is_some());
+}
+
+#[test]
 fn output_contract_enforces_the_byte_limit() {
     let mut producer = spec("a", vec![]);
     producer.output = Some(OutputContract {
         format: OutputFormat::Text,
         max_bytes: 4,
+        ..OutputContract::default()
     });
     let plan = Plan::new(11, vec![producer]).unwrap();
     let report = execute_with_handoff(
@@ -211,6 +296,8 @@ fn output_contract_is_carried_into_handoff() {
     let contract = OutputContract {
         format: OutputFormat::Json,
         max_bytes: 256,
+        required_json_keys: vec!["answer".into()],
+        ..OutputContract::default()
     };
     producer.output = Some(contract.clone());
     let plan = Plan::new(10, vec![producer, spec("b", vec![required("a")])]).unwrap();
