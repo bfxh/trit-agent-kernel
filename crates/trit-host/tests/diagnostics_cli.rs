@@ -69,6 +69,12 @@ fn fresh_workspace_reports_without_creating_any_directory() {
     assert_eq!(report["journal"]["present"], false);
     assert_eq!(report["journal"]["in_doubt"], 0);
     assert_eq!(report["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(report["tool_contract"]["count"], 17);
+    assert_eq!(
+        report["tool_contract"]["errors"].as_array().unwrap().len(),
+        0,
+        "{report}"
+    );
     let tools = report["tools"].as_array().unwrap();
     let trit = tools
         .iter()
@@ -151,6 +157,59 @@ fn session_and_projection_summaries_are_optional() {
             .iter()
             .any(|warning| warning.as_str().unwrap_or_default().contains("missing")),
         "{warnings:?}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn optional_extensions_catalog_reports_skill_and_hook_health() {
+    let dir = temp_dir("extensions");
+    let skills = dir.join("skills");
+    fs::create_dir_all(&skills).unwrap();
+    fs::write(
+        skills.join("SKILL.md"),
+        "---\nname: writer\ntriggers: [write]\ntools: [write_file]\n---\nbody\n",
+    )
+    .unwrap();
+    let disabled = skills.join("legacy");
+    fs::create_dir_all(&disabled).unwrap();
+    fs::write(
+        disabled.join("SKILL.md"),
+        "---\nname: legacy\ndisabled: true\ndisable_reason: old contract\n---\nbody\n",
+    )
+    .unwrap();
+    let hooks = dir.join("hooks.json");
+    fs::write(
+        &hooks,
+        r#"[
+          {"name":"audit","event":"pre_tool","action":"noop"},
+          {"name":"lint","event":"post_tool","matcher":"write_*","action":"warn"}
+        ]"#,
+    )
+    .unwrap();
+
+    let (code, report) = diagnostics(
+        &dir,
+        &[
+            "--skills-dir",
+            skills.to_str().unwrap(),
+            "--hooks",
+            hooks.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["extensions"]["skills"]["count"], 1);
+    assert_eq!(report["extensions"]["skills"]["disabled"], 1);
+    assert_eq!(report["extensions"]["skills"]["errors"], 0);
+    assert_eq!(report["extensions"]["hooks"]["count"], 2);
+    assert_eq!(report["extensions"]["hooks"]["invalidated"], 0);
+    assert!(
+        report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning.as_str().unwrap().contains("skills:")),
+        "{report}"
     );
     let _ = fs::remove_dir_all(dir);
 }

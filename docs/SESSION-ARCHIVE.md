@@ -38,10 +38,16 @@ trit-host session-archive --root a --root b --cache ~/.trit/scan-cache.json --co
   表示全部。
 - 目标路径：`<archive>/<相对扫描根的路径>`，保留目录结构；不在任何根下的会话退回
   文件名。
+- **sidecar 一起搬**：`<session>.jsonl.meta` 存在时，候选的 `sidecar` 字段记录源路径；
+  搬移后落到 `<target>.meta`，manifest 行同时写 `sidecar` 目标。
 - 默认只演练；`--apply` 才移动。`--apply` 必须同时给 `--archive`。
-- 目标已存在时拒绝覆盖，源文件保留；符号链接一律拒绝。
+- 目标（会话或 sidecar）任一已存在时拒绝覆盖，源文件保持原位。
+- 符号链接一律拒绝：会话、sidecar、归档目录、归档子目录和 manifest 都会先查
+  `symlink_metadata`，不会跟随链接写到归档目录之外。
+- 搬移顺序：先 rename 会话，再 rename sidecar；sidecar 失败会把会话 rename 回原路径，
+  报告失败并保留两边原文件。manifest 写失败时文件已搬走，报告失败但不回滚。
 - 每次成功移动向 `<archive>/manifest.jsonl` 追加一行
-  `{source,target,bytes,modified_ms,archived_at_ms}`，写完 `sync_all`。
+  `{source,target,bytes,modified_ms,archived_at_ms,sidecar?}`，写完 `sync_all`。
 - 有任何失败时退出码 2；汇总与已完成的移动仍然输出。
 - 只做同盘 `rename`：跨设备归档请把 `--archive` 放在同一文件系统；失败逐条记录，
   不静默复制。

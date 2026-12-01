@@ -25,30 +25,34 @@ use crate::openai::{OpenAiConfig, OpenAiProvider};
 use crate::provider::{ProviderModel, default_tools};
 use crate::session::{SessionEvent, SessionLog, SessionRecord};
 use crate::session_fleet::SessionFleetReport;
+use crate::skills::plan_skills;
+use crate::tool_policy::ToolPolicy;
 use crate::tools::WorkspaceConfig;
 use crate::{
-    AgentError, ContextPolicy, HeadlessConfig, run_headless, turn_spec_from_task_with_input,
+    AgentError, ContextPolicy, HeadlessConfig, run_headless, run_headless_with_policy,
+    turn_spec_from_task_with_input,
 };
 
 pub const SESSION_FLEET_RUN_SCHEMA: u32 = 1;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default)]
 pub struct FleetRunOptions {
     pub workers: usize,
     pub max_steps: usize,
     /// 失败后重跑未完成任务（deferred + 失败任务）的次数上限。
-    #[serde(default)]
     pub retries: usize,
     /// 美元预算；0 表示不限。达到 80% 时报告告警，不改变执行行为。
-    #[serde(default)]
     pub budget_usd: f64,
     /// 允许作为任务 workspace 根的目录白名单；空表示只允许 `workspace` 回退根。
     ///
     /// 会话 meta 的 `project` / `project_path` 是不可信输入，不能直接当写根。
     /// 每个根都会 canonicalize；任务 workspace 必须等于某个根或位于其子树内，
     /// symlink 逃逸也会在 canonicalize 后被拒。
-    #[serde(default)]
     pub allowed_workspaces: Vec<PathBuf>,
+    /// 启用技能规划时传入扫描结果；`None` 表示不加载技能。
+    pub skills: Option<crate::skills::SkillScan>,
+    /// 显式技能名；空时按每个任务的 objective 自动匹配触发词。
+    pub skill_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -434,6 +438,8 @@ fn execute_once(
     let session_dir = session_dir.to_path_buf();
     let session_dir_for_credit = session_dir.clone();
     let max_steps = options.max_steps;
+    let skills = options.skills.clone();
+    let skill_names = options.skill_names.clone();
     let usage_acc = Arc::new(Mutex::new(TokenUsage::default()));
     let usage_for_runner = Arc::clone(&usage_acc);
     let budget_acc = Arc::new(Mutex::new(BudgetLedger::new(report)));
@@ -500,7 +506,26 @@ fn execute_once(
             .claim(&task.task.id);
         let mut turn = turn_spec_from_task_with_input(task, input);
         turn.max_tokens = claimed;
-        let outcome = run_headless(turn, model, headless).map_err(fleet_error_from_agent)?;
+        let policy = if let Some(scan) = skills.as_ref() {
+            let plan =
+                plan_skills(scan, &skill_names, &task.guidance.objective).map_err(|error| {
+                    FleetJobError::policy(format!("skills for {}: {error}", task.task.id))
+                })?;
+            turn.objective.push_str(&plan.prompt_suffix());
+            ToolPolicy {
+                allowed_tools: plan.tools,
+                read_only: plan.read_only,
+                ..ToolPolicy::default()
+            }
+        } else {
+            ToolPolicy::default()
+        };
+        let outcome = if policy.is_unrestricted() {
+            run_headless(turn, model, headless)
+        } else {
+            run_headless_with_policy(turn, model, headless, policy)
+        }
+        .map_err(fleet_error_from_agent)?;
         let complete = outcome.judgment.is_complete();
         let verdict = outcome.judgment.verdict;
         let ternary = outcome.judgment.ternary;

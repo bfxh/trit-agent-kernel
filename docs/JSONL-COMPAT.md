@@ -33,6 +33,20 @@
 - `session` 的后加字段全部落在事件负载内，顶层三字段从首版起未变；旧会话目录
   可以直接用 `SessionLog::open` 读入并继续追加。
 
+## 会话 sidecar（非 JSONL）
+
+`<session>.jsonl.meta` 是会话的同名 sidecar，承载 `id / parent / project / role /
+model / turns / preview / finished_at`，只影响调度与项目分组，不能反过来改写 JSONL。
+
+| 文件 | schema | 缺省 | 未来版本 |
+| --- | --- | --- | --- |
+| `<session>.jsonl.meta` | 1（`SESSION_META_SCHEMA`） | 缺 `schema` 按 1 读取，兼容早期只写 `project` 的文件 | `schema > 1` 时整份 sidecar 作废，只保留路径 |
+
+- 已知字段类型不合法（例如 `turns: "many"`）时整份 sidecar 作废，不静默当成缺失值。
+- 单文件上限 1 MiB；超过上限不读。
+- `session-archive` 搬移会话时连同 sidecar 一起搬；sidecar 目标冲突或被换成符号链接时
+  整次搬移拒绝，不留“会话已走、meta 还在”的半状态。
+
 ## 升级与回退
 
 - **加字段**：保持 schema 不变，字段必须 `#[serde(default)]`；同步在

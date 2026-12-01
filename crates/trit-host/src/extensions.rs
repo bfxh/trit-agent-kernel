@@ -343,6 +343,10 @@ impl HookRegistry {
         self.hooks.len()
     }
 
+    pub fn invalidated_len(&self) -> usize {
+        self.invalidated.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.hooks.is_empty()
     }

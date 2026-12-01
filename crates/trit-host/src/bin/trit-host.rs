@@ -1763,9 +1763,12 @@ fn usage() {
          session-fleet-run: trit-host session-fleet-run --root <dir> [--workers N]\n\
          [--max-concurrency N] [--workspace <dir>] [--allow-workspace <dir>]...\n\
          [--max-steps N] [--retry N] [--budget-tokens N] [--budget-cny F]\n\
-         [--cache <path>] [--apply] [--compact]\n\
+         [--cache <path>] [--skill <name>]... [--skills-dir <dir>]\n\
+         [--apply] [--compact]\n\
          dry-run prints the plan; --apply runs tasks through trit-orch fleet with the\n\
          OpenAI-compatible provider from the environment and stops starting after a failure.\n\
+         Skills are planned per task from its objective; explicit --skill names win and\n\
+         a missing/cyclic dependency fails the task as a policy error.\n\
          Task workspaces from session metadata must stay under --workspace or an explicit\n\
          --allow-workspace root.\n\
          session-fleet-remote: trit-host session-fleet-remote --root <dir> --nodes <node-table.json>\n\
@@ -1789,8 +1792,10 @@ fn usage() {
          settings: trit-host settings [--root <dir>] [--get KEY] [--set KEY=VALUE] [--compact]\n\
          reads/writes <root>/.agent/settings.json; keys follow docs/FRONTEND-CONTRACT.md §10.\n\
          diagnostics: trit-host diagnostics --workspace <dir> [--session <jsonl>] [--db <path>]\n\
+         [--skills-dir <dir>] [--hooks <json>]\n\
          prints a static, read-only capability report (kernel schema versions, built-in\n\
-         tool catalog, write-journal reconciliation, optional session/projection summary).\n\
+         tool catalog, tool-contract check, write-journal reconciliation, optional\n\
+         skills/hooks catalog and session/projection summary).\n\
          it starts no MCP/gateway/subprocess and creates no files.\n\
          skills: trit-host skills --dir <path> [--max-depth N] [--max-prompt-chars N] [--json]\n\
          [--match <text>] [--strict]\n\
@@ -2013,6 +2018,9 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
     let mut budget_tokens = 0u64;
     let mut budget_usd = 0.0f64;
     let mut cache: Option<PathBuf> = None;
+    let mut skills_dir = PathBuf::from(".");
+    let mut skills_dir_set = false;
+    let mut skill_names: Vec<String> = Vec::new();
     let mut apply = false;
     let mut compact = false;
     while let Some(arg) = args.next() {
@@ -2072,6 +2080,11 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
             }
             "--apply" => apply = true,
             "--compact" => compact = true,
+            "--skills-dir" => {
+                skills_dir = PathBuf::from(next(&mut args, "--skills-dir")?);
+                skills_dir_set = true;
+            }
+            "--skill" => skill_names.push(next(&mut args, "--skill")?),
             other => {
                 return Err(fail(format!("unknown session-fleet-run argument: {other}")));
             }
@@ -2105,6 +2118,14 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
         trit_host::apply_budget(&mut fleet, budget_tokens).map_err(fail)?;
     }
     let workspace = workspace.unwrap_or_else(|| roots[0].clone());
+    let skills = if skills_dir_set || !skill_names.is_empty() {
+        Some(trit_host::discover_skills_with(
+            &skills_dir,
+            &trit_host::SkillScanOptions::default(),
+        ))
+    } else {
+        None
+    };
     if !apply {
         let report = serde_json::json!({
             "dry_run": true,
@@ -2114,6 +2135,14 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
             "retry": retries,
             "budget_tokens": budget_tokens,
             "budget_usd": budget_usd,
+            "skills": skills.as_ref().map(|scan| serde_json::json!({
+                "root": scan.root.display().to_string(),
+                "count": scan.sources.len(),
+                "requested": skill_names,
+                "shadowed": scan.shadowed.len(),
+                "disabled": scan.disabled.len(),
+                "errors": scan.errors.len(),
+            })),
             "tasks": fleet.tasks,
             "layers": fleet.layers,
             "skipped": fleet.skipped,
@@ -2140,6 +2169,8 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
             retries,
             budget_usd,
             allowed_workspaces,
+            skills,
+            skill_names,
         },
     )?;
     // 执行会话已写 `<task>.jsonl.meta`（parent），扫描后自动回填结果侧车。
@@ -3016,11 +3047,15 @@ fn run_diagnostics(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
     let mut live_args: Vec<String> = Vec::new();
     let mut live_wait_ms = 1_500u64;
     let mut live_max_stderr = 40usize;
+    let mut skills_dir: Option<PathBuf> = None;
+    let mut hooks_path: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--workspace" => workspace = PathBuf::from(next(&mut args, "--workspace")?),
             "--session" => session = Some(PathBuf::from(next(&mut args, "--session")?)),
             "--db" => db = Some(PathBuf::from(next(&mut args, "--db")?)),
+            "--skills-dir" => skills_dir = Some(PathBuf::from(next(&mut args, "--skills-dir")?)),
+            "--hooks" => hooks_path = Some(PathBuf::from(next(&mut args, "--hooks")?)),
             "--live-mcp" => live_program = Some(next(&mut args, "--live-mcp")?),
             "--live-mcp-arg" => live_args.push(next(&mut args, "--live-mcp-arg")?),
             "--live-wait-ms" => {
@@ -3057,11 +3092,19 @@ fn run_diagnostics(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
         }
         probe
     });
+    let skills = skills_dir
+        .map(|dir| trit_host::discover_skills_with(&dir, &trit_host::SkillScanOptions::default()));
+    let hooks = hooks_path
+        .as_ref()
+        .map(|path| load_hook_registry(path))
+        .transpose()?;
     let report = trit_host::diagnose(&trit_host::DiagnosticsOptions {
         workspace: &workspace,
         session: session.as_deref(),
         projection: db.as_deref(),
         live: live.as_ref(),
+        skills: skills.as_ref(),
+        hooks: hooks.as_ref(),
     })?;
     println!(
         "{}",

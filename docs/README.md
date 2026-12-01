@@ -47,7 +47,11 @@
 | [GATE-CHAIN.md](GATE-CHAIN.md) | 已实现 | `trit-orch::gate_chain`、`trit-orch gate-chain` CLI |
 | [AGENT-MODEL-MANIFEST.md](AGENT-MODEL-MANIFEST.md) | 契约草案，清单为模板 | [`agent-model-manifest.json`](agent-model-manifest.json)；运行时门禁仍归 `FeatureGate` |
 | [SESSION-ORCHESTRATION.md](SESSION-ORCHESTRATION.md) | 已实现 | `session_scan` / `session_plan` / `session_dispatch` / `session_fleet` / `session_run` / `session_callback` / `session_verify`、`remote_ledger` 预算 |
-| [SESSION-ARCHIVE.md](SESSION-ARCHIVE.md) | 已实现 | `crates/trit-host/src/session_archive.rs`、`trit-host session-archive` |
+| [SESSION-ARCHIVE.md](SESSION-ARCHIVE.md) | 已实现（含 `.meta` sidecar 原子搬移） | `crates/trit-host/src/session_archive.rs`、`trit-host session-archive` |
+| [TOOL-CONTRACT.md](TOOL-CONTRACT.md) | 已实现（schema 规范化 + 契约检查） | `provider.rs::normalize_tool_schema` / `validate_tool_specs`、`diagnostics.tool_contract` |
+| [DIAGNOSTICS.md](DIAGNOSTICS.md) | 已实现（静态 + live + skills/hooks 摘要） | `crates/trit-host/src/diagnostics.rs`、`trit-host diagnostics` |
+| [SKILLS.md](SKILLS.md) | 已实现（发现 + 显式/自动选择 + 依赖 + fleet 接线） | `skills.rs::plan_skills`、`fleet_runner::with_skills` |
+| [MEMORY.md](MEMORY.md) | 已实现（持久化 + 工具循环） | `memory.rs`、`LocalTools` 的 `memory_*` |
 | [HALLUCINATION-REDUCTION.md](HALLUCINATION-REDUCTION.md) | 设计文档 + 已实现映射 | 证据 rails / 完成裁决 / trace / cache ledger |
 | [RUNTIME-CONTRACT.md](RUNTIME-CONTRACT.md) | P1/P2 已实现；P3 `pre_tool` opt-in 已接宿主；P4/P5 证据分级与硬证据闸门、P6/P7 风险模型与风险义务、P8 合成离线基准在工作区实现，待提交 | `crates/trit-policy`、`crates/trit-host/src/runtime_policy.rs`、`crates/trit-orch/src/risk.rs`、`trit-host run --policy`、`trit-orch::EvidenceClass` |
 | [COUNTERFACTUAL-CREDIT.md](COUNTERFACTUAL-CREDIT.md) | 只读估算器、影子优势排序、`tick` 干预信号、host 侧 `CreditFeed` 接线、信用进恢复包与 fleet 汇总、反事实动作集枚举均已实现；策略回写待后续批次 | `crates/trit-orch/src/counterfactual.rs`、`crates/trit-host/src/credit_feed.rs`、`trit-orch counterfactual` / `counterfactual-actions` CLI、`tests/intervention_signal.rs`、`tests/shadow_learn_credit.rs`、`tests/credit_feed.rs`、`tests/counterfactual_actions.rs` |

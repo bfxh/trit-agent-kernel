@@ -56,6 +56,7 @@
 - 不做跨设备同步、压缩、向量检索；BM25 参数固定 `k1 = 1.2`、`b = 0.75`，token 化按“字母数字/下划线连续段 + 小写”，CJK 连续段作为单个 token。
 - `Secret` 只控制检索可见性，不做输出脱敏；需要脱敏的场景由调用方处理。
 - 已接入 agent 工具循环：`memory_add` / `memory_remove`（需 `--allow-write`）与只读的 `memory_search` / `memory_list` 进入 `default_tools` 与 `LocalTools` 分派；`Secret` 默认不参与 `memory_search` / `memory_list`，需显式 `allow_secret=true`。工具结果带 revision 与写入路径，供会话证据链记录。
+- 不新增 `MemoryAdded` 一类专用会话事件：调用本身已经由通用 `ToolRequested` / `ToolCompleted` 记录，参数与回执可回放；再加专用事件会形成第二份事实源。
 - 不做自动遗忘 / TTL；归档只追加，不自动压缩。
 
 ## 测试覆盖

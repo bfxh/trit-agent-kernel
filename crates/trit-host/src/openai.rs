@@ -918,97 +918,12 @@ pub(crate) fn tool_schemas(tools: &[ToolSpec]) -> Vec<Value> {
     tools
         .iter()
         .map(|tool| {
-            let parameters = if let Some(schema) = &tool.input_schema {
-                schema.clone()
-            } else {
-                match tool.name.as_str() {
-                    "read_file" => json!({
-                        "type": "object",
-                        "properties": {"path": {"type": "string"}},
-                        "required": ["path"]
-                    }),
-                    "write_file" => json!({
-                        "type": "object",
-                        "properties": {
-                            "path": {"type": "string"},
-                            "content": {"type": "string"}
-                        },
-                        "required": ["path", "content"]
-                    }),
-                    "bash" => json!({
-                        "type": "object",
-                        "properties": {"command": {"type": "string"}},
-                        "required": ["command"]
-                    }),
-                    "context_search" => json!({
-                        "type": "object",
-                        "properties": {
-                            "query": {"type": "string"},
-                            "limit": {"type": "integer"}
-                        },
-                        "required": ["query"]
-                    }),
-                    "context_add" => json!({
-                        "type": "object",
-                        "properties": {"id": {"type": "string"}},
-                        "required": ["id"]
-                    }),
-                    "context_read" => json!({
-                        "type": "object",
-                        "properties": {
-                            "handle": {"type": "string"},
-                            "offset": {"type": "integer"},
-                            "length": {"type": "integer"}
-                        },
-                        "required": ["handle"]
-                    }),
-                    "complete_subtask" => json!({
-                        "type": "object",
-                        "properties": {
-                            "criteria": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "id": {"type": "string"},
-                                        "kind": {
-                                            "type": "string",
-                                            "enum": ["verification", "diff", "manual"]
-                                        },
-                                        "command": {"type": "string"},
-                                        "call_id": {"type": "string"},
-                                        "paths": {
-                                            "type": "array",
-                                            "items": {"type": "string"}
-                                        },
-                                        "evidence": {
-                                            "type": "array",
-                                            "items": {
-                                                "type": "object",
-                                                "properties": {
-                                                    "path": {"type": "string"},
-                                                    "locator": {"type": "string"},
-                                                    "sha256": {"type": "string"}
-                                                },
-                                                "required": ["path"]
-                                            }
-                                        }
-                                    },
-                                    "required": ["id", "kind"]
-                                }
-                            }
-                        },
-                        "required": ["criteria"]
-                    }),
-                    _ => json!({"type": "object"}),
-                }
-            };
             json!({
                 "type": "function",
                 "function": {
                     "name": tool.name,
                     "description": tool.description,
-                    "parameters": parameters
+                    "parameters": tool.normalized_input_schema()
                 }
             })
         })

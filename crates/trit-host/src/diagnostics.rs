@@ -320,12 +320,49 @@ fn redact_secrets(text: &str) -> String {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ToolContractDiagnostics {
+    pub count: usize,
+    /// 空名、重名、根类型非 object 等契约错误；空数组表示通过。
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SkillCatalogDiagnostics {
+    pub root: String,
+    pub count: usize,
+    pub shadowed: usize,
+    pub disabled: usize,
+    pub errors: usize,
+    /// 解析失败的路径与原因，已按路径排序。
+    pub error_messages: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HookCatalogDiagnostics {
+    pub count: usize,
+    pub invalidated: usize,
+}
+
+/// 可选扩展目录摘要：技能 shadowed/disabled/parse-error 与 hook 失效计数。
+#[derive(Debug, Clone, Serialize)]
+pub struct ExtensionDiagnostics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skills: Option<SkillCatalogDiagnostics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<HookCatalogDiagnostics>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DiagnosticsReport {
     pub kernel: KernelVersions,
     pub tools: &'static [ToolCapability],
+    pub tool_contract: ToolContractDiagnostics,
     pub search: SearchDiagnostics,
     pub workspace: String,
     pub journal: JournalDiagnostics,
+    /// 仅显式传入技能目录 / hook 配置时出现。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<ExtensionDiagnostics>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionDiagnostics>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -348,10 +385,26 @@ pub struct DiagnosticsOptions<'a> {
     pub projection: Option<&'a Path>,
     /// 显式传入才会拉起 stdio MCP server 做启动探测；默认不拉进程。
     pub live: Option<&'a LiveMcpProbe>,
+    /// 显式传入时汇总技能目录的 shadowed / disabled / parse-error。
+    pub skills: Option<&'a crate::skills::SkillScan>,
+    /// 显式传入时汇总 hook 注册与失效数量。
+    pub hooks: Option<&'a crate::extensions::HookRegistry>,
 }
 
 pub fn diagnose(options: &DiagnosticsOptions<'_>) -> Result<DiagnosticsReport, AgentError> {
     let mut warnings = Vec::new();
+    let tool_specs = crate::default_tools();
+    let tool_contract = ToolContractDiagnostics {
+        count: tool_specs.len(),
+        errors: crate::validate_tool_specs(&tool_specs),
+    };
+    if !tool_contract.errors.is_empty() {
+        warnings.push(format!(
+            "tool contract has {} error(s): {}",
+            tool_contract.errors.len(),
+            tool_contract.errors.join("; ")
+        ));
+    }
     let search = search_diagnostics();
     if search.mismatches > 0 {
         warnings.push(format!(
@@ -445,6 +498,47 @@ pub fn diagnose(options: &DiagnosticsOptions<'_>) -> Result<DiagnosticsReport, A
         probe_report
     });
 
+    let extensions = if options.skills.is_some() || options.hooks.is_some() {
+        let skills = options.skills.map(|scan| {
+            if scan.has_diagnostics() {
+                warnings.push(format!(
+                    "skills: {} shadowed, {} disabled, {} parse error(s)",
+                    scan.shadowed.len(),
+                    scan.disabled.len(),
+                    scan.errors.len()
+                ));
+            }
+            SkillCatalogDiagnostics {
+                root: scan.root.display().to_string(),
+                count: scan.sources.len(),
+                shadowed: scan.shadowed.len(),
+                disabled: scan.disabled.len(),
+                errors: scan.errors.len(),
+                error_messages: scan
+                    .errors
+                    .iter()
+                    .map(|error| format!("{}: {}", error.path.display(), error.message))
+                    .collect(),
+            }
+        });
+        let hooks = options.hooks.map(|registry| {
+            if registry.invalidated_len() > 0 {
+                warnings.push(format!(
+                    "hooks: {} of {} invalidated",
+                    registry.invalidated_len(),
+                    registry.len()
+                ));
+            }
+            HookCatalogDiagnostics {
+                count: registry.len(),
+                invalidated: registry.invalidated_len(),
+            }
+        });
+        Some(ExtensionDiagnostics { skills, hooks })
+    } else {
+        None
+    };
+
     Ok(DiagnosticsReport {
         kernel: KernelVersions {
             session: SESSION_SCHEMA,
@@ -453,9 +547,11 @@ pub fn diagnose(options: &DiagnosticsOptions<'_>) -> Result<DiagnosticsReport, A
             session_index: INDEX_SCHEMA,
         },
         tools: TOOL_CAPABILITIES,
+        tool_contract,
         search,
         workspace: options.workspace.display().to_string(),
         journal,
+        extensions,
         session,
         projection,
         live,
