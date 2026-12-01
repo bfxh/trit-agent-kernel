@@ -392,6 +392,7 @@ where
                                     return Ok(FleetOutput {
                                         content: reply.content,
                                         tokens: reply.result.tokens,
+                                        proved: true,
                                     });
                                 }
                                 // 对端明确回了 Failed：任务失败，但节点仍健康，不重试。

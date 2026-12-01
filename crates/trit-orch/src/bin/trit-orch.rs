@@ -597,6 +597,7 @@ fn run(command: &str, input: &str) -> Result<Value, trit_orch::Error> {
                     Ok(trit_orch::FleetOutput {
                         content: format!("simulated {}", spec.task.id).into_bytes(),
                         tokens: 0,
+                        proved: true,
                     })
                 },
             )?;

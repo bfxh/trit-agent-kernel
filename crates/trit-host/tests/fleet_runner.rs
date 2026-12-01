@@ -79,6 +79,25 @@ fn proposal(id: &str, file: &str) -> Proposal {
     }
 }
 
+fn manual_proposal() -> Proposal {
+    Proposal {
+        completion: Some(ClaimRequest {
+            criteria: vec![CriterionRequest {
+                id: "manual".into(),
+                kind: CriterionKind::Manual,
+            }],
+        }),
+        usage: HostUsage {
+            prompt_tokens: 10,
+            completion_tokens: 2,
+            cache_hit_tokens: 8,
+            cache_miss_tokens: 2,
+            estimated: false,
+        },
+        ..Proposal::default()
+    }
+}
+
 fn workspace(root: &std::path::Path) -> WorkspaceConfig {
     let mut config = WorkspaceConfig::new(root);
     config.allow_write = true;
@@ -161,6 +180,49 @@ fn fleet_runner_maps_exhausted_model_to_failure_and_defers_downstream() {
     assert!(!report.reusable("a"));
     assert!(!report.reusable("b"));
     // 失败任务的 session 仍然落盘，便于复盘。
+    assert!(session_dir.join("a.jsonl").is_file());
+    assert!(!workspace_dir.join("b.txt").exists());
+
+    let _ = std::fs::remove_dir_all(&workspace_dir);
+    let _ = std::fs::remove_dir_all(&session_dir);
+}
+
+#[test]
+fn fleet_runner_refuses_unproved_completion_and_defers_downstream() {
+    let workspace_dir = temp_dir("ws-unproved");
+    let session_dir = temp_dir("sessions-unproved");
+    let plan = Plan::new(
+        1,
+        vec![
+            spec("a", vec![], "a.txt"),
+            spec("b", vec![required("a")], "b.txt"),
+        ],
+    )
+    .unwrap();
+
+    let report = run_fleet(
+        &plan,
+        FleetConfig::new(1),
+        CancelToken::new(),
+        HeadlessFleetRunner::new(
+            workspace(&workspace_dir),
+            session_dir.as_path(),
+            |_task: &TaskSpec| ScriptedModel::new(vec![manual_proposal()]),
+        ),
+    )
+    .unwrap();
+
+    let failure = report.failed.as_ref().expect("未证实完成必须记失败");
+    assert_eq!(failure.task, "a");
+    assert!(
+        failure.message.contains("host-proved completion"),
+        "{}",
+        failure.message
+    );
+    assert_eq!(report.deferred, vec!["b"]);
+    assert!(!report.reusable("a"));
+    assert!(!report.reusable("b"));
+    // 轮次本身跑完了，session 仍落盘供复盘。
     assert!(session_dir.join("a.jsonl").is_file());
     assert!(!workspace_dir.join("b.txt").exists());
 

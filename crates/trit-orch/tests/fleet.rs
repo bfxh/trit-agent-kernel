@@ -52,6 +52,7 @@ fn fleet_runs_dependency_chain_in_order() {
             Ok(FleetOutput {
                 content: format!("done {}", spec.task.id).into_bytes(),
                 tokens: 3,
+                proved: true,
             })
         },
     )
@@ -72,6 +73,39 @@ fn fleet_runs_dependency_chain_in_order() {
         assert_eq!(result.tokens, 3);
     }
     assert_eq!(report.references().len(), 3);
+}
+
+#[test]
+fn unproved_output_is_failed_and_downstream_deferred() {
+    let plan = Plan::new(8, vec![spec("a", vec![]), spec("b", vec![required("a")])]).unwrap();
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&started);
+    let report = execute(
+        &plan,
+        FleetConfig::new(1),
+        CancelToken::new(),
+        move |spec, _cancel| {
+            seen.lock().unwrap().push(spec.task.id.clone());
+            Ok(FleetOutput {
+                content: b"looks done".to_vec(),
+                tokens: 2,
+                proved: false,
+            })
+        },
+    )
+    .unwrap();
+
+    assert_eq!(*started.lock().unwrap(), vec!["a"], "下游不能开始");
+    let failure = report.failed.as_ref().expect("unproved 必须记失败");
+    assert_eq!(failure.task, "a");
+    assert!(
+        failure.message.contains("host-proved completion"),
+        "{}",
+        failure.message
+    );
+    assert_eq!(report.deferred, vec!["b"]);
+    assert!(!report.reusable("a"));
+    assert!(!report.reusable("b"));
 }
 
 #[test]
@@ -101,6 +135,7 @@ fn fleet_respects_worker_limit() {
             Ok(FleetOutput {
                 content: b"x".to_vec(),
                 tokens: 1,
+                proved: true,
             })
         },
     )
@@ -137,6 +172,7 @@ fn fleet_propagates_failure_and_defers_downstream() {
             Ok(FleetOutput {
                 content: b"ok".to_vec(),
                 tokens: 1,
+                proved: true,
             })
         },
     )
@@ -172,6 +208,7 @@ fn fleet_marks_not_started_as_aborted_on_cancel() {
             Ok(FleetOutput {
                 content: b"ok".to_vec(),
                 tokens: 1,
+                proved: true,
             })
         },
     )
@@ -204,6 +241,7 @@ fn fleet_defers_unknown_dependencies() {
             Ok(FleetOutput {
                 content: b"ok".to_vec(),
                 tokens: 1,
+                proved: true,
             })
         },
     )
@@ -230,6 +268,7 @@ fn fleet_reference_is_stable_across_runs_and_tracks_epoch() {
                 Ok(FleetOutput {
                     content: b"same".to_vec(),
                     tokens: 0,
+                    proved: true,
                 })
             },
         )
@@ -261,6 +300,7 @@ fn fleet_rejects_zero_workers() {
             Ok(FleetOutput {
                 content: Vec::new(),
                 tokens: 0,
+                proved: true,
             })
         },
     )
