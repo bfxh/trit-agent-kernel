@@ -48,6 +48,10 @@ SessionFleetReport
   layers[][]: 同层可并发
   cyclic[]: 有环任务，不调度
 
+`workspace` 来自会话 meta 的 project/project_path。`build_plan` 把它写进
+`TaskSpec.workspace`，写集只在同一 workspace 内比较；`execute_fleet` 按任务
+`workspace` 路由各自的 root，缺失时回退到 `--workspace`。
+
 DelegationResult（parent 目录 delegations.jsonl）
   parent/child/task/status/steps/child_records/child_modified_ms
 ```

@@ -112,13 +112,17 @@ PlanHandoff { revision, tasks, capsule, profile }
 
 - 构造时保存排序后的规范形式：同一组任务不同输入顺序得到同一 digest；
 - 未知依赖、环、只读 profile 带写根都在构造期拒绝，失败不产生交接物；
-- `TaskSpec.writes` 声明工作区相对写路径；`Plan::new` 统一分隔符、拒绝绝对路径/
-  `..`/空段，并拒绝两个**可并发**任务写同一路径或重叠子树（`out` 与 `out/file`）。
-  只有 `required=True` 或 `Unknown` 的依赖构成先后顺序，`required=False` 不替写入排队；
+- `TaskSpec.workspace` 声明逻辑工作区（默认 `default`，计划期去空白、空值归一）；
+  写集只在同一 workspace 内比较，不同 workspace 的同名相对路径互不冲突。
+  `Plan::new` 统一分隔符、拒绝绝对路径/`..`/空段，并拒绝两个**同一 workspace 内
+  可并发**任务写同一路径或重叠子树（`out` 与 `out/file`）。只有
+  `required=True` 或 `Unknown` 的依赖构成先后顺序，`required=False` 不替写入排队；
   空 write set 表示未声明，不能当成“这个任务不写”。非空写集在宿主
   `HeadlessFleetRunner` 里会转成工具层 `WriteClaim`，`write_file`、`bash`、
   `move_path`、`browser screenshot` 只能落在声明路径/子树内，越界回执直接
-  `blocked`；未声明时仍按 workspace 级权限；
+  `blocked`；未声明时仍按 workspace 级权限。内置 runner 只绑定一个 workspace
+  标签，计划里出现其他标签会在执行前 fail closed；多 workspace 需要自定义
+  `FleetJob` 按标签路由 root；
 - `TaskSpec.output` 声明输出契约（`Text` / `Json` 与 `max_bytes`）；宿主在任务
   完成后、写入 handoff 前校验，空输出、超限或非法 JSON 按 `Semantic` 失败处理，
   不写 `Completed`，下游也拿不到这段产出。它只证明结构可消费，不证明语义正确；
@@ -475,7 +479,9 @@ preflight 探测重新放行隔离节点并返回 `probes`、超龄健康快照�
   workers 归零与 token 预算“每任务 1 份保底 + 按 1 + 传递下游数分配剩余”、余数补齐与 fail-closed。
 - `crates/trit-host/tests/fleet_runner.rs`：真实 headless 轮次与每任务独立 session、
   只读 workspace 拒绝写入（fleet 不放宽权限）、任务 ID 文件名校验、`max_steps` 透传、
-  失败传播与 deferred 下游、独立任务并发执行、任务写集在工具层拦截未声明路径。
-- `crates/trit-orch/tests/write_set.rs`：可并发任务写同一路径或重叠子树（`out` 与
-  `out/file`）被拒绝，兄弟路径允许，有依赖先后的任务可以写重叠范围，路径归一化与
-  非法路径拒绝。
+  失败传播与 deferred 下游、独立任务并发执行、任务写集在工具层拦截未声明路径、
+  单 root runner 拒绝其他 workspace 标签的任务。
+- `crates/trit-orch/tests/write_set.rs`：同一 workspace 内可并发任务写同一路径或
+  重叠子树（`out` 与 `out/file`）被拒绝，兄弟路径允许，有依赖先后的任务可以写
+  重叠范围；不同 workspace 的同名路径/重叠子树允许，workspace 标签去空白且空值
+  归一到 `default`，路径归一化与非法路径拒绝。

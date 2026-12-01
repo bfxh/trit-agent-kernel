@@ -1,7 +1,7 @@
 use trit_orch::{
-    AdmissionObligation, BlockReason, Effect, EffectSpec, Error, EvidenceSpec, Ledger, Limits,
-    ObligationKind, ObligationTaskPolicy, Observation, Plan, Resources, Snapshot, Task,
-    TaskGuidance, TaskSpec, Ternary, plan_patch_for_obligations, task_brief,
+    AdmissionObligation, BlockReason, DEFAULT_WORKSPACE, Effect, EffectSpec, Error, EvidenceSpec,
+    Ledger, Limits, ObligationKind, ObligationTaskPolicy, Observation, Plan, Resources, Snapshot,
+    Task, TaskGuidance, TaskSpec, Ternary, plan_patch_for_obligations, task_brief,
 };
 
 fn task(id: &str) -> TaskSpec {
@@ -60,6 +60,7 @@ fn brief_carries_guidance_and_evidence_contract() {
         resolves: vec!["auth".into()],
         produces: EvidenceSpec { min_assertions: 2 },
         effects: vec![EffectSpec::new("login.write")],
+        workspace: DEFAULT_WORKSPACE.into(),
         writes: Vec::new(),
         output: None,
         requirements: Resources::new(1, 1),

@@ -22,6 +22,12 @@ fn after(task: &str) -> Dependency {
     }
 }
 
+fn spec_in(id: &str, workspace: &str, writes: &[&str], deps: Vec<Dependency>) -> TaskSpec {
+    let mut spec = spec(id, writes, deps);
+    spec.workspace = workspace.into();
+    spec
+}
+
 #[test]
 fn concurrent_tasks_writing_the_same_path_are_rejected() {
     let error = Plan::new(
@@ -117,6 +123,68 @@ fn dependent_tasks_may_write_overlapping_scopes() {
     .unwrap();
     assert_eq!(plan.task("a").unwrap().writes, vec!["out"]);
     assert_eq!(plan.task("b").unwrap().writes, vec!["out/file.txt"]);
+}
+
+#[test]
+fn concurrent_tasks_in_different_workspaces_may_write_the_same_path() {
+    let plan = Plan::new(
+        1,
+        vec![
+            spec_in("a", "left", &["src/lib.rs"], vec![]),
+            spec_in("b", "right", &["src/lib.rs"], vec![]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(plan.task("a").unwrap().writes, vec!["src/lib.rs"]);
+    assert_eq!(plan.task("b").unwrap().writes, vec!["src/lib.rs"]);
+}
+
+#[test]
+fn different_workspaces_may_write_overlapping_subtrees() {
+    let plan = Plan::new(
+        1,
+        vec![
+            spec_in("a", "left", &["out"], vec![]),
+            spec_in("b", "right", &["out/file.txt"], vec![]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(plan.task("a").unwrap().workspace, "left");
+    assert_eq!(plan.task("b").unwrap().workspace, "right");
+}
+
+#[test]
+fn same_path_in_the_same_non_default_workspace_still_conflicts() {
+    let error = Plan::new(
+        1,
+        vec![
+            spec_in("a", "repo", &["src/lib.rs"], vec![]),
+            spec_in("b", "repo", &["src/lib.rs"], vec![]),
+        ],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::WriteConflict { ref path, ref first, ref second }
+                if path == "src/lib.rs" && first == "a" && second == "b"
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn workspace_labels_are_trimmed_and_empty_falls_back_to_default() {
+    let plan = Plan::new(
+        1,
+        vec![
+            spec_in("a", "  left  ", &["out/a.txt"], vec![]),
+            spec_in("b", "", &["out/b.txt"], vec![]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(plan.task("a").unwrap().workspace, "left");
+    assert_eq!(plan.task("b").unwrap().workspace, "default");
 }
 
 #[test]

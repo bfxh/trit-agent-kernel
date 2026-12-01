@@ -8,11 +8,33 @@ use crate::{
     Ternary,
 };
 
+/// 任务未声明工作区时使用的逻辑标识。
+pub const DEFAULT_WORKSPACE: &str = "default";
+
+fn default_workspace() -> String {
+    DEFAULT_WORKSPACE.to_string()
+}
+
+fn is_default_workspace(value: &str) -> bool {
+    value == DEFAULT_WORKSPACE
+}
+
 /// 一个任务的完整定义。`epoch` 是该定义自己的版本号：补丁替换定义时递增，
 /// 旧 epoch 的执行与验收结果因此自动失效，与全局计划 revision 解耦。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskSpec {
     pub task: Task,
+    /// 这个任务所属的逻辑工作区；默认 `default`。
+    ///
+    /// `writes` 里的相对路径只在同一个 workspace 内比较：不同 workspace 的
+    /// 同名路径互不冲突。`Plan::new` 会去掉标签首尾空白，空标签归一到默认。
+    /// 内置 `HeadlessFleetRunner` 只绑定一个 workspace root，遇到不同标签会
+    /// fail closed；多 workspace 需要自定义 `FleetJob` 按标签路由 root。
+    #[serde(
+        default = "default_workspace",
+        skip_serializing_if = "is_default_workspace"
+    )]
+    pub workspace: String,
     /// 这个任务为哪些判定生产证据；当前按目标任务 ID 引用。
     #[serde(default)]
     pub resolves: Vec<String>,
@@ -24,8 +46,9 @@ pub struct TaskSpec {
     pub effects: Vec<EffectSpec>,
     /// 这个任务会写的工作区相对路径；空表示未声明。
     ///
-    /// 构造 `Plan` 时会把路径归一化，并拒绝两个**可并发**任务写同一路径或重叠
-    /// 子树（`out` 与 `out/file`）的组合；有依赖先后关系的任务可以写重叠范围。非空写集在宿主
+    /// 构造 `Plan` 时会把路径归一化，并拒绝两个**同一 workspace 内可并发**任务
+    /// 写同一路径或重叠子树（`out` 与 `out/file`）的组合；有依赖先后关系的任务
+    /// 可以写重叠范围，不同 workspace 的同名路径不互相比较。非空写集在宿主
     /// `HeadlessFleetRunner` 里还会转成工具层 `WriteClaim`：任务只能写声明过的
     /// 路径/子树，`bash` 与 `move_path` 同样受检；空写集不收紧，仍按 workspace
     /// 级写权限执行。自定义 `FleetJob` 需要自行执行同等约束。
@@ -105,6 +128,18 @@ pub struct TaskGuidance {
     pub stop_when: Vec<String>,
 }
 
+impl TaskSpec {
+    /// 归一化后的 workspace 标签：去首尾空白，空值落到 [`DEFAULT_WORKSPACE`]。
+    pub fn workspace_label(&self) -> &str {
+        let trimmed = self.workspace.trim();
+        if trimmed.is_empty() {
+            DEFAULT_WORKSPACE
+        } else {
+            trimmed
+        }
+    }
+}
+
 impl Default for TaskSpec {
     fn default() -> Self {
         Self {
@@ -114,6 +149,7 @@ impl Default for TaskSpec {
                 priority: 0,
                 deps: Vec::new(),
             },
+            workspace: DEFAULT_WORKSPACE.to_string(),
             resolves: Vec::new(),
             produces: EvidenceSpec::default(),
             effects: Vec::new(),

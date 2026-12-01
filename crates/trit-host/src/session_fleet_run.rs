@@ -13,8 +13,9 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use trit_orch::{
-    CancelToken, Dependency, FailureKind, FleetConfig, FleetInput, FleetJobError, FleetOutput,
-    Plan, Task, TaskGuidance, TaskSpec, Ternary, TokenUsage, execute_with_handoff,
+    CancelToken, DEFAULT_WORKSPACE, Dependency, FailureKind, FleetConfig, FleetInput,
+    FleetJobError, FleetOutput, Plan, Task, TaskGuidance, TaskSpec, Ternary, TokenUsage,
+    execute_with_handoff,
 };
 
 use crate::cost::{self, BudgetAlert, CostEstimate, PriceTable};
@@ -97,6 +98,10 @@ pub fn build_plan(report: &SessionFleetReport) -> Result<Plan, AgentError> {
                     })
                     .collect(),
             },
+            workspace: task
+                .workspace
+                .clone()
+                .unwrap_or_else(|| DEFAULT_WORKSPACE.to_string()),
             guidance: TaskGuidance {
                 objective: task.task.clone(),
                 ..TaskGuidance::default()
@@ -301,6 +306,7 @@ fn execute_once(
         .filter_map(|task| {
             task.workspace
                 .as_ref()
+                .filter(|workspace| !workspace.trim().is_empty())
                 .map(|workspace| (task.id.clone(), PathBuf::from(workspace)))
         })
         .collect();
@@ -533,6 +539,38 @@ mod tests {
         assert_eq!(child.task.deps[0].task, "parent");
         assert_eq!(child.task.deps[0].required, Ternary::True);
         assert_eq!(child.guidance.objective, "do child");
+    }
+
+    #[test]
+    fn plan_carries_task_workspaces() {
+        let report = SessionFleetReport {
+            schema: SESSION_FLEET_SCHEMA,
+            workers: 2,
+            tasks: vec![
+                FleetTask {
+                    id: "a".into(),
+                    task: "a".into(),
+                    deps: Vec::new(),
+                    workspace: None,
+                    parent: None,
+                    max_tokens: 0,
+                },
+                FleetTask {
+                    id: "b".into(),
+                    task: "b".into(),
+                    deps: Vec::new(),
+                    workspace: Some("/repo-b".into()),
+                    parent: None,
+                    max_tokens: 0,
+                },
+            ],
+            layers: vec![vec!["a".into(), "b".into()]],
+            skipped: Vec::new(),
+            cyclic: Vec::new(),
+        };
+        let plan = build_plan(&report).unwrap();
+        assert_eq!(plan.task("a").unwrap().workspace, DEFAULT_WORKSPACE);
+        assert_eq!(plan.task("b").unwrap().workspace, "/repo-b");
     }
 
     #[test]
