@@ -300,15 +300,78 @@ fn cycle_members_are_reported_but_acyclic_part_still_layers() {
 }
 
 #[test]
-fn budget_splits_evenly_and_floors_the_remainder() {
+fn independent_tasks_split_the_total_and_distribute_the_remainder() {
     let (scan, plan) = report(&["a", "b", "c"], Vec::new());
     let mut fleet = plan_fleet(&scan, &plan, 3);
     apply_budget(&mut fleet, 100).unwrap();
-    assert!(fleet.tasks.iter().all(|task| task.max_tokens == 33));
+    assert_eq!(
+        fleet
+            .tasks
+            .iter()
+            .map(|task| task.max_tokens)
+            .collect::<Vec<_>>(),
+        vec![34, 33, 33]
+    );
 
     let mut exact = plan_fleet(&scan, &plan, 3);
     apply_budget(&mut exact, 9).unwrap();
     assert!(exact.tasks.iter().all(|task| task.max_tokens == 3));
+}
+
+#[test]
+fn upstream_tasks_get_more_budget_than_their_dependents() {
+    let (scan, plan) = report(
+        &["a", "b", "c"],
+        vec![
+            link(LinkKind::ParentChild, "a", "b"),
+            link(LinkKind::ParentChild, "b", "c"),
+        ],
+    );
+    let mut fleet = plan_fleet(&scan, &plan, 3);
+    apply_budget(&mut fleet, 60).unwrap();
+    assert_eq!(fleet.tasks[0].max_tokens, 30);
+    assert_eq!(fleet.tasks[1].max_tokens, 20);
+    assert_eq!(fleet.tasks[2].max_tokens, 10);
+}
+
+#[test]
+fn tight_budget_still_gives_every_runnable_task_one() {
+    let (scan, plan) = report(
+        &["a", "b", "c"],
+        vec![
+            link(LinkKind::ParentChild, "a", "b"),
+            link(LinkKind::ParentChild, "b", "c"),
+        ],
+    );
+    let mut fleet = plan_fleet(&scan, &plan, 3);
+    apply_budget(&mut fleet, 3).unwrap();
+    assert!(fleet.tasks.iter().all(|task| task.max_tokens == 1));
+    assert_eq!(
+        fleet.tasks.iter().map(|task| task.max_tokens).sum::<u64>(),
+        3
+    );
+}
+
+#[test]
+fn cyclic_tasks_do_not_consume_budget() {
+    let (scan, plan) = report(
+        &["a", "b", "solo"],
+        vec![
+            link(LinkKind::ParentChild, "a", "b"),
+            link(LinkKind::ParentChild, "b", "a"),
+        ],
+    );
+    let mut fleet = plan_fleet(&scan, &plan, 2);
+    assert_eq!(fleet.layers, vec![vec!["solo".to_owned()]]);
+    apply_budget(&mut fleet, 50).unwrap();
+    let by_id: std::collections::BTreeMap<_, _> = fleet
+        .tasks
+        .iter()
+        .map(|task| (task.id.as_str(), task.max_tokens))
+        .collect();
+    assert_eq!(by_id["solo"], 50);
+    assert_eq!(by_id["a"], 0);
+    assert_eq!(by_id["b"], 0);
 }
 
 #[test]

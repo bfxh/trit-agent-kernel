@@ -125,22 +125,82 @@ pub fn plan_fleet(
     }
 }
 
-/// 把总 token 预算均分到任务；0 表示不限制。预算小于任务数时 fail closed。
+/// 按“下游依赖数”把总 token 预算分给可执行任务；0 表示不限制。
+///
+/// 先给每个可执行任务 1 份保底，保证低优先级叶子不会被饿死；剩余预算再按
+/// `1 + 传递下游数` 的权重分配，上游因为要生产 handoff 拿得更多。环里的任务
+/// 不在 `layers` 里，不参与分配；比例分配的余数按计划顺序逐个补 1，总额恰好
+/// 等于预算。预算连每任务 1 份都凑不齐时 fail closed，且不写半截预算。
 pub fn apply_budget(report: &mut SessionFleetReport, budget_tokens: u64) -> Result<(), String> {
     if budget_tokens == 0 || report.tasks.is_empty() {
         return Ok(());
     }
-    let per_task = budget_tokens / report.tasks.len() as u64;
-    if per_task == 0 {
+    let runnable: BTreeSet<String> = report.layers.iter().flatten().cloned().collect();
+    if runnable.is_empty() {
+        return Ok(());
+    }
+    let task_count = runnable.len() as u64;
+    if budget_tokens < task_count {
         return Err(format!(
-            "budget {budget_tokens} is smaller than {} tasks",
-            report.tasks.len()
+            "budget {budget_tokens} is smaller than {task_count} tasks"
         ));
     }
+    let weights = budget_weights(report, &runnable);
+    let total_weight: u64 = weights.values().sum();
+    if total_weight == 0 {
+        return Ok(());
+    }
+    // 每个任务先拿 1，剩余部分按权重比例分；用 u128 避免 budget * weight 溢出。
+    let distributable = budget_tokens - task_count;
+    let mut leftover = distributable;
     for task in &mut report.tasks {
-        task.max_tokens = per_task;
+        if let Some(weight) = weights.get(&task.id) {
+            let extra =
+                ((distributable as u128 * u128::from(*weight)) / u128::from(total_weight)) as u64;
+            task.max_tokens = 1 + extra;
+            leftover -= extra;
+        } else {
+            task.max_tokens = 0;
+        }
+    }
+    for task in &mut report.tasks {
+        if leftover == 0 {
+            break;
+        }
+        if weights.contains_key(&task.id) {
+            task.max_tokens += 1;
+            leftover -= 1;
+        }
     }
     Ok(())
+}
+
+/// 每个可执行任务的权重：1 + 它能到达的下游任务数（传递闭包）。
+fn budget_weights(
+    report: &SessionFleetReport,
+    runnable: &BTreeSet<String>,
+) -> BTreeMap<String, u64> {
+    let mut weights = BTreeMap::new();
+    for task in &report.tasks {
+        if !runnable.contains(&task.id) {
+            continue;
+        }
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![task.id.as_str()];
+        while let Some(id) = stack.pop() {
+            for other in &report.tasks {
+                if !runnable.contains(&other.id) || seen.contains(&other.id) {
+                    continue;
+                }
+                if other.deps.iter().any(|dep| dep.as_str() == id) {
+                    seen.insert(other.id.clone());
+                    stack.push(other.id.as_str());
+                }
+            }
+        }
+        weights.insert(task.id.clone(), 1 + seen.len() as u64);
+    }
+    weights
 }
 
 pub(crate) fn topological_layers(tasks: &[FleetTask]) -> (Vec<Vec<String>>, Vec<String>) {
