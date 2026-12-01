@@ -93,11 +93,17 @@ fn writes_and_shell_require_explicit_permission() {
     let error = tools
         .execute(&ToolRequest::write("w1", "write_file", "a.txt", "x"))
         .unwrap_err();
-    assert!(matches!(&error, AgentError::Tool(message) if message.contains("not allowed")));
+    assert!(
+        matches!(&error, AgentError::ToolDenied { tool, .. } if tool == "write_file"),
+        "read-only write must be a policy denial: {error:?}"
+    );
     let error = tools
         .execute(&ToolRequest::shell("s1", "echo hello"))
         .unwrap_err();
-    assert!(matches!(&error, AgentError::Tool(message) if message.contains("not allowed")));
+    assert!(
+        matches!(&error, AgentError::ToolDenied { tool, .. } if tool == "bash"),
+        "disabled shell must be a policy denial: {error:?}"
+    );
 
     let mut allowed = make_tools(&root, false, true);
     let outcome = allowed
@@ -555,7 +561,10 @@ fn local_tools_move_path_requires_two_paths_and_write() {
     let error = readonly
         .execute(&ToolRequest::move_path("m1", "a.txt", "b.txt"))
         .unwrap_err();
-    assert!(error.to_string().contains("not allowed"), "{error}");
+    assert!(
+        matches!(&error, AgentError::ToolDenied { tool, .. } if tool == "move_path"),
+        "read-only move must be a policy denial: {error:?}"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 

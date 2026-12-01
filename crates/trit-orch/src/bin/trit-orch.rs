@@ -606,6 +606,8 @@ fn run(command: &str, input: &str) -> Result<Value, trit_orch::Error> {
                 "completed": report.completed,
                 "failed": report.failed.as_ref().map(|failure| json!({
                     "task": failure.task,
+                    "kind": failure.kind.as_str(),
+                    "retryable": failure.retryable(),
                     "message": failure.message,
                 })),
                 "deferred": report.deferred,

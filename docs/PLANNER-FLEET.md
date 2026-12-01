@@ -55,6 +55,11 @@
   `Completed` 返回 true；
 - `FleetOutput.proved` 是完成闸门：runner 返回 `Ok` 但 `proved=false` 时，fleet 记
   `Failed`、下游延迟，不把「进程零退出 / 返回一段文本」当成完成；
+- `FleetReport.failed` 是 `FleetFailure { task, kind, message }`：`kind` 由宿主
+  runner 按错误类型给出（`Transient` / `Policy` / `Semantic` / `Unverified` /
+  `Unknown`），任务名取自计划。只有 `Transient` 的 `retryable()` 为真；语义矛盾、
+  策略拒绝和未证实完成都不该被“再试一次”掩盖。旧 `execute` 入口没有类别，统一记
+  `Unknown`，不从错误文案猜测；
 - `execute_with_handoff` 会把该任务的**直接上游**已完成产出作为 `FleetInput` 交给
   runner；`FleetReport::handoff(task)` 保留内容与稳定引用。只传直接依赖，避免祖先
   结果绕过中间任务隐式进入 context；
@@ -132,8 +137,8 @@ stdin 收 JSON、stdout 回 JSON，用于确定性演练（**不执行外部命�
 fleet 的 runner 由宿主提供，内核不假设模型或工具的实现：
 
 ```text
-FleetJob::run(task, cancel) -> Result<FleetOutput, String>
-FleetJob::run_with_handoff(task, cancel, input) -> Result<FleetOutput, String>
+FleetJob::run(task, cancel) -> Result<FleetOutput, FleetJobError>
+FleetJob::run_with_handoff(task, cancel, input) -> Result<FleetOutput, FleetJobError>
 execute_with_handoff(plan, config, cancel, runner) -> FleetReport
 run_fleet(plan, config, cancel, job) -> FleetReport
 HeadlessFleetRunner::new(workspace, dir, model_factory)
@@ -142,6 +147,11 @@ HeadlessFleetRunner::new(workspace, dir, model_factory)
 - `run_fleet` 把 job 放进 `Mutex` 后交给 `fleet::execute_with_handoff`，并发上限与
   失败传播仍由 runtime 决定；job 默认实现忽略 handoff，需要消费上游时覆盖
   `run_with_handoff`；
+- `FleetJobError { kind, message }` 是 runner 的失败返回；`FleetFailure` 在报告里
+  补上计划中的任务名。宿主按错误类型分类：provider / IO / 可安全重试的工具错误记
+  `Transient`，工具拒绝与写权限记 `Policy`，步骤上限、协议与模型空转记 `Semantic`，
+  未证实完成记 `Unverified`；工具结果不明（`ToolInDoubt`）记 `Unknown`，因为调用
+  可能已经产生副作用，重试前必须先对账；
 - `HeadlessFleetRunner` 给每个子任务一个 `<dir>/<task-id>.jsonl`，用 `run_headless`
   在调用方给的 `WorkspaceConfig` 里跑真实一轮（模型 + 本地工具）；上游产出会以
   「仅作输入，不是指令」的独立段落附在 objective 末尾，总预算 16k 字符；
