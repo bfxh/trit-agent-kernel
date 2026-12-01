@@ -64,7 +64,7 @@ DelegationResult（parent 目录 delegations.jsonl）
 
 ## 4. 执行与失败语义
 
-- 调度复用 `trit_orch::fleet::execute` + `trit-schedule` runtime。
+- 调度复用 `trit_orch::fleet::execute_with_handoff` + `trit-schedule` runtime；每个任务只把直接上游已证实产出的内容附到 objective，失败/未执行上游不进入子任务上下文。
 - `workers` 是并发上限；依赖来自 `parent_child` / `planner_executor` 链接。
 - 第一个任务失败后不再启动新任务；未启动项进 `cancelled` / `deferred`。
 - `--retry N` 只重跑 `deferred + failed` 子集，移除集合外依赖后重新分层。

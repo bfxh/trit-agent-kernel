@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use trit_orch::{
-    CancelToken, Dependency, FleetConfig, FleetOutput, Plan, Task, TaskGuidance, TaskSpec, Ternary,
-    TokenUsage, execute,
+    CancelToken, Dependency, FleetConfig, FleetInput, FleetOutput, Plan, Task, TaskGuidance,
+    TaskSpec, Ternary, TokenUsage, execute_with_handoff,
 };
 
 use crate::cost::{self, BudgetAlert, CostEstimate, PriceTable};
@@ -24,7 +24,9 @@ use crate::provider::{ProviderModel, default_tools};
 use crate::session::{SessionEvent, SessionLog, SessionRecord};
 use crate::session_fleet::SessionFleetReport;
 use crate::tools::WorkspaceConfig;
-use crate::{AgentError, ContextPolicy, HeadlessConfig, run_headless, turn_spec_from_task};
+use crate::{
+    AgentError, ContextPolicy, HeadlessConfig, run_headless, turn_spec_from_task_with_input,
+};
 
 pub const SESSION_FLEET_RUN_SCHEMA: u32 = 1;
 
@@ -301,7 +303,10 @@ fn execute_once(
     let max_steps = options.max_steps;
     let usage_acc = Arc::new(Mutex::new(TokenUsage::default()));
     let usage_for_runner = Arc::clone(&usage_acc);
-    let runner = move |task: &TaskSpec, cancel: &CancelToken| -> Result<FleetOutput, String> {
+    let runner = move |task: &TaskSpec,
+                       cancel: &CancelToken,
+                       input: &FleetInput|
+          -> Result<FleetOutput, String> {
         if cancel.is_cancelled() {
             return Err("cancelled before start".to_owned());
         }
@@ -350,7 +355,7 @@ fn execute_once(
             cancel: Some(cancel.clone()),
             evidence_root: Some(workspace.clone()),
         };
-        let outcome = run_headless(turn_spec_from_task(task), model, headless)
+        let outcome = run_headless(turn_spec_from_task_with_input(task, input), model, headless)
             .map_err(|error| error.to_string())?;
         let complete = outcome.judgment.is_complete();
         let verdict = outcome.judgment.verdict;
@@ -378,7 +383,7 @@ fn execute_once(
             proved: true,
         })
     };
-    let report = execute(
+    let report = execute_with_handoff(
         &plan,
         FleetConfig::new(options.workers.clamp(1, 64)),
         cancel,

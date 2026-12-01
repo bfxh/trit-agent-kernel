@@ -80,7 +80,9 @@ pub use evidence_writeback::{
     DeferredWriteback, EvidenceWritebackDeferReason, EvidenceWritebackReport,
     writeback_obligation_evidence,
 };
-pub use fleet::{FleetConfig, FleetOutput, FleetReport, execute};
+pub use fleet::{
+    FleetArtifact, FleetConfig, FleetInput, FleetOutput, FleetReport, execute, execute_with_handoff,
+};
 pub use flip_rates::{FlipPrior, FlipRates, ScorePolicy};
 pub use guidance::guidance_from_text;
 pub use intervention::{

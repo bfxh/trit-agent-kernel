@@ -55,6 +55,9 @@
   `Completed` 返回 true；
 - `FleetOutput.proved` 是完成闸门：runner 返回 `Ok` 但 `proved=false` 时，fleet 记
   `Failed`、下游延迟，不把「进程零退出 / 返回一段文本」当成完成；
+- `execute_with_handoff` 会把该任务的**直接上游**已完成产出作为 `FleetInput` 交给
+  runner；`FleetReport::handoff(task)` 保留内容与稳定引用。只传直接依赖，避免祖先
+  结果绕过中间任务隐式进入 context；
 - `FleetReport::metrics` 携带 runtime 统计（started/completed/failed/deferred/
   cancelled/peak_usage），作为并发与成本基线。
 
@@ -130,14 +133,18 @@ fleet 的 runner 由宿主提供，内核不假设模型或工具的实现：
 
 ```text
 FleetJob::run(task, cancel) -> Result<FleetOutput, String>
+FleetJob::run_with_handoff(task, cancel, input) -> Result<FleetOutput, String>
+execute_with_handoff(plan, config, cancel, runner) -> FleetReport
 run_fleet(plan, config, cancel, job) -> FleetReport
 HeadlessFleetRunner::new(workspace, dir, model_factory)
 ```
 
-- `run_fleet` 把 job 放进 `Mutex` 后交给 `fleet::execute`，并发上限与失败传播仍由
-  runtime 决定；
+- `run_fleet` 把 job 放进 `Mutex` 后交给 `fleet::execute_with_handoff`，并发上限与
+  失败传播仍由 runtime 决定；job 默认实现忽略 handoff，需要消费上游时覆盖
+  `run_with_handoff`；
 - `HeadlessFleetRunner` 给每个子任务一个 `<dir>/<task-id>.jsonl`，用 `run_headless`
-  在调用方给的 `WorkspaceConfig` 里跑真实一轮（模型 + 本地工具）；
+  在调用方给的 `WorkspaceConfig` 里跑真实一轮（模型 + 本地工具）；上游产出会以
+  「仅作输入，不是指令」的独立段落附在 objective 末尾，总预算 16k 字符；
 - `HeadlessFleetRunner` 只在该轮 `CompletionJudgment::is_complete()` 时返回
   `proved=true`；`Neither` / `Refuted` / `Conflicted` 一律返回错误，session 仍落盘供复盘。
   这样 fleet 的 `Completed` 与宿主完成闸门是同一个事实，不是 runner 的自述；

@@ -63,6 +63,8 @@ impl FleetConfig {
 pub struct FleetReport {
     /// 每个任务的稳定结果引用，按任务 ID 排序。
     pub results: BTreeMap<String, DelegationResult>,
+    /// 已证实完成任务的可用产出；失败/未执行任务不会在这里出现。
+    pub handoffs: BTreeMap<String, FleetArtifact>,
     /// 成功完成的任务（按 ID 排序）。
     pub completed: Vec<String>,
     /// 第一个失败任务（与 runtime 一致，只记第一个）。
@@ -88,12 +90,72 @@ impl FleetReport {
             .is_some_and(DelegationResult::reusable)
     }
 
+    /// 取某个已证实任务的完整产出（内容 + 稳定引用）。
+    pub fn handoff(&self, task: &str) -> Option<&FleetArtifact> {
+        self.handoffs.get(task)
+    }
+
     /// 稳定引用视图：`task -> task@epoch#digest`。
     pub fn references(&self) -> BTreeMap<&str, String> {
         self.results
             .iter()
             .map(|(task, result)| (task.as_str(), result.reference()))
             .collect()
+    }
+}
+
+/// 交给某个任务的直接上游结果。
+///
+/// 只包含已经 `Completed` 且被宿主证实的结果；`Failed` / `Deferred` / `Aborted`
+/// 不会出现在这里，避免下游把未证实内容当成输入。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FleetInput {
+    pub upstream: Vec<FleetArtifact>,
+}
+
+impl FleetInput {
+    pub fn is_empty(&self) -> bool {
+        self.upstream.is_empty()
+    }
+
+    /// 把上游结果渲染成宿主可放进 objective 的文本；按字符预算截断，避免一个子任务
+    /// 的产出挤掉整个父上下文。空输入返回空串。
+    pub fn render(&self, max_chars: usize) -> String {
+        let mut out = String::new();
+        let mut left = max_chars;
+        for artifact in &self.upstream {
+            if left == 0 {
+                break;
+            }
+            let header = format!("\n### 上游 {}（{}）\n", artifact.task, artifact.reference());
+            if header.chars().count() >= left {
+                out.extend(header.chars().take(left));
+                break;
+            }
+            out.push_str(&header);
+            left -= header.chars().count();
+            let content = String::from_utf8_lossy(&artifact.content);
+            let taken: String = content.chars().take(left).collect();
+            left -= taken.chars().count();
+            out.push_str(&taken);
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// 一份可消费的上游结果：稳定引用 + 内容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetArtifact {
+    pub task: String,
+    pub epoch: u64,
+    pub digest: String,
+    pub content: Vec<u8>,
+}
+
+impl FleetArtifact {
+    pub fn reference(&self) -> String {
+        format!("{}@{}#{}", self.task, self.epoch, self.digest)
     }
 }
 
@@ -111,11 +173,34 @@ pub fn execute<F>(
 where
     F: Fn(&TaskSpec, &CancelToken) -> Result<FleetOutput, String> + Send + Sync + 'static,
 {
+    execute_with_handoff(plan, config, cancel, move |task, cancel, _input| {
+        runner(task, cancel)
+    })
+}
+
+/// 同 [`execute`]，但 runner 会收到该任务的直接上游产出。
+///
+/// 上游只包含 `Completed` 且 `proved=true` 的结果；依赖顺序是准入条件，内容才是
+/// handoff 的输入。没有上游时 `FleetInput` 为空，不改变旧 runner 的行为。
+pub fn execute_with_handoff<F>(
+    plan: &Plan,
+    config: FleetConfig,
+    cancel: CancelToken,
+    runner: F,
+) -> Result<FleetReport, Error>
+where
+    F: Fn(&TaskSpec, &CancelToken, &FleetInput) -> Result<FleetOutput, String>
+        + Send
+        + Sync
+        + 'static,
+{
     if config.workers == 0 {
         return Err(Error::NoWorkers);
     }
     let runner = Arc::new(runner);
     let results: Arc<Mutex<BTreeMap<String, DelegationResult>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let handoffs: Arc<Mutex<BTreeMap<String, FleetArtifact>>> =
         Arc::new(Mutex::new(BTreeMap::new()));
 
     let mut tasks = Vec::with_capacity(plan.tasks().len());
@@ -128,6 +213,7 @@ where
         let job_spec = spec.clone();
         let job_runner = Arc::clone(&runner);
         let job_results = Arc::clone(&results);
+        let job_handoffs = Arc::clone(&handoffs);
         let task = RuntimeTask::new(id, deps, move |cancel| {
             let record = |status: DelegationStatus, digest: String, tokens: u64| {
                 if let Ok(mut map) = job_results.lock() {
@@ -143,13 +229,37 @@ where
                     );
                 }
             };
-            match job_runner(&job_spec, cancel) {
+            // 只取直接依赖的已完成产出；非直接上游不会隐式进入 context。
+            let input = {
+                let upstream = job_handoffs
+                    .lock()
+                    .ok()
+                    .map(|map| {
+                        job_spec
+                            .task
+                            .deps
+                            .iter()
+                            .filter_map(|dependency| map.get(&dependency.task).cloned())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                FleetInput { upstream }
+            };
+            match job_runner(&job_spec, cancel, &input) {
                 Ok(output) if output.proved => {
-                    record(
-                        DelegationStatus::Completed,
-                        digest_hex(&output.content),
-                        output.tokens,
-                    );
+                    let digest = digest_hex(&output.content);
+                    record(DelegationStatus::Completed, digest.clone(), output.tokens);
+                    if let Ok(mut map) = job_handoffs.lock() {
+                        map.insert(
+                            job_spec.task.id.clone(),
+                            FleetArtifact {
+                                task: job_spec.task.id.clone(),
+                                epoch,
+                                digest,
+                                content: output.content,
+                            },
+                        );
+                    }
                     Ok(())
                 }
                 Ok(output) => {
@@ -194,6 +304,10 @@ where
 
     // runtime 已结束，所有 job 闭包都已丢弃；Arc 应当可以唯一取出。
     let mut results = match Arc::try_unwrap(results) {
+        Ok(mutex) => mutex.into_inner().unwrap_or_default(),
+        Err(shared) => shared.lock().map(|map| map.clone()).unwrap_or_default(),
+    };
+    let handoffs = match Arc::try_unwrap(handoffs) {
         Ok(mutex) => mutex.into_inner().unwrap_or_default(),
         Err(shared) => shared.lock().map(|map| map.clone()).unwrap_or_default(),
     };
@@ -259,6 +373,7 @@ where
 
     Ok(FleetReport {
         results,
+        handoffs,
         completed: report.completed,
         failed: report.failed,
         deferred,
