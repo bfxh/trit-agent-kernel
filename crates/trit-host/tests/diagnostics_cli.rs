@@ -264,7 +264,12 @@ fn live_mcp_probe_collects_redacted_stderr() {
     let line = format!("leaked {workspace} token=abcdef123456 Bearer sk-live-abcdef123456");
     #[cfg(windows)]
     let (program, script) = (
-        "cmd",
+        // 用 COMSPEC 的绝对路径，避免测试在 MSYS 环境下把 `/c/...` 形式的
+        // PATH 交给 Windows `CreateProcess` 后解析不到 `cmd`。
+        std::env::var("COMSPEC")
+            .ok()
+            .filter(|path| std::path::Path::new(path).is_file())
+            .unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".to_owned()),
         format!("echo {line} 1>&2 & ping -n 3 127.0.0.1 >nul"),
     );
     #[cfg(not(windows))]
@@ -272,7 +277,7 @@ fn live_mcp_probe_collects_redacted_stderr() {
 
     let extra = vec![
         "--live-mcp",
-        program,
+        program.as_str(),
         "--live-mcp-arg",
         if cfg!(windows) { "/C" } else { "-c" },
         "--live-mcp-arg",
