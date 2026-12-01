@@ -414,7 +414,33 @@ fn normalize_write_path(raw: &str, task: &str) -> Result<String, Error> {
     Ok(parts.join("/"))
 }
 
-/// 拒绝“可并发且写同一路径”的任务组合。
+/// 判断 `child` 是否等于 `parent`，或位于 `parent` 的子树内。
+///
+/// 写集按路径组件比较：`out` 覆盖 `out/x`，但不会覆盖 `out2/x`；
+/// 这样做的代价是把 `out` 当成目录，即使它实际是文件也按更保守的方式处理。
+fn write_path_is_at_or_below(parent: &str, child: &str) -> bool {
+    child == parent
+        || child
+            .strip_prefix(parent)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// 返回两个写集里第一对重叠路径中更具体的那一条，供错误信息定位。
+fn overlapping_write_path<'a>(left: &'a [String], right: &'a [String]) -> Option<&'a str> {
+    for left_path in left {
+        for right_path in right {
+            if write_path_is_at_or_below(left_path, right_path) {
+                return Some(right_path);
+            }
+            if write_path_is_at_or_below(right_path, left_path) {
+                return Some(left_path);
+            }
+        }
+    }
+    None
+}
+
+/// 拒绝“可并发且写同一路径或重叠子树”的任务组合。
 ///
 /// 只有 `required=True` 或 `Unknown` 的依赖会阻止下游启动；`required=False`
 /// 的依赖不构成执行顺序，因此不能用来给同一个路径“排队”。有真实先后关系的
@@ -445,15 +471,9 @@ fn validate_write_conflicts(tasks: &[TaskSpec]) -> Result<(), Error> {
             if ancestors[right].contains(&left) || ancestors[left].contains(&right) {
                 continue;
             }
-            let left_paths: BTreeSet<&str> =
-                tasks[left].writes.iter().map(String::as_str).collect();
-            if let Some(path) = tasks[right]
-                .writes
-                .iter()
-                .find(|path| left_paths.contains(path.as_str()))
-            {
+            if let Some(path) = overlapping_write_path(&tasks[left].writes, &tasks[right].writes) {
                 return Err(Error::WriteConflict {
-                    path: path.clone(),
+                    path: path.to_string(),
                     first: tasks[left].task.id.clone(),
                     second: tasks[right].task.id.clone(),
                 });

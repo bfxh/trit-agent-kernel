@@ -43,6 +43,83 @@ fn concurrent_tasks_writing_the_same_path_are_rejected() {
 }
 
 #[test]
+fn concurrent_tasks_writing_a_directory_and_its_child_are_rejected() {
+    let error = Plan::new(
+        1,
+        vec![
+            spec("a", &["out"], vec![]),
+            spec("b", &["out/file.txt"], vec![]),
+        ],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::WriteConflict { ref path, ref first, ref second }
+                if path == "out/file.txt" && first == "a" && second == "b"
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn concurrent_tasks_writing_a_child_before_the_directory_are_rejected() {
+    let error = Plan::new(
+        1,
+        vec![
+            spec("a", &["out/file.txt"], vec![]),
+            spec("b", &["out"], vec![]),
+        ],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, Error::WriteConflict { ref path, .. } if path == "out/file.txt"),
+        "{error}"
+    );
+}
+
+#[test]
+fn path_prefix_without_a_component_boundary_is_not_a_conflict() {
+    let plan = Plan::new(
+        1,
+        vec![
+            spec("a", &["out"], vec![]),
+            spec("b", &["out2/file.txt"], vec![]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(plan.task("b").unwrap().writes, vec!["out2/file.txt"]);
+}
+
+#[test]
+fn concurrent_tasks_writing_sibling_paths_are_allowed() {
+    let plan = Plan::new(
+        1,
+        vec![
+            spec("a", &["out/a.txt"], vec![]),
+            spec("b", &["out/b.txt"], vec![]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(plan.task("a").unwrap().writes, vec!["out/a.txt"]);
+    assert_eq!(plan.task("b").unwrap().writes, vec!["out/b.txt"]);
+}
+
+#[test]
+fn dependent_tasks_may_write_overlapping_scopes() {
+    let plan = Plan::new(
+        1,
+        vec![
+            spec("a", &["out"], vec![]),
+            spec("b", &["out/file.txt"], vec![after("a")]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(plan.task("a").unwrap().writes, vec!["out"]);
+    assert_eq!(plan.task("b").unwrap().writes, vec!["out/file.txt"]);
+}
+
+#[test]
 fn optional_dependency_does_not_order_writes() {
     let optional = Dependency {
         task: "a".into(),
