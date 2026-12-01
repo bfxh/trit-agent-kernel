@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use trit_orch::{
     CancelToken, FailureKind, FleetConfig, FleetInput, FleetJobError, FleetOutput, FleetReport,
-    Plan, TaskSpec, execute_with_handoff,
+    OutputFormat, Plan, TaskSpec, execute_with_handoff,
 };
 use trit_reasonix::TurnSpec;
 
@@ -173,21 +173,48 @@ where
             .usage
             .total()
             .map_err(|error| FleetJobError::semantic(format!("token usage: {error}")))?;
-        let content = outcome.render_markdown().into_bytes();
         Ok(FleetOutput {
-            content,
+            content: output_content(task, &outcome),
             tokens,
             proved: true,
         })
     }
 }
 
+/// 按任务声明的输出契约选择交付内容。
+///
+/// 声明 JSON 时只交付最后一轮的自然语言回复，不把 Markdown 包装混进去；没有
+/// 回复就是空串，随后会被契约校验拒绝。未声明 JSON 时保留完整 Markdown 结果。
+pub(crate) fn output_content(task: &TaskSpec, outcome: &crate::TurnOutcome) -> Vec<u8> {
+    if task
+        .output
+        .as_ref()
+        .is_some_and(|contract| contract.format == OutputFormat::Json)
+    {
+        outcome.text.clone().unwrap_or_default().into_bytes()
+    } else {
+        outcome.render_markdown().into_bytes()
+    }
+}
+
 /// 把任务定义映射成一轮执行：目标、约束、停止条件来自 `guidance`，
-/// 断言下限来自 `produces`，预算来自 `max_tokens`。
+/// 断言下限来自 `produces`，预算来自 `max_tokens`；声明了输出契约时追加到 objective。
 pub fn turn_spec_from_task(task: &TaskSpec) -> TurnSpec {
+    let mut objective = task.guidance.objective.clone();
+    if let Some(contract) = &task.output {
+        objective.push_str("\n\n## 输出契约（宿主机械校验）\n格式：");
+        objective.push_str(match contract.format {
+            OutputFormat::Text => "非空文本",
+            OutputFormat::Json => "单个合法 JSON 值，不要代码块围栏或解释文字",
+        });
+        if contract.max_bytes > 0 {
+            objective.push_str(&format!("；字节上限：{}", contract.max_bytes));
+        }
+        objective.push('\n');
+    }
     TurnSpec {
         task: task.task.id.clone(),
-        objective: task.guidance.objective.clone(),
+        objective,
         constraints: task.guidance.constraints.clone(),
         stop_when: task.guidance.stop_when.clone(),
         min_assertions: task.produces.min_assertions,

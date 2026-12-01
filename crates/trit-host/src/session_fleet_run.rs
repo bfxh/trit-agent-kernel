@@ -396,7 +396,7 @@ fn execute_once(
             )));
         }
         Ok(FleetOutput {
-            content: outcome.render_markdown().into_bytes(),
+            content: crate::fleet_runner::output_content(task, &outcome),
             tokens,
             proved: true,
         })

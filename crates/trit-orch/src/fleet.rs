@@ -21,7 +21,10 @@ use trit_schedule::runtime::{
     CancelToken, RuntimeConfig, RuntimeMetrics, RuntimeTask, run_with_config,
 };
 
-use crate::{DelegationResult, DelegationStatus, Error, Plan, Resources, TaskSpec, digest_hex};
+use crate::{
+    DelegationResult, DelegationStatus, Error, OutputContract, Plan, Resources, TaskSpec,
+    digest_hex,
+};
 
 /// 失败的处置类别。
 ///
@@ -249,6 +252,8 @@ pub struct FleetArtifact {
     pub epoch: u64,
     pub digest: String,
     pub content: Vec<u8>,
+    /// 产出提交时声明的输出契约；下游可据此决定按文本还是 JSON 解析。
+    pub contract: Option<OutputContract>,
 }
 
 impl FleetArtifact {
@@ -353,6 +358,26 @@ where
             };
             match job_runner(&job_spec, cancel, &input) {
                 Ok(output) if output.proved => {
+                    if let Some(contract) = &job_spec.output {
+                        match contract.validate(&output.content) {
+                            Ok(()) => {}
+                            Err(reason) => {
+                                let failure = FleetJobError::semantic(format!(
+                                    "输出契约未通过（{}）: {reason}",
+                                    job_spec.task.id
+                                ));
+                                remember_failure(&failure);
+                                record(
+                                    DelegationStatus::Failed {
+                                        message: failure.message.clone(),
+                                    },
+                                    digest_hex(failure.message.as_bytes()),
+                                    output.tokens,
+                                );
+                                return Err(failure.message);
+                            }
+                        }
+                    }
                     let digest = digest_hex(&output.content);
                     record(DelegationStatus::Completed, digest.clone(), output.tokens);
                     if let Ok(mut map) = job_handoffs.lock() {
@@ -363,6 +388,7 @@ where
                                 epoch,
                                 digest,
                                 content: output.content,
+                                contract: job_spec.output.clone(),
                             },
                         );
                     }

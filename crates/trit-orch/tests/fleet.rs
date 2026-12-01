@@ -9,7 +9,8 @@ use std::time::Duration;
 use trit_core::value::Ternary;
 use trit_orch::{
     DelegationStatus, Dependency, FailureKind, FleetArtifact, FleetConfig, FleetInput,
-    FleetJobError, FleetOutput, Plan, Task, TaskSpec, execute, execute_with_handoff,
+    FleetJobError, FleetOutput, OutputContract, OutputFormat, Plan, Task, TaskSpec, execute,
+    execute_with_handoff,
 };
 use trit_schedule::runtime::CancelToken;
 
@@ -129,12 +130,112 @@ fn handoff_render_is_budgeted() {
             epoch: 0,
             digest: "d".into(),
             content: "x".repeat(100).into_bytes(),
+            contract: None,
         }],
     };
     let rendered = input.render(10);
     assert_eq!(rendered.chars().count(), 10);
     assert!(!rendered.contains(&"x".repeat(5)));
     assert!(rendered.starts_with("\n### 上游"));
+}
+
+#[test]
+fn output_contract_rejects_malformed_json_before_handoff() {
+    let mut producer = spec("a", vec![]);
+    producer.output = Some(OutputContract {
+        format: OutputFormat::Json,
+        max_bytes: 256,
+    });
+    let plan = Plan::new(9, vec![producer, spec("b", vec![required("a")])]).unwrap();
+    let report = execute_with_handoff(
+        &plan,
+        FleetConfig::new(2),
+        CancelToken::new(),
+        |task: &TaskSpec, _cancel, _input| {
+            if task.task.id == "a" {
+                Ok(FleetOutput {
+                    content: b"not json".to_vec(),
+                    tokens: 1,
+                    proved: true,
+                })
+            } else {
+                Ok(FleetOutput {
+                    content: b"should not run".to_vec(),
+                    tokens: 1,
+                    proved: true,
+                })
+            }
+        },
+    )
+    .unwrap();
+
+    assert!(report.completed.is_empty());
+    assert!(report.handoff("a").is_none());
+    assert!(report.handoff("b").is_none());
+    let failure = report.failed.expect("契约失败必须进入报告");
+    assert_eq!(failure.task, "a");
+    assert_eq!(failure.kind, FailureKind::Semantic);
+    assert!(failure.message.contains("JSON"), "{}", failure.message);
+}
+
+#[test]
+fn output_contract_enforces_the_byte_limit() {
+    let mut producer = spec("a", vec![]);
+    producer.output = Some(OutputContract {
+        format: OutputFormat::Text,
+        max_bytes: 4,
+    });
+    let plan = Plan::new(11, vec![producer]).unwrap();
+    let report = execute_with_handoff(
+        &plan,
+        FleetConfig::new(1),
+        CancelToken::new(),
+        |_task: &TaskSpec, _cancel, _input| {
+            Ok(FleetOutput {
+                content: b"12345".to_vec(),
+                tokens: 1,
+                proved: true,
+            })
+        },
+    )
+    .unwrap();
+
+    let failure = report.failed.expect("超限必须进入报告");
+    assert_eq!(failure.kind, FailureKind::Semantic);
+    assert!(failure.message.contains("超过上限"), "{}", failure.message);
+}
+
+#[test]
+fn output_contract_is_carried_into_handoff() {
+    let mut producer = spec("a", vec![]);
+    let contract = OutputContract {
+        format: OutputFormat::Json,
+        max_bytes: 256,
+    };
+    producer.output = Some(contract.clone());
+    let plan = Plan::new(10, vec![producer, spec("b", vec![required("a")])]).unwrap();
+    let report = execute_with_handoff(
+        &plan,
+        FleetConfig::new(2),
+        CancelToken::new(),
+        |task: &TaskSpec, _cancel, _input| {
+            let content = if task.task.id == "a" {
+                br#"{"answer":42}"#.to_vec()
+            } else {
+                b"done".to_vec()
+            };
+            Ok(FleetOutput {
+                content,
+                tokens: 1,
+                proved: true,
+            })
+        },
+    )
+    .unwrap();
+
+    let artifact = report.handoff("a").expect("合法 JSON 应进入 handoff");
+    assert_eq!(artifact.contract, Some(contract));
+    assert_eq!(artifact.content, br#"{"answer":42}"#);
 }
 
 #[test]
