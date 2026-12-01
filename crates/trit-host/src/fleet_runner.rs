@@ -9,9 +9,8 @@
 //! - 写权限仍由 `WorkspaceConfig`（`allow_write`）与可选 `WriteGuard` 约束，
 //!   与单任务 headless 路径完全一致，不存在“fleet 偷偷放宽权限”的旁路。
 //!
-//! 并发语义：`run_fleet` 把 job 放进 `Mutex` 后交给 runtime 的 worker。runtime 的
-//! worker 数决定“谁先开始”，实际执行是否安全并发由宿主决定；需要真并发时，宿主
-//! 在 `FleetJob::run` 内部自行分片。
+//! 并发语义：`run_fleet` 只把 job 的共享引用交给 runtime 的 worker，不再串行化
+//! 调用；`FleetJob` 必须是 `Sync`，内部可变状态由实现自己用锁或分片保护。
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -29,15 +28,17 @@ use crate::{AgentError, ContextPolicy, HeadlessConfig, Model, run_headless};
 const HANDOFF_BUDGET_CHARS: usize = 16_000;
 
 /// 宿主实现的子任务执行动作。
-pub trait FleetJob: Send {
+pub trait FleetJob: Send + Sync {
     /// 执行一个子任务；`Ok` 内容会成为稳定引用，`Err` 带类别说明会进入失败传播。
-    fn run(&mut self, task: &TaskSpec, cancel: &CancelToken) -> Result<FleetOutput, FleetJobError>;
+    ///
+    /// 多个 worker 会同时调用本方法；实现需要自己保证内部状态可并发访问。
+    fn run(&self, task: &TaskSpec, cancel: &CancelToken) -> Result<FleetOutput, FleetJobError>;
 
     /// 同 [`FleetJob::run`]，但带有直接上游产出。
     ///
     /// 默认实现忽略上游，保持旧 job 的行为；需要消费 handoff 的 job 覆盖它。
     fn run_with_handoff(
-        &mut self,
+        &self,
         task: &TaskSpec,
         cancel: &CancelToken,
         _input: &FleetInput,
@@ -48,8 +49,8 @@ pub trait FleetJob: Send {
 
 /// 用宿主 job 执行 fleet。
 ///
-/// job 在 `Mutex` 后串行化，避免宿主动作被多个 worker 同时调用而互相踩踏；
-/// 真正的并行由宿主在 `FleetJob::run` 内部决定。
+/// worker 直接并发调用同一个 job 的 `&self` 方法，不再经过全局 `Mutex`；
+/// job 需要的内部可变状态由 `FleetJob` 实现自行保护。
 pub fn run_fleet<J>(
     plan: &Plan,
     config: FleetConfig,
@@ -59,10 +60,9 @@ pub fn run_fleet<J>(
 where
     J: FleetJob + 'static,
 {
-    let job = Arc::new(Mutex::new(job));
-    let runner = move |task: &TaskSpec, cancel: &CancelToken, input: &FleetInput| match job.lock() {
-        Ok(mut job) => job.run_with_handoff(task, cancel, input),
-        Err(_) => Err(FleetJobError::unknown("fleet job lock poisoned")),
+    let job = Arc::new(job);
+    let runner = move |task: &TaskSpec, cancel: &CancelToken, input: &FleetInput| {
+        job.run_with_handoff(task, cancel, input)
     };
     execute_with_handoff(plan, config, cancel, runner).map_err(AgentError::from)
 }
@@ -106,7 +106,7 @@ pub struct HeadlessFleetRunner<F> {
     workspace: WorkspaceConfig,
     dir: PathBuf,
     max_steps: usize,
-    model: F,
+    model: Mutex<F>,
 }
 
 impl<F> HeadlessFleetRunner<F> {
@@ -116,7 +116,7 @@ impl<F> HeadlessFleetRunner<F> {
             workspace,
             dir: dir.into(),
             max_steps: 20,
-            model,
+            model: Mutex::new(model),
         }
     }
 
@@ -131,12 +131,12 @@ where
     M: Model,
     F: FnMut(&TaskSpec) -> M + Send,
 {
-    fn run(&mut self, task: &TaskSpec, cancel: &CancelToken) -> Result<FleetOutput, FleetJobError> {
+    fn run(&self, task: &TaskSpec, cancel: &CancelToken) -> Result<FleetOutput, FleetJobError> {
         self.run_with_handoff(task, cancel, &FleetInput::default())
     }
 
     fn run_with_handoff(
-        &mut self,
+        &self,
         task: &TaskSpec,
         _cancel: &CancelToken,
         input: &FleetInput,
@@ -155,12 +155,14 @@ where
             cancel: None,
             evidence_root: Some(self.workspace.root.clone()),
         };
-        let outcome = run_headless(
-            turn_spec_from_task_with_input(task, input),
-            (self.model)(task),
-            config,
-        )
-        .map_err(fleet_error_from_agent)?;
+        let mut factory = self
+            .model
+            .lock()
+            .map_err(|_| FleetJobError::unknown("fleet model factory lock poisoned"))?;
+        let model = (*factory)(task);
+        drop(factory);
+        let outcome = run_headless(turn_spec_from_task_with_input(task, input), model, config)
+            .map_err(fleet_error_from_agent)?;
         if !outcome.judgment.is_complete() {
             return Err(FleetJobError::unverified(format!(
                 "subtask ended without host-proved completion: {:?} / {:?}",

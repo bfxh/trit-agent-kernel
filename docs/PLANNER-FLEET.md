@@ -148,14 +148,17 @@ run_fleet(plan, config, cancel, job) -> FleetReport
 HeadlessFleetRunner::new(workspace, dir, model_factory)
 ```
 
-- `run_fleet` 把 job 放进 `Mutex` 后交给 `fleet::execute_with_handoff`，并发上限与
-  失败传播仍由 runtime 决定；job 默认实现忽略 handoff，需要消费上游时覆盖
-  `run_with_handoff`；
+- `run_fleet` 把 job 的共享引用直接交给 `fleet::execute_with_handoff`，worker 会
+  并发调用 `&self` 方法；`FleetJob` 因此要求 `Send + Sync`，内部可变状态由实现自己
+  保护。并发上限与失败传播仍由 runtime 决定；job 默认实现忽略 handoff，需要消费
+  上游时覆盖 `run_with_handoff`；
 - `FleetJobError { kind, message }` 是 runner 的失败返回；`FleetFailure` 在报告里
   补上计划中的任务名。宿主按错误类型分类：provider / IO / 可安全重试的工具错误记
   `Transient`，工具拒绝与写权限记 `Policy`，步骤上限、协议与模型空转记 `Semantic`，
   未证实完成记 `Unverified`；工具结果不明（`ToolInDoubt`）记 `Unknown`，因为调用
   可能已经产生副作用，重试前必须先对账；
+- `HeadlessFleetRunner` 的模型工厂放在 `Mutex` 后：每个 worker 只在取模型时短暂
+  互斥，随后各自拥有独立模型并并发执行；
 - `HeadlessFleetRunner` 给每个子任务一个 `<dir>/<task-id>.jsonl`，用 `run_headless`
   在调用方给的 `WorkspaceConfig` 里跑真实一轮（模型 + 本地工具）；上游产出会以
   「仅作输入，不是指令」的独立段落附在 objective 末尾，总预算 16k 字符；
