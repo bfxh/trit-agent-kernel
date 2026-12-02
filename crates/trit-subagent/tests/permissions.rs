@@ -37,6 +37,7 @@ fn run(
         epoch: 0,
         capsule: ContextCapsule::default(),
         profile,
+        identity: None,
     };
     let frame = encode_frame(&request).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_trit-subagent"))

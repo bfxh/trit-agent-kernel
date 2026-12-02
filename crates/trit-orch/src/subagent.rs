@@ -22,6 +22,66 @@ use crate::{
 /// 单帧上限：8 MiB。超过即拒绝，避免畸形长度前缀导致的内存放大。
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
+/// 子 agent 的结构化身份；旧节点可以不带这个字段。
+///
+/// `agent_id` 是 16 位十六进制全局 ID（和 `trit-host` 的 64 位 AgentId 同布局），
+/// `parent_id` 是父节点 ID，`depth` 是相对主节点的层数，`tier` 是 `main` /
+/// `strong` / `weak` / `interaction`。这层只做格式校验，不解释机器号或权限。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentIdentity {
+    /// 16 位十六进制全局 AgentId。
+    pub agent_id: String,
+    /// 父节点 AgentId；根节点可省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// 相对主节点的层数。
+    #[serde(default)]
+    pub depth: u32,
+    /// 模型档位：`main` / `strong` / `weak` / `interaction`。
+    #[serde(default = "default_subagent_tier")]
+    pub tier: String,
+}
+
+fn default_subagent_tier() -> String {
+    "strong".into()
+}
+
+impl SubagentIdentity {
+    /// 校验 ID 格式、父 ID、层数与档位；不通过时返回协议错误。
+    pub fn validate(&self) -> Result<(), Error> {
+        if !is_hex_id(&self.agent_id) {
+            return Err(Error::SubagentProtocol {
+                message: format!("agent_id must be 16 hex digits: {}", self.agent_id),
+            });
+        }
+        if let Some(parent) = self.parent_id.as_deref() {
+            if !is_hex_id(parent) {
+                return Err(Error::SubagentProtocol {
+                    message: format!("parent_id must be 16 hex digits: {parent}"),
+                });
+            }
+        }
+        if self.depth > 64 {
+            return Err(Error::SubagentProtocol {
+                message: format!("agent depth {} exceeds 64", self.depth),
+            });
+        }
+        if !matches!(
+            self.tier.as_str(),
+            "main" | "strong" | "weak" | "interaction"
+        ) {
+            return Err(Error::SubagentProtocol {
+                message: format!("unknown agent tier: {}", self.tier),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn is_hex_id(value: &str) -> bool {
+    value.len() == 16 && value.chars().all(|ch| ch.is_ascii_hexdigit())
+}
+
 /// 宿主发给子 agent 的请求帧。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentRequest {
@@ -34,6 +94,9 @@ pub struct SubagentRequest {
     pub capsule: ContextCapsule,
     /// 子 agent 的权限契约。
     pub profile: SubagentProfile,
+    /// 可选的结构化身份；旧节点不带该字段时保持 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<SubagentIdentity>,
 }
 
 impl SubagentRequest {
@@ -43,7 +106,14 @@ impl SubagentRequest {
             epoch: task.epoch,
             capsule,
             profile,
+            identity: None,
         }
+    }
+
+    /// 附加结构化身份；调用方应先 [`SubagentIdentity::validate`]。
+    pub fn with_identity(mut self, identity: SubagentIdentity) -> Self {
+        self.identity = Some(identity);
+        self
     }
 }
 

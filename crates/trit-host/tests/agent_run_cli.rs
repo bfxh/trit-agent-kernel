@@ -104,6 +104,11 @@ fn dry_run_expands_tasks_without_contacting_machines() {
     assert_eq!(tasks.len(), 3);
     assert_eq!(tasks[0]["task"], "worker-0001");
     assert_eq!(tasks[2]["task"], "worker-0003");
+    assert_eq!(tasks[0]["agent_id"], "0001000500000001");
+    assert_eq!(tasks[1]["agent_id"], "0001000500000002");
+    assert_eq!(tasks[0]["parent_id"], serde_json::Value::Null);
+    assert_eq!(tasks[0]["depth"], 1);
+    assert_eq!(tasks[0]["tier"], "strong");
 }
 
 #[test]

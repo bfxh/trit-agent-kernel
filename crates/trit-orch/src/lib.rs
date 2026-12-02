@@ -130,8 +130,9 @@ pub use shadow_learn::{
 };
 pub use status::Counts;
 pub use subagent::{
-    Dissent, MAX_FRAME_BYTES, RemoteEndpoint, StackPolicy, StackReport, SubagentRequest,
-    SubagentResponse, SubagentUsage, decode_frame, encode_frame, exit_status, validate_stack,
+    Dissent, MAX_FRAME_BYTES, RemoteEndpoint, StackPolicy, StackReport, SubagentIdentity,
+    SubagentRequest, SubagentResponse, SubagentUsage, decode_frame, encode_frame, exit_status,
+    validate_stack,
 };
 pub use tick::{Tick, TickInput, tick};
 pub use trace::{

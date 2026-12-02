@@ -1786,10 +1786,12 @@ fn usage() {
          reads [{{\"machine_id\":1,\"kernel_epoch\":0,\"endpoint\":{{\"url\":\"https://...\"}},\"max_agents\":512}}]\n\
          and prints how many agents go to each remote machine; bearer tokens are never printed.\n\
          agent-run: trit-host agent-run --machines <machines.json> --count N [--task <id>] [--epoch N]\n\
-         [--goal <text>] [--workers N] [--apply]\n\
+         [--goal <text>] [--workers N] [--parent-id <hex>] [--depth N] [--tier main|strong|weak|interaction]\n\
+         [--apply]\n\
          dry-run prints the per-machine task list; --apply sends one subagent frame per agent to\n\
-         the planned remote endpoints and reports each response. The same trit-host kernel must\n\
-         be running on those endpoints.\n\
+         the planned remote endpoints and reports each response. Every frame carries a structured\n\
+         agent_id / parent_id / depth / tier identity. The same trit-host kernel must be running\n\
+         on those endpoints.\n\
          tools: trit-host tools [--mcp-config <json>] [--compact]\n\
          lists built-in tools; with --mcp-config starts MCP servers and lists external tools\n\
          (server/tool/description/read_only_hint) without entering the tool loop.\n\
@@ -5382,6 +5384,9 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     let mut goal = String::from("remote agent");
     let mut workers = 8usize;
     let mut apply = false;
+    let mut parent_id: Option<String> = None;
+    let mut depth: u32 = 1;
+    let mut tier = String::from("strong");
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--machines" => machines_path = Some(PathBuf::from(next(&mut args, "--machines")?)),
@@ -5390,6 +5395,9 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             "--epoch" => epoch = next(&mut args, "--epoch")?.parse()?,
             "--goal" => goal = next(&mut args, "--goal")?,
             "--workers" => workers = next(&mut args, "--workers")?.parse()?,
+            "--parent-id" => parent_id = Some(next(&mut args, "--parent-id")?),
+            "--depth" => depth = next(&mut args, "--depth")?.parse()?,
+            "--tier" => tier = next(&mut args, "--tier")?,
             "--apply" => apply = true,
             other => return Err(fail(format!("unknown agent-run argument: {other}"))),
         }
@@ -5401,6 +5409,17 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     }
     if epoch == 0 {
         return Err(fail("--epoch must be positive"));
+    }
+    if !(1..=64).contains(&depth) {
+        return Err(fail("--depth must be 1..=64"));
+    }
+    if !matches!(tier.as_str(), "main" | "strong" | "weak" | "interaction") {
+        return Err(fail(format!("unknown --tier: {tier}")));
+    }
+    if let Some(parent) = parent_id.as_deref() {
+        if parent.len() != 16 || !parent.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return Err(fail("--parent-id must be 16 hex digits"));
+        }
     }
     let workers = workers.clamp(1, MAX_SUBAGENT_WORKERS);
     let text = std::fs::read_to_string(&machines_path)?;
@@ -5414,29 +5433,58 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
 
     // 先按机器记录数量，再跨机交替展开：任务名按实际派发顺序递增，
     // worker 不会先把第一台机器打满。
-    let mut per_machine: Vec<(u16, trit_orch::RemoteEndpoint, usize)> = Vec::new();
+    let mut per_machine: Vec<(u16, u16, trit_orch::RemoteEndpoint, usize, u32)> = Vec::new();
     for plan in &plans {
         let endpoint = directory
             .endpoint(plan.machine_id)
             .ok_or_else(|| fail(format!("machine {} has no endpoint", plan.machine_id)))?
             .clone();
-        per_machine.push((plan.machine_id, endpoint, plan.count));
+        // 本次计划在机器命名空间里的起始序号；主节点保留 0。
+        let start_seq = plan.allocated.saturating_sub(plan.count) as u32 + 1;
+        per_machine.push((
+            plan.machine_id,
+            plan.kernel_epoch,
+            endpoint,
+            plan.count,
+            start_seq,
+        ));
     }
     let max_tasks = per_machine
         .iter()
-        .map(|(_, _, count)| *count)
+        .map(|(_, _, _, count, _)| *count)
         .max()
         .unwrap_or(0);
-    let mut assignments: Vec<(u16, String, trit_orch::RemoteEndpoint)> = Vec::with_capacity(count);
+    let mut assignments: Vec<(
+        u16,
+        String,
+        trit_orch::RemoteEndpoint,
+        trit_orch::SubagentIdentity,
+    )> = Vec::with_capacity(count);
     let mut sequence = 0usize;
     for index in 0..max_tasks {
-        for (machine_id, endpoint, machine_count) in &per_machine {
+        for (machine_id, kernel_epoch, endpoint, machine_count, start_seq) in &per_machine {
             if index < *machine_count {
                 sequence += 1;
+                let agent_id = trit_host::AgentId::from_parts(
+                    *machine_id,
+                    *kernel_epoch,
+                    start_seq.saturating_add(index as u32),
+                )
+                .hex();
+                let identity = trit_orch::SubagentIdentity {
+                    agent_id,
+                    parent_id: parent_id.clone(),
+                    depth,
+                    tier: tier.clone(),
+                };
+                identity
+                    .validate()
+                    .map_err(|error| fail(format!("agent-run identity: {error}")))?;
                 assignments.push((
                     *machine_id,
                     format!("{base_task}-{sequence:04}"),
                     endpoint.clone(),
+                    identity,
                 ));
             }
         }
@@ -5445,8 +5493,15 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     if !apply {
         let preview: Vec<_> = assignments
             .iter()
-            .map(|(machine_id, task, _)| {
-                serde_json::json!({ "machine_id": machine_id, "task": task })
+            .map(|(machine_id, task, _, identity)| {
+                serde_json::json!({
+                    "machine_id": machine_id,
+                    "task": task,
+                    "agent_id": identity.agent_id,
+                    "parent_id": identity.parent_id,
+                    "depth": identity.depth,
+                    "tier": identity.tier,
+                })
             })
             .collect();
         let report = serde_json::json!({
@@ -5495,7 +5550,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                     Ok(mut queue) => queue.pop_front(),
                     Err(_) => None,
                 };
-                let Some((machine_id, task, endpoint)) = next else {
+                let Some((machine_id, task, endpoint, identity)) = next else {
                     break;
                 };
                 let profile = trit_orch::SubagentProfile {
@@ -5510,6 +5565,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                     epoch,
                     capsule: capsule.clone(),
                     profile,
+                    identity: Some(identity),
                 };
                 let value = match trit_host::run_remote_subagent_reply(&endpoint, &request) {
                     Ok(reply) => {

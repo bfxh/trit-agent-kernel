@@ -127,7 +127,8 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   `max_agents` 把 N 个 agent 均分到各机器，总容量不足时整批失败，不输出半份计划；计划只
   带 endpoint URL，不打印 bearer token 或 URL userinfo。`agent-run` 默认 dry-run 展开每台
   机器的任务清单；加 `--apply` 后按同一份计划把每个 agent 作为一帧 POST 到对应端点，
-  远程机必须跑同一版本的 `trit-host`（`remote-echo` / `remote-exec` / `serve`）。
+  每帧带 `agent_id / parent_id / depth / tier` 结构化身份（`--parent-id` / `--depth` /
+  `--tier` 可调），远程机必须跑同一版本的 `trit-host`（`remote-echo` / `remote-exec` / `serve`）。
 - **规模上限（可调）**：默认 `max_depth=8`、`max_children=1024`、`max_batch=4096`、
   `max_agents=65536`、事件缓冲 16384。`with_limits` / `with_agent_limit` /
   `with_batch_limit` / `with_event_limit` 可按机器内存和配额改；`SpawnBatch.count` 就是

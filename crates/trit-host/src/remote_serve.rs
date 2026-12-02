@@ -969,6 +969,12 @@ fn handle(
         Ok(Some(request)) => request,
         Ok(None) | Err(_) => return respond(&mut stream, 400, "Bad Request", b""),
     };
+    // 可选身份字段：带了就必须是合法格式；旧节点不带时不影响兼容。
+    if let Some(identity) = request.identity.as_ref() {
+        if identity.validate().is_err() {
+            return respond(&mut stream, 400, "Bad Request", b"");
+        }
+    }
 
     // 幂等键必须与帧里的 task@epoch 一致；可选 `<scope>|` 前缀用于隔离不同计划。
     let frame_key = format!("{}@{}", request.task, request.epoch);
