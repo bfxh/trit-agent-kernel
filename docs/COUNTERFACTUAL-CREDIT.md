@@ -1,0 +1,133 @@
+# 反事实信用分配（counterfactual credit）
+
+状态：首批只读估算器已实现。实现见 `crates/trit-orch/src/counterfactual.rs`，CLI 见 `trit-orch counterfactual`。
+
+## 1. 为什么
+
+内核已有可回放的 `TraceStep`、效果台账、验收报告，以及按"与内核一致率"排序的影子选策（`shadow_learn`）。缺的是**收益信号**：一次选批的结果好，是任务本来就容易，还是这次决策真的对？
+
+`docs/TERNARY-ORCHESTRATION.md` 的研究对照里写明：不确定性适合发现失败，但不适合定位该在哪一步纠正，要改用反事实价值函数；并注明本内核"尚无学习型干预策略"。本能力就是这条缺口的第一刀：**用反事实基线把"同类任务的平均表现"扣掉，剩下的偏差才记到这一步决策上**。
+
+## 2. 边界（先看这里）
+
+- **只读**：不派发、不写台账、不训练、不调用模型。报告是产物，不是动作。
+- **确定性**：全整数 basis point，无浮点、无随机数；同一输入必得同一输出。
+- **look back**：模型只吸收当前步之前的观测，绝不用当前步的结果给自己做基线。
+- **弃权优先**：样本不足、读不到结果、优势落在噪声带内，一律 `Unknown`，不猜。
+- **不是因果结论**：首批量的是"相对同类基线的偏差"。要判同一噪声下的因果效应，需要反事实动作集与更强的世界模型（后续批次）。
+
+## 3. 输入契约
+
+语料是**同一 `revision` 的连续 `TraceStep`**：
+
+```text
+step 0 (revision 1, ledger 空)
+step 1 (revision 1, ledger 含 step 0 的执行结果)
+step 2 (revision 2, ...)
+```
+
+- 第 `t` 步的动作 = 内核在该步可重算的 `select_with_effects` 选批，与 `shadow replay` 同口径。
+- 第 `t` 步的结果 = 第 `t + 1` 步的台账与快照；跨 `revision` 的相邻步骤不算样本。
+- 最后一步没有后续观测：不参与拟合，裁决恒为 `Unknown`，并在报告里给出 `deferred.reason = no_observations`。
+
+## 4. 结局判定（fail-closed）
+
+| 结局 | 判定 |
+| --- | --- |
+| `resolved` | 声明的效果全部 `Confirmed`；无副作用任务看下一步快照里的验收报告，`Proved` |
+| `undecided` | 任一效果处于 `Prepared / Sending / Sent / Unknown`；验收为 `Neither / Conflicted` |
+| `failed` | 任一效果 `Refuted`；验收为 `Refuted` |
+| `not_run` | 被选中但台账里没有任何痕迹，也没有验收报告 |
+| `unobservable` | 没有后续步骤，读不到结果 |
+
+优先级是 `undecided > failed > resolved`：只要还有在途效果，就不算解算，也不判失败。
+
+## 5. 基线与裁决
+
+- **世界模型**：按任务形状分组的 Beta 后验。分组键从细到粗：`ops + resolves` → `ops` → 全局。当前分组样本不足 `min_samples`（默认 5）就回退，三级都不足则弃权。
+- **基线期望**：`E = p·resolve_bp − (1−p)·undecided_bp`，其中 `p` 是该分组的后验解算率。
+- **噪声带**：`band = isqrt(Σ 方差) + band_floor_bp`；方差 = 后验均值方差 + Bernoulli 预测方差，折算进回报空间（`swing = resolve_bp + undecided_bp`）。
+- **裁决**：`net = realized − expected − cost`；`net > band → True`，`net < −band → False`，其余 `Unknown`。
+
+回报口径（`ReturnSpec`，全部 basis point，整数）：
+
+| 字段 | 默认 | 含义 |
+| --- | --- | --- |
+| `resolve_bp` | 10000 | 解算计 +1.0 |
+| `undecided_bp` | 2000 | 结果不明扣 0.2 |
+| `failed_bp` | 6000 | 明确失败扣 0.6 |
+| `cost_bp_per_kilo_token` | 0 | 每 1000 token 扣多少 |
+| `cost_bp_per_kilo_ms` | 0 | 每 1000 ms 墙钟扣多少 |
+| `band_floor_bp` | 500 | 噪声带下限 |
+
+## 6. CLI
+
+```bash
+cargo run -q -p trit-orch -- counterfactual < input.json
+```
+
+输入：
+
+```json
+{
+  "steps": [ ...TraceStep... ],
+  "spec": { "resolve_bp": 10000, "undecided_bp": 2000, "failed_bp": 6000 },
+  "config": { "min_samples": 5, "prior_alpha": 1, "prior_beta": 1 },
+  "costs": [ { "tokens": 1200, "wall_ms": 800 } ]
+}
+```
+
+`spec` / `config` / `costs` 可省略。输出是 `CounterfactualReport` 加 `"ok": true`：
+
+```json
+{
+  "ok": true,
+  "spec": {...},
+  "config": {...},
+  "steps": [
+    {
+      "step": 2,
+      "realized_bp": 10000,
+      "expected_bp": 4000,
+      "advantage_bp": 6000,
+      "cost_bp": 0,
+      "net_bp": 6000,
+      "band_bp": 6629,
+      "verdict": "Unknown",
+      "tasks": [
+        {"task": "probe", "outcome": "resolved", "realized_bp": 10000,
+         "expected_bp": 4000, "credit_bp": 6000, "samples": 20, "group": "global"}
+      ]
+    }
+  ],
+  "totals": {"steps": 3, "true_steps": 0, "unknown_steps": 3, "false_steps": 0, "mean_net_bp": 6000},
+  "deferred": null
+}
+```
+
+退出码：成功 `0`；输入解析失败 `1`，且 stdout 仍是 `{"ok":false,...}`。
+
+## 7. 验收
+
+```bash
+cargo fmt --all -- --check
+cargo test -p trit-orch --test counterfactual
+cargo test -p trit-orch --test counterfactual_cli
+cargo test -p trit-orch
+cargo test -p trit-host
+```
+
+契约测试覆盖：空语料、单步无观测、50% 解算率的单次成功仍判 `Unknown`、高确定性失败判 `False`、低确定性成功判 `True`、样本不足整体弃权、确定性与输入不变、无副作用任务的验收通道、极端成本不溢出。
+
+## 8. 首批不做
+
+- 不改 `select` / `dispatch`，不把裁决回写成策略权重；
+- 不做反事实动作集（swap-in）与同一噪声耦合；那是第二批世界模型的输入；
+- 不接入 session / provider 热路径，不做在线学习。
+
+## 9. 后续批次
+
+| 批次 | 内容 | 验收 |
+| --- | --- | --- |
+| 2 | 把 `StepCredit.verdict` 接进 `ShadowLearner`：安全优先 + 优势加权选策 | 原 `shadow_learn` 测试保持绿 |
+| 3 | 把优势接进 `tick` 的干预排序（`P(flip)/cost` 增加优势项，`Unknown` 不进排序） | 干预计划快照测试 |

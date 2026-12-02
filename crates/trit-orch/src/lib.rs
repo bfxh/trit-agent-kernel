@@ -8,6 +8,7 @@ mod budget;
 mod budget_book;
 mod claim;
 mod context;
+pub mod counterfactual;
 mod delegation;
 pub mod delivery;
 mod digest;

@@ -41,6 +41,7 @@ Rust 三值（ternary）**智能体内核（Agent Kernel，含编排）**。**�
 - 对齐门 `trit-orch alignment`：`alignment/1`–`alignment/3` 的目标树、需求父链、产物/证据/sha256/locator、non-goal、声明变更与 v3 run provenance；`aligned=0` / `unaligned=1` / `unknown=3`。见 [docs/ALIGNMENT.md](docs/ALIGNMENT.md)。
 - 门链 `trit-orch gate-chain`：把 `repo-gate` → `delivery check` → `alignment` 固定成一条默认只读、stop-first 的链；只有 `True` 放行，`Unknown` / `False` 立即停链并把后续门记为 `skipped`，退出码 `0` / `1` / `3`；可选 `attach` / `--handoff-attach` 在门通过后补 `sent + delivered`，`trit-host run --gate-chain` 默认从 git 取 changed 子集，`--gate-chain-post` 在 run 后用实际变更复核，pre/post 报告可用 `--gate-chain-report` / `--gate-chain-post-report` 落盘，给了 `--session` 时结论写入 session JSONL。见 [docs/GATE-CHAIN.md](docs/GATE-CHAIN.md)。
 - 影子策略学习：安全选择、增量/加权/窗口/跨宿主合并、Beta 先验与漂移窗口。
+- 反事实信用 `trit-orch counterfactual`：以同类任务的历史基线做反事实对照，逐步给出 `True / Unknown / False` 裁决；只读、确定性，样本不足一律 `Unknown`。见 [docs/COUNTERFACTUAL-CREDIT.md](docs/COUNTERFACTUAL-CREDIT.md)。
 - 引导遵循度、跨任务干预与主循环 `tick`；Prometheus 指标导出。
 - 分层上下文组装初版：`Session/Project/Shared` scope、引用句柄、稳定前缀/动态尾段、印象对比、三值 autonomy、模型/推理 profile 与真实 usage 校准。
 - 状态层：从 session 事件重建当前/进行中/压缩后的 AI 状态、压缩历史和校验结论；迁移 bundle 可携带该状态层。
