@@ -136,6 +136,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     if command == "subagent-fanout" {
         return run_subagent_fanout(args);
     }
+    if command == "agent-plan" {
+        return run_agent_plan(args);
+    }
     if command == "plan-exec" {
         return run_plan_exec(args);
     }
@@ -1776,6 +1779,9 @@ fn usage() {
          [--workers N] [--max-concurrency N] [--retry N] [--budget-tokens N] [--scope S] [--health-probe]\n\
          [--cache <path>] [--apply] [--compact]\n\
          dispatches session fleet tasks to remote nodes through NodeTable; dry-run by default.\n\
+         agent-plan: trit-host agent-plan --machines <machines.json> --count N\n\
+         reads [{{\"machine_id\":1,\"kernel_epoch\":0,\"endpoint\":{{\"url\":\"https://...\"}},\"max_agents\":512}}]\n\
+         and prints how many agents go to each remote machine; bearer tokens are never printed.\n\
          tools: trit-host tools [--mcp-config <json>] [--compact]\n\
          lists built-in tools; with --mcp-config starts MCP servers and lists external tools\n\
          (server/tool/description/read_only_hint) without entering the tool loop.\n\
@@ -5316,6 +5322,41 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
             violations.join(", ")
         )));
     }
+    Ok(())
+}
+
+/// `agent-plan --machines <machines.json> --count N`：按远程机容量生成分配计划。
+///
+/// 输入是一个 `RemoteMachine` 数组；输出是每台机器分到多少 agent、分配后还剩多少
+/// 容量。计划里只出现 endpoint URL，bearer token 留在进程内，不落输出。
+fn run_agent_plan(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut machines_path: Option<PathBuf> = None;
+    let mut count: Option<usize> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--machines" => machines_path = Some(PathBuf::from(next(&mut args, "--machines")?)),
+            "--count" => count = Some(next(&mut args, "--count")?.parse()?),
+            other => return Err(fail(format!("unknown agent-plan argument: {other}"))),
+        }
+    }
+    let machines_path = machines_path.ok_or_else(|| fail("agent-plan requires --machines"))?;
+    let count = count.ok_or_else(|| fail("agent-plan requires --count"))?;
+    let text = std::fs::read_to_string(&machines_path)?;
+    let machines: Vec<trit_host::RemoteMachine> = serde_json::from_str(&text)
+        .map_err(|error| fail(format!("agent-plan machines JSON: {error}")))?;
+    let mut directory = trit_host::MachineDirectory::new(machines)
+        .map_err(|error| fail(format!("agent-plan: {error}")))?;
+    let plans = directory
+        .plan(count)
+        .map_err(|error| fail(format!("agent-plan: {error}")))?;
+    let report = serde_json::json!({
+        "requested": count,
+        "total_capacity": directory.total_capacity(),
+        "total_allocated": directory.total_allocated(),
+        "available": directory.available(),
+        "machines": plans,
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 

@@ -1993,6 +1993,7 @@ pub fn run_headless_with_policy<M: Model>(
     }
 }
 
+pub mod agent_fleet;
 pub mod agent_topology;
 #[cfg(windows)]
 pub mod appcontainer;
@@ -2076,6 +2077,9 @@ pub mod tech_stack;
 pub mod temp_cleanup;
 pub mod tool_policy;
 pub mod tools;
+pub use agent_fleet::{
+    AgentFleetError, MachineDirectory, MachinePlan, RemoteMachine, default_machine_agents,
+};
 pub use agent_topology::{
     AgentEvent, AgentEventKind, AgentId, AgentLifecycle, AgentNode, AgentPermissions,
     AgentRegistry, AgentTaskKind, AgentTier, AgentTopologyError, MAX_AGENT_CHILDREN,

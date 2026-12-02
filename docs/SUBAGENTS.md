@@ -121,13 +121,17 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   `alias@m0001#16hex`，短句柄 `alias#8hex` 只用于同机日志。解析顺序是精确别名 /
   `@alias` → `#hex` / `0xhex` → 十进制 → 至少 4 位完整或短 hex 前缀；前缀有歧义时列出
   全部候选，不猜。
-- **跨机命名**：`AgentRegistry::new_in_namespace(alias, model, machine_id, kernel_epoch)`
-  给每台远程机分配独立机器号；不同机器的同序号节点不会撞 ID。机器号只解决命名，
-  真正的远程分发/迁移仍未接。
+- **跨机命名与分配**：`AgentRegistry::new_in_namespace(alias, model, machine_id, kernel_epoch)`
+  给每台远程机分配独立机器号；不同机器的同序号节点不会撞 ID。`MachineDirectory` 用同一套
+  `machine_id` 管理远程机清单与容量：`agent-plan --machines <machines.json> --count N` 会按
+  `max_agents` 把 N 个 agent 均分到各机器，总容量不足时整批失败，不输出半份计划；计划只
+  带 endpoint URL，不打印 bearer token。容量分配是纯策略层，实际 HTTP 派发仍由
+  `remote_fleet` / `session-fleet-remote` 完成。
 - **规模上限（可调）**：默认 `max_depth=8`、`max_children=1024`、`max_batch=4096`、
   `max_agents=65536`、事件缓冲 16384。`with_limits` / `with_agent_limit` /
   `with_batch_limit` / `with_event_limit` 可按机器内存和配额改；`SpawnBatch.count` 就是
-  “一次开多少个”的分配数量。
+  “一次开多少个”的分配数量。跨机总数量由每台机器的 `max_agents` 相加决定，
+  `agent-plan` 的 `--count` 是这一次要分配的数量。
 - **批量 spawn**：`SpawnBatch { count, request }` 对应命令行的“前面数字”；别名自动编号
   `worker-01`、`worker-02`。批次先整体检查内存，再克隆树逐个插入，全部成功才提交。
 - **模型谱系**：`ModelLineage` 有 `main` / `weak` / `interaction` 三个位；主模型变更只影响
@@ -148,8 +152,9 @@ println!("{}", tree.node(id).expect("just spawned").handle());
 ## 4.6 迁移边界
 
 `session_migration` 目前是 bundle + 纯计划，`remote_subagent` 是 HTTP 远程帧；两者都不是
-SSH / WiFi 迁移。把子智能体交到另一台机器运行，需要同一个 `trit-host` 版本、同一套
-workspace bundle 和显式凭据传递，不能靠复制内存中的 `AgentRegistry`。这部分尚未接线。
+SSH / WiFi 迁移。跨机执行走 `remote_fleet`：同一 `trit-host` 版本的远程端点按 subagent 帧
+接收任务，`MachineDirectory` 只决定每台机器分多少 agent。把运行中的 `AgentRegistry` 整棵
+树搬到另一台机器仍未接线；需要同一套 workspace bundle 和显式凭据，不能靠复制内存对象。
 
 ## 5. 检查
 
