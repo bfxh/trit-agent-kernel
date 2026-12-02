@@ -948,12 +948,106 @@ impl Default for AgentJournalState {
     }
 }
 
+/// 同一状态文件只允许一个进程写入。锁文件放在快照旁边（`<state>.lock`），
+/// 用 `File::try_lock` 做跨进程独占；锁文件本身不删除，避免“删除锁再重建”的竞态。
+fn lock_agent_state(path: &Path) -> std::io::Result<std::fs::File> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("agents.json");
+    let lock_path = path.with_file_name(format!("{file_name}.lock"));
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    lock_agent_state_file(&file).map_err(|error| {
+        std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            format!(
+                "agent state {} is already locked by another process: {error}",
+                path.display()
+            ),
+        )
+    })?;
+    Ok(file)
+}
+
+/// 对已打开的锁文件取独占锁；锁随 `File` 关闭自动释放。
+#[cfg(unix)]
+fn lock_agent_state_file(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    // SAFETY: `fd` is owned by `file`, which outlives this call.
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "flock: another process holds the state lock",
+        ));
+    }
+    Err(error)
+}
+
+#[cfg(windows)]
+fn lock_agent_state_file(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    // SAFETY: zeroed OVERLAPPED is the documented initial value for LockFileEx.
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    let handle = file.as_raw_handle() as HANDLE;
+    // SAFETY: handle is valid for the lifetime of `file`; overlapped is stack-owned.
+    let ok = unsafe {
+        LockFileEx(
+            handle,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    // ERROR_LOCK_VIOLATION (33): another handle already holds the range.
+    if error.raw_os_error() == Some(33) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "LockFileEx: another process holds the state lock",
+        ));
+    }
+    Err(error)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn lock_agent_state_file(_file: &std::fs::File) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "agent state locking is not implemented on this platform",
+    ))
+}
+
 /// 共享身份树 + 可选快照/追加日志。所有变更都在树锁内完成，
 /// 保证日志顺序与内存状态一致。
+#[derive(Debug)]
 struct AgentStore {
     tree: Mutex<RemoteAgentTree>,
     state_path: Option<PathBuf>,
     journal: Mutex<AgentJournalState>,
+    /// 状态文件的独占锁；只用于 RAII，进程退出/Drop 时释放。
+    _state_lock: Option<std::fs::File>,
 }
 
 impl AgentStore {
@@ -962,6 +1056,7 @@ impl AgentStore {
         terminal_limit: Option<usize>,
         state_path: Option<PathBuf>,
     ) -> std::io::Result<Self> {
+        let state_lock = state_path.as_deref().map(lock_agent_state).transpose()?;
         let (tree, journal) = match state_path.as_deref() {
             Some(path) => {
                 let loaded = load_remote_agent_tree(
@@ -1000,6 +1095,7 @@ impl AgentStore {
             tree: Mutex::new(tree),
             state_path,
             journal: Mutex::new(journal),
+            _state_lock: state_lock,
         })
     }
 
@@ -2304,6 +2400,28 @@ mod tests {
                 "{query} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn agent_state_file_is_single_writer() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "trit-agent-store-lock-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agents.json");
+
+        let first = AgentStore::new(10, None, Some(path.clone())).unwrap();
+        let error = AgentStore::new(10, None, Some(path.clone())).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}");
+
+        drop(first);
+        AgentStore::new(10, None, Some(path)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
