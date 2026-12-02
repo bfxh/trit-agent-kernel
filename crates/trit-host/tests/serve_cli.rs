@@ -43,6 +43,31 @@ fn spawn_once(workspace: &Path, extra: &[&str]) -> (Child, BufReader<ChildStdout
     (child, reader, addr)
 }
 
+fn spawn_server(workspace: &Path, extra: &[&str]) -> (Child, SocketAddr) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_trit-host"));
+    command
+        .arg("serve")
+        .arg("--workspace")
+        .arg(workspace)
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .args(extra)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn trit-host serve");
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let addr = line
+        .trim()
+        .strip_prefix("serving: http://")
+        .unwrap_or_else(|| panic!("unexpected first line: {line:?}"))
+        .parse()
+        .unwrap();
+    (child, addr)
+}
+
 type ChildStdout = std::process::ChildStdout;
 
 fn get(addr: SocketAddr, path: &str) -> (u16, String) {
@@ -323,4 +348,81 @@ fn api_agents_aggregates_configured_machines() {
     assert_eq!(value["machines"].as_array().unwrap().len(), 1);
     assert_eq!(value["records"][0]["record"]["task"], "served-0001");
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn api_agents_cache_survives_short_machine_outage() {
+    let root = temp_root("agents-cache");
+    let machines = root.join("machines.json");
+    let mut remote = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("remote-echo")
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn remote-echo");
+    let mut reader = BufReader::new(remote.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let value: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    let bind = value["bind"].as_str().unwrap().to_string();
+    let fleet = serde_json::json!([{
+        "machine_id": 1,
+        "kernel_epoch": 5,
+        "endpoint": {"url": format!("http://{bind}/run")},
+        "max_agents": 10
+    }]);
+    std::fs::write(&machines, fleet.to_string()).unwrap();
+
+    let run = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("agent-run")
+        .arg("--machines")
+        .arg(&machines)
+        .arg("--count")
+        .arg("1")
+        .arg("--task")
+        .arg("cached")
+        .arg("--epoch")
+        .arg("5")
+        .arg("--apply")
+        .output()
+        .expect("spawn agent-run");
+    assert!(
+        run.status.success(),
+        "agent-run stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let machines_arg = machines.to_str().unwrap();
+    let (mut server, addr) = spawn_server(
+        &root,
+        &[
+            "--no-store",
+            "--machines",
+            machines_arg,
+            "--agent-cache-ms",
+            "1000",
+        ],
+    );
+    let (status, body) = get(addr, "/api/agents");
+    assert_eq!(status, 200, "{body}");
+    let first: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(first["total"], 1);
+
+    let _ = remote.kill();
+    let _ = remote.wait();
+    let (status, body) = get(addr, "/api/agents");
+    assert_eq!(status, 200, "{body}");
+    let cached: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(cached["total"], 1, "cache should serve the last snapshot");
+    assert_eq!(cached["machines"][0]["ok"], true);
+
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let (status, body) = get(addr, "/api/agents");
+    assert_eq!(status, 200, "{body}");
+    let expired: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(expired["machines"][0]["ok"], false, "{body}");
+    let _ = server.kill();
+    let _ = server.wait();
 }

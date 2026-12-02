@@ -3486,7 +3486,8 @@ fn run_skills(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
 }
 
 /// `serve --workspace <dir> [--bind <addr>] [--token <t>] [--origin <url>]...
-/// [--libraries <json>] [--no-store] [--max-connections N] [--chat-limit N] [--once]`：
+/// [--libraries <json>] [--no-store] [--max-connections N] [--chat-limit N]
+/// [--machines <json>] [--agent-cache-ms N] [--once]`：
 /// 起会话库 HTTP/SSE 服务；默认落盘 `<workspace>/.agent/session-library`。
 fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut workspace = PathBuf::from(".");
@@ -3499,6 +3500,7 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
     let mut max_connections: Option<usize> = None;
     let mut chat_limit: Option<usize> = None;
     let mut machines_path: Option<PathBuf> = None;
+    let mut agent_cache_ms: Option<u64> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -3524,6 +3526,9 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
                 );
             }
             "--machines" => machines_path = Some(PathBuf::from(next(&mut args, "--machines")?)),
+            "--agent-cache-ms" => {
+                agent_cache_ms = Some(next(&mut args, "--agent-cache-ms")?.parse()?)
+            }
             other => return Err(fail(format!("unknown serve argument: {other}"))),
         }
     }
@@ -3583,6 +3588,9 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
     if let Some(machines) = agent_machines {
         server = server.with_agent_machines(machines);
     }
+    if let Some(ms) = agent_cache_ms {
+        server = server.with_agent_cache_ttl(std::time::Duration::from_millis(ms));
+    }
 
     let store = (!no_store).then(|| workspace.join(".agent").join("session-library"));
     let restored = match &store {
@@ -3608,7 +3616,7 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
         if auth_enabled { "bearer" } else { "none" }
     );
     println!(
-        "routes: /api/session (POST), /api/session/{{id}}, /api/chat, /v1/turn, /v1/events, /v1/session/status"
+        "routes: /api/session (POST), /api/session/{{id}}, /api/chat, /v1/turn, /v1/events, /v1/session/status, /api/agents"
     );
 
     if once {
@@ -4832,6 +4840,7 @@ fn run_remote_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
         }
     };
     let script = script.ok_or_else(|| fail("remote-exec requires --script <proposals.json>"))?;
+    let artifact_workspace = workspace_root.is_none().then(|| workspace.clone());
     let program = std::env::current_exe()
         .map_err(|error| fail(format!("resolve current executable: {error}")))?;
     let exec = trit_host::SubagentProcessConfig::new(program)
@@ -4847,6 +4856,9 @@ fn run_remote_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
         .with_timeout(std::time::Duration::from_secs(exec_timeout_secs));
     if let Some(root) = workspace_root {
         config.exec_workspace_root = Some(root);
+    }
+    if let Some(path) = artifact_workspace {
+        config.artifact_workspace = Some(path);
     }
     config = config.with_exec(exec);
     if let Some(url) = ledger_url {
@@ -5652,6 +5664,7 @@ fn run_agent_artifacts(mut args: impl Iterator<Item = String>) -> Result<(), Box
         "files": written,
         "total_bytes": total,
         "truncated": manifest.truncated,
+        "shared": manifest.shared,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())

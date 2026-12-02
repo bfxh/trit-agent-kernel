@@ -526,6 +526,9 @@ pub struct RemoteServerConfig {
     /// `Exec` 模式下按任务隔离的 workspace 根：请求的任务 ID 作为子目录，
     /// args 里的 `{workspace}` 会在执行前替换成该目录。
     pub exec_workspace_root: Option<PathBuf>,
+    /// 单工作区模式（`--workspace` 而不是 `--workspace-root`）供 artifact 端点读取的根；
+    /// 该模式没有 per-agent 目录，manifest 会返回整个工作区。
+    pub artifact_workspace: Option<PathBuf>,
     /// 同时在运行的 agent 上限；和 `MachineDirectory` 的 `max_agents` 对齐。
     /// 超过后带身份的新帧直接 400，已登记的终态节点不再占用配额。
     pub max_agents: usize,
@@ -562,6 +565,7 @@ impl RemoteServerConfig {
             ledger_renew_interval: DEFAULT_LEDGER_RENEW_INTERVAL,
             exec: None,
             exec_workspace_root: None,
+            artifact_workspace: None,
             max_agents: MAX_REMOTE_AGENT_RECORDS,
             agent_state_path: None,
             terminal_retention: None,
@@ -601,6 +605,12 @@ impl RemoteServerConfig {
     pub fn with_exec(mut self, exec: SubagentProcessConfig) -> Self {
         self.mode = RemoteMode::Exec;
         self.exec = Some(exec);
+        self
+    }
+
+    /// 单工作区模式：artifact 端点直接列这个目录，不做 per-agent 隔离。
+    pub fn with_artifact_workspace(mut self, path: impl Into<PathBuf>) -> Self {
+        self.artifact_workspace = Some(path.into());
         self
     }
 
@@ -1222,6 +1232,8 @@ struct AgentWorkspaceManifest {
     files: Vec<AgentWorkspaceFile>,
     total_bytes: u64,
     truncated: bool,
+    /// true 表示单工作区模式，返回的是整个 workspace 而不是 agent 私有目录。
+    shared: bool,
 }
 
 /// 解析 `/agents/<16hex>/workspace` 与 `/agents/<16hex>/file`。
@@ -1257,7 +1269,11 @@ fn handle_agent_artifact(
     };
     match kind {
         AgentArtifactKind::Workspace => {
-            let manifest = match collect_workspace_manifest(&workspace, &record.agent_id) {
+            let manifest = match collect_workspace_manifest(
+                &workspace,
+                &record.agent_id,
+                config.exec_workspace_root.is_none(),
+            ) {
                 Ok(manifest) => manifest,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     return respond(stream, 404, "Not Found", b"workspace not found");
@@ -1319,18 +1335,21 @@ fn handle_agent_artifact(
 
 /// 根据存档中的 task 和 agent_id 重建工作区目录；没有配置 workspace 根时返回 None。
 fn agent_workspace(config: &RemoteServerConfig, record: &RemoteAgentRecord) -> Option<PathBuf> {
-    let root = config.exec_workspace_root.as_deref()?;
-    let agent = safe_scope_component(&record.agent_id).ok()?;
-    let task = safe_task_component(&record.task).ok()?;
-    let mut path = root.to_path_buf();
-    path.push(agent);
-    path.push(task);
-    Some(path)
+    if let Some(root) = config.exec_workspace_root.as_deref() {
+        let agent = safe_scope_component(&record.agent_id).ok()?;
+        let task = safe_task_component(&record.task).ok()?;
+        let mut path = root.to_path_buf();
+        path.push(agent);
+        path.push(task);
+        return Some(path);
+    }
+    config.artifact_workspace.clone()
 }
 
 fn collect_workspace_manifest(
     workspace: &Path,
     agent_id: &str,
+    shared: bool,
 ) -> std::io::Result<AgentWorkspaceManifest> {
     let mut files = Vec::new();
     let mut total_bytes = 0u64;
@@ -1349,6 +1368,7 @@ fn collect_workspace_manifest(
         files,
         total_bytes,
         truncated,
+        shared,
     })
 }
 
@@ -1817,14 +1837,15 @@ fn handle(
         token.is_cancelled()
     };
 
-    let (status, content, tokens, model, usage) = if cancelled {
-        (DelegationStatus::Aborted, Vec::new(), 0, None, None)
+    let (status, content, tokens, model, usage, stderr) = if cancelled {
+        (DelegationStatus::Aborted, Vec::new(), 0, None, None, None)
     } else {
         match config.mode {
             RemoteMode::Echo => (
                 DelegationStatus::Completed,
                 format!("remote echo {}@{}", request.task, request.epoch).into_bytes(),
                 0,
+                None,
                 None,
                 None,
             ),
@@ -1836,10 +1857,11 @@ fn handle(
                 0,
                 None,
                 None,
+                None,
             ),
             RemoteMode::Silent => {
                 if lease_lost.load(Ordering::SeqCst) || timed_out.load(Ordering::SeqCst) {
-                    (DelegationStatus::Aborted, Vec::new(), 0, None, None)
+                    (DelegationStatus::Aborted, Vec::new(), 0, None, None, None)
                 } else {
                     // Silent 只表示不回响应体，任务本身已成功；先落 Completed，
                     // 避免 Drop 把正常完成的 agent 误记成 Aborted。
@@ -1872,6 +1894,7 @@ fn handle(
                                 reply.result.tokens,
                                 reply.model,
                                 reply.usage,
+                                reply.stderr,
                             ),
                             Err(error) => (
                                 DelegationStatus::Failed {
@@ -1879,6 +1902,7 @@ fn handle(
                                 },
                                 Vec::new(),
                                 0,
+                                None,
                                 None,
                                 None,
                             ),
@@ -1890,6 +1914,7 @@ fn handle(
                         0,
                         None,
                         None,
+                        None,
                     ),
                 }
             }
@@ -1898,11 +1923,21 @@ fn handle(
     let lease_lost_now = lease_lost.load(Ordering::SeqCst);
     let timed_out_now = timed_out.load(Ordering::SeqCst);
     let aborted_now = lease_lost_now || timed_out_now;
-    let (status, content, tokens, model, usage) = if aborted_now {
-        (DelegationStatus::Aborted, Vec::new(), 0, None, None)
+    let (status, content, tokens, model, usage, stderr) = if aborted_now {
+        (DelegationStatus::Aborted, Vec::new(), 0, None, None, None)
     } else {
-        (status, content, tokens, model, usage)
+        (status, content, tokens, model, usage, stderr)
     };
+    if let (Some(stderr), Some(path)) = (
+        stderr.as_deref(),
+        request_log_path(config, &request, scope.as_deref()),
+    ) {
+        // 日志 sidecar 是尽力而为：写失败不影响任务回包，下一次读取会 404。
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, stderr);
+    }
     let agent_state = agent_state_for(&status);
     let response = SubagentResponse {
         task: request.task.clone(),
@@ -1954,6 +1989,55 @@ fn handle(
         return respond_deadline_exceeded(&mut stream, &frame);
     }
     respond(&mut stream, 200, "OK", &frame)
+}
+
+/// 根据可选的 workspace 根、task 和不安全的外部输入重建目录；所有片段都走
+/// 同一套 `safe_task_component` / `safe_scope_component` 校验。
+fn request_workspace_from(
+    root: Option<&Path>,
+    task: &str,
+    scope: Option<&str>,
+    agent_id: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    let Some(root) = root else {
+        return Ok(None);
+    };
+    let component = safe_task_component(task)?;
+    let scope_component = agent_id.or(scope).map(safe_scope_component).transpose()?;
+    let mut path = root.to_path_buf();
+    if let Some(scope) = scope_component.as_deref() {
+        path.push(scope);
+    }
+    path.push(&component);
+    Ok(Some(path))
+}
+
+fn request_log_path(
+    config: &RemoteServerConfig,
+    request: &trit_orch::SubagentRequest,
+    scope: Option<&str>,
+) -> Option<PathBuf> {
+    let identity = request.identity.as_ref();
+    if config.exec_workspace_root.is_some() {
+        return request_workspace_from(
+            config.exec_workspace_root.as_deref(),
+            &request.task,
+            scope,
+            identity.map(|identity| identity.agent_id.as_str()),
+        )
+        .ok()
+        .flatten()
+        .map(|workspace| workspace.join("stderr.log"));
+    }
+    // 单工作区模式没有 per-agent 目录，日志写到隐藏子目录，避免多个 agent 互相覆盖。
+    let agent = safe_scope_component(identity?.agent_id.as_str()).ok()?;
+    Some(
+        config
+            .artifact_workspace
+            .as_ref()?
+            .join(".agent-stderr")
+            .join(format!("{agent}.log")),
+    )
 }
 
 /// 把 `{task}` / `{workspace}` 占位符按请求展开；配了 workspace 根时先建目录。

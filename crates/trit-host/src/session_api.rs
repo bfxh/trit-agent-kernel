@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::agent_fleet::RemoteMachine;
+use crate::agent_sync::GlobalAgentSnapshot;
 use crate::http_read::{
     DEFAULT_REQUEST_READ_TIMEOUT, DeadlineStream, HeaderReadError, IO_TIMEOUT, MAX_HEADER_BYTES,
     MAX_HEADER_LINE_BYTES, MAX_HEADERS, is_timeout, read_http_line,
@@ -44,6 +45,28 @@ const DEFAULT_CHAT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_CHAT_CONTENT_CHARS: usize = 8000;
 /// 创建会话时的 session_id 上限；落盘文件名会替换不安全字符并加哈希。
 const MAX_SESSION_ID_CHARS: usize = 128;
+/// `/api/agents` 默认缓存时间；65k 条记录时逐请求实时拉取会明显拖慢页面。
+const DEFAULT_AGENT_CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct AgentSnapshotCache {
+    ttl: Duration,
+    value: Option<(Instant, GlobalAgentSnapshot)>,
+}
+
+impl AgentSnapshotCache {
+    fn new(ttl: Duration) -> Self {
+        Self { ttl, value: None }
+    }
+
+    fn fresh(&self) -> Option<GlobalAgentSnapshot> {
+        let (at, snapshot) = self.value.as_ref()?;
+        (at.elapsed() < self.ttl).then(|| snapshot.clone())
+    }
+
+    fn store(&mut self, snapshot: GlobalAgentSnapshot) {
+        self.value = Some((Instant::now(), snapshot));
+    }
+}
 
 /// `/api/chat` 的每会话滑窗限流；`limit == 0` 表示关闭。
 struct ChatRateLimiter {
@@ -110,6 +133,9 @@ pub struct SessionApiServer {
     max_connections: usize,
     /// 主计算机侧的机器清单；配置后 `GET /api/agents` 聚合这些机器。
     agent_machines: Option<Vec<RemoteMachine>>,
+    agent_cache: Arc<Mutex<AgentSnapshotCache>>,
+    /// 冷缓存刷新闸：同一时刻只允许一个请求去逐机拉取，避免 65k 记录时打爆远端。
+    agent_refresh: Arc<Mutex<()>>,
 }
 
 impl SessionApiServer {
@@ -153,6 +179,8 @@ impl SessionApiServer {
             active: Arc::new(AtomicUsize::new(0)),
             max_connections: DEFAULT_MAX_CONNECTIONS,
             agent_machines: None,
+            agent_cache: Arc::new(Mutex::new(AgentSnapshotCache::new(DEFAULT_AGENT_CACHE_TTL))),
+            agent_refresh: Arc::new(Mutex::new(())),
         })
     }
 
@@ -171,6 +199,12 @@ impl SessionApiServer {
     /// 挂上主计算机的机器清单；`GET /api/agents` 会逐台拉取并合并。
     pub fn with_agent_machines(mut self, machines: Vec<RemoteMachine>) -> Self {
         self.agent_machines = Some(machines);
+        self
+    }
+
+    /// 调整 `/api/agents` 的聚合缓存时间；`0` 表示每个请求都实时拉取。
+    pub fn with_agent_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.agent_cache = Arc::new(Mutex::new(AgentSnapshotCache::new(ttl)));
         self
     }
 
@@ -222,6 +256,8 @@ impl SessionApiServer {
             &self.chat_rate,
             &self.chat_gates,
             self.agent_machines.as_deref(),
+            &self.agent_cache,
+            &self.agent_refresh,
         );
         self.active.fetch_sub(1, Ordering::SeqCst);
         result
@@ -251,6 +287,8 @@ impl SessionApiServer {
             let rate = Arc::clone(&self.chat_rate);
             let gates = Arc::clone(&self.chat_gates);
             let agent_machines = self.agent_machines.clone();
+            let agent_cache = Arc::clone(&self.agent_cache);
+            let agent_refresh = Arc::clone(&self.agent_refresh);
             std::thread::spawn(move || {
                 let _guard = guard;
                 let _task = crate::background::register("session-api-conn");
@@ -264,6 +302,8 @@ impl SessionApiServer {
                     &rate,
                     &gates,
                     agent_machines.as_deref(),
+                    &agent_cache,
+                    &agent_refresh,
                 );
             });
         }
@@ -281,6 +321,8 @@ fn handle_connection(
     rate: &Arc<Mutex<ChatRateLimiter>>,
     gates: &ChatGates,
     agent_machines: Option<&[RemoteMachine]>,
+    agent_cache: &Arc<Mutex<AgentSnapshotCache>>,
+    agent_refresh: &Arc<Mutex<()>>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -412,6 +454,8 @@ fn handle_connection(
         rate,
         gates,
         agent_machines,
+        agent_cache,
+        agent_refresh,
     )
 }
 
@@ -428,6 +472,8 @@ fn dispatch(
     rate: &Arc<Mutex<ChatRateLimiter>>,
     gates: &ChatGates,
     agent_machines: Option<&[RemoteMachine]>,
+    agent_cache: &Arc<Mutex<AgentSnapshotCache>>,
+    agent_refresh: &Arc<Mutex<()>>,
 ) -> io::Result<()> {
     // `/v1/turn` 是 `/api/chat` 的兼容别名：同一请求体、同一 202 语义。
     let route = match route {
@@ -447,13 +493,50 @@ fn dispatch(
                     origin,
                 );
             };
-            match crate::sync_agent_fleet(machines) {
-                Ok(snapshot) => match serde_json::to_value(&snapshot) {
-                    Ok(value) => respond_json(stream, 200, "OK", &value, origin),
-                    Err(error) => {
-                        respond_error(stream, 500, "agent_sync_failed", &error.to_string(), origin)
+            let cached = {
+                let cache = agent_cache
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                cache.fresh()
+            };
+            let snapshot = match cached {
+                Some(snapshot) => snapshot,
+                None => {
+                    // 冷缓存只放一个请求出去；其余请求拿到锁后会重新检查缓存。
+                    let _refresh = agent_refresh
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    let cached = {
+                        let cache = agent_cache
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        cache.fresh()
+                    };
+                    match cached {
+                        Some(snapshot) => snapshot,
+                        None => match crate::sync_agent_fleet(machines) {
+                            Ok(snapshot) => {
+                                let mut cache = agent_cache
+                                    .lock()
+                                    .unwrap_or_else(|poison| poison.into_inner());
+                                cache.store(snapshot.clone());
+                                snapshot
+                            }
+                            Err(error) => {
+                                return respond_error(
+                                    stream,
+                                    500,
+                                    "agent_sync_failed",
+                                    &error.to_string(),
+                                    origin,
+                                );
+                            }
+                        },
                     }
-                },
+                }
+            };
+            match serde_json::to_value(&snapshot) {
+                Ok(value) => respond_json(stream, 200, "OK", &value, origin),
                 Err(error) => {
                     respond_error(stream, 500, "agent_sync_failed", &error.to_string(), origin)
                 }

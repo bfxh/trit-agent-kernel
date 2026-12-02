@@ -247,21 +247,38 @@ fn remote_exec_rejects_unsafe_task_id_in_per_task_mode() {
 fn remote_exec_runs_subagent_and_writes_file() {
     let workspace = temp_dir("ws");
     let scripts = temp_dir("script");
-    let node = spawn_exec(&workspace, &script(&scripts), true);
+    let node = spawn_exec(&workspace, &script(&scripts), false);
     let endpoint = RemoteEndpoint {
         url: format!("{}/run", node.base),
         auth_token: None,
         timeout_secs: 30,
     };
-    let result = run_remote_subagent(&endpoint, &request_for(&task("a"))).unwrap();
+    let mut request = request_for(&task("a"));
+    request.identity = Some(SubagentIdentity {
+        agent_id: "0001000b00000009".into(),
+        parent_id: None,
+        depth: 1,
+        tier: "strong".into(),
+    });
+    let result = run_remote_subagent(&endpoint, &request).unwrap();
     assert!(result.reusable(), "{:?}", result.status);
     assert_eq!(
         std::fs::read_to_string(workspace.join("a.txt")).unwrap(),
         "hello-remote"
     );
 
-    let mut node = node;
-    assert!(node.child.wait().unwrap().success());
+    let (status, body) = http_get(&node.base, "/agents/0001000b00000009/workspace");
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let manifest: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(manifest["shared"], true);
+    assert!(
+        manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["path"] == "a.txt")
+    );
+
     let _ = std::fs::remove_dir_all(&workspace);
     let _ = std::fs::remove_dir_all(&scripts);
 }

@@ -45,6 +45,9 @@ pub struct RemoteArtifactManifest {
     pub files: Vec<RemoteArtifactFile>,
     pub total_bytes: u64,
     pub truncated: bool,
+    /// 单工作区模式为 true：manifest 是整个 workspace，不是 agent 私有目录。
+    #[serde(default)]
+    pub shared: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
