@@ -142,8 +142,9 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   `/agents/page`，避免一次接收全量响应。`agent-list --endpoint <url> [--offset N] [--limit N]
   [--state ...]` 直接打印一页分页对象，用于人工核对。`agent-run --apply --verify` 会在派发后
   逐台分页读取快照，发现任何一个已派发的 `agent_id` 不在远端树里就失败，而不是只看 HTTP 200。`GET /agents/quota` 返回同一张表的
-  `records / max_records / active / max_active`，用于派发前核对真实配额。分页目前仍在服务端扫描
-  整棵 `BTreeMap`，只是减少单次响应体积；十万级记录还需要状态索引。
+  `records / max_records / active / max_active`，用于派发前核对真实配额。`/agents/page`
+  带 `state` 过滤时直接命中按状态分桶的 ID 索引，只跳过 `offset` 个 ID；不带过滤时走
+  `BTreeMap` 有序迭代。两条路径都不再遍历整张表；内存里多维护一份状态索引。
 - **主计算机全局视图**：主计算机用 `agent-sync --machines <machines.json> [--out <path>]`
   逐台读取 `/agents/page` 和 `/agents/quota`，合并成
   `{schema: "trit.agent-sync.v1", total, active, records, machines}`。每条记录带来源

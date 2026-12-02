@@ -116,7 +116,7 @@ fn tree_url(url: &str, path: &str) -> String {
 }
 
 /// 远端 agent 生命周期；`Running` 计入活跃配额，其余终态不再占用。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RemoteAgentState {
     Running,
@@ -225,6 +225,9 @@ pub struct RemoteAgentTree {
     nodes: BTreeMap<String, RemoteAgentRecord>,
     /// 终态记录按 agent_id 排序；用于按最旧序号优先淘汰。
     terminal_ids: BTreeSet<String>,
+    /// 按状态分桶的 ID 索引；`/agents/page?state=` 直接从这里取页，
+    /// 不再为每次过滤扫描整棵 `nodes`。桶内仍按 `agent_id` 升序。
+    state_ids: BTreeMap<RemoteAgentState, BTreeSet<String>>,
     max_records: usize,
     max_active: usize,
     active: usize,
@@ -237,6 +240,7 @@ impl RemoteAgentTree {
         Self {
             nodes: BTreeMap::new(),
             terminal_ids: BTreeSet::new(),
+            state_ids: BTreeMap::new(),
             max_records,
             max_active: max_records,
             active: 0,
@@ -291,6 +295,10 @@ impl RemoteAgentTree {
             if !record.state.is_active() {
                 tree.terminal_ids.insert(record.agent_id.clone());
             }
+            tree.state_ids
+                .entry(record.state)
+                .or_default()
+                .insert(record.agent_id.clone());
             tree.nodes.insert(record.agent_id.clone(), record);
         }
         // 加载器负责在重放完日志后降级；这里只保证初始活跃计数不从旧进程继承。
@@ -352,25 +360,43 @@ impl RemoteAgentTree {
 
     /// 按 `agent_id` 升序返回一页；`total` 是过滤后的总数。
     ///
-    /// 过滤在服务端完成，分页只影响传输量；单页仍会扫描整棵树，规模到十万级
-    /// 再考虑为 `state` 建索引。
+    /// 带状态过滤时直接命中 `state_ids` 状态桶，只跳过 `offset` 个 ID；
+    /// 不带过滤时走 `nodes` 的 B 树有序迭代。两条路径都不再遍历整张表。
     pub fn page(
         &self,
         offset: usize,
         limit: usize,
         state: Option<RemoteAgentState>,
     ) -> RemoteAgentPage {
-        let mut total = 0usize;
-        let mut records = Vec::new();
-        for record in self.nodes.values() {
-            if state.is_some_and(|state| record.state != state) {
-                continue;
+        let (total, records) = match state {
+            None => (
+                self.nodes.len(),
+                self.nodes
+                    .values()
+                    .skip(offset)
+                    .take(limit)
+                    .cloned()
+                    .collect(),
+            ),
+            Some(state) => {
+                let Some(ids) = self.state_ids.get(&state) else {
+                    return RemoteAgentPage {
+                        total: 0,
+                        offset,
+                        limit,
+                        records: Vec::new(),
+                    };
+                };
+                let total = ids.len();
+                let records = ids
+                    .iter()
+                    .skip(offset)
+                    .take(limit)
+                    .filter_map(|agent_id| self.nodes.get(agent_id).cloned())
+                    .collect();
+                (total, records)
             }
-            if total >= offset && records.len() < limit {
-                records.push(record.clone());
-            }
-            total += 1;
-        }
+        };
         RemoteAgentPage {
             total,
             offset,
@@ -386,6 +412,7 @@ impl RemoteAgentTree {
     /// 撤销一条尚未完成落盘的登记；用于持久化失败时回滚活跃配额。
     pub(crate) fn remove(&mut self, agent_id: &str) -> bool {
         if let Some(record) = self.nodes.remove(agent_id) {
+            self.remove_from_state_index(agent_id, record.state);
             if record.state.is_active() {
                 self.active = self.active.saturating_sub(1);
             } else {
@@ -407,6 +434,8 @@ impl RemoteAgentTree {
             }
         }
         for agent_id in demoted {
+            self.remove_from_state_index(&agent_id, RemoteAgentState::Running);
+            self.add_to_state_index(&agent_id, RemoteAgentState::Aborted);
             self.terminal_ids.insert(agent_id);
         }
         self.active = 0;
@@ -423,6 +452,8 @@ impl RemoteAgentTree {
         {
             record.state = state;
             self.active = self.active.saturating_sub(1);
+            self.remove_from_state_index(agent_id, RemoteAgentState::Running);
+            self.add_to_state_index(agent_id, state);
             self.terminal_ids.insert(agent_id.to_owned());
             let evicted = self.enforce_terminal_limit();
             return RemoteAgentFinish {
@@ -443,7 +474,9 @@ impl RemoteAgentTree {
                 break;
             };
             self.terminal_ids.remove(&oldest);
-            self.nodes.remove(&oldest);
+            if let Some(record) = self.nodes.remove(&oldest) {
+                self.remove_from_state_index(&oldest, record.state);
+            }
             evicted.push(oldest);
         }
         evicted
@@ -524,7 +557,24 @@ impl RemoteAgentTree {
             },
         );
         self.active += 1;
+        self.add_to_state_index(&identity.agent_id, RemoteAgentState::Running);
         Ok(())
+    }
+
+    fn add_to_state_index(&mut self, agent_id: &str, state: RemoteAgentState) {
+        self.state_ids
+            .entry(state)
+            .or_default()
+            .insert(agent_id.to_owned());
+    }
+
+    fn remove_from_state_index(&mut self, agent_id: &str, state: RemoteAgentState) {
+        if let Some(ids) = self.state_ids.get_mut(&state) {
+            ids.remove(agent_id);
+            if ids.is_empty() {
+                self.state_ids.remove(&state);
+            }
+        }
     }
 }
 
@@ -1139,6 +1189,39 @@ mod tests {
     }
 
     #[test]
+    fn state_index_tracks_finish_remove_and_abort() {
+        let mut tree = RemoteAgentTree::new(10);
+        for index in 1..=4 {
+            tree.register(
+                &identity(&format!("0001000a0000000{index}"), None, 1),
+                &format!("t{index}"),
+            )
+            .unwrap();
+        }
+        tree.finish("0001000a00000001", RemoteAgentState::Completed);
+        tree.finish("0001000a00000002", RemoteAgentState::Failed);
+
+        assert_eq!(tree.page(0, 10, Some(RemoteAgentState::Completed)).total, 1);
+        assert_eq!(tree.page(0, 10, Some(RemoteAgentState::Failed)).total, 1);
+        assert_eq!(tree.page(0, 10, Some(RemoteAgentState::Running)).total, 2);
+
+        assert!(tree.remove("0001000a00000001"));
+        assert_eq!(tree.page(0, 10, Some(RemoteAgentState::Completed)).total, 0);
+        assert_eq!(
+            tree.page(0, 10, Some(RemoteAgentState::Completed))
+                .records
+                .len(),
+            0
+        );
+
+        tree.abort_running_on_load();
+        assert_eq!(tree.page(0, 10, Some(RemoteAgentState::Running)).total, 0);
+        assert_eq!(tree.page(0, 10, Some(RemoteAgentState::Aborted)).total, 2);
+        assert_eq!(tree.page(0, 10, Some(RemoteAgentState::Failed)).total, 1);
+        assert_eq!(tree.len(), 3);
+    }
+
+    #[test]
     fn restored_tree_applies_terminal_retention() {
         let mut source = RemoteAgentTree::new(10);
         for index in 1..=3 {
@@ -1158,6 +1241,12 @@ mod tests {
         assert_eq!(restored.len(), 1);
         assert_eq!(restored.terminal_count(), 1);
         assert!(restored.record("0001000800000003").is_some());
+        assert_eq!(
+            restored
+                .page(0, 10, Some(RemoteAgentState::Completed))
+                .total,
+            1
+        );
     }
 
     #[test]
