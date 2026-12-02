@@ -111,13 +111,26 @@ impl MachineSlot {
         MachinePlan {
             machine_id: self.machine.machine_id,
             kernel_epoch: self.machine.kernel_epoch,
-            endpoint: self.machine.endpoint.url.clone(),
+            endpoint: redact_endpoint_url(&self.machine.endpoint.url),
             count,
             allocated: self.allocated,
             max_agents: self.machine.max_agents,
             available: self.available(),
         }
     }
+}
+
+/// 计划里只保留 scheme + host/path；userinfo（可能是账号密码）全部丢掉。
+fn redact_endpoint_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return trimmed.to_owned();
+    };
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let Some(at) = rest[..authority_end].rfind('@') else {
+        return trimmed.to_owned();
+    };
+    format!("{scheme}://{}", &rest[at + 1..])
 }
 
 /// 远程机目录：容量准入 + 按剩余容量均分。
@@ -333,6 +346,15 @@ mod tests {
             MachineDirectory::new(vec![bad]).unwrap_err(),
             AgentFleetError::InvalidEndpoint { machine_id: 2, .. }
         ));
+    }
+
+    #[test]
+    fn plan_redacts_userinfo_from_endpoint_url() {
+        let mut machine = machine(1, 10);
+        machine.endpoint.url = "http://user:secret@127.0.0.1:9001/api".into();
+        let mut directory = MachineDirectory::new(vec![machine]).unwrap();
+        let plans = directory.plan(1).unwrap();
+        assert_eq!(plans[0].endpoint, "http://127.0.0.1:9001/api");
     }
 
     #[test]
