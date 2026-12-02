@@ -121,6 +121,142 @@ fn dry_run_reports_skill_scan_without_planning_per_task() {
 }
 
 #[test]
+fn dry_run_reports_per_task_model_routes_and_rejects_unknown_tasks() {
+    let dir = temp_dir("model-routes");
+    open_session(&dir.join("parent.jsonl"), "parent");
+    open_session(&dir.join("child.jsonl"), "child");
+    let routes = dir.join("routes.json");
+    fs::write(
+        &routes,
+        r#"{
+          "default": {"model": "weak-default"},
+          "tasks": {"child": {"provider": "provider.deepseek-chat", "model": "weak-child"}}
+        }"#,
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .args([
+            "session-fleet-run",
+            "--root",
+            dir.to_str().unwrap(),
+            "--model-routes",
+            routes.to_str().unwrap(),
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["model_routes"]["default"]["model"], "weak-default");
+    assert_eq!(
+        report["model_routes"]["tasks"]["child"]["provider"],
+        "provider.deepseek-chat"
+    );
+    assert_eq!(
+        report["model_routes"]["tasks"]["child"]["model"],
+        "weak-child"
+    );
+
+    let bad = dir.join("bad-routes.json");
+    fs::write(&bad, r#"{"tasks": {"not-in-fleet": {"model": "weak"}}}"#).unwrap();
+    let rejected = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .args([
+            "session-fleet-run",
+            "--root",
+            dir.to_str().unwrap(),
+            "--model-routes",
+            bad.to_str().unwrap(),
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("unknown task id"),
+        "{}",
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn dry_run_accepts_task_model_and_provider_flags() {
+    let dir = temp_dir("model-flags");
+    open_session(&dir.join("parent.jsonl"), "parent");
+    open_session(&dir.join("child.jsonl"), "child");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .args([
+            "session-fleet-run",
+            "--root",
+            dir.to_str().unwrap(),
+            "--task-model",
+            "child=weak-cli",
+            "--task-provider",
+            "child=provider.deepseek-chat",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["model_routes"]["tasks"]["child"]["model"],
+        "weak-cli"
+    );
+    assert_eq!(
+        report["model_routes"]["tasks"]["child"]["provider"],
+        "provider.deepseek-chat"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn explicit_model_does_not_require_provider_model_env() {
+    let dir = temp_dir("provider-model-explicit");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_trit-host"));
+    for key in [
+        "TRIT_API_KEY",
+        "TRIT_MODEL",
+        "TRIT_PROTOCOL",
+        "TRIT_BASE_URL",
+        "DEEPSEEK_API_KEY",
+        "DEEPSEEK_MODEL",
+    ] {
+        command.env_remove(key);
+    }
+    command.env("DEEPSEEK_API_KEY", "test-key").args([
+        "session-fleet-run",
+        "--root",
+        dir.to_str().unwrap(),
+        "--provider",
+        "deepseek",
+        "--model",
+        "weak-base",
+        "--compact",
+    ]);
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["provider"], "deepseek");
+    assert_eq!(report["model"], "weak-base");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn budget_usd_is_echoed_and_validated() {
     let dir = temp_dir("budget-usd");
     let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))

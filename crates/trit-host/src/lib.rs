@@ -2024,6 +2024,7 @@ pub mod mcp_tools;
 pub mod memory;
 pub mod memory_file;
 pub mod model_catalog;
+pub mod model_routes;
 pub mod openai;
 pub mod permissions;
 pub mod plan_exec;
@@ -2135,6 +2136,7 @@ pub use mcp_tools::{McpToolClient, McpToolExecutor, McpToolRoute};
 pub use memory::{MemoryEntry, MemoryHit, MemoryStore};
 pub use memory_file::{MEMORY_PATH, MEMORY_SCHEMA, MemoryFile};
 pub use model_catalog::{ModelSpec, builtin as model_catalog, find as find_model};
+pub use model_routes::{FleetModelRoutes, TaskModelRoute};
 pub use openai::{OpenAiConfig, OpenAiProvider, ReasoningMode};
 pub use permissions::{
     ApprovalHost, ChannelApprover, ClaimingTools, PendingApproval, PermissionApprover,
@@ -2227,6 +2229,7 @@ pub use session_fleet_remote::{
 };
 pub use session_fleet_run::{
     FleetRunOptions, FleetRunOutcome, SESSION_FLEET_RUN_SCHEMA, build_plan, execute_fleet,
+    execute_fleet_with_routes,
 };
 pub use session_index::{INDEX_SCHEMA, IndexSummary, RebuildReport, SessionIndex, VerifyReport};
 pub use session_library::{
