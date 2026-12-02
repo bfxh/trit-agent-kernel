@@ -1993,6 +1993,7 @@ pub fn run_headless_with_policy<M: Model>(
     }
 }
 
+pub mod agent_topology;
 #[cfg(windows)]
 pub mod appcontainer;
 mod auth;
@@ -2075,6 +2076,13 @@ pub mod tech_stack;
 pub mod temp_cleanup;
 pub mod tool_policy;
 pub mod tools;
+pub use agent_topology::{
+    AgentEvent, AgentEventKind, AgentId, AgentLifecycle, AgentNode, AgentPermissions,
+    AgentRegistry, AgentTaskKind, AgentTier, AgentTopologyError, MAX_AGENT_CHILDREN,
+    MAX_AGENT_DEPTH, MAX_AGENT_EVENTS, MAX_SPAWN_BATCH, MIN_FREE_MEMORY_BYTES, MemoryPermit,
+    MemoryPolicy, ModelBinding, ModelLineage, ModelSelection, ModelSnapshot, ModelSource,
+    SpawnBatch, SpawnRequest, SystemMemory,
+};
 pub use trit_orch::{RemoteNode, SelectionPressure};
 
 pub use bedrock_stream::{
@@ -2270,7 +2278,9 @@ pub use state_layer::{
     AgentState, CompactionState, InProgressState, StateIssue, StateIssueCode, StateIssueSeverity,
     StateLayer, StateValidation, state_layer,
 };
-pub use subagent_cli::{CLI_AGENTS, CliAgentRun, CliAgentSpec, parse_cli_output, run_cli_agent};
+pub use subagent_cli::{
+    CLI_AGENTS, CliAgentRun, CliAgentSpec, parse_cli_output, run_cli_agent, run_cli_agent_with_env,
+};
 pub use subagent_process::{
     SubagentProcessConfig, SubagentReply, run_subagent, run_subagent_reply,
     run_subagent_reply_cancellable,

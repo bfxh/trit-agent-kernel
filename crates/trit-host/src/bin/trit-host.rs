@@ -5072,7 +5072,7 @@ fn plan_exec_model(
 const MAX_SUBAGENT_DEPTH: u32 = 3;
 
 /// `subagent-fanout --workspace <dir> --agents codex,claude-code [--tasks <json|->]
-///   [--workers N] [--depth N] [--timeout-ms N] [--dry-run]`
+///   [--workers N] [--depth N] [--min-free-memory-mb N] [--timeout-ms N] [--dry-run]`
 ///
 /// 并行驱动外部编码智能体 CLI；每个任务可指定 `agent`，否则按 `--agents` 轮转。
 /// 汇总结果与异议（dissent）；异议必须由调用方显式处理，不能静默丢弃。
@@ -5086,6 +5086,7 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
         .and_then(|value| value.parse().ok())
         .unwrap_or(1);
     let mut timeout_ms: u64 = 900_000;
+    let mut min_free_memory_mb: u64 = trit_host::MIN_FREE_MEMORY_BYTES / (1024 * 1024);
     let mut dry_run = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -5095,6 +5096,9 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
             "--workers" => workers = next(&mut args, "--workers")?.parse()?,
             "--depth" => depth = next(&mut args, "--depth")?.parse()?,
             "--timeout-ms" => timeout_ms = next(&mut args, "--timeout-ms")?.parse()?,
+            "--min-free-memory-mb" => {
+                min_free_memory_mb = next(&mut args, "--min-free-memory-mb")?.parse()?
+            }
             "--dry-run" => dry_run = true,
             other => return Err(fail(format!("unknown subagent-fanout argument: {other}"))),
         }
@@ -5103,6 +5107,9 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
         return Err(fail(format!(
             "subagent depth {depth} must be 1..={MAX_SUBAGENT_DEPTH}"
         )));
+    }
+    if min_free_memory_mb == 0 {
+        return Err(fail("--min-free-memory-mb must be positive"));
     }
     // 并发上限：避免一个 --workers 参数就开上千线程。
     let workers = workers.clamp(1, 32);
@@ -5157,6 +5164,16 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
         return Err(fail("subagent-fanout requires at least one task"));
     }
 
+    let memory_policy = trit_host::MemoryPolicy::default()
+        .with_min_free_bytes(min_free_memory_mb.saturating_mul(1024 * 1024));
+    let memory = trit_host::SystemMemory::read();
+    let memory_required = memory_policy.required_bytes(1);
+    if !dry_run {
+        memory_policy
+            .check(memory.available_bytes, 1)
+            .map_err(|error| fail(error.to_string()))?;
+    }
+
     if dry_run {
         let mut plan = Vec::new();
         for (index, (id, prompt, agent)) in tasks.iter().enumerate() {
@@ -5173,6 +5190,7 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
                 "args": argv,
                 "stdin": stdin.is_some(),
                 "depth": depth,
+                "child_depth": depth.saturating_sub(1),
             }));
         }
         println!(
@@ -5181,6 +5199,11 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
                 "plan": plan,
                 "workers": workers,
                 "depth": depth,
+                "memory": {
+                    "available_bytes": memory.available_bytes,
+                    "required_bytes": memory_required,
+                    "ok": memory.available_bytes.is_some_and(|available| available >= memory_required),
+                },
             }))?
         );
         return Ok(());
@@ -5216,7 +5239,17 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
                         },
                         None => specs[index % specs.len()],
                     };
-                    let value = match trit_host::run_cli_agent(spec, prompt, &workspace, timeout) {
+                    let extra_env = [
+                        (
+                            "TRIT_SUBAGENT_DEPTH".to_owned(),
+                            depth.saturating_sub(1).to_string(),
+                        ),
+                        ("TRIT_AGENT_ALIAS".to_owned(), id.clone()),
+                        ("TRIT_AGENT_TIER".to_owned(), "strong".to_owned()),
+                    ];
+                    let value = match trit_host::run_cli_agent_with_env(
+                        spec, prompt, &workspace, timeout, &extra_env,
+                    ) {
                         Ok(run) => serde_json::json!({
                             "id": id,
                             "agent": spec.id,
@@ -5266,6 +5299,11 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
             "dissents": dissents,
             "workers": workers,
             "depth": depth,
+            "memory": {
+                "available_bytes": memory.available_bytes,
+                "required_bytes": memory_required,
+                "ok": true,
+            },
             "violations": violations.clone(),
         }))?
     );

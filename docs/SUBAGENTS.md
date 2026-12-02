@@ -33,7 +33,8 @@
 
 ```bash
 trit-host subagent-fanout --workspace <dir> --agents codex,claude-code \
-  --tasks tasks.json --workers 4 [--timeout-ms 900000] [--dry-run]
+  --tasks tasks.json --workers 4 --depth 3 [--min-free-memory-mb 1024] \
+  [--timeout-ms 900000] [--dry-run]
 ```
 
 `tasks.json`：
@@ -46,9 +47,14 @@ trit-host subagent-fanout --workspace <dir> --agents codex,claude-code \
 ```
 
 - `--workers` 控制并行数；任务按 `--agents` 轮转或按任务里的 `agent` 指定。
-- `--dry-run` 只输出计划（program / args / 是否 stdin），不拉进程，便于先核对命令。
-- 输出 JSON：`results[]`（id / agent / exit / timed_out / content_chars / dissent / stderr_tail）
-  与 `dissent` 汇总。
+- `--depth` 是剩余嵌套层数，默认从 `TRIT_SUBAGENT_DEPTH` 读，缺省 1；实际执行时每个子进程
+  会拿到 `TRIT_SUBAGENT_DEPTH = depth - 1`，因此子智能体还能继续往下开，直到 0 拒绝。
+- `--min-free-memory-mb` 默认 1024；实际执行前读系统可用内存，低于该值或读数未知都失败关闭。
+  工具命令行自身占用的部分不从这份预算里扣。
+- `--dry-run` 只输出计划（program / args / 是否 stdin / child_depth / memory），不拉进程，
+  便于先核对命令；dry-run 不做内存硬失败，只把 `memory.ok` 标出来。
+- 输出 JSON：`results[]`（id / agent / exit / timed_out / content_chars / dissent / stderr_tail）、
+  `dissent`、`violations` 与 `memory` 汇总。
 
 ## 3. 子智能体可以反对主智能体
 
@@ -79,8 +85,62 @@ trit-host subagent-fanout --workspace <dir> --agents codex,claude-code \
 ## 4. 嵌套与安全边界
 
 - 子智能体可以再派生子智能体；最大深度 3（`--depth` 或 `TRIT_SUBAGENT_DEPTH`），超过直接拒绝。
-- 子进程默认清空继承环境（`child_env::sanitize_with`），不把 provider 凭据带给外部 CLI。
+- 每层 fanout 把剩余深度减一后写进子进程环境：父 `depth=3` → 子 `TRIT_SUBAGENT_DEPTH=2`；
+  到 `0` 时子进程直接拒绝，不再往下开。
+- 子进程默认清空继承环境（`child_env::sanitize_with`），只额外传入
+  `TRIT_SUBAGENT_DEPTH` / `TRIT_AGENT_ALIAS` / `TRIT_AGENT_TIER` 这三个运行时字段；
+  provider 凭据仍然不会带给外部 CLI。
 - 输出上限 8 MiB；超时后主动结束进程并标记 `timed_out`。
+
+## 4.5 运行时树（库层）
+
+`trit_host::agent_topology::AgentRegistry` 维护运行中的父子关系，不负责拉进程。它给
+`subagent_process` / `subagent_cli` 提供身份、层级、能力边界和协作事件：
+
+```rust
+use trit_host::{AgentRegistry, ModelBinding, SpawnRequest, AgentTier, AgentPermissions};
+
+let mut tree = AgentRegistry::new("main", ModelBinding::new("deepseek", "deepseek-v3"))?;
+let main = tree.main_id();
+let id = tree.spawn(
+    main,
+    &SpawnRequest {
+        alias: "ui-worker".into(),
+        tier: AgentTier::Weak,
+        permissions: AgentPermissions::weak(),
+        ..Default::default()
+    },
+    Some(4 * 1024 * 1024 * 1024),
+)?;
+println!("{}", tree.node(id).expect("just spawned").handle());
+// ui-worker#1a2b3c4d
+```
+
+- **ID 与别名**：`AgentId` 是 32 位句柄，JSON 按 8 位十六进制读写；对外展示统一为
+  `alias#hex`。解析顺序是精确别名 / `@alias` → `#hex` / `0xhex` → 十进制 → 8 位 hex →
+  至少 4 位 hex 前缀；前缀有歧义时列出全部 `alias#id` 候选，不猜。
+- **批量 spawn**：`SpawnBatch { count, request }` 对应命令行的“前面数字”；别名自动编号
+  `worker-01`、`worker-02`。批次先整体检查内存，再克隆树逐个插入，全部成功才提交。
+- **模型谱系**：`ModelLineage` 有 `main` / `weak` / `interaction` 三个位；主模型变更只影响
+  之后 spawn 的节点，已 spawn 的节点拿的是快照，不回写。弱档默认用 `weak`，没有配置时
+  回退主模型，并强制 `ReasoningEffort::High`。
+- **弱档边界**：`AgentPermissions::weak()` 默认只读、禁改代码、禁安全扫描；
+  `weak_code_edit(scope)` 可显式放开改代码，但仍受写域互斥。`ReadWrite` 但
+  `allow_code_edits=false` 直接拒绝。
+- **资源门**：`MemoryPolicy::default()` 要求至少 1 GiB 空闲；未知可用内存直接
+  `MemoryUnknown`，不赌。
+- **写域互斥**：只有直接兄弟且都可写时比较 `write_scope`；`None` 表示整个 workspace，
+  前缀重叠直接 `SiblingWriteConflict`。
+- **进度上卷**：`notify_ancestors(from, kind, message, remaining, levels)` 中 `levels=0`
+  一直卷到主节点，否则只卷 N 层；事件带 `remaining`、`depth_gap`、序号，超过 1024 条丢最旧。
+- **召唤与关闭**：`summon("@alias", ...)` 只认已知别名；`close(id, cascade=false)` 在有活跃
+  子节点时拒绝，`cascade=true` 才整棵子树关闭。
+
+## 4.6 迁移边界
+
+`session_migration` 目前是 bundle + 纯计划，`remote_subagent` 是 HTTP 远程帧；两者都不是
+SSH / WiFi 迁移。把子智能体交到另一台机器运行，需要同一个 `trit-host` 版本、同一套
+workspace bundle 和显式凭据传递，不能靠复制内存中的 `AgentRegistry`。这部分尚未接线。
 
 ## 5. 检查
 

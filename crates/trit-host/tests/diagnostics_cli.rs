@@ -273,7 +273,7 @@ fn live_mcp_probe_collects_redacted_stderr() {
         format!("echo {line} 1>&2 & ping -n 3 127.0.0.1 >nul"),
     );
     #[cfg(not(windows))]
-    let (program, script) = ("sh", format!("echo {line} >&2; sleep 2"));
+    let (program, script) = ("sh".to_owned(), format!("echo {line} >&2; sleep 2"));
 
     let extra = vec![
         "--live-mcp",

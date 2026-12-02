@@ -268,10 +268,24 @@ pub fn run_cli_agent(
     workspace: &Path,
     timeout: Duration,
 ) -> Result<CliAgentRun, AgentError> {
+    run_cli_agent_with_env(spec, prompt, workspace, timeout, &[])
+}
+
+/// 同 [`run_cli_agent`]，但允许宿主显式追加少量环境变量（例如嵌套深度）。
+///
+/// 仍走 `child_env::sanitize_with` 白名单：调用方给的键值之外，provider 凭据
+/// 不会被子进程继承。
+pub fn run_cli_agent_with_env(
+    spec: &CliAgentSpec,
+    prompt: &str,
+    workspace: &Path,
+    timeout: Duration,
+    extra_env: &[(String, String)],
+) -> Result<CliAgentRun, AgentError> {
     let (program, argv, stdin_prompt) = spec.command(prompt);
     let mut command = Command::new(&program);
     // 外部 CLI 不继承父进程环境：避免把 provider 凭据带出去。
-    crate::child_env::sanitize_with(&mut command, std::iter::empty::<(String, String)>());
+    crate::child_env::sanitize_with(&mut command, extra_env.iter().cloned());
     command
         .args(&argv)
         .current_dir(workspace)
