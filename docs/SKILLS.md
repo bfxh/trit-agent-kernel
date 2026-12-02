@@ -112,6 +112,26 @@ trit-host run ... --skill <name> [--skills-dir <dir>]
   不静默退回“无技能”执行。
 - **写权限不放大**：技能策略只收紧工具，不修改任务 `writes` / `WriteClaim`。
 
+## 内置技能
+
+仓库 `skills/` 下目前有 5 个可直接扫描的技能：
+
+| 技能 | 用途 |
+| --- | --- |
+| `de-ai-ui` | 去 AI 味总控、设计方向和 UI 质检 |
+| `impeccable` | 设计批评、审查、P0–P3 分级 |
+| `design-taste-frontend` | 反模板前端、三个旋钮、pre-flight |
+| `antfu-skills` | Vue / Nuxt / Vite / Pinia / Vitest 规范 |
+| `ui-ux-pro-max` | 设计系统、配色、字体和 UX 规则 |
+
+```powershell
+.\trit-host.exe skills --dir .\skills --strict
+.\trit-host.exe run --task "ui 做一个落地页" --workspace .\workspace `
+  --provider deepseek --skills-dir .\skills --skill de-ai-ui
+```
+
+`de-ai-ui` 的触发词包含 `ui`、`frontend`、`web`、`landing`、`dashboard`、`html`、`react`、`vue`、`页面`、`界面`、`前端`、`设计`、`改版`。触发词是前缀匹配；只给 `--skills-dir` 且没有命中会失败关闭，所以非 UI 任务不要挂 `--skills-dir`。
+
 ## 边界
 
 - 发现层不授予工具：`tools` 只是清单字段；执行侧限制由 `ToolPolicy` 在 `run` 中完成。
