@@ -2263,7 +2263,10 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
             config.protocol = protocol;
             config
         }
-        None => trit_host::OpenAiConfig::from_env()?,
+        None => trit_host::OpenAiConfig::from_env_for_model(
+            Protocol::OpenAiChat,
+            default_model.as_deref(),
+        )?,
     };
     if let Some(model) = default_model.as_ref() {
         config.model = model.clone();
