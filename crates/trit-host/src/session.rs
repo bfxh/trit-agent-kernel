@@ -660,8 +660,12 @@ impl<M: Model, T: ToolExecutor> Session<M, T> {
         let state = recover(&records)?;
         let cache_ledger =
             std::sync::Arc::new(std::sync::Mutex::new(cache_ledger_from_records(&records)));
+        let credit =
+            crate::credit_feed::CreditFeed::new(crate::credit_feed::CreditFeedConfig::default())?;
         Ok(Self {
-            host: AgentHost::new(model, tools).with_cache_ledger(cache_ledger),
+            host: AgentHost::new(model, tools)
+                .with_cache_ledger(cache_ledger)
+                .with_credit_feed(Some(credit)),
             log,
             state,
         })
@@ -675,6 +679,16 @@ impl<M: Model, T: ToolExecutor> Session<M, T> {
     pub fn with_context(mut self, context: crate::ContextPolicy) -> Self {
         self.host = self.host.with_context(context);
         self
+    }
+
+    /// 替换或关闭信用接线；默认开启一套内置策略的累计学习器。
+    pub fn with_credit_feed(mut self, feed: Option<crate::CreditFeed>) -> Self {
+        self.host = self.host.with_credit_feed(feed);
+        self
+    }
+
+    pub fn credit_feed(&self) -> Option<&crate::CreditFeed> {
+        self.host.credit_feed()
     }
 
     /// 把任务级写入范围透传给宿主的完成裁决。

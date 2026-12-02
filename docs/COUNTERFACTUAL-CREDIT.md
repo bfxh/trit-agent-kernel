@@ -123,7 +123,7 @@ cargo test -p trit-host
 
 - 不改 `select` / `dispatch`，不把裁决回写成策略权重；
 - 不做反事实动作集（swap-in）与同一噪声耦合；那是第二批世界模型的输入；
-- 不接入 session / provider 热路径，不做在线学习。
+- 不接入 provider 热路径，不做在线模型训练；session 侧接线见 §12（只喂影子学习器，不改派发）。
 
 ## 9. 后续批次
 
@@ -131,6 +131,7 @@ cargo test -p trit-host
 | --- | --- | --- |
 | 2 | 把 `StepCredit.verdict` 接进 `ShadowLearner` 的排序键：安全优先 + 优势加权（见 §11，已实现） | `tests/shadow_learn_credit.rs` 契约测试 |
 | 3 | 把裁决接进 `tick` 的干预排序：同桶内前移，`Unknown` 不进排序（见 §10，已实现） | `tests/intervention_signal.rs` 契约测试 |
+| 4 | host 侧按轮接线：决策输入 + 结局拼成轨迹对，喂 `observe_with_credit`（见 §12，已实现） | `crates/trit-host/tests/credit_feed.rs` |
 
 ## 11. 批 2：优势加权选策（已实现）
 
@@ -157,3 +158,17 @@ cargo test -p trit-host
 - `Unknown`、平票、无信号：输出与旧实现逐字节一致（稳定排序 + `absent_signal_is_byte_identical` 兜底）。
 
 不做：不因「没跑赢基线」升级成 `Quarantine`，也不新增 `held`——「无效」不等于「不安全」，否则会污染 `held` 的派发语义。
+
+## 12. 批 4：host 侧接线（已实现）
+
+`trit_host::CreditFeed` 把每一轮 turn 开头可回放的决策输入（计划 / 快照 / 上限 / 账本）与结尾的可观测结局（完成裁决、`effects`、token 与墙钟）拼成一对同 revision 的轨迹步骤，交给 `estimate_credit` 出裁决，再以单步语料喂 `ShadowLearner::observe_with_credit`。
+
+- 接线位置：`AgentHost::with_credit_feed`；`Session::open` 默认开启一套内置策略（`baseline` / `longest_first` / `eager` / `critical_path`），`Session::with_credit_feed(None)` 可关闭。
+- 结局映射：`CompletionJudgment.verdict` → `CheckReport.result`（Proved→Passed、Refuted→Refuted、Conflicted→Conflicted、Neither→Inconclusive）；epoch 取任务定义自己的版本。
+- 成本：`TurnOutcome.metrics.tokens_total` 与 `elapsed_ms` 折进 `StepCost`，按 `ReturnSpec` 的单价计费，默认单价为 0。
+- fail-open 记账：接线错误只写进 `CreditFeed::last_error`，不把已成功的 turn 变成失败；裁决仍只产出推荐，不改派发与完成裁决。
+- 内存有界：原始轨迹最多保留 `max_turns` 轮（默认 64，每轮两步）；学习器可另配窗口。
+- 修正：`ShadowLearner::reset` 现在同时清空 `credits`（此前只清报告，旧优势分会漏进新语料）。
+
+验收：`cargo test -p trit-host --test credit_feed`（6 条：首轮无基线必 `Unknown`、先败后成可判 `True`、轨迹上限、未知策略拒绝、空任务忽略、`AgentHost` 两轮真实接线）；`tests/shadow_learn_credit.rs` 增加 `reset_drops_accumulated_credit`。
+

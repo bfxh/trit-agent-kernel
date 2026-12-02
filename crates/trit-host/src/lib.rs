@@ -749,6 +749,18 @@ pub struct AgentHost<M, T> {
     cancel: Option<trit_orch::CancelToken>,
     /// 事件观察者：每条 SessionEvent 先通知 observer，再（可选）落盘。
     observer: Option<SessionObserver>,
+    /// 反事实信用接线：每轮结束把决策输入与结局折算成裁决，喂给影子学习器。
+    credit: Option<crate::credit_feed::CreditFeed>,
+}
+
+/// 完成裁决 → 验收结果；冲突保留，不能压成 `Neither`。
+fn credit_check_result(judgment: &CompletionJudgment) -> trit_orch::CheckResult {
+    match judgment.verdict {
+        trit_orch::EvidenceVerdict::Proved => trit_orch::CheckResult::Passed,
+        trit_orch::EvidenceVerdict::Refuted => trit_orch::CheckResult::Refuted,
+        trit_orch::EvidenceVerdict::Conflicted => trit_orch::CheckResult::Conflicted,
+        trit_orch::EvidenceVerdict::Neither => trit_orch::CheckResult::Inconclusive,
+    }
 }
 
 impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
@@ -767,6 +779,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             evidence_root: std::env::current_dir().ok(),
             cancel: None,
             observer: None,
+            credit: None,
         }
     }
 
@@ -782,6 +795,38 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
     pub fn with_observer(mut self, observer: Option<SessionObserver>) -> Self {
         self.observer = observer;
         self
+    }
+
+    /// 接线反事实信用：每轮结束后只读记账，不改变派发或完成裁决。
+    pub fn with_credit_feed(mut self, feed: Option<crate::credit_feed::CreditFeed>) -> Self {
+        self.credit = feed;
+        self
+    }
+
+    /// 当前信用接线；未接线时为 `None`。
+    pub fn credit_feed(&self) -> Option<&crate::credit_feed::CreditFeed> {
+        self.credit.as_ref()
+    }
+
+    /// 把本轮结局折算成观测；失败只留痕，不打断已经成功的 turn。
+    fn observe_credit(
+        &mut self,
+        pre: Option<&crate::credit_feed::TurnSnapshot>,
+        outcome: &TurnOutcome,
+    ) {
+        let (Some(feed), Some(pre)) = (self.credit.as_mut(), pre) else {
+            return;
+        };
+        let after = crate::credit_feed::TurnObservation {
+            result: credit_check_result(&outcome.judgment),
+            epoch: pre.tasks.first().map_or(0, |task| task.epoch),
+            ledger: outcome.effects.clone(),
+            tokens: outcome.metrics.tokens_total,
+            wall_ms: outcome.metrics.elapsed_ms,
+        };
+        if let Err(error) = feed.observe(pre, &after) {
+            feed.record_error(error.to_string());
+        }
     }
 
     /// 落盘统一入口：先通知 observer，再写 session；无 session 时 observer 仍收到。
@@ -1009,6 +1054,16 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             .ok_or_else(|| AgentError::NoBrief {
                 task: turn.task.clone(),
             })?;
+        // 信用接线只观测开头这份决策输入；中途补丁不改变「这一轮选了谁」。
+        let credit_input = self
+            .credit
+            .as_ref()
+            .map(|_| crate::credit_feed::TurnSnapshot {
+                tasks: plan.tasks().to_vec(),
+                snapshot: snapshot.clone(),
+                limits: limits.clone(),
+                ledger: ledger.clone(),
+            });
 
         if !resumed {
             self.log(
@@ -1501,7 +1556,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                         metrics: Some(metrics.clone()),
                     },
                 )?;
-                return Ok(TurnOutcome {
+                let outcome = TurnOutcome {
                     task: turn.task.clone(),
                     steps: step + 1,
                     brief,
@@ -1512,7 +1567,9 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                     rebasis,
                     text: proposal.text.clone(),
                     metrics,
-                });
+                };
+                self.observe_credit(credit_input.as_ref(), &outcome);
+                return Ok(outcome);
             }
         }
 
@@ -2009,6 +2066,7 @@ pub mod context_layers;
 pub mod context_projection;
 pub mod context_tools;
 pub mod cost;
+pub mod credit_feed;
 pub mod diagnostics;
 pub mod extensions;
 pub mod fleet_runner;
@@ -2103,6 +2161,7 @@ pub use context_tools::{
     AgentContextPlanner, AgentContextTools, CachePressurePolicy, ContextAddRecord,
     ContextReadRecord, ContextReadTools, LowHitPolicy,
 };
+pub use credit_feed::{CreditFeed, CreditFeedConfig, TurnCredit, TurnObservation, TurnSnapshot};
 pub use diagnostics::{
     DiagnosticsOptions, DiagnosticsReport, JournalDiagnostics, KernelVersions, LiveMcpDiagnostics,
     LiveMcpProbe, ProjectionDiagnostics, SessionDiagnostics, TOOL_CAPABILITIES, ToolCapability,

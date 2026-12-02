@@ -499,6 +499,7 @@ impl ShadowLearner {
 
     pub fn reset(&mut self) {
         self.reports.clear();
+        self.credits.clear();
         self.batches.clear();
     }
 

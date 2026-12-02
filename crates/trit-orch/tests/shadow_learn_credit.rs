@@ -246,6 +246,25 @@ fn windowed_learner_drops_old_credit() {
 }
 
 #[test]
+fn reset_drops_accumulated_credit() {
+    let policies: [&dyn ShadowPolicy; 1] = [&Baseline];
+    let mut learner = ShadowLearner::new();
+    learner
+        .observe_with_credit(&[step(&["a"], 1)], &policies, &[Ternary::True])
+        .unwrap();
+    learner.reset();
+    learner
+        .observe_with_credit(&[step(&["a"], 1)], &policies, &[Ternary::Unknown])
+        .unwrap();
+    let advantage = learner
+        .evaluations()
+        .into_iter()
+        .find(|e| e.policy() == "baseline")
+        .and_then(|e| e.advantage());
+    assert_eq!(advantage, None, "reset 必须丢掉旧信用分");
+}
+
+#[test]
 fn merge_weighted_sums_credit() {
     let policies: [&dyn ShadowPolicy; 1] = [&Baseline];
     let mut left = ShadowLearner::new();
