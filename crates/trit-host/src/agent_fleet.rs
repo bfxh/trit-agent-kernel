@@ -65,6 +65,8 @@ pub struct MachinePlan {
     pub endpoint: String,
     /// 本次新分配的 agent 数。
     pub count: usize,
+    /// 本次分配的第一个 `local_seq`；没有新分配时是下一个可用序号。
+    pub start_seq: u64,
     /// 已分配（含本次）的 agent 数。
     pub allocated: usize,
     pub max_agents: usize,
@@ -88,6 +90,16 @@ pub enum AgentFleetError {
     ZeroCount,
     #[error("machine {machine_id} is unknown")]
     UnknownMachine { machine_id: u16 },
+    #[error(
+        "machine {machine_id} already has {allocated} allocated agents, exceeding max_agents {max_agents}"
+    )]
+    ExistingRecordsOverCapacity {
+        machine_id: u16,
+        allocated: usize,
+        max_agents: usize,
+    },
+    #[error("machine {machine_id} exhausted its 32-bit local sequence")]
+    SequenceExhausted { machine_id: u16 },
     #[error("release {count} exceeds allocated {allocated} on machine {machine_id}")]
     ReleaseOverflow {
         machine_id: u16,
@@ -100,6 +112,8 @@ pub enum AgentFleetError {
 struct MachineSlot {
     machine: RemoteMachine,
     allocated: usize,
+    /// 下一个可用的 `local_seq`；和 `allocated` 分开，释放容量不会让已用编号回退。
+    next_seq: u64,
 }
 
 impl MachineSlot {
@@ -107,12 +121,13 @@ impl MachineSlot {
         self.machine.max_agents.saturating_sub(self.allocated)
     }
 
-    fn plan(&self, count: usize) -> MachinePlan {
+    fn plan(&self, count: usize, start_seq: u64) -> MachinePlan {
         MachinePlan {
             machine_id: self.machine.machine_id,
             kernel_epoch: self.machine.kernel_epoch,
             endpoint: redact_endpoint_url(&self.machine.endpoint.url),
             count,
+            start_seq,
             allocated: self.allocated,
             max_agents: self.machine.max_agents,
             available: self.available(),
@@ -171,6 +186,7 @@ impl MachineDirectory {
                 .map(|machine| MachineSlot {
                     machine,
                     allocated: 0,
+                    next_seq: 1,
                 })
                 .collect(),
         })
@@ -189,6 +205,9 @@ impl MachineDirectory {
     }
 
     /// 按剩余容量均分；总容量不足时整批拒绝，不产生部分分配。
+    ///
+    /// `local_seq` 只增不减：`release` 归还容量后，下一次计划仍从上次用过的
+    /// 序号之后继续，避免重跑同一台机器时复用旧身份。
     pub fn plan(&mut self, count: usize) -> Result<Vec<MachinePlan>, AgentFleetError> {
         if count == 0 {
             return Err(AgentFleetError::ZeroCount);
@@ -201,11 +220,13 @@ impl MachineDirectory {
             });
         }
 
-        let before: Vec<usize> = self.slots.iter().map(|slot| slot.allocated).collect();
+        let before_seq: Vec<u64> = self.slots.iter().map(|slot| slot.next_seq).collect();
+        // 先算分配方案，校验完 32 位序号空间后再一次性提交，避免中途失败留下半份状态。
+        let mut takes = vec![0usize; self.slots.len()];
         let mut remaining = count;
         while remaining > 0 {
             let candidates: Vec<usize> = (0..self.slots.len())
-                .filter(|index| self.slots[*index].available() > 0)
+                .filter(|index| self.slots[*index].available().saturating_sub(takes[*index]) > 0)
                 .collect();
             if candidates.is_empty() {
                 // 前面的容量检查已经保证不会走到这里；保留 fail closed。
@@ -219,20 +240,68 @@ impl MachineDirectory {
                 if remaining == 0 {
                     break;
                 }
-                let slot = &mut self.slots[index];
-                let take = share.min(slot.available()).min(remaining);
-                slot.allocated += take;
+                let slot_available = self.slots[index].available().saturating_sub(takes[index]);
+                let take = share.min(slot_available).min(remaining);
+                takes[index] += take;
                 remaining -= take;
             }
+        }
+
+        for (index, take) in takes.iter().enumerate() {
+            if *take == 0 {
+                continue;
+            }
+            let last = before_seq[index].saturating_add(*take as u64 - 1);
+            if last > u32::MAX as u64 {
+                return Err(AgentFleetError::SequenceExhausted {
+                    machine_id: self.slots[index].machine.machine_id,
+                });
+            }
+        }
+        for (index, take) in takes.iter().enumerate() {
+            if *take == 0 {
+                continue;
+            }
+            let slot = &mut self.slots[index];
+            slot.allocated += *take;
+            slot.next_seq += *take as u64;
         }
 
         Ok(self
             .slots
             .iter()
             .enumerate()
-            .map(|(index, slot)| slot.plan(slot.allocated - before[index]))
+            .map(|(index, slot)| slot.plan(takes[index], before_seq[index]))
             .filter(|plan| plan.count > 0)
             .collect())
+    }
+
+    /// 把一台机器的已用容量和下一个序号接到远端快照上。
+    ///
+    /// `allocated` 是该机当前仍占容量的 agent 数（通常只算 `running`；终态记录
+    /// 不占活跃容量，但仍占 `local_seq`）；`next_seq` 是目标 epoch 下已用的最大
+    /// `local_seq + 1`。重复调用是覆盖写，只应在计划前做一次。
+    pub fn seed_usage(
+        &mut self,
+        machine_id: u16,
+        allocated: usize,
+        next_seq: u64,
+    ) -> Result<(), AgentFleetError> {
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.machine.machine_id == machine_id)
+            .ok_or(AgentFleetError::UnknownMachine { machine_id })?;
+        if allocated > slot.machine.max_agents {
+            return Err(AgentFleetError::ExistingRecordsOverCapacity {
+                machine_id,
+                allocated,
+                max_agents: slot.machine.max_agents,
+            });
+        }
+        slot.allocated = allocated;
+        slot.next_seq = next_seq.max(1);
+        Ok(())
     }
 
     /// 远程任务完成后归还容量；超过已分配数直接拒绝。
@@ -255,7 +324,10 @@ impl MachineDirectory {
 
     /// 当前快照；`count` 是已分配数，便于 UI 显示负载。
     pub fn snapshot(&self) -> Vec<MachinePlan> {
-        self.slots.iter().map(|slot| slot.plan(0)).collect()
+        self.slots
+            .iter()
+            .map(|slot| slot.plan(0, slot.next_seq))
+            .collect()
     }
 
     pub fn endpoint(&self, machine_id: u16) -> Option<&RemoteEndpoint> {
@@ -330,6 +402,51 @@ mod tests {
         ));
         assert!(matches!(
             directory.release(9, 1).unwrap_err(),
+            AgentFleetError::UnknownMachine { machine_id: 9 }
+        ));
+    }
+
+    #[test]
+    fn released_capacity_does_not_reuse_sequences() {
+        let mut directory = MachineDirectory::new(vec![machine(1, 10)]).unwrap();
+        let first = directory.plan(2).unwrap();
+        assert_eq!(first[0].start_seq, 1);
+        assert_eq!(first[0].count, 2);
+        directory.release(1, 2).unwrap();
+        let second = directory.plan(2).unwrap();
+        assert_eq!(second[0].start_seq, 3);
+        assert_eq!(directory.snapshot()[0].start_seq, 5);
+    }
+
+    #[test]
+    fn seed_usage_starts_after_existing_remote_records() {
+        let mut directory = MachineDirectory::new(vec![machine(1, 10), machine(2, 10)]).unwrap();
+        directory.seed_usage(1, 3, 8).unwrap();
+        directory.seed_usage(2, 0, 1).unwrap();
+        let plans = directory.plan(2).unwrap();
+        assert_eq!(plans.len(), 2);
+        let first = plans.iter().find(|plan| plan.machine_id == 1).unwrap();
+        assert_eq!(first.start_seq, 8);
+        assert_eq!(first.count, 1);
+        let second = plans.iter().find(|plan| plan.machine_id == 2).unwrap();
+        assert_eq!(second.start_seq, 1);
+        assert_eq!(directory.total_allocated(), 5);
+    }
+
+    #[test]
+    fn seed_usage_rejects_over_capacity_and_unknown_machine() {
+        let mut directory = MachineDirectory::new(vec![machine(1, 2)]).unwrap();
+        let error = directory.seed_usage(1, 3, 4).unwrap_err();
+        assert!(matches!(
+            error,
+            AgentFleetError::ExistingRecordsOverCapacity {
+                machine_id: 1,
+                allocated: 3,
+                max_agents: 2
+            }
+        ));
+        assert!(matches!(
+            directory.seed_usage(9, 0, 1).unwrap_err(),
             AgentFleetError::UnknownMachine { machine_id: 9 }
         ));
     }

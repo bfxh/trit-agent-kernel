@@ -1791,8 +1791,10 @@ fn usage() {
          dry-run prints the per-machine task list; --apply sends one subagent frame per agent to\n\
          the planned remote endpoints and reports each response. --verify additionally reads the\n\
          remote GET /agents snapshot and fails if any dispatched agent_id is missing from the tree.\n\
-         Every frame carries a structured agent_id / parent_id / depth / tier identity. The same\n\
-         trit-host kernel must be running on those endpoints.\n\
+         Every frame carries a structured agent_id / parent_id / depth / tier identity. --apply\n\
+         seeds local_seq after the remote tree's existing identities, so repeated runs do not\n\
+         reuse old agent ids; idempotency is scoped by agent_id, so the same --task in a new batch\n\
+         is not replayed from the server cache. The same trit-host kernel must be running there.\n\
          tools: trit-host tools [--mcp-config <json>] [--compact]\n\
          lists built-in tools; with --mcp-config starts MCP servers and lists external tools\n\
          (server/tool/description/read_only_hint) without entering the tool loop.\n\
@@ -5443,28 +5445,71 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     let text = std::fs::read_to_string(&machines_path)?;
     let machines: Vec<trit_host::RemoteMachine> = serde_json::from_str(&text)
         .map_err(|error| fail(format!("agent-run machines JSON: {error}")))?;
-    let mut directory = trit_host::MachineDirectory::new(machines)
+    let mut directory = trit_host::MachineDirectory::new(machines.clone())
         .map_err(|error| fail(format!("agent-run: {error}")))?;
+
+    // 真实派发前先读远端身份树：把已用容量和已用序号接上，避免第二次
+    // agent-run 又从 local_seq=1 开始撞旧记录。dry-run 不联网，保持从 1 预览。
+    if apply {
+        for machine in &machines {
+            let snapshot =
+                trit_host::fetch_remote_agent_snapshot(&machine.endpoint).map_err(|error| {
+                    fail(format!(
+                        "agent-run seed machine m{:04}: {error}",
+                        machine.machine_id
+                    ))
+                })?;
+            let mut next_seq = 1u64;
+            for record in &snapshot {
+                let id = trit_host::AgentId::parse_hex(&record.agent_id).map_err(|error| {
+                    fail(format!(
+                        "agent-run seed machine m{:04}: invalid agent id {}: {error}",
+                        machine.machine_id, record.agent_id
+                    ))
+                })?;
+                if id.machine_id() == machine.machine_id
+                    && id.kernel_epoch() == machine.kernel_epoch
+                {
+                    next_seq = next_seq.max(id.sequence() as u64 + 1);
+                }
+            }
+            directory
+                .seed_usage(
+                    machine.machine_id,
+                    snapshot
+                        .iter()
+                        .filter(|record| record.state.is_active())
+                        .count(),
+                    next_seq,
+                )
+                .map_err(|error| {
+                    fail(format!(
+                        "agent-run seed machine m{:04}: {error}",
+                        machine.machine_id
+                    ))
+                })?;
+        }
+    }
+
     let plans = directory
         .plan(count)
         .map_err(|error| fail(format!("agent-run: {error}")))?;
 
     // 先按机器记录数量，再跨机交替展开：任务名按实际派发顺序递增，
     // worker 不会先把第一台机器打满。
-    let mut per_machine: Vec<(u16, u16, trit_orch::RemoteEndpoint, usize, u32)> = Vec::new();
+    let mut per_machine: Vec<(u16, u16, trit_orch::RemoteEndpoint, usize, u64)> = Vec::new();
     for plan in &plans {
         let endpoint = directory
             .endpoint(plan.machine_id)
             .ok_or_else(|| fail(format!("machine {} has no endpoint", plan.machine_id)))?
             .clone();
-        // 本次计划在机器命名空间里的起始序号；主节点保留 0。
-        let start_seq = plan.allocated.saturating_sub(plan.count) as u32 + 1;
+        // 本次计划在这台机器命名空间里的起始序号；主节点保留 0。
         per_machine.push((
             plan.machine_id,
             plan.kernel_epoch,
             endpoint,
             plan.count,
-            start_seq,
+            plan.start_seq,
         ));
     }
     let max_tasks = per_machine
@@ -5521,12 +5566,16 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         for (machine_id, kernel_epoch, endpoint, machine_count, start_seq) in &per_machine {
             if index < *machine_count {
                 sequence += 1;
-                let agent_id = trit_host::AgentId::from_parts(
-                    *machine_id,
-                    *kernel_epoch,
-                    start_seq.saturating_add(index as u32),
-                )
-                .hex();
+                let local_seq = start_seq
+                    .checked_add(index as u64)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or_else(|| {
+                        fail(format!(
+                            "agent-run machine m{machine_id:04}: local sequence exhausted"
+                        ))
+                    })?;
+                let agent_id =
+                    trit_host::AgentId::from_parts(*machine_id, *kernel_epoch, local_seq).hex();
                 let identity = trit_orch::SubagentIdentity {
                     agent_id,
                     parent_id: parent_id.clone(),
@@ -5547,24 +5596,22 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     }
 
     // 验证阶段按机器重新算一遍预期 ID；不依赖已被 worker 移走的 assignments。
-    let expected: Vec<(u16, trit_orch::RemoteEndpoint, Vec<String>)> = per_machine
-        .iter()
-        .map(
-            |(machine_id, kernel_epoch, endpoint, machine_count, start_seq)| {
-                let ids = (0..*machine_count)
-                    .map(|index| {
-                        trit_host::AgentId::from_parts(
-                            *machine_id,
-                            *kernel_epoch,
-                            start_seq.saturating_add(index as u32),
-                        )
-                        .hex()
-                    })
-                    .collect();
-                (*machine_id, endpoint.clone(), ids)
-            },
-        )
-        .collect();
+    let mut expected: Vec<(u16, trit_orch::RemoteEndpoint, Vec<String>)> = Vec::new();
+    for (machine_id, kernel_epoch, endpoint, machine_count, start_seq) in &per_machine {
+        let mut ids = Vec::with_capacity(*machine_count);
+        for index in 0..*machine_count {
+            let local_seq = start_seq
+                .checked_add(index as u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| {
+                    fail(format!(
+                        "agent-run machine m{machine_id:04}: local sequence exhausted"
+                    ))
+                })?;
+            ids.push(trit_host::AgentId::from_parts(*machine_id, *kernel_epoch, local_seq).hex());
+        }
+        expected.push((*machine_id, endpoint.clone(), ids));
+    }
 
     if !apply {
         let preview: Vec<_> = assignments
@@ -5629,6 +5676,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                 let Some((machine_id, task, endpoint, identity)) = next else {
                     break;
                 };
+                let agent_id = identity.agent_id.clone();
                 let profile = trit_orch::SubagentProfile {
                     name: format!("{task}@m{machine_id:04}"),
                     access: trit_orch::AccessMode::ReadOnly,
@@ -5643,13 +5691,21 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                     profile,
                     identity: Some(identity),
                 };
-                let value = match trit_host::run_remote_subagent_reply(&endpoint, &request) {
+                // 用 agent_id 作为幂等作用域：同一个任务名在不同批次的 ID 不同，
+                // 不能被服务端内存缓存当成同一次执行；同时让每个 agent 有独立工作目录。
+                let value = match trit_host::run_remote_subagent_reply_scoped(
+                    &endpoint,
+                    &request,
+                    None,
+                    Some(&agent_id),
+                ) {
                     Ok(reply) => {
                         let completed =
                             matches!(reply.result.status, trit_orch::DelegationStatus::Completed);
                         serde_json::json!({
                             "machine_id": machine_id,
                             "task": task,
+                            "agent_id": agent_id,
                             "completed": completed,
                             "status": reply.result.status,
                             "digest": reply.result.digest,
@@ -5664,6 +5720,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                     Err(error) => serde_json::json!({
                         "machine_id": machine_id,
                         "task": task,
+                        "agent_id": agent_id,
                         "completed": false,
                         "error": error.to_string(),
                     }),

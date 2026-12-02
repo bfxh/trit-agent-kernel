@@ -149,6 +149,13 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   不一致时以更小者为准。报告里的 `quotas` 记录每台机器派发前的 `active / max_active /
   records / max_records`。`remote-echo --once` 只接一个连接，不能同时承载配额查询和任务帧，
   需要多 agent 派发时不要加 `--once`。
+- **重复派发与序号接续**：`agent-run --apply` 在计划前先读每台机器的 `GET /agents`，用其中
+  仍为 `running` 的记录数作为已用容量、用目标 `machine_id + kernel_epoch` 下最大的
+  `local_seq + 1` 作为下一序号；终态记录不占容量，但仍占序号历史，不会被重新分配。
+  `MachineDirectory::release` 只归还容量，不回退序号，所以第二次派发从 `N + 1` 开始，不会复用
+  旧身份。dry-run 不联网，仍从序号 1 展开预览。每帧的幂等作用域取 `agent_id`，同一 `--task`
+  在不同批次不会命中服务端上一轮的内存缓存；`remote-exec` 的工作目录也按 agent 隔离为
+  `<workspace-root>/<agent_id>/<task>`。报告 `results[*].agent_id` 回显实际派发身份。
 - **重启恢复**：`remote-echo` / `remote-exec` 加 `--agent-state <path>` 后，身份树在每次登记
   和终态时原子写回该文件（同目录临时文件 + rename），服务启动时自动加载。上次进程退出时仍是
   `running` 的节点会在加载时降为 `aborted`，活跃配额从 0 重新计算，避免旧进程的请求永久占名额；

@@ -225,6 +225,79 @@ fn apply_verify_reads_remote_agent_tree() {
 }
 
 #[test]
+fn repeated_apply_batches_advance_agent_ids_and_register_all() {
+    let dir = temp_dir("repeat");
+    let machines = dir.join("machines.json");
+    let mut server = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("remote-echo")
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn remote-echo");
+    let stdout = server.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let value: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    let bind = value["bind"].as_str().unwrap().to_string();
+    write_machines_with_capacity(&machines, &bind, 10);
+
+    for expected in [
+        ["0001000500000001", "0001000500000002"],
+        ["0001000500000003", "0001000500000004"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+            .arg("agent-run")
+            .arg("--machines")
+            .arg(&machines)
+            .arg("--count")
+            .arg("2")
+            .arg("--task")
+            .arg("worker")
+            .arg("--epoch")
+            .arg("5")
+            .arg("--workers")
+            .arg("2")
+            .arg("--apply")
+            .arg("--verify")
+            .output()
+            .expect("spawn agent-run");
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+        assert_eq!(report["completed"], 2);
+        assert_eq!(report["verified_agents"], 2);
+        let results = report["results"].as_array().unwrap();
+        let ids: Vec<&str> = results
+            .iter()
+            .map(|result| result["agent_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected);
+    }
+
+    let endpoint = trit_orch::RemoteEndpoint {
+        url: format!("http://{bind}/run"),
+        auth_token: None,
+        timeout_secs: 30,
+    };
+    let snapshot = trit_host::fetch_remote_agent_snapshot(&endpoint).unwrap();
+    let _ = server.kill();
+    let _ = server.wait();
+    assert_eq!(snapshot.len(), 4);
+    assert!(
+        snapshot
+            .iter()
+            .all(|record| record.state == trit_host::RemoteAgentState::Completed)
+    );
+}
+
+#[test]
 fn apply_rejects_batch_before_dispatch_when_remote_quota_is_smaller() {
     let dir = temp_dir("quota");
     let machines = dir.join("machines.json");
