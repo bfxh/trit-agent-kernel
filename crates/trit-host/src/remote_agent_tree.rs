@@ -12,16 +12,69 @@
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use trit_orch::SubagentIdentity;
+use trit_orch::{RemoteEndpoint, SubagentIdentity};
+
+use crate::AgentError;
+
+/// 只读快照路径；和任务帧共用同一 Bearer 鉴权与 Origin 拒绝规则。
+pub const AGENTS_PATH: &str = "/agents";
 
 /// 默认最多保留多少个远端 agent 身份；和单机 `MAX_AGENTS` 对齐。
 pub const MAX_REMOTE_AGENT_RECORDS: usize = 65_536;
 
+/// 从远端 `GET /agents` 拉取身份快照；沿用端点自己的 Bearer token 与超时。
+///
+/// 任务端点通常是 `http://host:port/run`，这里把末尾 `/run` 换成 `/agents`；
+/// 其它路径按 `<url>/agents` 拼接。响应必须是 JSON 数组，否则按协议错误返回。
+pub fn fetch_remote_agent_snapshot(
+    endpoint: &RemoteEndpoint,
+) -> Result<Vec<RemoteAgentRecord>, AgentError> {
+    endpoint.validate()?;
+    let url = agents_url(endpoint.url.trim());
+    let agent = crate::remote_subagent::agent_for(endpoint.timeout_secs);
+    let mut call = agent.get(&url).set("Accept", "application/json");
+    if let Some(token) = endpoint.auth_token.as_deref() {
+        call = call.set("Authorization", &format!("Bearer {token}"));
+    }
+    let response = match call.call() {
+        Ok(response) => response,
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(AgentError::Provider(format!(
+                "remote agents endpoint rejected the request with HTTP {code}"
+            )));
+        }
+        Err(ureq::Error::Transport(error)) => {
+            return Err(AgentError::Provider(format!(
+                "remote agents endpoint unreachable: {error}"
+            )));
+        }
+    };
+    if !(200..300).contains(&response.status()) {
+        return Err(AgentError::Provider(format!(
+            "remote agents endpoint returned HTTP {}",
+            response.status()
+        )));
+    }
+    let text = response
+        .into_string()
+        .map_err(|error| AgentError::Provider(format!("read remote agents snapshot: {error}")))?;
+    serde_json::from_str(&text)
+        .map_err(|error| AgentError::Provider(format!("parse remote agents snapshot: {error}")))
+}
+
+fn agents_url(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    match trimmed.strip_suffix("/run") {
+        Some(base) => format!("{base}{AGENTS_PATH}"),
+        None => format!("{trimmed}{AGENTS_PATH}"),
+    }
+}
+
 /// 一个远端 agent 的注册记录。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteAgentRecord {
     pub agent_id: String,
     pub parent_id: Option<String>,

@@ -1787,11 +1787,12 @@ fn usage() {
          and prints how many agents go to each remote machine; bearer tokens are never printed.\n\
          agent-run: trit-host agent-run --machines <machines.json> --count N [--task <id>] [--epoch N]\n\
          [--goal <text>] [--workers N] [--parent-id <hex>] [--depth N] [--tier main|strong|weak|interaction]\n\
-         [--apply]\n\
+         [--apply] [--verify]\n\
          dry-run prints the per-machine task list; --apply sends one subagent frame per agent to\n\
-         the planned remote endpoints and reports each response. Every frame carries a structured\n\
-         agent_id / parent_id / depth / tier identity. The same trit-host kernel must be running\n\
-         on those endpoints.\n\
+         the planned remote endpoints and reports each response. --verify additionally reads the\n\
+         remote GET /agents snapshot and fails if any dispatched agent_id is missing from the tree.\n\
+         Every frame carries a structured agent_id / parent_id / depth / tier identity. The same\n\
+         trit-host kernel must be running on those endpoints.\n\
          tools: trit-host tools [--mcp-config <json>] [--compact]\n\
          lists built-in tools; with --mcp-config starts MCP servers and lists external tools\n\
          (server/tool/description/read_only_hint) without entering the tool loop.\n\
@@ -5371,10 +5372,12 @@ fn run_agent_plan(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
 }
 
 /// `agent-run --machines <machines.json> --count N [--task <id>] [--epoch N]
-///   [--goal <text>] [--workers N] [--apply]`
+///   [--goal <text>] [--workers N] [--parent-id <hex>] [--depth N] [--tier ...]
+///   [--apply] [--verify]`
 ///
 /// 默认只做 dry-run：把容量计划展开成每台机器的任务清单。加 `--apply` 后按
 /// `MachineDirectory` 的计划，把每个 agent 作为一个 subagent 帧 POST 到对应端点。
+/// 加 `--verify` 后再读远端 `GET /agents`，逐个核对派发的 agent_id 是否已挂进树。
 /// 远程机必须跑同一版本的 `trit-host`（`remote-echo` / `remote-exec` / `serve`）。
 fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut machines_path: Option<PathBuf> = None;
@@ -5387,6 +5390,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     let mut parent_id: Option<String> = None;
     let mut depth: u32 = 1;
     let mut tier = String::from("strong");
+    let mut verify = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--machines" => machines_path = Some(PathBuf::from(next(&mut args, "--machines")?)),
@@ -5398,6 +5402,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             "--parent-id" => parent_id = Some(next(&mut args, "--parent-id")?),
             "--depth" => depth = next(&mut args, "--depth")?.parse()?,
             "--tier" => tier = next(&mut args, "--tier")?,
+            "--verify" => verify = true,
             "--apply" => apply = true,
             other => return Err(fail(format!("unknown agent-run argument: {other}"))),
         }
@@ -5420,6 +5425,9 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         if parent.len() != 16 || !parent.chars().all(|ch| ch.is_ascii_hexdigit()) {
             return Err(fail("--parent-id must be 16 hex digits"));
         }
+    }
+    if verify && !apply {
+        return Err(fail("--verify requires --apply"));
     }
     let workers = workers.clamp(1, MAX_SUBAGENT_WORKERS);
     let text = std::fs::read_to_string(&machines_path)?;
@@ -5489,6 +5497,26 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             }
         }
     }
+
+    // 验证阶段按机器重新算一遍预期 ID；不依赖已被 worker 移走的 assignments。
+    let expected: Vec<(u16, trit_orch::RemoteEndpoint, Vec<String>)> = per_machine
+        .iter()
+        .map(
+            |(machine_id, kernel_epoch, endpoint, machine_count, start_seq)| {
+                let ids = (0..*machine_count)
+                    .map(|index| {
+                        trit_host::AgentId::from_parts(
+                            *machine_id,
+                            *kernel_epoch,
+                            start_seq.saturating_add(index as u32),
+                        )
+                        .hex()
+                    })
+                    .collect();
+                (*machine_id, endpoint.clone(), ids)
+            },
+        )
+        .collect();
 
     if !apply {
         let preview: Vec<_> = assignments
@@ -5622,6 +5650,24 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         .iter()
         .filter(|value| value["completed"].as_bool() == Some(true))
         .count();
+    let mut verified = 0usize;
+    if verify {
+        for (machine_id, endpoint, ids) in &expected {
+            let snapshot = trit_host::fetch_remote_agent_snapshot(endpoint).map_err(|error| {
+                fail(format!(
+                    "agent-run verify machine m{machine_id:04}: {error}"
+                ))
+            })?;
+            for id in ids {
+                if !snapshot.iter().any(|record| record.agent_id == *id) {
+                    return Err(fail(format!(
+                        "agent-run verify machine m{machine_id:04}: agent {id} is missing from remote tree"
+                    )));
+                }
+                verified += 1;
+            }
+        }
+    }
     // 一次性命令：所有请求结束后归还计划占用的容量，避免目录状态悬空。
     for plan in &plans {
         directory
@@ -5633,6 +5679,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         "requested": count,
         "completed": completed,
         "failed": total - completed,
+        "verified_agents": if verify { Some(verified) } else { None },
         "total_capacity": directory.total_capacity(),
         "available": directory.available(),
         "results": results,

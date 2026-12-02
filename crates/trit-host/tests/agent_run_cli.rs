@@ -168,3 +168,52 @@ fn apply_sends_one_real_subagent_frame() {
     assert_eq!(results[0]["machine_id"], 1);
     assert_eq!(results[0]["completed"], true);
 }
+
+#[test]
+fn apply_verify_reads_remote_agent_tree() {
+    let dir = temp_dir("verify");
+    let machines = dir.join("machines.json");
+    let mut server = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("remote-echo")
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn remote-echo");
+    let stdout = server.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let value: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    let bind = value["bind"].as_str().unwrap().to_string();
+    write_machines(&machines, &bind);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("agent-run")
+        .arg("--machines")
+        .arg(&machines)
+        .arg("--count")
+        .arg("2")
+        .arg("--task")
+        .arg("verify")
+        .arg("--epoch")
+        .arg("5")
+        .arg("--workers")
+        .arg("2")
+        .arg("--apply")
+        .arg("--verify")
+        .output()
+        .expect("spawn agent-run");
+    let _ = server.kill();
+    let _ = server.wait();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    assert_eq!(report["completed"], 2);
+    assert_eq!(report["verified_agents"], 2);
+}

@@ -43,7 +43,7 @@ use crate::AgentError;
 pub const FRAME_CONTENT_TYPE: &str = "application/x-trit-frame";
 
 /// 按 timeout 复用 ureq 连接池；send/cancel/health 共享同一个 agent。
-fn agent_for(timeout_secs: u64) -> ureq::Agent {
+pub(crate) fn agent_for(timeout_secs: u64) -> ureq::Agent {
     static AGENTS: OnceLock<Mutex<BTreeMap<u64, ureq::Agent>>> = OnceLock::new();
     let agents = AGENTS.get_or_init(|| Mutex::new(BTreeMap::new()));
     let mut agents = agents

@@ -54,7 +54,8 @@
 //!     区分“节点失联”与“节点健康但请求超预算”。
 //! 12. **健康探测只读**：`GET /health` 沿用同一 Bearer 鉴权，鉴权通过即回 200 空体；
 //!     不解析任务帧、不读写幂等缓存/账本、不执行任务，供 `remote-plan --probe`
-//!     在重新放行隔离节点前做一次轻量可达性检查。
+//!     在重新放行隔离节点前做一次轻量可达性检查。`GET /agents` 同样只读，返回
+//!     `RemoteAgentTree` 的 JSON 身份快照，供 `agent-run --verify` 核对派发结果。
 //! 13. **请求读取总时限**：请求行 + 头部 + 请求体共享 `request_read_timeout`
 //!     （默认 60s；`--request-read-timeout-ms`，0 关闭）。慢速滴流即使每次
 //!     socket 读取都没超时，也会在总截止点回 `408`，不进入派发/执行阶段。
@@ -82,7 +83,7 @@ use crate::http_read::{
     DEFAULT_REQUEST_READ_TIMEOUT, DeadlineStream, HeaderReadError, IO_TIMEOUT, MAX_HEADER_BYTES,
     MAX_HEADER_LINE_BYTES, MAX_HEADERS, finish_early_rejection, is_timeout, read_http_line,
 };
-use crate::remote_agent_tree::{MAX_REMOTE_AGENT_RECORDS, RemoteAgentTree};
+use crate::remote_agent_tree::{AGENTS_PATH, MAX_REMOTE_AGENT_RECORDS, RemoteAgentTree};
 use crate::remote_ledger::{self, Claim};
 use crate::remote_subagent::{
     CANCEL_PATH, DEADLINE_EXCEEDED_HEADER, HEALTH_PATH, LEASE_LOST_HEADER, idempotency_scope,
@@ -879,7 +880,8 @@ fn handle(
         return respond(&mut stream, 400, "Bad Request", b"");
     }
     let is_health = method == "GET" && path == HEALTH_PATH;
-    if method != "POST" && !is_health {
+    let is_agents = method == "GET" && path == AGENTS_PATH;
+    if method != "POST" && !is_health && !is_agents {
         return respond(&mut stream, 405, "Method Not Allowed", b"");
     }
 
@@ -950,6 +952,19 @@ fn handle(
     if is_health {
         // 只报存活与鉴权通过；不派发任务、不读取/登记幂等状态。
         return respond(&mut stream, 200, "OK", b"");
+    }
+
+    if is_agents {
+        // 只读身份快照；不读任务帧、不执行、不登记幂等状态。
+        let snapshot = match agents.lock() {
+            Ok(tree) => tree.snapshot(),
+            Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
+        };
+        let body = match serde_json::to_vec(&snapshot) {
+            Ok(body) => body,
+            Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
+        };
+        return respond_json(&mut stream, 200, "OK", &body);
     }
 
     let Some(length) = content_length else {
@@ -1405,6 +1420,22 @@ fn respond_flagged_aborted(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n{header}: 1\r\nConnection: close\r\n\r\n",
         crate::remote_subagent::FRAME_CONTENT_TYPE,
+        body.len()
+    )?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+/// 写一个带长度与 `Connection: close` 的 JSON 响应。
+fn respond_json(
+    stream: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
     stream.write_all(body)?;

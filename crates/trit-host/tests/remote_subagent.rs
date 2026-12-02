@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use trit_host::{
     FRAME_CONTENT_TYPE, IDEMPOTENCY_HEADER, MAX_RESPONSE_BYTES, RemoteServer, RemoteServerConfig,
-    probe_remote_health, run_remote_subagent, run_remote_subagent_reply,
-    run_remote_subagent_reply_cancellable, run_remote_subagent_reply_scoped,
+    fetch_remote_agent_snapshot, probe_remote_health, run_remote_subagent,
+    run_remote_subagent_reply, run_remote_subagent_reply_cancellable,
+    run_remote_subagent_reply_scoped,
 };
 use trit_orch::{
     AccessMode, CancelToken, CapsuleEntry, ContextCapsule, DelegationStatus, RemoteEndpoint,
@@ -1156,7 +1157,7 @@ fn echo_server_registers_identity_in_shared_tree() {
     let address = server.addr().unwrap();
     let serving = Arc::clone(&server);
     let handle = std::thread::spawn(move || {
-        let _ = serving.serve_once();
+        let _ = serving.serve_connections(2);
     });
 
     let identity = SubagentIdentity {
@@ -1165,22 +1166,22 @@ fn echo_server_registers_identity_in_shared_tree() {
         depth: 1,
         tier: "strong".into(),
     };
+    let endpoint = endpoint(&format!("http://{address}/run"), None, 5);
     let request = request().with_identity(identity.clone());
-    let reply = run_remote_subagent_reply(
-        &endpoint(&format!("http://{address}/run"), None, 5),
-        &request,
-    )
-    .unwrap();
+    let reply = run_remote_subagent_reply(&endpoint, &request).unwrap();
     assert!(matches!(reply.result.status, DelegationStatus::Completed));
 
-    handle.join().unwrap();
-    let snapshot = server.agent_snapshot();
+    // 第二个连接走只读快照：必须能从 HTTP 层看到刚落下的身份。
+    let snapshot = fetch_remote_agent_snapshot(&endpoint).unwrap();
     assert_eq!(snapshot.len(), 1);
     assert_eq!(snapshot[0].agent_id, identity.agent_id);
     assert_eq!(snapshot[0].depth, 1);
     assert_eq!(snapshot[0].tier, "strong");
     assert_eq!(snapshot[0].task, "a");
     assert!(!snapshot[0].parent_external);
+
+    handle.join().unwrap();
+    assert_eq!(server.agent_snapshot().len(), 1);
 }
 
 #[test]
@@ -1224,4 +1225,27 @@ fn echo_server_rejects_conflicting_identity_without_overwriting() {
     let snapshot = server.agent_snapshot();
     assert_eq!(snapshot.len(), 1);
     assert_eq!(snapshot[0].depth, 1);
+}
+
+#[test]
+fn agents_snapshot_requires_bearer_token() {
+    // `GET /agents` 和任务帧共用鉴权，不能成为绕过 token 的旁路。
+    let server = Arc::new(
+        RemoteServer::bind(RemoteServerConfig::new("127.0.0.1:0").with_token("secret")).unwrap(),
+    );
+    let address = server.addr().unwrap();
+    let serving = Arc::clone(&server);
+    let handle = std::thread::spawn(move || {
+        let _ = serving.serve_connections(2);
+    });
+    let url = format!("http://{address}/run");
+    let authed = endpoint(&url, Some("secret"), 5);
+    run_remote_subagent_reply(&authed, &request()).unwrap();
+
+    let error = fetch_remote_agent_snapshot(&endpoint(&url, None, 5)).unwrap_err();
+    assert!(
+        error.to_string().contains("401"),
+        "snapshot without token must be rejected, got {error}"
+    );
+    handle.join().unwrap();
 }

@@ -133,7 +133,9 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   同 ID 但父节点/深度/任务不同直接 400；父节点已在本机时校验 `子深度 = 父深度 + 1`，父节点
   不在本机且 `machine_id` 不同时按“外部父节点”接受，用于父节点在另一台机器上的跨机树；
   父子 `machine_id` 相同但父节点缺失则 400，避免 ID 写错或父节点漏发。该表只重建身份结构，
-  不含模型绑定、权限、写域和执行状态。
+  不含模型绑定、权限、写域和执行状态。远端提供只读 `GET /agents`（同一 Bearer 鉴权）返回
+  身份快照；`agent-run --apply --verify` 会在派发后逐台读取快照，发现任何一个已派发的
+  `agent_id` 不在远端树里就失败，而不是只看 HTTP 200。
 - **规模上限（可调）**：默认 `max_depth=8`、`max_children=1024`、`max_batch=4096`、
   `max_agents=65536`、事件缓冲 16384。`with_limits` / `with_agent_limit` /
   `with_batch_limit` / `with_event_limit` 可按机器内存和配额改；`SpawnBatch.count` 就是
@@ -169,6 +171,7 @@ SSH / WiFi 迁移。跨机执行走 `remote_fleet` / `agent-run --apply`：同�
 ```bash
 cargo test -p trit-host --lib remote_agent_tree
 cargo test -p trit-host --test remote_subagent echo_server_registers_identity_in_shared_tree
+cargo test -p trit-host --test agent_run_cli apply_verify_reads_remote_agent_tree
 cargo test -p trit-host --lib subagent_cli
 cargo test -p trit-orch --lib subagent
 trit-host subagent-fanout --dry-run --agents codex,claude-code --tasks tasks.json
