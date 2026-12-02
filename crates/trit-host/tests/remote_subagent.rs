@@ -1623,6 +1623,27 @@ fn cli_agent_state_flag_persists_and_reloads_tree() {
 }
 
 #[test]
+fn corrupt_agent_journal_fails_bind_instead_of_starting_empty() {
+    let dir = state_dir("journal-corrupt");
+    let state_path = dir.join("agents.json");
+    std::fs::write(&state_path, b"[]").unwrap();
+    let journal = state_path.with_file_name("agents.json.journal");
+    std::fs::write(
+        &journal,
+        b"{\"seq\":1,\"op\":\"finish\",\"agent_id\":\"0001000800000001\",\"state\":\"completed\"}\nnot json\n",
+    )
+    .unwrap();
+    let error = match RemoteServer::bind(
+        RemoteServerConfig::new("127.0.0.1:0").with_agent_state(&state_path),
+    ) {
+        Ok(_) => panic!("corrupt agent journal must not start"),
+        Err(error) => error,
+    };
+    let text = format!("{error:?}");
+    assert!(text.contains("journal"), "unexpected error: {text}");
+}
+
+#[test]
 fn corrupt_agent_state_fails_bind_instead_of_starting_empty() {
     let dir = state_dir("corrupt");
     let state_path = dir.join("agents.json");

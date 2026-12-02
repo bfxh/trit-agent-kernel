@@ -187,6 +187,13 @@ pub struct RemoteAgentRecord {
     pub state: RemoteAgentState,
 }
 
+/// 一次终态推进的结果；`evicted` 是为满足终态上限而被删除的旧记录。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteAgentFinish {
+    pub changed: bool,
+    pub evicted: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RemoteAgentTreeError {
     #[error("agent {agent_id} is already registered with a different identity")]
@@ -239,11 +246,15 @@ impl RemoteAgentTree {
 
     /// 从落盘快照恢复；上次进程退出时仍为 `Running` 的节点一律降为 `Aborted`，
     /// 因为对应的请求已经随进程消失，不能继续占活跃配额。
+    /// `demote_running = false` 供加载器在重放追加日志前使用：日志里晚到的
+    /// `finish` 事件必须还能看到原来的 `Running`，全部重放完再统一降级。
+    /// 普通恢复传 `true`，加载时仍是 `Running` 的节点直接降为 `Aborted`。
     pub(crate) fn from_records(
         records: Vec<RemoteAgentRecord>,
         max_records: usize,
         max_active: usize,
         terminal_limit: Option<usize>,
+        demote_running: bool,
     ) -> std::io::Result<Self> {
         if records.len() > max_records {
             return Err(invalid_data(format!(
@@ -274,7 +285,7 @@ impl RemoteAgentTree {
                     record.agent_id
                 )));
             }
-            if record.state.is_active() {
+            if demote_running && record.state.is_active() {
                 record.state = RemoteAgentState::Aborted;
             }
             if !record.state.is_active() {
@@ -282,7 +293,7 @@ impl RemoteAgentTree {
             }
             tree.nodes.insert(record.agent_id.clone(), record);
         }
-        // 所有持久化的活跃态都已降级，恢复后的活跃计数从 0 开始。
+        // 加载器负责在重放完日志后降级；这里只保证初始活跃计数不从旧进程继承。
         tree.active = 0;
         tree = tree.with_terminal_limit(terminal_limit);
         Ok(tree)
@@ -298,7 +309,7 @@ impl RemoteAgentTree {
     /// 超出时按 `agent_id` 最小（序号最旧）优先删除。`Some(0)` 表示终态即删。
     pub fn with_terminal_limit(mut self, terminal_limit: Option<usize>) -> Self {
         self.terminal_limit = terminal_limit.map(|limit| limit.min(self.max_records));
-        self.enforce_terminal_limit();
+        let _ = self.enforce_terminal_limit();
         self
     }
 
@@ -385,10 +396,27 @@ impl RemoteAgentTree {
         false
     }
 
+    /// 重启加载完成后，把上次进程遗留的 `Running` 全部降为 `Aborted`，
+    /// 活跃计数归零；追加日志重放出的 running 也必须走这一步。
+    pub(crate) fn abort_running_on_load(&mut self) {
+        let mut demoted = Vec::new();
+        for (agent_id, record) in &mut self.nodes {
+            if record.state.is_active() {
+                record.state = RemoteAgentState::Aborted;
+                demoted.push(agent_id.clone());
+            }
+        }
+        for agent_id in demoted {
+            self.terminal_ids.insert(agent_id);
+        }
+        self.active = 0;
+        let _ = self.enforce_terminal_limit();
+    }
+
     /// 把已登记的 agent 推进到终态；未知 ID 或已终态时是幂等的 no-op。
-    pub fn finish(&mut self, agent_id: &str, state: RemoteAgentState) {
+    pub fn finish(&mut self, agent_id: &str, state: RemoteAgentState) -> RemoteAgentFinish {
         if state.is_active() {
-            return;
+            return RemoteAgentFinish::default();
         }
         if let Some(record) = self.nodes.get_mut(agent_id)
             && record.state.is_active()
@@ -396,21 +424,29 @@ impl RemoteAgentTree {
             record.state = state;
             self.active = self.active.saturating_sub(1);
             self.terminal_ids.insert(agent_id.to_owned());
-            self.enforce_terminal_limit();
+            let evicted = self.enforce_terminal_limit();
+            return RemoteAgentFinish {
+                changed: true,
+                evicted,
+            };
         }
+        RemoteAgentFinish::default()
     }
 
-    fn enforce_terminal_limit(&mut self) {
+    fn enforce_terminal_limit(&mut self) -> Vec<String> {
         let Some(limit) = self.terminal_limit else {
-            return;
+            return Vec::new();
         };
+        let mut evicted = Vec::new();
         while self.terminal_ids.len() > limit {
             let Some(oldest) = self.terminal_ids.iter().next().cloned() else {
                 break;
             };
             self.terminal_ids.remove(&oldest);
             self.nodes.remove(&oldest);
+            evicted.push(oldest);
         }
+        evicted
     }
 
     /// 登记一个身份；同 ID 同内容重复登记是幂等的，不覆盖已有记录。
@@ -503,13 +539,90 @@ fn invalid_data(message: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
 }
 
-/// 从 `path` 读取身份快照；文件不存在时返回空表。拒绝符号链接目标。
-pub(crate) fn load_remote_agent_tree(
+/// 身份快照的当前版本；旧版本直接写 `Vec<RemoteAgentRecord>`，读取时仍兼容。
+const AGENT_STATE_VERSION: u8 = 1;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AgentStateFile {
+    version: u8,
+    checkpoint_seq: u64,
+    records: Vec<RemoteAgentRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum AgentStateFileCompat {
+    Legacy(Vec<RemoteAgentRecord>),
+    Current(AgentStateFile),
+}
+
+/// 追加日志的一条记录。`seq` 从 1 开始单调递增；快照里的 `checkpoint_seq`
+/// 表示该序号之前的日志已经并入快照，重放时直接跳过。
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct AgentJournalEntry {
+    pub seq: u64,
+    pub op: AgentJournalOp,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub(crate) enum AgentJournalOp {
+    Register {
+        record: RemoteAgentRecord,
+    },
+    Finish {
+        agent_id: String,
+        state: RemoteAgentState,
+        #[serde(default)]
+        evicted: Vec<String>,
+    },
+}
+
+/// 从快照 + 追加日志恢复出的完整状态。
+#[derive(Debug)]
+pub(crate) struct LoadedAgentTree {
+    pub tree: RemoteAgentTree,
+    pub next_seq: u64,
+    pub journal_events: usize,
+}
+
+/// 快照旁路的追加日志路径：`agents.json` -> `agents.json.journal`。
+pub(crate) fn agent_journal_path(path: &Path) -> std::path::PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("agents.json");
+    path.with_file_name(format!("{file_name}.journal"))
+}
+
+fn reject_symlink(path: &Path) -> std::io::Result<()> {
+    if let Ok(metadata) = std::fs::symlink_metadata(path)
+        && metadata.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing symlink agent state {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn empty_agent_tree(
+    max_records: usize,
+    max_active: usize,
+    terminal_limit: Option<usize>,
+) -> RemoteAgentTree {
+    RemoteAgentTree::new(max_records)
+        .with_active_limit(max_active)
+        .with_terminal_limit(terminal_limit)
+}
+
+fn read_agent_state_file(
     path: &Path,
     max_records: usize,
     max_active: usize,
     terminal_limit: Option<usize>,
-) -> std::io::Result<RemoteAgentTree> {
+) -> std::io::Result<(RemoteAgentTree, u64)> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(std::io::Error::new(
@@ -519,39 +632,136 @@ pub(crate) fn load_remote_agent_tree(
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(RemoteAgentTree::new(max_records)
-                .with_active_limit(max_active)
-                .with_terminal_limit(terminal_limit));
+            return Ok((empty_agent_tree(max_records, max_active, terminal_limit), 0));
         }
         Err(error) => return Err(error),
     }
     let bytes = std::fs::read(path)?;
     if bytes.is_empty() {
-        return Ok(RemoteAgentTree::new(max_records)
-            .with_active_limit(max_active)
-            .with_terminal_limit(terminal_limit));
+        return Ok((empty_agent_tree(max_records, max_active, terminal_limit), 0));
     }
-    let records: Vec<RemoteAgentRecord> = serde_json::from_slice(&bytes)
+    let parsed: AgentStateFileCompat = serde_json::from_slice(&bytes)
         .map_err(|error| invalid_data(format!("parse agent state {}: {error}", path.display())))?;
-    RemoteAgentTree::from_records(records, max_records, max_active, terminal_limit)
+    let (records, checkpoint_seq) = match parsed {
+        AgentStateFileCompat::Legacy(records) => (records, 0),
+        AgentStateFileCompat::Current(state) => {
+            if state.version != AGENT_STATE_VERSION {
+                return Err(invalid_data(format!(
+                    "unsupported agent state version {} in {}",
+                    state.version,
+                    path.display()
+                )));
+            }
+            (state.records, state.checkpoint_seq)
+        }
+    };
+    let tree =
+        RemoteAgentTree::from_records(records, max_records, max_active, terminal_limit, false)?;
+    Ok((tree, checkpoint_seq))
+}
+
+/// 读取追加日志。允许最后一行没有换行符（进程在写事件中途崩溃），
+/// 由调用方在确认整体可加载后截断；中间任何坏行都拒绝启动。
+fn read_agent_journal(path: &Path) -> std::io::Result<Vec<AgentJournalEntry>> {
+    let journal_path = agent_journal_path(path);
+    reject_symlink(&journal_path)?;
+    let bytes = match std::fs::read(&journal_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error),
+    };
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ends_with_newline = bytes.last() == Some(&b'\n');
+    let complete_len = if ends_with_newline {
+        bytes.len()
+    } else {
+        bytes
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map(|index| index + 1)
+            .unwrap_or(0)
+    };
+    let mut entries = Vec::new();
+    for line in bytes[..complete_len].split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let entry: AgentJournalEntry = serde_json::from_slice(line).map_err(|error| {
+            invalid_data(format!(
+                "parse agent journal {}: {error}",
+                journal_path.display()
+            ))
+        })?;
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+/// 截掉追加日志末尾没有换行符的半条事件。只应在日志已成功解析后调用。
+pub(crate) fn repair_agent_journal(path: &Path) -> std::io::Result<()> {
+    let journal_path = agent_journal_path(path);
+    reject_symlink(&journal_path)?;
+    let bytes = match std::fs::read(&journal_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if bytes.is_empty() || bytes.last() == Some(&b'\n') {
+        return Ok(());
+    }
+    let keep = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&journal_path)?;
+    file.set_len(keep as u64)?;
+    file.sync_data()?;
+    Ok(())
+}
+
+/// 清空追加日志；快照已经包含日志里的事件后调用。
+pub(crate) fn truncate_agent_journal(path: &Path) -> std::io::Result<()> {
+    let journal_path = agent_journal_path(path);
+    reject_symlink(&journal_path)?;
+    if let Some(parent) = journal_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&journal_path)?;
+    file.sync_data()?;
+    Ok(())
 }
 
 /// 原子写身份快照：同目录临时文件写完再 rename 覆盖目标。
-pub(crate) fn save_remote_agent_tree(path: &Path, tree: &RemoteAgentTree) -> std::io::Result<()> {
-    if let Ok(metadata) = std::fs::symlink_metadata(path)
-        && metadata.file_type().is_symlink()
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("refusing symlink agent state {}", path.display()),
-        ));
-    }
+pub(crate) fn save_remote_agent_tree(
+    path: &Path,
+    tree: &RemoteAgentTree,
+    checkpoint_seq: u64,
+) -> std::io::Result<()> {
+    reject_symlink(path)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let bytes = serde_json::to_vec_pretty(&tree.snapshot())
+    let state = AgentStateFile {
+        version: AGENT_STATE_VERSION,
+        checkpoint_seq,
+        records: tree.snapshot(),
+    };
+    let bytes = serde_json::to_vec_pretty(&state)
         .map_err(|error| invalid_data(format!("encode agent state: {error}")))?;
     let file_name = path
         .file_name()
@@ -563,6 +773,119 @@ pub(crate) fn save_remote_agent_tree(path: &Path, tree: &RemoteAgentTree) -> std
     file.flush()?;
     drop(file);
     std::fs::rename(&temporary, path)
+}
+
+/// 追加一条日志事件，返回追加后的文件长度。
+pub(crate) fn append_agent_journal(path: &Path, entry: &AgentJournalEntry) -> std::io::Result<u64> {
+    let journal_path = agent_journal_path(path);
+    reject_symlink(&journal_path)?;
+    if let Some(parent) = journal_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let prior_len = match std::fs::metadata(&journal_path) {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error),
+    };
+    let mut bytes = serde_json::to_vec(entry)
+        .map_err(|error| invalid_data(format!("encode agent journal: {error}")))?;
+    bytes.push(b'\n');
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&journal_path)?;
+    let result = (|| {
+        file.write_all(&bytes)?;
+        file.flush()?;
+        Ok(file.metadata()?.len())
+    })();
+    if result.is_err() {
+        let _ = file.set_len(prior_len);
+    }
+    result
+}
+
+/// 读取快照并重放追加日志；文件不存在时返回空表。拒绝符号链接目标。
+pub(crate) fn load_remote_agent_tree(
+    path: &Path,
+    max_records: usize,
+    max_active: usize,
+    terminal_limit: Option<usize>,
+) -> std::io::Result<LoadedAgentTree> {
+    let (mut tree, checkpoint_seq) =
+        read_agent_state_file(path, max_records, max_active, terminal_limit)?;
+    let entries = read_agent_journal(path)?;
+    let journal_events = entries.len();
+    let mut last_seq = 0_u64;
+    for entry in entries {
+        if entry.seq == 0 || entry.seq <= last_seq {
+            return Err(invalid_data(format!(
+                "agent journal sequence {} is not strictly increasing",
+                entry.seq
+            )));
+        }
+        last_seq = entry.seq;
+        if entry.seq <= checkpoint_seq {
+            continue;
+        }
+        match entry.op {
+            AgentJournalOp::Register { record } => {
+                if tree.record(&record.agent_id).is_some() {
+                    return Err(invalid_data(format!(
+                        "agent journal re-registers existing {}",
+                        record.agent_id
+                    )));
+                }
+                if !record.state.is_active() {
+                    return Err(invalid_data(format!(
+                        "agent journal registers non-running {}",
+                        record.agent_id
+                    )));
+                }
+                let identity = SubagentIdentity {
+                    agent_id: record.agent_id.clone(),
+                    parent_id: record.parent_id.clone(),
+                    depth: record.depth,
+                    tier: record.tier.clone(),
+                };
+                tree.register(&identity, &record.task).map_err(|error| {
+                    invalid_data(format!(
+                        "replay register {} from journal: {error}",
+                        record.agent_id
+                    ))
+                })?;
+            }
+            AgentJournalOp::Finish {
+                agent_id,
+                state,
+                evicted,
+            } => {
+                if state.is_active() {
+                    return Err(invalid_data(format!(
+                        "agent journal finishes {agent_id} with active state"
+                    )));
+                }
+                let outcome = tree.finish(&agent_id, state);
+                if !outcome.changed {
+                    return Err(invalid_data(format!(
+                        "agent journal finishes unknown or terminal {agent_id}"
+                    )));
+                }
+                for removed in evicted {
+                    tree.remove(&removed);
+                }
+            }
+        }
+    }
+    tree.abort_running_on_load();
+    let next_seq = checkpoint_seq.max(last_seq) + 1;
+    Ok(LoadedAgentTree {
+        tree,
+        next_seq,
+        journal_events,
+    })
 }
 
 #[cfg(test)]
@@ -830,7 +1153,8 @@ mod tests {
                 RemoteAgentState::Completed,
             );
         }
-        let restored = RemoteAgentTree::from_records(source.snapshot(), 10, 10, Some(1)).unwrap();
+        let restored =
+            RemoteAgentTree::from_records(source.snapshot(), 10, 10, Some(1), true).unwrap();
         assert_eq!(restored.len(), 1);
         assert_eq!(restored.terminal_count(), 1);
         assert!(restored.record("0001000800000003").is_some());
@@ -847,7 +1171,7 @@ mod tests {
             .unwrap();
         source.finish("0001000700000002", RemoteAgentState::Completed);
 
-        let restored = RemoteAgentTree::from_records(source.snapshot(), 10, 2, None).unwrap();
+        let restored = RemoteAgentTree::from_records(source.snapshot(), 10, 2, None, true).unwrap();
         assert_eq!(restored.active_count(), 0);
         assert_eq!(restored.len(), 2);
         assert_eq!(
@@ -858,5 +1182,194 @@ mod tests {
             restored.record("0001000700000002").unwrap().state,
             RemoteAgentState::Completed
         );
+    }
+    fn temp_state_path() -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("trit-agent-tree-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("agents.json")
+    }
+
+    fn journal_entry(seq: u64, op: AgentJournalOp) -> AgentJournalEntry {
+        AgentJournalEntry { seq, op }
+    }
+
+    #[test]
+    fn journal_replays_records_from_legacy_snapshot() {
+        let path = temp_state_path();
+        let mut legacy = RemoteAgentTree::new(10);
+        legacy
+            .register(&identity("0001000900000001", None, 1), "old")
+            .unwrap();
+        legacy.finish("0001000900000001", RemoteAgentState::Completed);
+        std::fs::write(&path, serde_json::to_vec(&legacy.snapshot()).unwrap()).unwrap();
+
+        let mut current = RemoteAgentTree::new(10);
+        current
+            .register(&identity("0001000900000002", None, 1), "new")
+            .unwrap();
+        let new = current.record("0001000900000002").unwrap().clone();
+        append_agent_journal(
+            &path,
+            &journal_entry(1, AgentJournalOp::Register { record: new }),
+        )
+        .unwrap();
+        append_agent_journal(
+            &path,
+            &journal_entry(
+                2,
+                AgentJournalOp::Finish {
+                    agent_id: "0001000900000002".into(),
+                    state: RemoteAgentState::Completed,
+                    evicted: Vec::new(),
+                },
+            ),
+        )
+        .unwrap();
+
+        let loaded = load_remote_agent_tree(&path, 10, 10, None).unwrap();
+        assert_eq!(loaded.next_seq, 3);
+        assert_eq!(loaded.journal_events, 2);
+        assert_eq!(loaded.tree.len(), 2);
+        assert_eq!(
+            loaded.tree.record("0001000900000001").unwrap().state,
+            RemoteAgentState::Completed
+        );
+        assert_eq!(
+            loaded.tree.record("0001000900000002").unwrap().state,
+            RemoteAgentState::Completed
+        );
+        assert_eq!(loaded.tree.active_count(), 0);
+    }
+
+    #[test]
+    fn journal_skips_checkpointed_events_and_keeps_new_ones() {
+        let path = temp_state_path();
+        let mut source = RemoteAgentTree::new(10);
+        source
+            .register(&identity("0001000a00000001", None, 1), "a")
+            .unwrap();
+        source
+            .register(&identity("0001000a00000002", None, 1), "b")
+            .unwrap();
+        let record_a = source.record("0001000a00000001").unwrap().clone();
+        let record_b = source.record("0001000a00000002").unwrap().clone();
+        source.finish("0001000a00000001", RemoteAgentState::Completed);
+        save_remote_agent_tree(&path, &source, 3).unwrap();
+        append_agent_journal(
+            &path,
+            &journal_entry(
+                1,
+                AgentJournalOp::Register {
+                    record: record_a.clone(),
+                },
+            ),
+        )
+        .unwrap();
+        append_agent_journal(
+            &path,
+            &journal_entry(2, AgentJournalOp::Register { record: record_b }),
+        )
+        .unwrap();
+        append_agent_journal(
+            &path,
+            &journal_entry(
+                3,
+                AgentJournalOp::Finish {
+                    agent_id: record_a.agent_id.clone(),
+                    state: RemoteAgentState::Completed,
+                    evicted: Vec::new(),
+                },
+            ),
+        )
+        .unwrap();
+
+        let mut newer = RemoteAgentTree::new(10);
+        newer
+            .register(&identity("0001000a00000003", None, 1), "c")
+            .unwrap();
+        let new_record = newer.record("0001000a00000003").unwrap().clone();
+        append_agent_journal(
+            &path,
+            &journal_entry(4, AgentJournalOp::Register { record: new_record }),
+        )
+        .unwrap();
+
+        let loaded = load_remote_agent_tree(&path, 10, 10, None).unwrap();
+        assert_eq!(loaded.next_seq, 5);
+        assert_eq!(loaded.journal_events, 4);
+        assert_eq!(loaded.tree.len(), 3);
+        assert_eq!(
+            loaded.tree.record("0001000a00000001").unwrap().state,
+            RemoteAgentState::Completed
+        );
+        // 快照里的 running 在重启时降为 aborted；它被 checkpoint 跳过，不能复活。
+        assert_eq!(
+            loaded.tree.record("0001000a00000002").unwrap().state,
+            RemoteAgentState::Aborted
+        );
+        // 日志重放出的 running 同样属于上次进程遗留，加载后降为 aborted。
+        assert_eq!(
+            loaded.tree.record("0001000a00000003").unwrap().state,
+            RemoteAgentState::Aborted
+        );
+        assert_eq!(loaded.tree.active_count(), 0);
+    }
+
+    #[test]
+    fn partial_journal_tail_is_ignored_and_can_be_repaired() {
+        let path = temp_state_path();
+        let mut tree = RemoteAgentTree::new(10);
+        tree.register(&identity("0001000b00000001", None, 1), "a")
+            .unwrap();
+        save_remote_agent_tree(&path, &RemoteAgentTree::new(10), 0).unwrap();
+        let record = tree.record("0001000b00000001").unwrap().clone();
+        append_agent_journal(
+            &path,
+            &journal_entry(1, AgentJournalOp::Register { record }),
+        )
+        .unwrap();
+        let journal = agent_journal_path(&path);
+        let mut bytes = std::fs::read(&journal).unwrap();
+        bytes.extend_from_slice(br#"{"seq":2,"op":"finish""#);
+        std::fs::write(&journal, &bytes).unwrap();
+
+        let loaded = load_remote_agent_tree(&path, 10, 10, None).unwrap();
+        assert_eq!(loaded.journal_events, 1);
+        assert_eq!(loaded.tree.len(), 1);
+        repair_agent_journal(&path).unwrap();
+        assert!(std::fs::read(&journal).unwrap().ends_with(b"\n"));
+
+        append_agent_journal(
+            &path,
+            &journal_entry(
+                2,
+                AgentJournalOp::Finish {
+                    agent_id: "0001000b00000001".into(),
+                    state: RemoteAgentState::Failed,
+                    evicted: Vec::new(),
+                },
+            ),
+        )
+        .unwrap();
+        let loaded = load_remote_agent_tree(&path, 10, 10, None).unwrap();
+        assert_eq!(
+            loaded.tree.record("0001000b00000001").unwrap().state,
+            RemoteAgentState::Failed
+        );
+    }
+
+    #[test]
+    fn corrupt_journal_middle_fails_closed() {
+        let path = temp_state_path();
+        save_remote_agent_tree(&path, &RemoteAgentTree::new(10), 0).unwrap();
+        let journal = agent_journal_path(&path);
+        std::fs::write(&journal, b"{\"seq\":1,\"op\":\"finish\"}\nnot json\n").unwrap();
+        let error = load_remote_agent_tree(&path, 10, 10, None).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 }

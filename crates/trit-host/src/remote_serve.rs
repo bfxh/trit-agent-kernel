@@ -84,9 +84,11 @@ use crate::http_read::{
     MAX_HEADER_LINE_BYTES, MAX_HEADERS, finish_early_rejection, is_timeout, read_http_line,
 };
 use crate::remote_agent_tree::{
-    AGENT_PAGE_PATH, AGENT_QUOTA_PATH, AGENTS_PATH, DEFAULT_AGENT_PAGE_LIMIT, MAX_AGENT_PAGE_LIMIT,
-    MAX_REMOTE_AGENT_RECORDS, RemoteAgentPage, RemoteAgentQuota, RemoteAgentRecord,
-    RemoteAgentState, RemoteAgentTree, load_remote_agent_tree, save_remote_agent_tree,
+    AGENT_PAGE_PATH, AGENT_QUOTA_PATH, AGENTS_PATH, AgentJournalEntry, AgentJournalOp,
+    DEFAULT_AGENT_PAGE_LIMIT, MAX_AGENT_PAGE_LIMIT, MAX_REMOTE_AGENT_RECORDS, RemoteAgentPage,
+    RemoteAgentQuota, RemoteAgentRecord, RemoteAgentState, RemoteAgentTree, agent_journal_path,
+    append_agent_journal, load_remote_agent_tree, repair_agent_journal, save_remote_agent_tree,
+    truncate_agent_journal,
 };
 use crate::remote_ledger::{self, Claim};
 use crate::remote_subagent::{
@@ -912,10 +914,36 @@ enum AgentStoreError {
     Io(std::io::Error),
 }
 
-/// 共享身份树 + 可选落盘。所有变更都在树锁内完成，保证文件里的顺序与内存一致。
+/// 追加日志积累到该条数或字节数后，把内存树写成新快照并清空日志。
+#[cfg(not(test))]
+const JOURNAL_COMPACT_EVENTS: usize = 4096;
+#[cfg(test)]
+const JOURNAL_COMPACT_EVENTS: usize = 4;
+const JOURNAL_COMPACT_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct AgentJournalState {
+    next_seq: u64,
+    events: usize,
+    bytes: u64,
+}
+
+impl Default for AgentJournalState {
+    fn default() -> Self {
+        Self {
+            next_seq: 1,
+            events: 0,
+            bytes: 0,
+        }
+    }
+}
+
+/// 共享身份树 + 可选快照/追加日志。所有变更都在树锁内完成，
+/// 保证日志顺序与内存状态一致。
 struct AgentStore {
     tree: Mutex<RemoteAgentTree>,
     state_path: Option<PathBuf>,
+    journal: Mutex<AgentJournalState>,
 }
 
 impl AgentStore {
@@ -924,17 +952,44 @@ impl AgentStore {
         terminal_limit: Option<usize>,
         state_path: Option<PathBuf>,
     ) -> std::io::Result<Self> {
-        let tree = match state_path.as_deref() {
+        let (tree, journal) = match state_path.as_deref() {
             Some(path) => {
-                load_remote_agent_tree(path, MAX_REMOTE_AGENT_RECORDS, max_active, terminal_limit)?
+                let loaded = load_remote_agent_tree(
+                    path,
+                    MAX_REMOTE_AGENT_RECORDS,
+                    max_active,
+                    terminal_limit,
+                )?;
+                repair_agent_journal(path)?;
+                let journal_bytes = std::fs::metadata(agent_journal_path(path))
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0);
+                let mut journal = AgentJournalState {
+                    next_seq: loaded.next_seq,
+                    events: loaded.journal_events,
+                    bytes: journal_bytes,
+                };
+                // 没有快照但已有日志，说明上次进程在首次登记前退出；先把日志
+                // 收拢成快照再清空。日志过大时也在启动阶段压缩一次。
+                if !path.exists() || journal.bytes >= JOURNAL_COMPACT_BYTES {
+                    save_remote_agent_tree(path, &loaded.tree, journal.next_seq.saturating_sub(1))?;
+                    truncate_agent_journal(path)?;
+                    journal.events = 0;
+                    journal.bytes = 0;
+                }
+                (loaded.tree, journal)
             }
-            None => RemoteAgentTree::new(MAX_REMOTE_AGENT_RECORDS)
-                .with_active_limit(max_active)
-                .with_terminal_limit(terminal_limit),
+            None => (
+                RemoteAgentTree::new(MAX_REMOTE_AGENT_RECORDS)
+                    .with_active_limit(max_active)
+                    .with_terminal_limit(terminal_limit),
+                AgentJournalState::default(),
+            ),
         };
         Ok(Self {
             tree: Mutex::new(tree),
             state_path,
+            journal: Mutex::new(journal),
         })
     }
 
@@ -944,11 +999,33 @@ impl AgentStore {
             .map_err(|_| AgentStoreError::Io(std::io::Error::other("agent tree lock poisoned")))
     }
 
-    fn persist(&self, tree: &RemoteAgentTree) -> Result<(), AgentStoreError> {
+    fn lock_journal(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, AgentJournalState>, AgentStoreError> {
+        self.journal
+            .lock()
+            .map_err(|_| AgentStoreError::Io(std::io::Error::other("agent journal lock poisoned")))
+    }
+
+    fn maybe_compact(&self, tree: &RemoteAgentTree, journal: &mut AgentJournalState) {
         let Some(path) = self.state_path.as_deref() else {
-            return Ok(());
+            return;
         };
-        save_remote_agent_tree(path, tree).map_err(AgentStoreError::Io)
+        if journal.events < JOURNAL_COMPACT_EVENTS && journal.bytes < JOURNAL_COMPACT_BYTES {
+            return;
+        }
+        let checkpoint = journal.next_seq.saturating_sub(1);
+        if let Err(error) = save_remote_agent_tree(path, tree, checkpoint) {
+            eprintln!("compact agent state {}: {error}", path.display());
+            return;
+        }
+        match truncate_agent_journal(path) {
+            Ok(()) => {
+                journal.events = 0;
+                journal.bytes = 0;
+            }
+            Err(error) => eprintln!("truncate agent journal after compaction: {error}"),
+        }
     }
 
     fn register(
@@ -960,20 +1037,62 @@ impl AgentStore {
         let existed = tree.record(&identity.agent_id).is_some();
         tree.register(identity, task)
             .map_err(|_| AgentStoreError::Tree)?;
-        if let Err(error) = self.persist(&tree) {
-            // 新身份落盘失败就回滚并释放活跃配额；已有身份的重试不能误删旧记录。
-            if !existed {
-                tree.remove(&identity.agent_id);
-            }
-            return Err(error);
+        if existed {
+            return Ok(());
         }
+        let Some(path) = self.state_path.as_deref() else {
+            return Ok(());
+        };
+        let mut journal = self.lock_journal()?;
+        let record = tree.record(&identity.agent_id).cloned().ok_or_else(|| {
+            AgentStoreError::Io(std::io::Error::other(
+                "registered agent missing from in-memory tree",
+            ))
+        })?;
+        let entry = AgentJournalEntry {
+            seq: journal.next_seq,
+            op: AgentJournalOp::Register { record },
+        };
+        match append_agent_journal(path, &entry) {
+            Ok(bytes) => {
+                journal.next_seq += 1;
+                journal.events += 1;
+                journal.bytes = bytes;
+            }
+            Err(error) => {
+                // 日志没写成，撤销新身份并释放它占的活跃配额。
+                tree.remove(&identity.agent_id);
+                return Err(AgentStoreError::Io(error));
+            }
+        }
+        self.maybe_compact(&tree, &mut journal);
         Ok(())
     }
 
     fn finish(&self, agent_id: &str, state: RemoteAgentState) -> Result<(), AgentStoreError> {
         let mut tree = self.lock()?;
-        tree.finish(agent_id, state);
-        self.persist(&tree)
+        let outcome = tree.finish(agent_id, state);
+        if !outcome.changed {
+            return Ok(());
+        }
+        let Some(path) = self.state_path.as_deref() else {
+            return Ok(());
+        };
+        let mut journal = self.lock_journal()?;
+        let entry = AgentJournalEntry {
+            seq: journal.next_seq,
+            op: AgentJournalOp::Finish {
+                agent_id: agent_id.to_owned(),
+                state,
+                evicted: outcome.evicted,
+            },
+        };
+        let bytes = append_agent_journal(path, &entry).map_err(AgentStoreError::Io)?;
+        journal.next_seq += 1;
+        journal.events += 1;
+        journal.bytes = bytes;
+        self.maybe_compact(&tree, &mut journal);
+        Ok(())
     }
 
     fn snapshot(&self) -> Result<Vec<RemoteAgentRecord>, AgentStoreError> {
@@ -1790,6 +1909,61 @@ mod tests {
             assert!(
                 parse_agent_page_query(query).is_err(),
                 "{query} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_store_compacts_journal_into_checkpointed_snapshot() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("trit-agent-store-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agents.json");
+        let store = AgentStore::new(3, None, Some(path.clone())).unwrap();
+        for index in 1..=3 {
+            store
+                .register(
+                    &trit_orch::SubagentIdentity {
+                        agent_id: format!("0001000c0000000{index}"),
+                        parent_id: None,
+                        depth: 1,
+                        tier: "strong".into(),
+                    },
+                    &format!("t{index}"),
+                )
+                .unwrap();
+        }
+        for index in 1..=3 {
+            store
+                .finish(
+                    &format!("0001000c0000000{index}"),
+                    RemoteAgentState::Completed,
+                )
+                .unwrap();
+        }
+        let base: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(base["version"], 1);
+        assert_eq!(base["checkpoint_seq"], 4);
+        assert_eq!(base["records"].as_array().unwrap().len(), 3);
+        drop(store);
+
+        let loaded = load_remote_agent_tree(&path, 10, 2, None).unwrap();
+        assert_eq!(loaded.next_seq, 7);
+        assert_eq!(loaded.tree.len(), 3);
+        assert_eq!(loaded.tree.active_count(), 0);
+        for index in 1..=3 {
+            assert_eq!(
+                loaded
+                    .tree
+                    .record(&format!("0001000c0000000{index}"))
+                    .unwrap()
+                    .state,
+                RemoteAgentState::Completed
             );
         }
     }
