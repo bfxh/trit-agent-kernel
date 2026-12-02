@@ -11,9 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use trit_host::{
     FRAME_CONTENT_TYPE, IDEMPOTENCY_HEADER, MAX_RESPONSE_BYTES, RemoteAgentRecord,
-    RemoteAgentState, RemoteMode, RemoteServer, RemoteServerConfig, fetch_remote_agent_quota,
-    fetch_remote_agent_snapshot, probe_remote_health, run_remote_subagent,
-    run_remote_subagent_reply, run_remote_subagent_reply_cancellable,
+    RemoteAgentState, RemoteMode, RemoteServer, RemoteServerConfig, fetch_remote_agent_page,
+    fetch_remote_agent_quota, fetch_remote_agent_snapshot, probe_remote_health,
+    run_remote_subagent, run_remote_subagent_reply, run_remote_subagent_reply_cancellable,
     run_remote_subagent_reply_scoped,
 };
 use trit_orch::{
@@ -1198,6 +1198,72 @@ fn echo_server_registers_identity_in_shared_tree() {
 
     handle.join().unwrap();
     assert_eq!(server.agent_snapshot().len(), 1);
+}
+
+#[test]
+fn agent_page_endpoint_filters_and_pages() {
+    let server = Arc::new(RemoteServer::bind(RemoteServerConfig::new("127.0.0.1:0")).unwrap());
+    let address = server.addr().unwrap();
+    let serving = Arc::clone(&server);
+    let handle = std::thread::spawn(move || {
+        let _ = serving.serve_connections(4);
+    });
+    let endpoint = endpoint(&format!("http://{address}/run"), None, 5);
+    for index in 1..=3 {
+        let agent_id = format!("0001000b0000000{index}");
+        let identity = SubagentIdentity {
+            agent_id: agent_id.clone(),
+            parent_id: None,
+            depth: 1,
+            tier: "strong".into(),
+        };
+        let reply = run_remote_subagent_reply_scoped(
+            &endpoint,
+            &request().with_identity(identity),
+            None,
+            Some(&agent_id),
+        )
+        .unwrap();
+        assert!(matches!(reply.result.status, DelegationStatus::Completed));
+    }
+
+    let page = fetch_remote_agent_page(&endpoint, 1, 1, Some(RemoteAgentState::Completed)).unwrap();
+    assert_eq!(page.total, 3);
+    assert_eq!(page.offset, 1);
+    assert_eq!(page.limit, 1);
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].agent_id, "0001000b00000002");
+    assert_eq!(page.records[0].state, RemoteAgentState::Completed);
+    handle.join().unwrap();
+}
+
+#[test]
+fn cli_terminal_retention_evicts_oldest_terminal_record() {
+    let (url, mut child) = spawn_echo(&["--terminal-retention", "1"]);
+    let endpoint = endpoint(&url, None, 5);
+    for index in 1..=2 {
+        let agent_id = format!("0001000c0000000{index}");
+        let identity = SubagentIdentity {
+            agent_id: agent_id.clone(),
+            parent_id: None,
+            depth: 1,
+            tier: "strong".into(),
+        };
+        let reply = run_remote_subagent_reply_scoped(
+            &endpoint,
+            &request().with_identity(identity),
+            None,
+            Some(&agent_id),
+        )
+        .unwrap();
+        assert!(matches!(reply.result.status, DelegationStatus::Completed));
+    }
+    let snapshot = fetch_remote_agent_snapshot(&endpoint).unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].agent_id, "0001000c00000002");
+    assert_eq!(snapshot[0].state, RemoteAgentState::Completed);
 }
 
 #[test]

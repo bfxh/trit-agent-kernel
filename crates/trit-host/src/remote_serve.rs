@@ -84,7 +84,8 @@ use crate::http_read::{
     MAX_HEADER_LINE_BYTES, MAX_HEADERS, finish_early_rejection, is_timeout, read_http_line,
 };
 use crate::remote_agent_tree::{
-    AGENT_QUOTA_PATH, AGENTS_PATH, MAX_REMOTE_AGENT_RECORDS, RemoteAgentQuota, RemoteAgentRecord,
+    AGENT_PAGE_PATH, AGENT_QUOTA_PATH, AGENTS_PATH, DEFAULT_AGENT_PAGE_LIMIT, MAX_AGENT_PAGE_LIMIT,
+    MAX_REMOTE_AGENT_RECORDS, RemoteAgentPage, RemoteAgentQuota, RemoteAgentRecord,
     RemoteAgentState, RemoteAgentTree, load_remote_agent_tree, save_remote_agent_tree,
 };
 use crate::remote_ledger::{self, Claim};
@@ -529,6 +530,9 @@ pub struct RemoteServerConfig {
     /// 可选的 agent 身份快照文件；配置后每次登记/终态都原子落盘，重启时恢复。
     /// 单个服务进程独占写；上次进程遗留的 `running` 会在加载时降为 `aborted`。
     pub agent_state_path: Option<PathBuf>,
+    /// 终态记录保留上限；`None` 表示只受记录总数上限约束。
+    /// 超出后按 `agent_id` 最小（序号最旧）优先淘汰，仅影响审计历史，不释放活跃配额。
+    pub terminal_retention: Option<usize>,
     /// 同时在处理的连接上限；超限直接回 503，不再 spawn 线程。
     pub max_connections: usize,
     /// 本地幂等缓存的逻辑字节上限（key + 响应帧）；超限按写入顺序 FIFO 淘汰。
@@ -558,6 +562,7 @@ impl RemoteServerConfig {
             exec_workspace_root: None,
             max_agents: MAX_REMOTE_AGENT_RECORDS,
             agent_state_path: None,
+            terminal_retention: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_cache_bytes: DEFAULT_MAX_CACHE_BYTES,
             cache_ttl: Some(DEFAULT_CACHE_TTL),
@@ -611,6 +616,12 @@ impl RemoteServerConfig {
     /// 设置 agent 身份快照文件；绑定服务时恢复，之后每次登记/终态原子写回。
     pub fn with_agent_state(mut self, path: impl Into<PathBuf>) -> Self {
         self.agent_state_path = Some(path.into());
+        self
+    }
+
+    /// 限制保留多少条终态记录；`0` 表示终态立即淘汰。
+    pub fn with_terminal_retention(mut self, limit: usize) -> Self {
+        self.terminal_retention = Some(limit.min(MAX_REMOTE_AGENT_RECORDS));
         self
     }
 
@@ -736,8 +747,13 @@ impl RemoteServer {
         }
         let auth = config.token.as_deref().map(bearer_digest);
         let max_agents = config.max_agents;
+        let terminal_retention = config.terminal_retention;
         let agent_state_path = config.agent_state_path.clone();
-        let agents = Arc::new(AgentStore::new(max_agents, agent_state_path)?);
+        let agents = Arc::new(AgentStore::new(
+            max_agents,
+            terminal_retention,
+            agent_state_path,
+        )?);
         let listener = TcpListener::bind(bind_addrs.as_slice())?;
         let slots = ConnectionSlots::new(config.max_connections);
         Ok(Self {
@@ -766,6 +782,23 @@ impl RemoteServer {
     /// 当前远端注册的 agent 身份快照；按 agent_id 升序。
     pub fn agent_snapshot(&self) -> Vec<RemoteAgentRecord> {
         self.agents.snapshot().unwrap_or_default()
+    }
+
+    /// 当前远端 agent 表的一页身份快照。
+    pub fn agent_page(
+        &self,
+        offset: usize,
+        limit: usize,
+        state: Option<RemoteAgentState>,
+    ) -> RemoteAgentPage {
+        self.agents
+            .page(offset, limit, state)
+            .unwrap_or(RemoteAgentPage {
+                total: 0,
+                offset,
+                limit,
+                records: Vec::new(),
+            })
     }
 
     /// 当前远端 agent 表的记录数与活跃配额。
@@ -886,10 +919,18 @@ struct AgentStore {
 }
 
 impl AgentStore {
-    fn new(max_active: usize, state_path: Option<PathBuf>) -> std::io::Result<Self> {
+    fn new(
+        max_active: usize,
+        terminal_limit: Option<usize>,
+        state_path: Option<PathBuf>,
+    ) -> std::io::Result<Self> {
         let tree = match state_path.as_deref() {
-            Some(path) => load_remote_agent_tree(path, MAX_REMOTE_AGENT_RECORDS, max_active)?,
-            None => RemoteAgentTree::new(MAX_REMOTE_AGENT_RECORDS).with_active_limit(max_active),
+            Some(path) => {
+                load_remote_agent_tree(path, MAX_REMOTE_AGENT_RECORDS, max_active, terminal_limit)?
+            }
+            None => RemoteAgentTree::new(MAX_REMOTE_AGENT_RECORDS)
+                .with_active_limit(max_active)
+                .with_terminal_limit(terminal_limit),
         };
         Ok(Self {
             tree: Mutex::new(tree),
@@ -939,6 +980,15 @@ impl AgentStore {
         Ok(self.lock()?.snapshot())
     }
 
+    fn page(
+        &self,
+        offset: usize,
+        limit: usize,
+        state: Option<RemoteAgentState>,
+    ) -> Result<RemoteAgentPage, AgentStoreError> {
+        Ok(self.lock()?.page(offset, limit, state))
+    }
+
     fn quota(&self) -> Result<RemoteAgentQuota, AgentStoreError> {
         Ok(self.lock()?.quota())
     }
@@ -975,6 +1025,43 @@ impl Drop for AgentLease<'_> {
             self.finish(RemoteAgentState::Aborted);
         }
     }
+}
+
+fn parse_agent_page_query(
+    query: &str,
+) -> Result<(usize, usize, Option<RemoteAgentState>), &'static str> {
+    let mut offset = 0usize;
+    let mut limit = DEFAULT_AGENT_PAGE_LIMIT;
+    let mut state = None;
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let Some((name, value)) = pair.split_once('=') else {
+            return Err("agent page query requires key=value");
+        };
+        match name {
+            "offset" => {
+                offset = value.parse().map_err(|_| "invalid agent page offset")?;
+            }
+            "limit" => {
+                let parsed: usize = value.parse().map_err(|_| "invalid agent page limit")?;
+                if !(1..=MAX_AGENT_PAGE_LIMIT).contains(&parsed) {
+                    return Err("agent page limit must be 1..=1000");
+                }
+                limit = parsed;
+            }
+            "state" => {
+                state = Some(match value {
+                    "running" => RemoteAgentState::Running,
+                    "completed" => RemoteAgentState::Completed,
+                    "failed" => RemoteAgentState::Failed,
+                    "aborted" => RemoteAgentState::Aborted,
+                    "deferred" => RemoteAgentState::Deferred,
+                    _ => return Err("unknown agent page state"),
+                });
+            }
+            _ => return Err("unknown agent page query parameter"),
+        }
+    }
+    Ok((offset, limit, state))
 }
 
 fn agent_state_for(status: &DelegationStatus) -> RemoteAgentState {
@@ -1022,14 +1109,16 @@ fn handle(
     let mut header_bytes = request_line.len();
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
-    if method.is_empty() || path.is_empty() {
+    let target = parts.next().unwrap_or("");
+    if method.is_empty() || target.is_empty() {
         return respond(&mut stream, 400, "Bad Request", b"");
     }
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let is_health = method == "GET" && path == HEALTH_PATH;
     let is_agents = method == "GET" && path == AGENTS_PATH;
     let is_quota = method == "GET" && path == AGENT_QUOTA_PATH;
-    if method != "POST" && !is_health && !is_agents && !is_quota {
+    let is_page = method == "GET" && path == AGENT_PAGE_PATH;
+    if method != "POST" && !is_health && !is_agents && !is_quota && !is_page {
         return respond(&mut stream, 405, "Method Not Allowed", b"");
     }
 
@@ -1122,6 +1211,25 @@ fn handle(
             Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
         };
         let body = match serde_json::to_vec(&quota) {
+            Ok(body) => body,
+            Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
+        };
+        return respond_json(&mut stream, 200, "OK", &body);
+    }
+
+    if is_page {
+        // 分页/过滤只影响传输量，不读任务帧，也不改变身份表。
+        let (offset, limit, state) = match parse_agent_page_query(query) {
+            Ok(page) => page,
+            Err(message) => {
+                return respond(&mut stream, 400, "Bad Request", message.as_bytes());
+            }
+        };
+        let page = match agents.page(offset, limit, state) {
+            Ok(page) => page,
+            Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
+        };
+        let body = match serde_json::to_vec(&page) {
             Ok(body) => body,
             Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
         };
@@ -1653,6 +1761,37 @@ mod tests {
             };
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("must not be empty"));
+    }
+
+    #[test]
+    fn agent_page_query_defaults_and_parses_filters() {
+        let (offset, limit, state) = parse_agent_page_query("").unwrap();
+        assert_eq!(offset, 0);
+        assert_eq!(limit, DEFAULT_AGENT_PAGE_LIMIT);
+        assert!(state.is_none());
+
+        let (offset, limit, state) =
+            parse_agent_page_query("offset=1&limit=7&state=aborted").unwrap();
+        assert_eq!(offset, 1);
+        assert_eq!(limit, 7);
+        assert_eq!(state, Some(RemoteAgentState::Aborted));
+    }
+
+    #[test]
+    fn agent_page_query_rejects_bad_values() {
+        for query in [
+            "limit=0",
+            "limit=1001",
+            "offset=x",
+            "state=unknown",
+            "other=1",
+            "limit",
+        ] {
+            assert!(
+                parse_agent_page_query(query).is_err(),
+                "{query} must be rejected"
+            );
+        }
     }
 
     #[test]

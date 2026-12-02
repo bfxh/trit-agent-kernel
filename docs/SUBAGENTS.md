@@ -135,14 +135,17 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   父子 `machine_id` 相同但父节点缺失则 400，避免 ID 写错或父节点漏发。该表只重建身份结构，
   不含模型绑定、权限和写域，但记录生命周期 `state`：`running / completed / failed / aborted /
   deferred`，只有 `running` 计入活跃配额。`GET /agents`（同一 Bearer 鉴权）返回身份与状态
-  快照；`agent-run --apply --verify` 会在派发后逐台读取快照，发现任何一个已派发的
+  快照；`GET /agents/page?offset=N&limit=N&state=completed` 返回分页对象
+  `{total, offset, limit, records}`，`limit` 默认 100、范围 1..=1000，`state` 可取
+  `running/completed/failed/aborted/deferred`，`total` 是过滤后的总数；`/agents` 仍返回全量
+  数组，供旧客户端与 `agent-run --verify` 使用。`agent-run --apply --verify` 会在派发后逐台读取快照，发现任何一个已派发的
   `agent_id` 不在远端树里就失败，而不是只看 HTTP 200。`GET /agents/quota` 返回同一张表的
   `records / max_records / active / max_active`，用于派发前核对真实配额。
 - **活跃配额**：远端机的 `RemoteServerConfig::max_agents`（`remote-echo` / `remote-exec`
   的 `--max-agents N`）是同时 `running` 的 agent 上限；新身份超过上限直接 400，
   已有身份重试或终态重试不占新名额。请求正常结束落 `completed`，失败落 `failed`，提前断开
-  或 panic 由 `AgentLease` 落 `aborted`，配额随 `finish` 立即释放。终态记录仍保留在身份表里
-  供 `GET /agents` 核对，不占活跃配额。
+  或 panic 由 `AgentLease` 落 `aborted`，配额随 `finish` 立即释放。终态记录默认保留在身份表里
+  供 `GET /agents` 核对，不占活跃配额；可用 `--terminal-retention N` 限制保留条数。
 - **派发前配额核对**：`agent-run --apply` 在发出任何任务帧之前逐台读取 `/agents/quota`；
   计划数量超过远端 `max_active - active` 或记录总数上限时整批失败，不产生半份派发。因此
   `machines.json` 的 `max_agents` 只是计划容量，服务端 `--max-agents` 才是实际闸门，两者
@@ -162,6 +165,10 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   终态记录和父/深度/任务字段原样保留，`GET /agents` 与 `agent-run --apply --verify` 重启后仍可核对。
   文件损坏会让服务启动失败，而不是静默从空表开始；符号链接目标会被拒绝。当前实现每次变更重写
   整张表，适合单机数千节点；更大规模应换成增量日志。一个状态文件只能由一个服务进程写。
+- **终态淘汰**：`remote-echo` / `remote-exec` 的 `--terminal-retention N` 限制保留多少条终态
+  记录，超出后按 `agent_id` 最小（序号最旧）优先删除；`running` 记录不受影响，活跃配额也不变。
+  `0` 表示终态即删，未配置时只受 65536 条记录总数约束。重启加载时会按当前上限立即裁剪内存，
+  下一次登记/终态再把裁剪后的表原子写回文件；因此缩小上限后旧文件不会永久撑满记录容量。
 - **规模上限（可调）**：默认 `max_depth=8`、`max_children=1024`、`max_batch=4096`、
   `max_agents=65536`、事件缓冲 16384。`with_limits` / `with_agent_limit` /
   `with_batch_limit` / `with_event_limit` 可按机器内存和配额改；`SpawnBatch.count` 就是

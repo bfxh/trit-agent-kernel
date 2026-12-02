@@ -4193,7 +4193,7 @@ fn run_subagent_echo(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
 }
 
 /// `remote-echo [--bind <addr>] [--token <t>] [--once] [--fail] [--silent] [--sleep-ms N]`
-/// `[--request-timeout-ms N] [--request-read-timeout-ms N] [--max-connections N] [--max-agents N] [--agent-state <path>] [--max-cache-bytes N]`
+/// `[--request-timeout-ms N] [--request-read-timeout-ms N] [--max-connections N] [--max-agents N] [--agent-state <path>] [--terminal-retention N] [--max-cache-bytes N]`
 /// `[--cache-ttl-ms N]`（0 关闭按时间淘汰）
 /// `[--ledger <url>] [--ledger-token <t>]`
 /// `[--ledger-timeout-secs N] [--ledger-renew-ms N]`：
@@ -4231,6 +4231,10 @@ fn run_remote_echo(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
             "--max-agents" => config.max_agents = next(&mut args, "--max-agents")?.parse()?,
             "--agent-state" => {
                 config.agent_state_path = Some(PathBuf::from(next(&mut args, "--agent-state")?))
+            }
+            "--terminal-retention" => {
+                config = config
+                    .with_terminal_retention(next(&mut args, "--terminal-retention")?.parse()?)
             }
             "--max-cache-bytes" => {
                 config.max_cache_bytes = next(&mut args, "--max-cache-bytes")?.parse()?
@@ -4703,7 +4707,7 @@ fn run_remote_ledger(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
 
 /// `remote-exec [--bind <addr>] [--token <t>] (--workspace <dir> | --workspace-root <dir>)`
 /// `--script <proposals.json>` `[--max-steps N] [--exec-timeout-secs N]`
-/// `[--request-timeout-ms N] [--request-read-timeout-ms N] [--max-connections N] [--max-agents N] [--agent-state <path>] [--max-cache-bytes N]`
+/// `[--request-timeout-ms N] [--request-read-timeout-ms N] [--max-connections N] [--max-agents N] [--agent-state <path>] [--terminal-retention N] [--max-cache-bytes N]`
 /// `[--cache-ttl-ms N] [--once]`
 /// `[--ledger <url> ...]`：可执行的远程端点。每个请求 spawn 一个 `subagent-run`
 /// 子进程，帧走 stdin/stdout。`--workspace-root` 会按任务 ID 建独立子目录；
@@ -4739,6 +4743,10 @@ fn run_remote_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
             "--max-agents" => config.max_agents = next(&mut args, "--max-agents")?.parse()?,
             "--agent-state" => {
                 config.agent_state_path = Some(PathBuf::from(next(&mut args, "--agent-state")?))
+            }
+            "--terminal-retention" => {
+                config = config
+                    .with_terminal_retention(next(&mut args, "--terminal-retention")?.parse()?)
             }
             "--max-cache-bytes" => {
                 config.max_cache_bytes = next(&mut args, "--max-cache-bytes")?.parse()?

@@ -10,7 +10,7 @@
 //! 这里记录身份结构与生命周期，不执行任务；真正执行仍由 `remote_serve` 的
 //! Echo/Exec 路径完成。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 
@@ -26,6 +26,15 @@ pub const AGENTS_PATH: &str = "/agents";
 
 /// 只读配额路径；返回记录数、活跃数与上限，不读任务帧。
 pub const AGENT_QUOTA_PATH: &str = "/agents/quota";
+
+/// 分页快照路径；支持 `offset`、`limit`、`state` 查询参数。
+pub const AGENT_PAGE_PATH: &str = "/agents/page";
+
+/// 分页默认条数。
+pub const DEFAULT_AGENT_PAGE_LIMIT: usize = 100;
+
+/// 单页条数上限，避免一次请求拖垮远端。
+pub const MAX_AGENT_PAGE_LIMIT: usize = 1000;
 
 /// 默认最多保留多少个远端 agent 身份；和单机 `MAX_AGENTS` 对齐。
 pub const MAX_REMOTE_AGENT_RECORDS: usize = 65_536;
@@ -43,6 +52,21 @@ pub fn fetch_remote_agent_snapshot(
 /// 从远端 `GET /agents/quota` 拉取记录/活跃配额；用于派发前校验实际容量。
 pub fn fetch_remote_agent_quota(endpoint: &RemoteEndpoint) -> Result<RemoteAgentQuota, AgentError> {
     fetch_remote_json(endpoint, AGENT_QUOTA_PATH, "quota")
+}
+
+/// 从远端 `GET /agents/page` 拉取一页身份快照；`state` 为空时不过滤。
+pub fn fetch_remote_agent_page(
+    endpoint: &RemoteEndpoint,
+    offset: usize,
+    limit: usize,
+    state: Option<RemoteAgentState>,
+) -> Result<RemoteAgentPage, AgentError> {
+    let mut path = format!("{AGENT_PAGE_PATH}?offset={offset}&limit={limit}");
+    if let Some(state) = state {
+        path.push_str("&state=");
+        path.push_str(state.as_str());
+    }
+    fetch_remote_json(endpoint, &path, "page")
 }
 
 fn fetch_remote_json<T: DeserializeOwned>(
@@ -106,6 +130,16 @@ impl RemoteAgentState {
     pub fn is_active(self) -> bool {
         matches!(self, Self::Running)
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Aborted => "aborted",
+            Self::Deferred => "deferred",
+        }
+    }
 }
 
 /// 远端 agent 表当前的记录数与活跃配额。
@@ -127,6 +161,15 @@ impl RemoteAgentQuota {
     pub fn can_admit(&self, count: usize) -> bool {
         count <= self.available() && self.records.saturating_add(count) <= self.max_records
     }
+}
+
+/// 一页远端 agent 快照；`total` 是过滤后的总数，不受 `offset/limit` 影响。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteAgentPage {
+    pub total: usize,
+    pub offset: usize,
+    pub limit: usize,
+    pub records: Vec<RemoteAgentRecord>,
 }
 
 /// 一个远端 agent 的注册记录。
@@ -173,9 +216,12 @@ pub enum RemoteAgentTreeError {
 #[derive(Debug, Clone)]
 pub struct RemoteAgentTree {
     nodes: BTreeMap<String, RemoteAgentRecord>,
+    /// 终态记录按 agent_id 排序；用于按最旧序号优先淘汰。
+    terminal_ids: BTreeSet<String>,
     max_records: usize,
     max_active: usize,
     active: usize,
+    terminal_limit: Option<usize>,
 }
 
 impl RemoteAgentTree {
@@ -183,9 +229,11 @@ impl RemoteAgentTree {
         let max_records = max_records.max(1);
         Self {
             nodes: BTreeMap::new(),
+            terminal_ids: BTreeSet::new(),
             max_records,
             max_active: max_records,
             active: 0,
+            terminal_limit: None,
         }
     }
 
@@ -195,6 +243,7 @@ impl RemoteAgentTree {
         records: Vec<RemoteAgentRecord>,
         max_records: usize,
         max_active: usize,
+        terminal_limit: Option<usize>,
     ) -> std::io::Result<Self> {
         if records.len() > max_records {
             return Err(invalid_data(format!(
@@ -228,16 +277,28 @@ impl RemoteAgentTree {
             if record.state.is_active() {
                 record.state = RemoteAgentState::Aborted;
             }
+            if !record.state.is_active() {
+                tree.terminal_ids.insert(record.agent_id.clone());
+            }
             tree.nodes.insert(record.agent_id.clone(), record);
         }
         // 所有持久化的活跃态都已降级，恢复后的活跃计数从 0 开始。
         tree.active = 0;
+        tree = tree.with_terminal_limit(terminal_limit);
         Ok(tree)
     }
 
     /// 调低/调高同时运行的上限；记录总数仍受 `max_records` 约束。
     pub fn with_active_limit(mut self, max_active: usize) -> Self {
         self.max_active = max_active.max(1).min(self.max_records);
+        self
+    }
+
+    /// 限制保留多少条终态记录；`None` 表示不淘汰，只受 `max_records` 约束。
+    /// 超出时按 `agent_id` 最小（序号最旧）优先删除。`Some(0)` 表示终态即删。
+    pub fn with_terminal_limit(mut self, terminal_limit: Option<usize>) -> Self {
+        self.terminal_limit = terminal_limit.map(|limit| limit.min(self.max_records));
+        self.enforce_terminal_limit();
         self
     }
 
@@ -251,6 +312,14 @@ impl RemoteAgentTree {
 
     pub fn active_count(&self) -> usize {
         self.active
+    }
+
+    pub fn terminal_count(&self) -> usize {
+        self.terminal_ids.len()
+    }
+
+    pub fn terminal_limit(&self) -> Option<usize> {
+        self.terminal_limit
     }
 
     pub fn max_active(&self) -> usize {
@@ -270,6 +339,35 @@ impl RemoteAgentTree {
         self.nodes.values().cloned().collect()
     }
 
+    /// 按 `agent_id` 升序返回一页；`total` 是过滤后的总数。
+    ///
+    /// 过滤在服务端完成，分页只影响传输量；单页仍会扫描整棵树，规模到十万级
+    /// 再考虑为 `state` 建索引。
+    pub fn page(
+        &self,
+        offset: usize,
+        limit: usize,
+        state: Option<RemoteAgentState>,
+    ) -> RemoteAgentPage {
+        let mut total = 0usize;
+        let mut records = Vec::new();
+        for record in self.nodes.values() {
+            if state.is_some_and(|state| record.state != state) {
+                continue;
+            }
+            if total >= offset && records.len() < limit {
+                records.push(record.clone());
+            }
+            total += 1;
+        }
+        RemoteAgentPage {
+            total,
+            offset,
+            limit,
+            records,
+        }
+    }
+
     pub fn record(&self, agent_id: &str) -> Option<&RemoteAgentRecord> {
         self.nodes.get(agent_id)
     }
@@ -279,6 +377,8 @@ impl RemoteAgentTree {
         if let Some(record) = self.nodes.remove(agent_id) {
             if record.state.is_active() {
                 self.active = self.active.saturating_sub(1);
+            } else {
+                self.terminal_ids.remove(agent_id);
             }
             return true;
         }
@@ -295,6 +395,21 @@ impl RemoteAgentTree {
         {
             record.state = state;
             self.active = self.active.saturating_sub(1);
+            self.terminal_ids.insert(agent_id.to_owned());
+            self.enforce_terminal_limit();
+        }
+    }
+
+    fn enforce_terminal_limit(&mut self) {
+        let Some(limit) = self.terminal_limit else {
+            return;
+        };
+        while self.terminal_ids.len() > limit {
+            let Some(oldest) = self.terminal_ids.iter().next().cloned() else {
+                break;
+            };
+            self.terminal_ids.remove(&oldest);
+            self.nodes.remove(&oldest);
         }
     }
 
@@ -393,6 +508,7 @@ pub(crate) fn load_remote_agent_tree(
     path: &Path,
     max_records: usize,
     max_active: usize,
+    terminal_limit: Option<usize>,
 ) -> std::io::Result<RemoteAgentTree> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -403,17 +519,21 @@ pub(crate) fn load_remote_agent_tree(
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(RemoteAgentTree::new(max_records).with_active_limit(max_active));
+            return Ok(RemoteAgentTree::new(max_records)
+                .with_active_limit(max_active)
+                .with_terminal_limit(terminal_limit));
         }
         Err(error) => return Err(error),
     }
     let bytes = std::fs::read(path)?;
     if bytes.is_empty() {
-        return Ok(RemoteAgentTree::new(max_records).with_active_limit(max_active));
+        return Ok(RemoteAgentTree::new(max_records)
+            .with_active_limit(max_active)
+            .with_terminal_limit(terminal_limit));
     }
     let records: Vec<RemoteAgentRecord> = serde_json::from_slice(&bytes)
         .map_err(|error| invalid_data(format!("parse agent state {}: {error}", path.display())))?;
-    RemoteAgentTree::from_records(records, max_records, max_active)
+    RemoteAgentTree::from_records(records, max_records, max_active, terminal_limit)
 }
 
 /// 原子写身份快照：同目录临时文件写完再 rename 覆盖目标。
@@ -633,6 +753,90 @@ mod tests {
     }
 
     #[test]
+    fn terminal_retention_evicts_oldest_ids_and_keeps_active() {
+        let mut tree = RemoteAgentTree::new(10).with_terminal_limit(Some(2));
+        for index in 1..=4 {
+            tree.register(
+                &identity(&format!("000100030000000{index}"), None, 1),
+                &format!("t{index}"),
+            )
+            .unwrap();
+        }
+        for index in 1..=4 {
+            tree.finish(
+                &format!("000100030000000{index}"),
+                RemoteAgentState::Completed,
+            );
+        }
+        assert_eq!(tree.active_count(), 0);
+        assert_eq!(tree.terminal_count(), 2);
+        assert_eq!(tree.len(), 2);
+        assert!(tree.record("0001000300000001").is_none());
+        assert!(tree.record("0001000300000002").is_none());
+        assert!(tree.record("0001000300000003").is_some());
+        assert!(tree.record("0001000300000004").is_some());
+    }
+
+    #[test]
+    fn page_filters_and_slices_in_agent_id_order() {
+        let mut tree = RemoteAgentTree::new(10);
+        for index in 1..=5 {
+            tree.register(
+                &identity(&format!("000100040000000{index}"), None, 1),
+                &format!("t{index}"),
+            )
+            .unwrap();
+        }
+        tree.finish("0001000400000001", RemoteAgentState::Completed);
+        tree.finish("0001000400000003", RemoteAgentState::Completed);
+
+        let page = tree.page(0, 2, None);
+        assert_eq!(page.total, 5);
+        assert_eq!(page.records.len(), 2);
+        assert_eq!(page.records[0].agent_id, "0001000400000001");
+        assert_eq!(page.records[1].agent_id, "0001000400000002");
+
+        let page = tree.page(4, 2, None);
+        assert_eq!(page.total, 5);
+        assert_eq!(page.records.len(), 1);
+        assert_eq!(page.records[0].agent_id, "0001000400000005");
+
+        let page = tree.page(0, 10, Some(RemoteAgentState::Completed));
+        assert_eq!(page.total, 2);
+        assert_eq!(page.records.len(), 2);
+        assert!(
+            page.records
+                .iter()
+                .all(|record| record.state == RemoteAgentState::Completed)
+        );
+
+        let page = tree.page(9, 10, None);
+        assert_eq!(page.total, 5);
+        assert!(page.records.is_empty());
+    }
+
+    #[test]
+    fn restored_tree_applies_terminal_retention() {
+        let mut source = RemoteAgentTree::new(10);
+        for index in 1..=3 {
+            source
+                .register(
+                    &identity(&format!("000100080000000{index}"), None, 1),
+                    &format!("t{index}"),
+                )
+                .unwrap();
+            source.finish(
+                &format!("000100080000000{index}"),
+                RemoteAgentState::Completed,
+            );
+        }
+        let restored = RemoteAgentTree::from_records(source.snapshot(), 10, 10, Some(1)).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored.terminal_count(), 1);
+        assert!(restored.record("0001000800000003").is_some());
+    }
+
+    #[test]
     fn restored_running_records_are_demoted_to_aborted() {
         let mut source = RemoteAgentTree::new(10).with_active_limit(2);
         source
@@ -643,7 +847,7 @@ mod tests {
             .unwrap();
         source.finish("0001000700000002", RemoteAgentState::Completed);
 
-        let restored = RemoteAgentTree::from_records(source.snapshot(), 10, 2).unwrap();
+        let restored = RemoteAgentTree::from_records(source.snapshot(), 10, 2, None).unwrap();
         assert_eq!(restored.active_count(), 0);
         assert_eq!(restored.len(), 2);
         assert_eq!(
