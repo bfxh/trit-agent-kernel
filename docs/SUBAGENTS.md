@@ -151,6 +151,25 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   或机器/epoch 不匹配就拒绝，不做静默改名。单台机器失败不会抹掉其他机器的记录，失败原因留在
   `machines[*].error`，`ok=false`；调用方可以据此提示“部分视图”。这是只读视图，不派发、不改
   远端状态；任务结果和工作区文件还没有并进这张表，见 4.6 的同步边界。
+- **结果落盘**：主计算机的 `agent-run --apply --results-dir <dir>` 会把每个远程回包写到
+  `<dir>/<agent_id>/result.json` 与 `content.bin`；`result.json` 最后写入，作为提交标记，
+  包含 `status / digest / tokens / model / usage / content_bytes`。失败请求也会写
+  `result.json`（带 `error`），不会只留在终端输出里。`result.json`/`content.bin` 的目录名
+  固定为 16 位十六进制 `agent_id`，不接任务名做路径。
+- **工作区产物端点**：`remote-exec` 带身份执行时，工作区固定为
+  `<workspace-root>/<agent_id>/<task>`。同一 Bearer 鉴权下：
+  `GET /agents/<agent_id>/workspace` 返回 `{agent_id, files:[{path,size,modified_unix_ms}],
+  total_bytes, truncated}`（最多 4096 个文件，不返回绝对路径，跳过符号链接）；
+  `GET /agents/<agent_id>/file?path=<urlencoded relative path>` 返回单个文件的原始字节，
+  超过 16 MiB 回 413。文件路径必须是 workspace 内的相对路径，`..`、绝对路径、反斜杠和
+  指向 workspace 外的符号链接都会被拒绝。主计算机用
+  `agent-artifacts --endpoint <url> --agent-id <id> [--out <dir>] [--path <relative>]`
+  拉取 manifest 或整组文件；下载前会重新校验相对路径，落盘用临时文件 + rename，
+  默认总预算 64 MiB（`--max-bytes` 可调）。
+- **serve 的全局视图**：`trit-host serve --machines <machines.json>` 后，
+  `GET /api/agents` 返回与 `agent-sync` 相同的 `trit.agent-sync.v1` 快照；未配置
+  `--machines` 时回 503 `agent_sync_unconfigured`，不会返回空表让调用方误以为没有 agent。
+  该路由复用 serve 的 loopback/token/origin 准入，不另开端口。
 - **活跃配额**：远端机的 `RemoteServerConfig::max_agents`（`remote-echo` / `remote-exec`
   的 `--max-agents N`）是同时 `running` 的 agent 上限；新身份超过上限直接 400，
   已有身份重试或终态重试不占新名额。请求正常结束落 `completed`，失败落 `failed`，提前断开
@@ -221,6 +240,9 @@ cargo test -p trit-host --lib remote_agent_tree
 cargo test -p trit-host --test remote_subagent echo_server_registers_identity_in_shared_tree
 cargo test -p trit-host --test agent_run_cli apply_verify_reads_remote_agent_tree
 cargo test -p trit-host --test agent_run_cli agent_sync_merges_identity_and_quota_from_two_machines
+cargo test -p trit-host --test agent_run_cli apply_results_dir_writes_result_and_content
+cargo test -p trit-host --test remote_exec remote_exec_registers_identity_and_marks_completed
+cargo test -p trit-host --test serve_cli api_agents_aggregates_configured_machines
 cargo test -p trit-host --lib subagent_cli
 cargo test -p trit-orch --lib subagent
 trit-host subagent-fanout --dry-run --agents codex,claude-code --tasks tasks.json

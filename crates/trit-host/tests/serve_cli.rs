@@ -253,3 +253,74 @@ fn preflight_answers_204_before_routing() {
     assert!(body.is_empty(), "{body}");
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn api_agents_is_explicitly_unconfigured_without_machines() {
+    let root = temp_root("agents-unconfigured");
+    let (mut child, _reader, addr) = spawn_once(&root, &["--no-store"]);
+
+    let (status, body) = get(addr, "/api/agents");
+    assert_eq!(status, 503);
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["code"], "agent_sync_unconfigured");
+
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn api_agents_aggregates_configured_machines() {
+    let root = temp_root("agents-configured");
+    let machines = root.join("machines.json");
+    let mut remote = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("remote-echo")
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn remote-echo");
+    let mut reader = BufReader::new(remote.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let value: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    let bind = value["bind"].as_str().unwrap().to_string();
+    let fleet = serde_json::json!([{
+        "machine_id": 1,
+        "kernel_epoch": 5,
+        "endpoint": {"url": format!("http://{bind}/run")},
+        "max_agents": 10
+    }]);
+    std::fs::write(&machines, fleet.to_string()).unwrap();
+
+    let run = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("agent-run")
+        .arg("--machines")
+        .arg(&machines)
+        .arg("--count")
+        .arg("1")
+        .arg("--task")
+        .arg("served")
+        .arg("--epoch")
+        .arg("5")
+        .arg("--apply")
+        .output()
+        .expect("spawn agent-run");
+    assert!(
+        run.status.success(),
+        "agent-run stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let machines_arg = machines.to_str().unwrap();
+    let (mut child, _reader, addr) = spawn_once(&root, &["--no-store", "--machines", machines_arg]);
+    let (status, body) = get(addr, "/api/agents");
+    let _ = remote.kill();
+    let _ = remote.wait();
+    assert_eq!(status, 200, "{body}");
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["schema"], "trit.agent-sync.v1");
+    assert_eq!(value["total"], 1);
+    assert_eq!(value["machines"].as_array().unwrap().len(), 1);
+    assert_eq!(value["records"][0]["record"]["task"], "served-0001");
+    assert!(child.wait().unwrap().success());
+}

@@ -8,8 +8,10 @@
 //! 的独立通道，不塞进身份记录，避免把大块内容写进每次生命周期日志。
 
 use std::collections::BTreeSet;
+use std::io::Read;
 
-use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use trit_orch::RemoteEndpoint;
@@ -24,6 +26,26 @@ pub const AGENT_SYNC_PAGE_LIMIT: usize = 1000;
 
 /// 聚合快照的 schema，便于主计算机上的消费者判断版本。
 pub const AGENT_SYNC_SCHEMA: &str = "trit.agent-sync.v1";
+
+/// 主计算机单次下载工作区产物的默认总字节上限。
+pub const DEFAULT_ARTIFACT_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+/// 单文件读取上限，与服务端端点一致。
+pub const MAX_REMOTE_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteArtifactFile {
+    pub path: String,
+    pub size: u64,
+    pub modified_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteArtifactManifest {
+    pub agent_id: String,
+    pub files: Vec<RemoteArtifactFile>,
+    pub total_bytes: u64,
+    pub truncated: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GlobalAgentRecord {
@@ -98,6 +120,132 @@ pub fn fetch_all_agent_records_with_limit(
         }
     }
     Ok(records)
+}
+
+/// 读取某个 agent 的工作区 manifest；远端未配置 workspace 根时返回协议错误。
+pub fn fetch_remote_agent_workspace(
+    endpoint: &RemoteEndpoint,
+    agent_id: &str,
+) -> Result<RemoteArtifactManifest, AgentError> {
+    validate_artifact_agent_id(agent_id)?;
+    let path = format!("/agents/{agent_id}/workspace");
+    fetch_remote_artifact_json(endpoint, &path)
+}
+
+/// 读取工作区里的单个文件；`path` 是 manifest 中的相对路径。
+pub fn fetch_remote_agent_artifact(
+    endpoint: &RemoteEndpoint,
+    agent_id: &str,
+    path: &str,
+) -> Result<Vec<u8>, AgentError> {
+    validate_artifact_agent_id(agent_id)?;
+    if path.is_empty() {
+        return Err(AgentError::Provider("artifact path is empty".into()));
+    }
+    let encoded = percent_encode(path);
+    let url_path = format!("/agents/{agent_id}/file?path={encoded}");
+    endpoint.validate()?;
+    let url = agent_base_url(&endpoint.url, &url_path);
+    let agent = crate::remote_subagent::agent_for(endpoint.timeout_secs);
+    let mut call = agent.get(&url).set("Accept", "application/octet-stream");
+    if let Some(token) = endpoint.auth_token.as_deref() {
+        call = call.set("Authorization", &format!("Bearer {token}"));
+    }
+    let response = match call.call() {
+        Ok(response) => response,
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(AgentError::Provider(format!(
+                "remote artifact endpoint rejected with HTTP {code}"
+            )));
+        }
+        Err(ureq::Error::Transport(error)) => {
+            return Err(AgentError::Provider(format!(
+                "remote artifact endpoint unreachable: {error}"
+            )));
+        }
+    };
+    if !(200..300).contains(&response.status()) {
+        return Err(AgentError::Provider(format!(
+            "remote artifact endpoint returned HTTP {}",
+            response.status()
+        )));
+    }
+    let reader = response.into_reader();
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_REMOTE_ARTIFACT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| AgentError::Provider(format!("read remote artifact: {error}")))?;
+    if bytes.len() as u64 > MAX_REMOTE_ARTIFACT_BYTES {
+        return Err(AgentError::Provider(format!(
+            "remote artifact exceeds {MAX_REMOTE_ARTIFACT_BYTES} bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
+fn fetch_remote_artifact_json<T: DeserializeOwned>(
+    endpoint: &RemoteEndpoint,
+    path: &str,
+) -> Result<T, AgentError> {
+    endpoint.validate()?;
+    let url = agent_base_url(&endpoint.url, path);
+    let agent = crate::remote_subagent::agent_for(endpoint.timeout_secs);
+    let mut call = agent.get(&url).set("Accept", "application/json");
+    if let Some(token) = endpoint.auth_token.as_deref() {
+        call = call.set("Authorization", &format!("Bearer {token}"));
+    }
+    let response = match call.call() {
+        Ok(response) => response,
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(AgentError::Provider(format!(
+                "remote workspace endpoint rejected with HTTP {code}"
+            )));
+        }
+        Err(ureq::Error::Transport(error)) => {
+            return Err(AgentError::Provider(format!(
+                "remote workspace endpoint unreachable: {error}"
+            )));
+        }
+    };
+    if !(200..300).contains(&response.status()) {
+        return Err(AgentError::Provider(format!(
+            "remote workspace endpoint returned HTTP {}",
+            response.status()
+        )));
+    }
+    let text = response
+        .into_string()
+        .map_err(|error| AgentError::Provider(format!("read remote workspace: {error}")))?;
+    serde_json::from_str(&text)
+        .map_err(|error| AgentError::Provider(format!("parse remote workspace: {error}")))
+}
+
+fn validate_artifact_agent_id(agent_id: &str) -> Result<(), AgentError> {
+    AgentId::parse_hex(agent_id)
+        .map(|_| ())
+        .map_err(|error| AgentError::Provider(format!("invalid agent id {agent_id}: {error}")))
+}
+
+fn agent_base_url(url: &str, path: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    match trimmed.strip_suffix("/run") {
+        Some(base) => format!("{base}{path}"),
+        None => format!("{trimmed}{path}"),
+    }
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                output.push(byte as char)
+            }
+            _ => output.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    output
 }
 
 /// 拉取所有机器的身份、状态和配额，合并成全局视图。

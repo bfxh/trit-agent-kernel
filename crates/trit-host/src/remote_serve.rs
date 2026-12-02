@@ -67,7 +67,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -1111,6 +1111,10 @@ impl AgentStore {
     fn quota(&self) -> Result<RemoteAgentQuota, AgentStoreError> {
         Ok(self.lock()?.quota())
     }
+
+    fn record(&self, agent_id: &str) -> Result<Option<RemoteAgentRecord>, AgentStoreError> {
+        Ok(self.lock()?.record(agent_id).cloned())
+    }
 }
 
 /// 把一个已登记身份绑定到请求生命周期：正常结束显式落终态，提前返回/panic
@@ -1192,6 +1196,282 @@ fn agent_state_for(status: &DelegationStatus) -> RemoteAgentState {
     }
 }
 
+/// 单次 manifest 最多列出的文件数；防止一个巨大工作区把响应撑爆。
+const MAX_ARTIFACT_FILES: usize = 4096;
+/// 单文件下载上限；超过直接 413，不把大文件读进内存。
+const MAX_ARTIFACT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// manifest 递归深度上限；超出后不再下钻，避免异常目录结构。
+const MAX_ARTIFACT_DEPTH: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentArtifactKind {
+    Workspace,
+    File,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct AgentWorkspaceFile {
+    path: String,
+    size: u64,
+    modified_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct AgentWorkspaceManifest {
+    agent_id: String,
+    files: Vec<AgentWorkspaceFile>,
+    total_bytes: u64,
+    truncated: bool,
+}
+
+/// 解析 `/agents/<16hex>/workspace` 与 `/agents/<16hex>/file`。
+fn parse_agent_artifact_path(path: &str) -> Option<(String, AgentArtifactKind)> {
+    let rest = path.strip_prefix("/agents/")?;
+    let (agent_id, tail) = rest.split_once('/')?;
+    if agent_id.len() != 16 || !agent_id.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return None;
+    }
+    let kind = match tail {
+        "workspace" => AgentArtifactKind::Workspace,
+        "file" => AgentArtifactKind::File,
+        _ => return None,
+    };
+    Some((agent_id.to_string(), kind))
+}
+
+fn handle_agent_artifact(
+    stream: &mut TcpStream,
+    config: &RemoteServerConfig,
+    agents: &AgentStore,
+    agent_id: &str,
+    kind: AgentArtifactKind,
+    query: &str,
+) -> std::io::Result<()> {
+    let record = match agents.record(agent_id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return respond(stream, 404, "Not Found", b"agent not found"),
+        Err(_) => return respond(stream, 500, "Internal Server Error", b""),
+    };
+    let Some(workspace) = agent_workspace(config, &record) else {
+        return respond(stream, 404, "Not Found", b"workspace not configured");
+    };
+    match kind {
+        AgentArtifactKind::Workspace => {
+            let manifest = match collect_workspace_manifest(&workspace, &record.agent_id) {
+                Ok(manifest) => manifest,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return respond(stream, 404, "Not Found", b"workspace not found");
+                }
+                Err(_) => return respond(stream, 500, "Internal Server Error", b""),
+            };
+            let body = match serde_json::to_vec(&manifest) {
+                Ok(body) => body,
+                Err(_) => return respond(stream, 500, "Internal Server Error", b""),
+            };
+            respond_json(stream, 200, "OK", &body)
+        }
+        AgentArtifactKind::File => {
+            let relative = match parse_artifact_file_query(query) {
+                Ok(relative) => relative,
+                Err(message) => {
+                    return respond(stream, 400, "Bad Request", message.as_bytes());
+                }
+            };
+            let relative = match safe_artifact_relative(&relative) {
+                Some(relative) => relative,
+                None => return respond(stream, 400, "Bad Request", b"unsafe artifact path"),
+            };
+            let root = match workspace.canonicalize() {
+                Ok(root) => root,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return respond(stream, 404, "Not Found", b"workspace not found");
+                }
+                Err(_) => return respond(stream, 500, "Internal Server Error", b""),
+            };
+            let target = match workspace.join(&relative).canonicalize() {
+                Ok(target) => target,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return respond(stream, 404, "Not Found", b"artifact not found");
+                }
+                Err(_) => return respond(stream, 500, "Internal Server Error", b""),
+            };
+            if !target.starts_with(&root) {
+                return respond(stream, 403, "Forbidden", b"artifact escapes workspace");
+            }
+            let metadata = match std::fs::metadata(&target) {
+                Ok(metadata) => metadata,
+                Err(_) => return respond(stream, 404, "Not Found", b"artifact not found"),
+            };
+            if !metadata.is_file() {
+                return respond(stream, 400, "Bad Request", b"artifact is not a file");
+            }
+            if metadata.len() > MAX_ARTIFACT_FILE_BYTES {
+                return respond(stream, 413, "Payload Too Large", b"artifact too large");
+            }
+            let body = match std::fs::read(&target) {
+                Ok(body) => body,
+                Err(_) => return respond(stream, 500, "Internal Server Error", b""),
+            };
+            respond_bytes(stream, 200, "OK", "application/octet-stream", &body)
+        }
+    }
+}
+
+/// 根据存档中的 task 和 agent_id 重建工作区目录；没有配置 workspace 根时返回 None。
+fn agent_workspace(config: &RemoteServerConfig, record: &RemoteAgentRecord) -> Option<PathBuf> {
+    let root = config.exec_workspace_root.as_deref()?;
+    let agent = safe_scope_component(&record.agent_id).ok()?;
+    let task = safe_task_component(&record.task).ok()?;
+    let mut path = root.to_path_buf();
+    path.push(agent);
+    path.push(task);
+    Some(path)
+}
+
+fn collect_workspace_manifest(
+    workspace: &Path,
+    agent_id: &str,
+) -> std::io::Result<AgentWorkspaceManifest> {
+    let mut files = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut truncated = false;
+    collect_workspace_dir(
+        workspace,
+        workspace,
+        0,
+        &mut files,
+        &mut total_bytes,
+        &mut truncated,
+    )?;
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(AgentWorkspaceManifest {
+        agent_id: agent_id.to_string(),
+        files,
+        total_bytes,
+        truncated,
+    })
+}
+
+fn collect_workspace_dir(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    files: &mut Vec<AgentWorkspaceFile>,
+    total_bytes: &mut u64,
+    truncated: &mut bool,
+) -> std::io::Result<()> {
+    if depth > MAX_ARTIFACT_DEPTH || files.len() >= MAX_ARTIFACT_FILES {
+        *truncated = true;
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            collect_workspace_dir(root, &path, depth + 1, files, total_bytes, truncated)?;
+            if *truncated {
+                return Ok(());
+            }
+            continue;
+        }
+        if !metadata.is_file() {
+            continue;
+        }
+        if files.len() >= MAX_ARTIFACT_FILES {
+            *truncated = true;
+            return Ok(());
+        }
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "path escape"))?;
+        let relative = relative
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(value) => Some(value.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        if relative.is_empty() {
+            continue;
+        }
+        let modified_unix_ms = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        *total_bytes = total_bytes.saturating_add(metadata.len());
+        files.push(AgentWorkspaceFile {
+            path: relative,
+            size: metadata.len(),
+            modified_unix_ms,
+        });
+    }
+    Ok(())
+}
+
+fn parse_artifact_file_query(query: &str) -> Result<String, String> {
+    let mut path = None;
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key != "path" {
+            return Err("only path= is accepted".into());
+        }
+        let decoded =
+            percent_decode(value).ok_or_else(|| "invalid percent encoding".to_string())?;
+        if path.replace(decoded).is_some() {
+            return Err("path= may appear once".into());
+        }
+    }
+    path.ok_or_else(|| "missing path=".into())
+}
+
+fn percent_decode(value: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(value.len());
+    let mut chars = value.bytes();
+    while let Some(byte) = chars.next() {
+        match byte {
+            b'%' => {
+                let first = chars.next()?;
+                let second = chars.next()?;
+                let high = (first as char).to_digit(16)? as u8;
+                let low = (second as char).to_digit(16)? as u8;
+                bytes.push((high << 4) | low);
+            }
+            b'+' => bytes.push(b' '),
+            _ => bytes.push(byte),
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn safe_artifact_relative(value: &str) -> Option<PathBuf> {
+    if value.is_empty() || value.contains('\0') || value.contains('\\') {
+        return None;
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(value) => clean.push(value),
+            _ => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
 /// 处理一个连接：解析请求头 → 鉴权 → 读一帧 → 幂等查缓存/执行 → 回一帧 → 关闭。
 fn handle(
     mut stream: TcpStream,
@@ -1237,7 +1517,10 @@ fn handle(
     let is_agents = method == "GET" && path == AGENTS_PATH;
     let is_quota = method == "GET" && path == AGENT_QUOTA_PATH;
     let is_page = method == "GET" && path == AGENT_PAGE_PATH;
-    if method != "POST" && !is_health && !is_agents && !is_quota && !is_page {
+    let artifact = (method == "GET")
+        .then(|| parse_agent_artifact_path(path))
+        .flatten();
+    if method != "POST" && !is_health && !is_agents && !is_quota && !is_page && artifact.is_none() {
         return respond(&mut stream, 405, "Method Not Allowed", b"");
     }
 
@@ -1353,6 +1636,10 @@ fn handle(
             Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
         };
         return respond_json(&mut stream, 200, "OK", &body);
+    }
+
+    if let Some((agent_id, kind)) = artifact {
+        return handle_agent_artifact(&mut stream, config, agents, &agent_id, kind, query);
     }
 
     let Some(length) = content_length else {
@@ -1571,6 +1858,10 @@ fn handle(
                     config.exec_workspace_root.as_deref(),
                     &request.task,
                     scope.as_deref(),
+                    request
+                        .identity
+                        .as_ref()
+                        .map(|identity| identity.agent_id.as_str()),
                 ) {
                     Ok(exec) => {
                         let reply = run_subagent_reply_cancellable(&exec, &request, &token);
@@ -1666,12 +1957,14 @@ fn handle(
 }
 
 /// 把 `{task}` / `{workspace}` 占位符按请求展开；配了 workspace 根时先建目录。
-/// 有计划作用域时目录为 `<root>/<scope>/<task>`，否则保持 `<root>/<task>`。
+/// 带身份时目录固定为 `<root>/<agent_id>/<task>`（agent 工作区可被 artifact 端点定位）；
+/// 旧请求没有身份时才回退到 `<root>/<scope>/<task>` 或 `<root>/<task>`。
 fn exec_for_request(
     config: &SubagentProcessConfig,
     workspace_root: Option<&Path>,
     task: &str,
     scope: Option<&str>,
+    agent_id: Option<&str>,
 ) -> Result<SubagentProcessConfig, String> {
     let uses_task = config.args.iter().any(|arg| arg.contains("{task}"));
     let uses_workspace = config.args.iter().any(|arg| arg.contains("{workspace}"));
@@ -1679,7 +1972,7 @@ fn exec_for_request(
         return Ok(config.clone());
     }
     let component = safe_task_component(task)?;
-    let scope_component = scope.map(safe_scope_component).transpose()?;
+    let scope_component = agent_id.or(scope).map(safe_scope_component).transpose()?;
     let workspace = workspace_root.map(|root| {
         let mut path = root.to_path_buf();
         if let Some(scope) = scope_component.as_deref() {
@@ -1851,6 +2144,22 @@ fn respond(stream: &mut TcpStream, code: u16, reason: &str, body: &[u8]) -> std:
         stream,
         "HTTP/1.1 {code} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         crate::remote_subagent::FRAME_CONTENT_TYPE,
+        body.len()
+    )?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn respond_bytes(
+    stream: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
     stream.write_all(body)?;

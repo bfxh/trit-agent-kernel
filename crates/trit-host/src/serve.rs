@@ -100,6 +100,8 @@ pub enum Route {
     ApiStream(String),
     /// `POST /api/chat`。
     ApiChat,
+    /// `GET /api/agents`：主计算机侧跨机身份/配额聚合快照。
+    ApiAgents,
 }
 
 impl Route {
@@ -180,6 +182,7 @@ pub fn route(method: &str, path: &str) -> Result<Route, ServeError> {
         ("GET", "/v1/events") => Ok(Route::Events),
         ("POST", "/api/session") => Ok(Route::CreateSession),
         ("POST", "/api/chat") => Ok(Route::ApiChat),
+        ("GET", "/api/agents") => Ok(Route::ApiAgents),
         (method, path) if path.starts_with("/api/session/") => session_api_route(method, path),
         (method, known) if is_known_path(known) => {
             Err(ServeError::method_not_allowed(method, known))
@@ -225,7 +228,13 @@ fn is_known_session_action(action: &str) -> bool {
 fn is_known_path(path: &str) -> bool {
     matches!(
         path,
-        "/health" | "/v1/session/status" | "/v1/turn" | "/v1/events" | "/api/chat" | "/api/session"
+        "/health"
+            | "/v1/session/status"
+            | "/v1/turn"
+            | "/v1/events"
+            | "/api/chat"
+            | "/api/session"
+            | "/api/agents"
     ) || path.starts_with("/api/session/")
 }
 

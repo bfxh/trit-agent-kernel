@@ -1,6 +1,7 @@
 //! `remote-exec`：真实执行端点，用 `subagent-run` 跑写文件任务。
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -323,7 +324,7 @@ fn remote_exec_registers_identity_and_marks_completed() {
     let result = run_remote_subagent(&endpoint, &request).unwrap();
     assert!(result.reusable(), "{:?}", result.status);
     assert_eq!(
-        std::fs::read_to_string(root.join("t1").join("a.txt")).unwrap(),
+        std::fs::read_to_string(root.join("0001000b00000001").join("t1").join("a.txt")).unwrap(),
         "hello-remote"
     );
 
@@ -333,7 +334,73 @@ fn remote_exec_registers_identity_and_marks_completed() {
     assert_eq!(snapshot[0].state, RemoteAgentState::Completed);
     assert_eq!(snapshot[0].task, "t1");
 
+    let (status, body) = http_get(&node.base, "/agents/0001000b00000001/workspace");
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let manifest: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(manifest["agent_id"], "0001000b00000001");
+    assert_eq!(manifest["files"].as_array().unwrap().len(), 1);
+    assert_eq!(manifest["files"][0]["path"], "a.txt");
+    assert_eq!(manifest["files"][0]["size"], 12);
+    assert_eq!(manifest["truncated"], false);
+
+    let (status, body) = http_get(&node.base, "/agents/0001000b00000001/file?path=a.txt");
+    assert_eq!(status, 200);
+    assert_eq!(body, b"hello-remote");
+
+    let (status, _) = http_get(&node.base, "/agents/0001000b00000001/file?path=..%2Fa.txt");
+    assert_eq!(status, 400);
+    let (status, _) = http_get(&node.base, "/agents/0001000b00000002/workspace");
+    assert_eq!(status, 404);
+
+    let artifacts = root.join("artifacts");
+    let pull = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("agent-artifacts")
+        .arg("--endpoint")
+        .arg(format!("{}/run", node.base))
+        .arg("--agent-id")
+        .arg("0001000b00000001")
+        .arg("--out")
+        .arg(&artifacts)
+        .output()
+        .expect("spawn agent-artifacts");
+    assert!(
+        pull.status.success(),
+        "agent-artifacts stderr: {}",
+        String::from_utf8_lossy(&pull.stderr)
+    );
+    let pull_report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&pull.stdout)).unwrap();
+    assert_eq!(pull_report["total_bytes"], 12);
+    assert_eq!(
+        std::fs::read_to_string(artifacts.join("0001000b00000001").join("a.txt")).unwrap(),
+        "hello-remote"
+    );
+
     drop(node);
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&scripts);
+}
+
+fn http_get(base: &str, path: &str) -> (u16, Vec<u8>) {
+    let address = base.strip_prefix("http://").unwrap();
+    let mut stream = TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap();
+    let head = String::from_utf8_lossy(&response[..split]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap();
+    (status, response[split + 4..].to_vec())
 }

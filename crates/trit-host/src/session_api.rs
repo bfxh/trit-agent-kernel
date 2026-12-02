@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::agent_fleet::RemoteMachine;
 use crate::http_read::{
     DEFAULT_REQUEST_READ_TIMEOUT, DeadlineStream, HeaderReadError, IO_TIMEOUT, MAX_HEADER_BYTES,
     MAX_HEADER_LINE_BYTES, MAX_HEADERS, is_timeout, read_http_line,
@@ -107,6 +108,8 @@ pub struct SessionApiServer {
     chat_gates: ChatGates,
     active: Arc<AtomicUsize>,
     max_connections: usize,
+    /// 主计算机侧的机器清单；配置后 `GET /api/agents` 聚合这些机器。
+    agent_machines: Option<Vec<RemoteMachine>>,
 }
 
 impl SessionApiServer {
@@ -149,6 +152,7 @@ impl SessionApiServer {
             chat_gates: Arc::new(Mutex::new(HashMap::new())),
             active: Arc::new(AtomicUsize::new(0)),
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            agent_machines: None,
         })
     }
 
@@ -161,6 +165,12 @@ impl SessionApiServer {
     /// 调整全局连接上限；每连接一线程，超过返回 503。
     pub fn with_max_connections(mut self, max: usize) -> Self {
         self.max_connections = max.max(1);
+        self
+    }
+
+    /// 挂上主计算机的机器清单；`GET /api/agents` 会逐台拉取并合并。
+    pub fn with_agent_machines(mut self, machines: Vec<RemoteMachine>) -> Self {
+        self.agent_machines = Some(machines);
         self
     }
 
@@ -211,6 +221,7 @@ impl SessionApiServer {
             &self.store,
             &self.chat_rate,
             &self.chat_gates,
+            self.agent_machines.as_deref(),
         );
         self.active.fetch_sub(1, Ordering::SeqCst);
         result
@@ -239,11 +250,20 @@ impl SessionApiServer {
             let store = self.store.clone();
             let rate = Arc::clone(&self.chat_rate);
             let gates = Arc::clone(&self.chat_gates);
+            let agent_machines = self.agent_machines.clone();
             std::thread::spawn(move || {
                 let _guard = guard;
                 let _task = crate::background::register("session-api-conn");
                 let _ = handle_connection(
-                    stream, &config, &hub, &resolver, &driver, &store, &rate, &gates,
+                    stream,
+                    &config,
+                    &hub,
+                    &resolver,
+                    &driver,
+                    &store,
+                    &rate,
+                    &gates,
+                    agent_machines.as_deref(),
                 );
             });
         }
@@ -260,6 +280,7 @@ fn handle_connection(
     store: &Option<PathBuf>,
     rate: &Arc<Mutex<ChatRateLimiter>>,
     gates: &ChatGates,
+    agent_machines: Option<&[RemoteMachine]>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -390,6 +411,7 @@ fn handle_connection(
         store,
         rate,
         gates,
+        agent_machines,
     )
 }
 
@@ -405,6 +427,7 @@ fn dispatch(
     store: &Option<PathBuf>,
     rate: &Arc<Mutex<ChatRateLimiter>>,
     gates: &ChatGates,
+    agent_machines: Option<&[RemoteMachine]>,
 ) -> io::Result<()> {
     // `/v1/turn` 是 `/api/chat` 的兼容别名：同一请求体、同一 202 语义。
     let route = match route {
@@ -414,6 +437,28 @@ fn dispatch(
 
     match route {
         Route::Health => respond_json(stream, 200, "OK", &json!({ "ok": true }), origin),
+        Route::ApiAgents => {
+            let Some(machines) = agent_machines else {
+                return respond_error(
+                    stream,
+                    503,
+                    "agent_sync_unconfigured",
+                    "serve was started without --machines",
+                    origin,
+                );
+            };
+            match crate::sync_agent_fleet(machines) {
+                Ok(snapshot) => match serde_json::to_value(&snapshot) {
+                    Ok(value) => respond_json(stream, 200, "OK", &value, origin),
+                    Err(error) => {
+                        respond_error(stream, 500, "agent_sync_failed", &error.to_string(), origin)
+                    }
+                },
+                Err(error) => {
+                    respond_error(stream, 500, "agent_sync_failed", &error.to_string(), origin)
+                }
+            }
+        }
         // 上面已把 `/v1/turn` 归一成 ApiChat；这里只是让 match 保持穷尽。
         Route::Turn => unreachable!("Route::Turn must be normalized to Route::ApiChat"),
         Route::SessionStatus => {

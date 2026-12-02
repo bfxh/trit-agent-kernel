@@ -148,6 +148,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     if command == "agent-sync" {
         return run_agent_sync(args);
     }
+    if command == "agent-artifacts" {
+        return run_agent_artifacts(args);
+    }
     if command == "plan-exec" {
         return run_plan_exec(args);
     }
@@ -1810,6 +1813,10 @@ fn usage() {
          belongs to its machine, and prints one global snapshot {{schema, total, active, records, machines}}.\n\
          A machine that fails is reported in machines[*] with ok=false; the other machines still\n\
          contribute records. This is the main computer's read-only cross-machine view.\n\
+         agent-artifacts: trit-host agent-artifacts --endpoint <url> --agent-id <16hex>\n\
+         [--token <token>] [--timeout N] [--out <dir>] [--path <relative>] [--force] [--max-bytes N]\n\
+         reads the remote /agents/<id>/workspace manifest; with --out downloads the listed files\n\
+         into <out>/<agent_id>. --path downloads only one manifest path. Default output is the manifest.\n\
          tools: trit-host tools [--mcp-config <json>] [--compact]\n\
          lists built-in tools; with --mcp-config starts MCP servers and lists external tools\n\
          (server/tool/description/read_only_hint) without entering the tool loop.\n\
@@ -1842,11 +1849,12 @@ fn usage() {
          pre_tool are rejected before evaluation.\n\
          serve: trit-host serve --workspace <dir> [--bind 127.0.0.1:8787] [--token <t>]\n\
          [--origin <url>]... [--libraries <json>] [--no-store] [--max-connections N]\n\
-         [--chat-limit N] [--once]\n\
+         [--chat-limit N] [--machines <machines.json>] [--once]\n\
          serves the session library API over loopback; POST /api/session creates a session\n\
          (inline library object or library_id from --libraries), /v1/turn and /v1/events are\n\
          compatibility aliases, /v1/session/status reports the hub; --once handles one\n\
-         connection and exits.\n\
+         connection and exits. With --machines, GET /api/agents returns the cross-machine\n\
+         identity/quota snapshot aggregated from those machines.\n\
          memory: trit-host memory --workspace <dir> [--file <path>] [--json] <subcommand>\n\
          subcommands: add|update --id <id> --text <text> [--tag <t>]... [--scope public|internal|secret];\n\
          remove --id <id>; list; search --query <q> [--limit N] [--allow-secret]; archive.\n\
@@ -3490,6 +3498,7 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
     let mut once = false;
     let mut max_connections: Option<usize> = None;
     let mut chat_limit: Option<usize> = None;
+    let mut machines_path: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -3514,6 +3523,7 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
                         .map_err(|error| fail(format!("bad --chat-limit: {error}")))?,
                 );
             }
+            "--machines" => machines_path = Some(PathBuf::from(next(&mut args, "--machines")?)),
             other => return Err(fail(format!("unknown serve argument: {other}"))),
         }
     }
@@ -3539,6 +3549,18 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
             }
         }
     }
+    let agent_machines = match machines_path {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|error| fail(format!("read {}: {error}", path.display())))?;
+            let machines: Vec<trit_host::RemoteMachine> = serde_json::from_str(&text)
+                .map_err(|error| fail(format!("parse {}: {error}", path.display())))?;
+            trit_host::MachineDirectory::new(machines.clone())
+                .map_err(|error| fail(format!("serve --machines: {error}")))?;
+            Some(machines)
+        }
+        None => None,
+    };
     let library_count = libraries.len();
     let resolver =
         Arc::new(move |id: &str| libraries.iter().find(|library| library.id == id).cloned());
@@ -3557,6 +3579,9 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
     }
     if let Some(limit) = chat_limit {
         server = server.with_chat_rate_limit(limit, std::time::Duration::from_secs(60));
+    }
+    if let Some(machines) = agent_machines {
+        server = server.with_agent_machines(machines);
     }
 
     let store = (!no_store).then(|| workspace.join(".agent").join("session-library"));
@@ -5500,6 +5525,158 @@ fn run_agent_sync(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
         println!("{json}");
     }
     Ok(())
+}
+
+/// `agent-artifacts --endpoint <url> --agent-id <16hex> [--out <dir>] [--path <relative>]`
+///
+/// 先读远端 manifest，再按 manifest 下载。主计算机落盘前会重新做一次相对路径
+/// 检查，拒绝 `..`、绝对路径和反斜杠；写入用同目录临时文件 + rename，避免跟随
+/// 目标位置上的符号链接。
+fn run_agent_artifacts(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut endpoint_url: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut timeout_secs = 30u64;
+    let mut agent_id: Option<String> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut path: Option<String> = None;
+    let mut force = false;
+    let mut max_bytes = trit_host::DEFAULT_ARTIFACT_DOWNLOAD_BYTES;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--endpoint" => endpoint_url = Some(next(&mut args, "--endpoint")?),
+            "--token" => token = Some(next(&mut args, "--token")?),
+            "--timeout" => timeout_secs = next(&mut args, "--timeout")?.parse()?,
+            "--agent-id" => agent_id = Some(next(&mut args, "--agent-id")?),
+            "--out" => out = Some(PathBuf::from(next(&mut args, "--out")?)),
+            "--path" => path = Some(next(&mut args, "--path")?),
+            "--force" => force = true,
+            "--max-bytes" => max_bytes = next(&mut args, "--max-bytes")?.parse()?,
+            other => return Err(fail(format!("unknown agent-artifacts argument: {other}"))),
+        }
+    }
+    let endpoint_url = endpoint_url.ok_or_else(|| fail("agent-artifacts requires --endpoint"))?;
+    let agent_id = agent_id.ok_or_else(|| fail("agent-artifacts requires --agent-id"))?;
+    if timeout_secs == 0 {
+        return Err(fail("--timeout must be positive"));
+    }
+    if max_bytes == 0 {
+        return Err(fail("--max-bytes must be positive"));
+    }
+    if path.is_some() && out.is_none() {
+        return Err(fail("--path requires --out"));
+    }
+    let endpoint = trit_orch::RemoteEndpoint {
+        url: endpoint_url,
+        auth_token: token,
+        timeout_secs,
+    };
+    endpoint
+        .validate()
+        .map_err(|error| fail(format!("agent-artifacts endpoint: {error}")))?;
+    let manifest = trit_host::fetch_remote_agent_workspace(&endpoint, &agent_id)
+        .map_err(|error| fail(format!("agent-artifacts manifest: {error}")))?;
+    let Some(out) = out else {
+        println!("{}", serde_json::to_string_pretty(&manifest)?);
+        return Ok(());
+    };
+    if !force {
+        let target = out.join(&agent_id);
+        if target.exists() {
+            let empty = target
+                .read_dir()
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false);
+            if !empty {
+                return Err(fail(format!(
+                    "{} already exists and is not empty; pass --force to overwrite",
+                    target.display()
+                )));
+            }
+        }
+    }
+    let target = out.join(&agent_id);
+    std::fs::create_dir_all(&target)?;
+    let target_root = target.canonicalize()?;
+    let selected: Vec<trit_host::RemoteArtifactFile> = match path.as_deref() {
+        Some(path) => {
+            let Some(file) = manifest.files.iter().find(|file| file.path == path) else {
+                return Err(fail(format!("{} is not in the workspace manifest", path)));
+            };
+            vec![file.clone()]
+        }
+        None => manifest.files.clone(),
+    };
+    let expected: u64 = selected.iter().map(|file| file.size).sum();
+    if expected > max_bytes {
+        return Err(fail(format!(
+            "workspace artifacts total {expected} bytes exceed --max-bytes {max_bytes}"
+        )));
+    }
+    let mut written = Vec::new();
+    let mut total = 0u64;
+    for file in &selected {
+        let relative = safe_artifact_relative_path(&file.path)
+            .ok_or_else(|| fail(format!("manifest contains unsafe path {:?}", file.path)))?;
+        let destination = target_root.join(&relative);
+        let parent = destination
+            .parent()
+            .ok_or_else(|| fail(format!("artifact path has no parent: {:?}", file.path)))?;
+        std::fs::create_dir_all(parent)?;
+        let canonical_parent = parent.canonicalize()?;
+        if !canonical_parent.starts_with(&target_root) {
+            return Err(fail(format!(
+                "artifact path escapes output directory: {:?}",
+                file.path
+            )));
+        }
+        let bytes = trit_host::fetch_remote_agent_artifact(&endpoint, &agent_id, &file.path)
+            .map_err(|error| fail(format!("download {:?}: {error}", file.path)))?;
+        if bytes.len() as u64 > max_bytes.saturating_sub(total) {
+            return Err(fail(format!(
+                "artifact {:?} exceeds remaining --max-bytes budget",
+                file.path
+            )));
+        }
+        let tmp = destination.with_extension(format!("tmp-{}", std::process::id()));
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::rename(&tmp, &destination)?;
+        total += bytes.len() as u64;
+        written.push(serde_json::json!({
+            "path": file.path,
+            "bytes": bytes.len(),
+        }));
+    }
+    let report = serde_json::json!({
+        "agent_id": agent_id,
+        "out": target.display().to_string(),
+        "files": written,
+        "total_bytes": total,
+        "truncated": manifest.truncated,
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn safe_artifact_relative_path(value: &str) -> Option<PathBuf> {
+    if value.is_empty() || value.contains('\0') || value.contains('\\') {
+        return None;
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(value) => clean.push(value),
+            _ => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
 }
 
 /// `agent-run --machines <machines.json> --count N [--task <id>] [--epoch N]
