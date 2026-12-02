@@ -2183,8 +2183,9 @@ pub use reasonix_wire::{
     parse_wire_events,
 };
 pub use remote_agent_tree::{
-    AGENTS_PATH, MAX_REMOTE_AGENT_RECORDS, RemoteAgentRecord, RemoteAgentState, RemoteAgentTree,
-    RemoteAgentTreeError, fetch_remote_agent_snapshot,
+    AGENT_QUOTA_PATH, AGENTS_PATH, MAX_REMOTE_AGENT_RECORDS, RemoteAgentQuota, RemoteAgentRecord,
+    RemoteAgentState, RemoteAgentTree, RemoteAgentTreeError, fetch_remote_agent_quota,
+    fetch_remote_agent_snapshot,
 };
 pub use remote_fleet::{
     MAX_HEALTH_PROBE_CONCURRENCY, RemoteAttempt, RemoteHealthFlusher, RemoteHealthReport,

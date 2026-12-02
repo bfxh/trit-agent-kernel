@@ -5464,6 +5464,44 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         .map(|(_, _, _, count, _)| *count)
         .max()
         .unwrap_or(0);
+
+    // 服务端实际配额可能小于 machines.json 的 max_agents（例如启动时 --max-agents 调小）。
+    // 派发前逐台核对，任何一台接不下整批就整批失败，不产生半份派发。
+    let mut quotas = Vec::new();
+    if apply {
+        for plan in &plans {
+            let endpoint = directory
+                .endpoint(plan.machine_id)
+                .ok_or_else(|| fail(format!("machine {} has no endpoint", plan.machine_id)))?;
+            let quota = trit_host::fetch_remote_agent_quota(endpoint).map_err(|error| {
+                fail(format!(
+                    "agent-run quota machine m{:04}: {error}",
+                    plan.machine_id
+                ))
+            })?;
+            if !quota.can_admit(plan.count) {
+                return Err(fail(format!(
+                    "agent-run quota machine m{:04}: planned {} exceeds remote quota \
+                     (active {}/{}, records {}/{})",
+                    plan.machine_id,
+                    plan.count,
+                    quota.active,
+                    quota.max_active,
+                    quota.records,
+                    quota.max_records
+                )));
+            }
+            quotas.push(serde_json::json!({
+                "machine_id": plan.machine_id,
+                "requested": plan.count,
+                "active": quota.active,
+                "max_active": quota.max_active,
+                "records": quota.records,
+                "max_records": quota.max_records,
+            }));
+        }
+    }
+
     let mut assignments: Vec<(
         u16,
         String,
@@ -5684,6 +5722,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         "verified_agents": if verify { Some(verified) } else { None },
         "total_capacity": directory.total_capacity(),
         "available": directory.available(),
+        "quotas": quotas,
         "results": results,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);

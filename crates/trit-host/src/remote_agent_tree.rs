@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 use trit_orch::{RemoteEndpoint, SubagentIdentity};
@@ -21,6 +21,9 @@ use crate::AgentError;
 
 /// 只读快照路径；和任务帧共用同一 Bearer 鉴权与 Origin 拒绝规则。
 pub const AGENTS_PATH: &str = "/agents";
+
+/// 只读配额路径；返回记录数、活跃数与上限，不读任务帧。
+pub const AGENT_QUOTA_PATH: &str = "/agents/quota";
 
 /// 默认最多保留多少个远端 agent 身份；和单机 `MAX_AGENTS` 对齐。
 pub const MAX_REMOTE_AGENT_RECORDS: usize = 65_536;
@@ -32,8 +35,21 @@ pub const MAX_REMOTE_AGENT_RECORDS: usize = 65_536;
 pub fn fetch_remote_agent_snapshot(
     endpoint: &RemoteEndpoint,
 ) -> Result<Vec<RemoteAgentRecord>, AgentError> {
+    fetch_remote_json(endpoint, AGENTS_PATH, "snapshot")
+}
+
+/// 从远端 `GET /agents/quota` 拉取记录/活跃配额；用于派发前校验实际容量。
+pub fn fetch_remote_agent_quota(endpoint: &RemoteEndpoint) -> Result<RemoteAgentQuota, AgentError> {
+    fetch_remote_json(endpoint, AGENT_QUOTA_PATH, "quota")
+}
+
+fn fetch_remote_json<T: DeserializeOwned>(
+    endpoint: &RemoteEndpoint,
+    path: &str,
+    label: &str,
+) -> Result<T, AgentError> {
     endpoint.validate()?;
-    let url = agents_url(endpoint.url.trim());
+    let url = tree_url(endpoint.url.trim(), path);
     let agent = crate::remote_subagent::agent_for(endpoint.timeout_secs);
     let mut call = agent.get(&url).set("Accept", "application/json");
     if let Some(token) = endpoint.auth_token.as_deref() {
@@ -43,33 +59,33 @@ pub fn fetch_remote_agent_snapshot(
         Ok(response) => response,
         Err(ureq::Error::Status(code, _)) => {
             return Err(AgentError::Provider(format!(
-                "remote agents endpoint rejected the request with HTTP {code}"
+                "remote agent {label} endpoint rejected the request with HTTP {code}"
             )));
         }
         Err(ureq::Error::Transport(error)) => {
             return Err(AgentError::Provider(format!(
-                "remote agents endpoint unreachable: {error}"
+                "remote agent {label} endpoint unreachable: {error}"
             )));
         }
     };
     if !(200..300).contains(&response.status()) {
         return Err(AgentError::Provider(format!(
-            "remote agents endpoint returned HTTP {}",
+            "remote agent {label} endpoint returned HTTP {}",
             response.status()
         )));
     }
     let text = response
         .into_string()
-        .map_err(|error| AgentError::Provider(format!("read remote agents snapshot: {error}")))?;
+        .map_err(|error| AgentError::Provider(format!("read remote agent {label}: {error}")))?;
     serde_json::from_str(&text)
-        .map_err(|error| AgentError::Provider(format!("parse remote agents snapshot: {error}")))
+        .map_err(|error| AgentError::Provider(format!("parse remote agent {label}: {error}")))
 }
 
-fn agents_url(url: &str) -> String {
+fn tree_url(url: &str, path: &str) -> String {
     let trimmed = url.trim_end_matches('/');
     match trimmed.strip_suffix("/run") {
-        Some(base) => format!("{base}{AGENTS_PATH}"),
-        None => format!("{trimmed}{AGENTS_PATH}"),
+        Some(base) => format!("{base}{path}"),
+        None => format!("{trimmed}{path}"),
     }
 }
 
@@ -87,6 +103,27 @@ pub enum RemoteAgentState {
 impl RemoteAgentState {
     pub fn is_active(self) -> bool {
         matches!(self, Self::Running)
+    }
+}
+
+/// 远端 agent 表当前的记录数与活跃配额。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteAgentQuota {
+    pub records: usize,
+    pub max_records: usize,
+    pub active: usize,
+    pub max_active: usize,
+}
+
+impl RemoteAgentQuota {
+    /// 还能再接受多少个同时运行的 agent；只按活跃配额计算，不含记录总数。
+    pub fn available(&self) -> usize {
+        self.max_active.saturating_sub(self.active)
+    }
+
+    /// 一次新增 `count` 个身份是否同时满足活跃配额与记录总数上限。
+    pub fn can_admit(&self, count: usize) -> bool {
+        count <= self.available() && self.records.saturating_add(count) <= self.max_records
     }
 }
 
@@ -170,6 +207,15 @@ impl RemoteAgentTree {
 
     pub fn max_active(&self) -> usize {
         self.max_active
+    }
+
+    pub fn quota(&self) -> RemoteAgentQuota {
+        RemoteAgentQuota {
+            records: self.nodes.len(),
+            max_records: self.max_records,
+            active: self.active,
+            max_active: self.max_active,
+        }
     }
 
     pub fn snapshot(&self) -> Vec<RemoteAgentRecord> {
@@ -345,6 +391,12 @@ mod tests {
         tree.register(&identity("0001000500000001", None, 1), "t1")
             .unwrap();
         assert_eq!(tree.active_count(), 1);
+        let quota = tree.quota();
+        assert_eq!(quota.records, 1);
+        assert_eq!(quota.max_records, 10);
+        assert_eq!(quota.active, 1);
+        assert_eq!(quota.max_active, 1);
+        assert_eq!(quota.available(), 0);
         let error = tree
             .register(&identity("0001000500000002", None, 1), "t2")
             .unwrap_err();
@@ -360,6 +412,9 @@ mod tests {
             tree.record("0001000500000001").unwrap().state,
             RemoteAgentState::Completed
         );
+        let quota = tree.quota();
+        assert!(quota.can_admit(1));
+        assert!(!quota.can_admit(2));
         tree.register(&identity("0001000500000002", None, 1), "t2")
             .unwrap();
         assert_eq!(tree.active_count(), 1);
@@ -367,6 +422,28 @@ mod tests {
         tree.register(&identity("0001000500000001", None, 1), "t1")
             .unwrap();
         assert_eq!(tree.active_count(), 1);
+    }
+
+    #[test]
+    fn quota_admission_checks_records_and_active_limits() {
+        let mut tree = RemoteAgentTree::new(3).with_active_limit(3);
+        for (index, id) in ["0001000600000001", "0001000600000002", "0001000600000003"]
+            .into_iter()
+            .enumerate()
+        {
+            tree.register(&identity(id, None, 1), &format!("t{index}"))
+                .unwrap();
+        }
+        let quota = tree.quota();
+        assert_eq!(quota.available(), 0);
+        assert!(!quota.can_admit(1));
+
+        // 终态释放活跃名额，但记录总数已满，仍不能再进新身份。
+        tree.finish("0001000600000001", RemoteAgentState::Completed);
+        let quota = tree.quota();
+        assert_eq!(quota.active, 2);
+        assert_eq!(quota.available(), 1);
+        assert!(!quota.can_admit(1));
     }
 
     #[test]

@@ -136,12 +136,19 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   不含模型绑定、权限和写域，但记录生命周期 `state`：`running / completed / failed / aborted /
   deferred`，只有 `running` 计入活跃配额。`GET /agents`（同一 Bearer 鉴权）返回身份与状态
   快照；`agent-run --apply --verify` 会在派发后逐台读取快照，发现任何一个已派发的
-  `agent_id` 不在远端树里就失败，而不是只看 HTTP 200。
+  `agent_id` 不在远端树里就失败，而不是只看 HTTP 200。`GET /agents/quota` 返回同一张表的
+  `records / max_records / active / max_active`，用于派发前核对真实配额。
 - **活跃配额**：远端机的 `RemoteServerConfig::max_agents`（`remote-echo` / `remote-exec`
   的 `--max-agents N`）是同时 `running` 的 agent 上限；新身份超过上限直接 400，
   已有身份重试或终态重试不占新名额。请求正常结束落 `completed`，失败落 `failed`，提前断开
   或 panic 由 `AgentLease` 落 `aborted`，配额随 `finish` 立即释放。终态记录仍保留在身份表里
   供 `GET /agents` 核对，不占活跃配额。
+- **派发前配额核对**：`agent-run --apply` 在发出任何任务帧之前逐台读取 `/agents/quota`；
+  计划数量超过远端 `max_active - active` 或记录总数上限时整批失败，不产生半份派发。因此
+  `machines.json` 的 `max_agents` 只是计划容量，服务端 `--max-agents` 才是实际闸门，两者
+  不一致时以更小者为准。报告里的 `quotas` 记录每台机器派发前的 `active / max_active /
+  records / max_records`。`remote-echo --once` 只接一个连接，不能同时承载配额查询和任务帧，
+  需要多 agent 派发时不要加 `--once`。
 - **规模上限（可调）**：默认 `max_depth=8`、`max_children=1024`、`max_batch=4096`、
   `max_agents=65536`、事件缓冲 16384。`with_limits` / `with_agent_limit` /
   `with_batch_limit` / `with_event_limit` 可按机器内存和配额改；`SpawnBatch.count` 就是

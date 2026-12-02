@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use trit_host::{
     FRAME_CONTENT_TYPE, IDEMPOTENCY_HEADER, MAX_RESPONSE_BYTES, RemoteAgentState, RemoteMode,
-    RemoteServer, RemoteServerConfig, fetch_remote_agent_snapshot, probe_remote_health,
-    run_remote_subagent, run_remote_subagent_reply, run_remote_subagent_reply_cancellable,
-    run_remote_subagent_reply_scoped,
+    RemoteServer, RemoteServerConfig, fetch_remote_agent_quota, fetch_remote_agent_snapshot,
+    probe_remote_health, run_remote_subagent, run_remote_subagent_reply,
+    run_remote_subagent_reply_cancellable, run_remote_subagent_reply_scoped,
 };
 use trit_orch::{
     AccessMode, CancelToken, CapsuleEntry, ContextCapsule, DelegationStatus, RemoteEndpoint,
@@ -1236,7 +1236,7 @@ fn agents_snapshot_requires_bearer_token() {
     let address = server.addr().unwrap();
     let serving = Arc::clone(&server);
     let handle = std::thread::spawn(move || {
-        let _ = serving.serve_connections(2);
+        let _ = serving.serve_connections(3);
     });
     let url = format!("http://{address}/run");
     let authed = endpoint(&url, Some("secret"), 5);
@@ -1246,6 +1246,11 @@ fn agents_snapshot_requires_bearer_token() {
     assert!(
         error.to_string().contains("401"),
         "snapshot without token must be rejected, got {error}"
+    );
+    let error = fetch_remote_agent_quota(&endpoint(&url, None, 5)).unwrap_err();
+    assert!(
+        error.to_string().contains("401"),
+        "quota without token must be rejected, got {error}"
     );
     handle.join().unwrap();
 }
@@ -1348,4 +1353,46 @@ fn silent_success_releases_quota_and_records_completed() {
             .iter()
             .all(|record| record.state == RemoteAgentState::Completed)
     );
+}
+
+#[test]
+fn quota_endpoint_reports_active_and_released_counts() {
+    let server = Arc::new(
+        RemoteServer::bind(
+            RemoteServerConfig::new("127.0.0.1:0")
+                .with_sleep_ms(500)
+                .with_max_agents(2),
+        )
+        .unwrap(),
+    );
+    let address = server.addr().unwrap();
+    let serving = Arc::clone(&server);
+    let handle = std::thread::spawn(move || {
+        let _ = serving.serve_connections(2);
+    });
+    let endpoint = endpoint(&format!("http://{address}/run"), None, 5);
+    let identity = SubagentIdentity {
+        agent_id: "0001000200000001".into(),
+        parent_id: None,
+        depth: 1,
+        tier: "strong".into(),
+    };
+    let worker_endpoint = endpoint.clone();
+    let worker = std::thread::spawn(move || {
+        run_remote_subagent_reply(&worker_endpoint, &request().with_identity(identity))
+    });
+    std::thread::sleep(Duration::from_millis(250));
+
+    let quota = fetch_remote_agent_quota(&endpoint).unwrap();
+    assert_eq!(quota.records, 1);
+    assert_eq!(quota.active, 1);
+    assert_eq!(quota.max_active, 2);
+    assert_eq!(quota.available(), 1);
+
+    worker.join().unwrap().unwrap();
+    handle.join().unwrap();
+    // 连接已关闭，用进程内视图核对终态释放。
+    let quota = server.agent_quota();
+    assert_eq!(quota.active, 0);
+    assert_eq!(quota.records, 1);
 }

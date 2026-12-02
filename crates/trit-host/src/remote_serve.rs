@@ -84,7 +84,7 @@ use crate::http_read::{
     MAX_HEADER_LINE_BYTES, MAX_HEADERS, finish_early_rejection, is_timeout, read_http_line,
 };
 use crate::remote_agent_tree::{
-    AGENTS_PATH, MAX_REMOTE_AGENT_RECORDS, RemoteAgentState, RemoteAgentTree,
+    AGENT_QUOTA_PATH, AGENTS_PATH, MAX_REMOTE_AGENT_RECORDS, RemoteAgentState, RemoteAgentTree,
 };
 use crate::remote_ledger::{self, Claim};
 use crate::remote_subagent::{
@@ -599,7 +599,7 @@ impl RemoteServerConfig {
 
     /// 设置同时运行的 agent 上限；不能超过记录总数上限。
     pub fn with_max_agents(mut self, max_agents: usize) -> Self {
-        self.max_agents = max_agents.max(1).min(MAX_REMOTE_AGENT_RECORDS);
+        self.max_agents = max_agents.clamp(1, MAX_REMOTE_AGENT_RECORDS);
         self
     }
 
@@ -758,6 +758,18 @@ impl RemoteServer {
             .lock()
             .map(|agents| agents.snapshot())
             .unwrap_or_default()
+    }
+
+    /// 当前远端 agent 表的记录数与活跃配额。
+    pub fn agent_quota(&self) -> crate::remote_agent_tree::RemoteAgentQuota {
+        self.agents.lock().map(|agents| agents.quota()).unwrap_or(
+            crate::remote_agent_tree::RemoteAgentQuota {
+                records: 0,
+                max_records: 0,
+                active: 0,
+                max_active: 0,
+            },
+        )
     }
 
     /// 服务一个连接后返回；测试与单次演示用。
@@ -938,7 +950,8 @@ fn handle(
     }
     let is_health = method == "GET" && path == HEALTH_PATH;
     let is_agents = method == "GET" && path == AGENTS_PATH;
-    if method != "POST" && !is_health && !is_agents {
+    let is_quota = method == "GET" && path == AGENT_QUOTA_PATH;
+    if method != "POST" && !is_health && !is_agents && !is_quota {
         return respond(&mut stream, 405, "Method Not Allowed", b"");
     }
 
@@ -1018,6 +1031,19 @@ fn handle(
             Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
         };
         let body = match serde_json::to_vec(&snapshot) {
+            Ok(body) => body,
+            Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
+        };
+        return respond_json(&mut stream, 200, "OK", &body);
+    }
+
+    if is_quota {
+        // 只读配额；派发前校验实际 max_agents，不读任务帧。
+        let quota = match agents.lock() {
+            Ok(tree) => tree.quota(),
+            Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
+        };
+        let body = match serde_json::to_vec(&quota) {
             Ok(body) => body,
             Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
         };

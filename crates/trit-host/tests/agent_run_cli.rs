@@ -21,11 +21,15 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 fn write_machines(path: &PathBuf, bind: &str) {
+    write_machines_with_capacity(path, bind, 10);
+}
+
+fn write_machines_with_capacity(path: &PathBuf, bind: &str, max_agents: usize) {
     let machines = serde_json::json!([{
         "machine_id": 1,
         "kernel_epoch": 5,
         "endpoint": {"url": format!("http://{bind}/run")},
-        "max_agents": 10
+        "max_agents": max_agents
     }]);
     std::fs::write(path, machines.to_string()).unwrap();
 }
@@ -119,7 +123,6 @@ fn apply_sends_one_real_subagent_frame() {
         .arg("remote-echo")
         .arg("--bind")
         .arg("127.0.0.1:0")
-        .arg("--once")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -149,8 +152,8 @@ fn apply_sends_one_real_subagent_frame() {
         .arg("--apply")
         .output()
         .expect("spawn agent-run");
-    let status = server.wait().expect("wait remote-echo");
-    assert!(status.success(), "remote-echo failed: {status}");
+    let _ = server.kill();
+    let _ = server.wait();
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -162,6 +165,9 @@ fn apply_sends_one_real_subagent_frame() {
     assert_eq!(report["requested"], 1);
     assert_eq!(report["completed"], 1);
     assert_eq!(report["failed"], 0);
+    let quotas = report["quotas"].as_array().unwrap();
+    assert_eq!(quotas.len(), 1);
+    assert_eq!(quotas[0]["max_active"], 65536);
     let results = report["results"].as_array().unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["task"], "worker-0001");
@@ -216,4 +222,50 @@ fn apply_verify_reads_remote_agent_tree() {
         serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
     assert_eq!(report["completed"], 2);
     assert_eq!(report["verified_agents"], 2);
+}
+
+#[test]
+fn apply_rejects_batch_before_dispatch_when_remote_quota_is_smaller() {
+    let dir = temp_dir("quota");
+    let machines = dir.join("machines.json");
+    let mut server = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("remote-echo")
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .arg("--max-agents")
+        .arg("1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn remote-echo");
+    let stdout = server.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let value: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    let bind = value["bind"].as_str().unwrap().to_string();
+    // 计划层容量 2，但服务端实际只允许 1 个并发 agent。
+    write_machines_with_capacity(&machines, &bind, 2);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("agent-run")
+        .arg("--machines")
+        .arg(&machines)
+        .arg("--count")
+        .arg("2")
+        .arg("--apply")
+        .output()
+        .expect("spawn agent-run");
+    let _ = server.kill();
+    let _ = server.wait();
+    assert!(!output.status.success(), "quota mismatch must fail closed");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("exceeds remote quota"),
+        "expected quota error, got: {stderr}"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "no partial report should be printed on quota failure"
+    );
 }
