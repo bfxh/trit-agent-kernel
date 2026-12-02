@@ -225,6 +225,78 @@ fn apply_verify_reads_remote_agent_tree() {
 }
 
 #[test]
+fn agent_list_reads_one_filtered_page() {
+    let dir = temp_dir("list");
+    let machines = dir.join("machines.json");
+    let mut server = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("remote-echo")
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn remote-echo");
+    let stdout = server.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let value: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    let bind = value["bind"].as_str().unwrap().to_string();
+    write_machines(&machines, &bind);
+
+    let run = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("agent-run")
+        .arg("--machines")
+        .arg(&machines)
+        .arg("--count")
+        .arg("2")
+        .arg("--task")
+        .arg("list")
+        .arg("--epoch")
+        .arg("5")
+        .arg("--workers")
+        .arg("2")
+        .arg("--apply")
+        .output()
+        .expect("spawn agent-run");
+    assert!(
+        run.status.success(),
+        "agent-run stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let list = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("agent-list")
+        .arg("--endpoint")
+        .arg(format!("http://{bind}/run"))
+        .arg("--offset")
+        .arg("1")
+        .arg("--limit")
+        .arg("1")
+        .arg("--state")
+        .arg("completed")
+        .output()
+        .expect("spawn agent-list");
+    let _ = server.kill();
+    let _ = server.wait();
+    assert!(
+        list.status.success(),
+        "agent-list stderr: {}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let page: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&list.stdout)).unwrap();
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["offset"], 1);
+    assert_eq!(page["limit"], 1);
+    let records = page["records"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["agent_id"], "0001000500000002");
+    assert_eq!(records[0]["state"], "completed");
+    assert_eq!(records[0]["task"], "list-0002");
+}
+
+#[test]
 fn repeated_apply_batches_advance_agent_ids_and_register_all() {
     let dir = temp_dir("repeat");
     let machines = dir.join("machines.json");

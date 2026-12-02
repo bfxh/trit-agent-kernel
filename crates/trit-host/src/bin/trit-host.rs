@@ -142,6 +142,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     if command == "agent-run" {
         return run_agent_run(args);
     }
+    if command == "agent-list" {
+        return run_agent_list(args);
+    }
     if command == "plan-exec" {
         return run_plan_exec(args);
     }
@@ -1790,11 +1793,15 @@ fn usage() {
          [--apply] [--verify]\n\
          dry-run prints the per-machine task list; --apply sends one subagent frame per agent to\n\
          the planned remote endpoints and reports each response. --verify additionally reads the\n\
-         remote GET /agents snapshot and fails if any dispatched agent_id is missing from the tree.\n\
-         Every frame carries a structured agent_id / parent_id / depth / tier identity. --apply\n\
-         seeds local_seq after the remote tree's existing identities, so repeated runs do not\n\
-         reuse old agent ids; idempotency is scoped by agent_id, so the same --task in a new batch\n\
-         is not replayed from the server cache. The same trit-host kernel must be running there.\n\
+         remote /agents/page snapshot page by page and fails if any dispatched agent_id is missing\n\
+         from the tree. Every frame carries a structured agent_id / parent_id / depth / tier identity.\n\
+         --apply seeds local_seq after the remote tree's existing identities (also read page by page),\n\
+         so repeated runs do not reuse old agent ids; idempotency is scoped by agent_id, so the same\n\
+         --task in a new batch is not replayed from the server cache. The same trit-host kernel must\n\
+         be running there.\n\
+         agent-list: trit-host agent-list --endpoint <url> [--token <token>] [--timeout N]\n\
+         [--offset N] [--limit N] [--state running|completed|failed|aborted|deferred]\n\
+         reads one page of the remote /agents/page snapshot and prints {{total, offset, limit, records}}.\n\
          tools: trit-host tools [--mcp-config <json>] [--compact]\n\
          lists built-in tools; with --mcp-config starts MCP servers and lists external tools\n\
          (server/tool/description/read_only_hint) without entering the tool loop.\n\
@@ -5391,13 +5398,103 @@ fn run_agent_plan(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
     Ok(())
 }
 
+/// `agent-list` 使用的页大小；也是 `agent-run` 分批读取远端快照的步长。
+const AGENT_PAGE_FETCH_LIMIT: usize = 1000;
+
+/// 逐页读取 `/agents/page`，拼出完整快照。`agent-run` 的 seed/verify 用它，
+/// 避免一次接收几十 MB 的单体 `GET /agents` 响应。
+fn fetch_all_agent_records(
+    endpoint: &trit_orch::RemoteEndpoint,
+) -> Result<Vec<trit_host::RemoteAgentRecord>, String> {
+    fetch_all_agent_records_with_limit(endpoint, AGENT_PAGE_FETCH_LIMIT)
+}
+
+fn fetch_all_agent_records_with_limit(
+    endpoint: &trit_orch::RemoteEndpoint,
+    page_limit: usize,
+) -> Result<Vec<trit_host::RemoteAgentRecord>, String> {
+    let mut offset = 0usize;
+    let mut records = Vec::new();
+    loop {
+        let page = trit_host::fetch_remote_agent_page(endpoint, offset, page_limit, None)
+            .map_err(|error| error.to_string())?;
+        let total = page.total;
+        if page.records.is_empty() {
+            break;
+        }
+        offset += page.records.len();
+        records.extend(page.records);
+        if records.len() >= total {
+            break;
+        }
+    }
+    Ok(records)
+}
+
+fn parse_agent_state(value: &str) -> Result<trit_host::RemoteAgentState, Box<dyn Error>> {
+    match value {
+        "running" => Ok(trit_host::RemoteAgentState::Running),
+        "completed" => Ok(trit_host::RemoteAgentState::Completed),
+        "failed" => Ok(trit_host::RemoteAgentState::Failed),
+        "aborted" => Ok(trit_host::RemoteAgentState::Aborted),
+        "deferred" => Ok(trit_host::RemoteAgentState::Deferred),
+        other => Err(fail(format!("unknown agent state: {other}"))),
+    }
+}
+
+/// `agent-list --endpoint <url> [--token <token>] [--timeout N]
+///   [--offset N] [--limit N] [--state running|completed|failed|aborted|deferred]`
+///
+/// 只取一页；输出与服务端 `/agents/page` 相同的 `{total, offset, limit, records}`。
+fn run_agent_list(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut endpoint: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut timeout_secs = 30u64;
+    let mut offset = 0usize;
+    let mut limit = trit_host::DEFAULT_AGENT_PAGE_LIMIT;
+    let mut state = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--endpoint" => endpoint = Some(next(&mut args, "--endpoint")?),
+            "--token" => token = Some(next(&mut args, "--token")?),
+            "--timeout" => timeout_secs = next(&mut args, "--timeout")?.parse()?,
+            "--offset" => offset = next(&mut args, "--offset")?.parse()?,
+            "--limit" => limit = next(&mut args, "--limit")?.parse()?,
+            "--state" => state = Some(parse_agent_state(&next(&mut args, "--state")?)?),
+            other => return Err(fail(format!("unknown agent-list argument: {other}"))),
+        }
+    }
+    let endpoint_url = endpoint.ok_or_else(|| fail("agent-list requires --endpoint"))?;
+    if limit == 0 || limit > trit_host::MAX_AGENT_PAGE_LIMIT {
+        return Err(fail(format!(
+            "--limit must be 1..={}",
+            trit_host::MAX_AGENT_PAGE_LIMIT
+        )));
+    }
+    if timeout_secs == 0 {
+        return Err(fail("--timeout must be positive"));
+    }
+    let endpoint = trit_orch::RemoteEndpoint {
+        url: endpoint_url,
+        auth_token: token,
+        timeout_secs,
+    };
+    endpoint
+        .validate()
+        .map_err(|error| fail(format!("agent-list endpoint: {error}")))?;
+    let page = trit_host::fetch_remote_agent_page(&endpoint, offset, limit, state)
+        .map_err(|error| fail(format!("agent-list: {error}")))?;
+    println!("{}", serde_json::to_string_pretty(&page)?);
+    Ok(())
+}
+
 /// `agent-run --machines <machines.json> --count N [--task <id>] [--epoch N]
 ///   [--goal <text>] [--workers N] [--parent-id <hex>] [--depth N] [--tier ...]
 ///   [--apply] [--verify]`
 ///
 /// 默认只做 dry-run：把容量计划展开成每台机器的任务清单。加 `--apply` 后按
 /// `MachineDirectory` 的计划，把每个 agent 作为一个 subagent 帧 POST 到对应端点。
-/// 加 `--verify` 后再读远端 `GET /agents`，逐个核对派发的 agent_id 是否已挂进树。
+/// 加 `--verify` 后再按页读远端 `/agents/page`，逐个核对派发的 agent_id 是否已挂进树。
 /// 远程机必须跑同一版本的 `trit-host`（`remote-echo` / `remote-exec` / `serve`）。
 fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut machines_path: Option<PathBuf> = None;
@@ -5460,13 +5557,12 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     // agent-run 又从 local_seq=1 开始撞旧记录。dry-run 不联网，保持从 1 预览。
     if apply {
         for machine in &machines {
-            let snapshot =
-                trit_host::fetch_remote_agent_snapshot(&machine.endpoint).map_err(|error| {
-                    fail(format!(
-                        "agent-run seed machine m{:04}: {error}",
-                        machine.machine_id
-                    ))
-                })?;
+            let snapshot = fetch_all_agent_records(&machine.endpoint).map_err(|error| {
+                fail(format!(
+                    "agent-run seed machine m{:04}: {error}",
+                    machine.machine_id
+                ))
+            })?;
             let mut next_seq = 1u64;
             for record in &snapshot {
                 let id = trit_host::AgentId::parse_hex(&record.agent_id).map_err(|error| {
@@ -5766,7 +5862,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     let mut verified = 0usize;
     if verify {
         for (machine_id, endpoint, ids) in &expected {
-            let snapshot = trit_host::fetch_remote_agent_snapshot(endpoint).map_err(|error| {
+            let snapshot = fetch_all_agent_records(endpoint).map_err(|error| {
                 fail(format!(
                     "agent-run verify machine m{machine_id:04}: {error}"
                 ))
@@ -5951,6 +6047,70 @@ mod tests {
         let catalog = load_context_catalog(&path).unwrap();
         assert_eq!(catalog.len(), 1);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fetch_all_agent_records_walks_multiple_pages() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buffer = [0_u8; 1024];
+                let read = stream.read(&mut buffer).unwrap();
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                let target = request.split_whitespace().nth(1).unwrap();
+                let offset: usize = target
+                    .split("offset=")
+                    .nth(1)
+                    .unwrap()
+                    .split('&')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let records: Vec<serde_json::Value> = (offset..(offset + 2).min(3))
+                    .map(|index| {
+                        serde_json::json!({
+                            "agent_id": format!("0001000d0000000{}", index + 1),
+                            "parent_id": null,
+                            "depth": 1,
+                            "tier": "strong",
+                            "task": format!("t{index}"),
+                            "parent_external": false,
+                            "state": "completed",
+                        })
+                    })
+                    .collect();
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "total": 3,
+                    "offset": offset,
+                    "limit": 2,
+                    "records": records,
+                }))
+                .unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        let endpoint = trit_orch::RemoteEndpoint {
+            url: format!("http://{address}/run"),
+            auth_token: None,
+            timeout_secs: 5,
+        };
+        let records = fetch_all_agent_records_with_limit(&endpoint, 2).unwrap();
+        server.join().unwrap();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].agent_id, "0001000d00000001");
+        assert_eq!(records[2].agent_id, "0001000d00000003");
     }
 
     #[test]

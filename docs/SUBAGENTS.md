@@ -138,9 +138,12 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   快照；`GET /agents/page?offset=N&limit=N&state=completed` 返回分页对象
   `{total, offset, limit, records}`，`limit` 默认 100、范围 1..=1000，`state` 可取
   `running/completed/failed/aborted/deferred`，`total` 是过滤后的总数；`/agents` 仍返回全量
-  数组，供旧客户端与 `agent-run --verify` 使用。`agent-run --apply --verify` 会在派发后逐台读取快照，发现任何一个已派发的
-  `agent_id` 不在远端树里就失败，而不是只看 HTTP 200。`GET /agents/quota` 返回同一张表的
-  `records / max_records / active / max_active`，用于派发前核对真实配额。
+  数组，供旧客户端使用；`agent-run --apply` 的 seed 和 `--verify` 已改为按每页 1000 条读取
+  `/agents/page`，避免一次接收全量响应。`agent-list --endpoint <url> [--offset N] [--limit N]
+  [--state ...]` 直接打印一页分页对象，用于人工核对。`agent-run --apply --verify` 会在派发后
+  逐台分页读取快照，发现任何一个已派发的 `agent_id` 不在远端树里就失败，而不是只看 HTTP 200。`GET /agents/quota` 返回同一张表的
+  `records / max_records / active / max_active`，用于派发前核对真实配额。分页目前仍在服务端扫描
+  整棵 `BTreeMap`，只是减少单次响应体积；十万级记录还需要状态索引。
 - **活跃配额**：远端机的 `RemoteServerConfig::max_agents`（`remote-echo` / `remote-exec`
   的 `--max-agents N`）是同时 `running` 的 agent 上限；新身份超过上限直接 400，
   已有身份重试或终态重试不占新名额。请求正常结束落 `completed`，失败落 `failed`，提前断开
@@ -152,7 +155,7 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   不一致时以更小者为准。报告里的 `quotas` 记录每台机器派发前的 `active / max_active /
   records / max_records`。`remote-echo --once` 只接一个连接，不能同时承载配额查询和任务帧，
   需要多 agent 派发时不要加 `--once`。
-- **重复派发与序号接续**：`agent-run --apply` 在计划前先读每台机器的 `GET /agents`，用其中
+- **重复派发与序号接续**：`agent-run --apply` 在计划前先按页读完每台机器的 `/agents/page`，用其中
   仍为 `running` 的记录数作为已用容量、用目标 `machine_id + kernel_epoch` 下最大的
   `local_seq + 1` 作为下一序号；终态记录不占容量，但仍占序号历史，不会被重新分配。
   `MachineDirectory::release` 只归还容量，不回退序号，所以第二次派发从 `N + 1` 开始，不会复用
