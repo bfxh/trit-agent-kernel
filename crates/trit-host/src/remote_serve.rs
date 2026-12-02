@@ -83,7 +83,9 @@ use crate::http_read::{
     DEFAULT_REQUEST_READ_TIMEOUT, DeadlineStream, HeaderReadError, IO_TIMEOUT, MAX_HEADER_BYTES,
     MAX_HEADER_LINE_BYTES, MAX_HEADERS, finish_early_rejection, is_timeout, read_http_line,
 };
-use crate::remote_agent_tree::{AGENTS_PATH, MAX_REMOTE_AGENT_RECORDS, RemoteAgentTree};
+use crate::remote_agent_tree::{
+    AGENTS_PATH, MAX_REMOTE_AGENT_RECORDS, RemoteAgentState, RemoteAgentTree,
+};
 use crate::remote_ledger::{self, Claim};
 use crate::remote_subagent::{
     CANCEL_PATH, DEADLINE_EXCEEDED_HEADER, HEALTH_PATH, LEASE_LOST_HEADER, idempotency_scope,
@@ -520,6 +522,9 @@ pub struct RemoteServerConfig {
     /// `Exec` 模式下按任务隔离的 workspace 根：请求的任务 ID 作为子目录，
     /// args 里的 `{workspace}` 会在执行前替换成该目录。
     pub exec_workspace_root: Option<PathBuf>,
+    /// 同时在运行的 agent 上限；和 `MachineDirectory` 的 `max_agents` 对齐。
+    /// 超过后带身份的新帧直接 400，已登记的终态节点不再占用配额。
+    pub max_agents: usize,
     /// 同时在处理的连接上限；超限直接回 503，不再 spawn 线程。
     pub max_connections: usize,
     /// 本地幂等缓存的逻辑字节上限（key + 响应帧）；超限按写入顺序 FIFO 淘汰。
@@ -547,6 +552,7 @@ impl RemoteServerConfig {
             ledger_renew_interval: DEFAULT_LEDGER_RENEW_INTERVAL,
             exec: None,
             exec_workspace_root: None,
+            max_agents: MAX_REMOTE_AGENT_RECORDS,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_cache_bytes: DEFAULT_MAX_CACHE_BYTES,
             cache_ttl: Some(DEFAULT_CACHE_TTL),
@@ -588,6 +594,12 @@ impl RemoteServerConfig {
 
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
         self.max_connections = max_connections.max(1);
+        self
+    }
+
+    /// 设置同时运行的 agent 上限；不能超过记录总数上限。
+    pub fn with_max_agents(mut self, max_agents: usize) -> Self {
+        self.max_agents = max_agents.max(1).min(MAX_REMOTE_AGENT_RECORDS);
         self
     }
 
@@ -712,6 +724,7 @@ impl RemoteServer {
             ));
         }
         let auth = config.token.as_deref().map(bearer_digest);
+        let max_agents = config.max_agents;
         let listener = TcpListener::bind(bind_addrs.as_slice())?;
         let slots = ConnectionSlots::new(config.max_connections);
         Ok(Self {
@@ -722,7 +735,9 @@ impl RemoteServer {
             cancels: Arc::default(),
             gates: Arc::default(),
             executions: Arc::default(),
-            agents: Arc::new(Mutex::new(RemoteAgentTree::new(MAX_REMOTE_AGENT_RECORDS))),
+            agents: Arc::new(Mutex::new(
+                RemoteAgentTree::new(MAX_REMOTE_AGENT_RECORDS).with_active_limit(max_agents),
+            )),
             slots,
         })
     }
@@ -836,6 +851,48 @@ impl RemoteServer {
                 );
             });
         }
+    }
+}
+
+/// 把一个已登记身份绑定到请求生命周期：正常结束显式落终态，提前返回/panic
+/// 由 Drop 落 `Aborted`，避免活跃配额永远不释放。
+struct AgentLease<'a> {
+    agents: &'a Mutex<RemoteAgentTree>,
+    agent_id: String,
+    finished: bool,
+}
+
+impl<'a> AgentLease<'a> {
+    fn new(agents: &'a Mutex<RemoteAgentTree>, agent_id: &str) -> Self {
+        Self {
+            agents,
+            agent_id: agent_id.to_owned(),
+            finished: false,
+        }
+    }
+
+    fn finish(&mut self, state: RemoteAgentState) {
+        if let Ok(mut tree) = self.agents.lock() {
+            tree.finish(&self.agent_id, state);
+        }
+        self.finished = true;
+    }
+}
+
+impl Drop for AgentLease<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finish(RemoteAgentState::Aborted);
+        }
+    }
+}
+
+fn agent_state_for(status: &DelegationStatus) -> RemoteAgentState {
+    match status {
+        DelegationStatus::Completed => RemoteAgentState::Completed,
+        DelegationStatus::Failed { .. } => RemoteAgentState::Failed,
+        DelegationStatus::Aborted => RemoteAgentState::Aborted,
+        DelegationStatus::Deferred => RemoteAgentState::Deferred,
     }
 }
 
@@ -1019,7 +1076,7 @@ fn handle(
     };
     let dedupe = idempotency.is_some();
     // 幂等键核对通过后才登记身份：坏键不会在树里留下幽灵节点。
-    if let Some(identity) = request.identity.as_ref() {
+    let mut agent_lease = if let Some(identity) = request.identity.as_ref() {
         let mut tree = match agents.lock() {
             Ok(tree) => tree,
             Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
@@ -1027,7 +1084,10 @@ fn handle(
         if tree.register(identity, &request.task).is_err() {
             return respond(&mut stream, 400, "Bad Request", b"");
         }
-    }
+        Some(AgentLease::new(agents, &identity.agent_id))
+    } else {
+        None
+    };
     let _cancel_scope = dedupe.then(|| cancels.scope(&key));
     // 即使没有幂等键也保留一个本地取消令牌，执行时限与 Exec 子进程共用它。
     let token = _cancel_scope
@@ -1160,6 +1220,11 @@ fn handle(
                 if lease_lost.load(Ordering::SeqCst) || timed_out.load(Ordering::SeqCst) {
                     (DelegationStatus::Aborted, Vec::new(), 0, None, None)
                 } else {
+                    // Silent 只表示不回响应体，任务本身已成功；先落 Completed，
+                    // 避免 Drop 把正常完成的 agent 误记成 Aborted。
+                    if let Some(lease) = agent_lease.as_mut() {
+                        lease.finish(RemoteAgentState::Completed);
+                    }
                     return respond(&mut stream, 200, "OK", b"");
                 }
             }
@@ -1213,6 +1278,7 @@ fn handle(
     } else {
         (status, content, tokens, model, usage)
     };
+    let agent_state = agent_state_for(&status);
     let response = SubagentResponse {
         task: request.task.clone(),
         epoch: request.epoch,
@@ -1244,6 +1310,9 @@ fn handle(
             }
             Err(_) => return respond(&mut stream, 503, "Service Unavailable", b""),
         }
+    }
+    if let Some(lease) = agent_lease.as_mut() {
+        lease.finish(agent_state);
     }
     if dedupe
         && !ledger_owned

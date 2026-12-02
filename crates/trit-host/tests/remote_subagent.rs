@@ -9,9 +9,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use trit_host::{
-    FRAME_CONTENT_TYPE, IDEMPOTENCY_HEADER, MAX_RESPONSE_BYTES, RemoteServer, RemoteServerConfig,
-    fetch_remote_agent_snapshot, probe_remote_health, run_remote_subagent,
-    run_remote_subagent_reply, run_remote_subagent_reply_cancellable,
+    FRAME_CONTENT_TYPE, IDEMPOTENCY_HEADER, MAX_RESPONSE_BYTES, RemoteAgentState, RemoteMode,
+    RemoteServer, RemoteServerConfig, fetch_remote_agent_snapshot, probe_remote_health,
+    run_remote_subagent, run_remote_subagent_reply, run_remote_subagent_reply_cancellable,
     run_remote_subagent_reply_scoped,
 };
 use trit_orch::{
@@ -1248,4 +1248,104 @@ fn agents_snapshot_requires_bearer_token() {
         "snapshot without token must be rejected, got {error}"
     );
     handle.join().unwrap();
+}
+
+#[test]
+fn active_agent_limit_rejects_new_identity_and_releases_after_completion() {
+    // max_agents=1：第一个身份在 sleep 期间占住活跃配额，第二个新身份 400。
+    let server = Arc::new(
+        RemoteServer::bind(
+            RemoteServerConfig::new("127.0.0.1:0")
+                .with_sleep_ms(500)
+                .with_max_agents(1),
+        )
+        .unwrap(),
+    );
+    let address = server.addr().unwrap();
+    let serving = Arc::clone(&server);
+    let handle = std::thread::spawn(move || {
+        let _ = serving.serve_connections(2);
+    });
+    let endpoint = endpoint(&format!("http://{address}/run"), None, 5);
+
+    let first = SubagentIdentity {
+        agent_id: "0001000100000001".into(),
+        parent_id: None,
+        depth: 1,
+        tier: "strong".into(),
+    };
+    let first_endpoint = endpoint.clone();
+    let first_worker = std::thread::spawn(move || {
+        run_remote_subagent_reply(&first_endpoint, &request().with_identity(first))
+    });
+    // 等第一个请求完成登记并进入 sleep，再打第二个连接。
+    std::thread::sleep(Duration::from_millis(250));
+
+    let second = SubagentIdentity {
+        agent_id: "0001000100000002".into(),
+        parent_id: None,
+        depth: 1,
+        tier: "strong".into(),
+    };
+    let second_reply =
+        run_remote_subagent_reply(&endpoint, &request().with_identity(second)).unwrap();
+    assert!(
+        matches!(
+            &second_reply.result.status,
+            DelegationStatus::Failed { message } if message.contains("400")
+        ),
+        "second identity must be rejected by active quota, got {:?}",
+        second_reply.result.status
+    );
+
+    let first_reply = first_worker.join().unwrap().unwrap();
+    assert!(matches!(
+        first_reply.result.status,
+        DelegationStatus::Completed
+    ));
+    handle.join().unwrap();
+
+    let snapshot = server.agent_snapshot();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].agent_id, "0001000100000001");
+    assert_eq!(snapshot[0].state, RemoteAgentState::Completed);
+}
+
+#[test]
+fn silent_success_releases_quota_and_records_completed() {
+    // Silent 不回帧，但任务成功；两个顺序请求都能被接受，说明第一个没有把配额留在 Aborted。
+    let server = Arc::new(
+        RemoteServer::bind(
+            RemoteServerConfig::new("127.0.0.1:0")
+                .with_mode(RemoteMode::Silent)
+                .with_max_agents(1),
+        )
+        .unwrap(),
+    );
+    let address = server.addr().unwrap();
+    let serving = Arc::clone(&server);
+    let handle = std::thread::spawn(move || {
+        let _ = serving.serve_connections(2);
+    });
+    let endpoint = endpoint(&format!("http://{address}/run"), None, 5);
+
+    for id in ["0001000100000011", "0001000100000012"] {
+        let identity = SubagentIdentity {
+            agent_id: id.into(),
+            parent_id: None,
+            depth: 1,
+            tier: "strong".into(),
+        };
+        // Silent 响应体为空，客户端解析失败是预期行为；这里只关心服务端账本。
+        let _ = run_remote_subagent_reply(&endpoint, &request().with_identity(identity));
+    }
+    handle.join().unwrap();
+
+    let snapshot = server.agent_snapshot();
+    assert_eq!(snapshot.len(), 2);
+    assert!(
+        snapshot
+            .iter()
+            .all(|record| record.state == RemoteAgentState::Completed)
+    );
 }

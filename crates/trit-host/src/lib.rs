@@ -2183,7 +2183,7 @@ pub use reasonix_wire::{
     parse_wire_events,
 };
 pub use remote_agent_tree::{
-    AGENTS_PATH, MAX_REMOTE_AGENT_RECORDS, RemoteAgentRecord, RemoteAgentTree,
+    AGENTS_PATH, MAX_REMOTE_AGENT_RECORDS, RemoteAgentRecord, RemoteAgentState, RemoteAgentTree,
     RemoteAgentTreeError, fetch_remote_agent_snapshot,
 };
 pub use remote_fleet::{

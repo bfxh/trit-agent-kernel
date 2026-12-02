@@ -73,6 +73,23 @@ fn agents_url(url: &str) -> String {
     }
 }
 
+/// 远端 agent 生命周期；`Running` 计入活跃配额，其余终态不再占用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoteAgentState {
+    Running,
+    Completed,
+    Failed,
+    Aborted,
+    Deferred,
+}
+
+impl RemoteAgentState {
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Running)
+    }
+}
+
 /// 一个远端 agent 的注册记录。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteAgentRecord {
@@ -84,8 +101,8 @@ pub struct RemoteAgentRecord {
     pub task: String,
     /// 父节点不在本机注册表里（通常在其他机器上）。
     pub parent_external: bool,
-    /// 注册状态；当前只有 `registered`，执行状态由上层另记。
-    pub state: String,
+    /// 当前生命周期；`Running` 计入活跃配额。
+    pub state: RemoteAgentState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -103,6 +120,8 @@ pub enum RemoteAgentTreeError {
     },
     #[error("remote agent tree is full ({max} records)")]
     Capacity { max: usize },
+    #[error("remote machine active agent limit reached ({active}/{max})")]
+    ActiveLimit { active: usize, max: usize },
     #[error("agent depth must be at least 1")]
     ZeroDepth,
     #[error(
@@ -116,14 +135,25 @@ pub enum RemoteAgentTreeError {
 pub struct RemoteAgentTree {
     nodes: BTreeMap<String, RemoteAgentRecord>,
     max_records: usize,
+    max_active: usize,
+    active: usize,
 }
 
 impl RemoteAgentTree {
     pub fn new(max_records: usize) -> Self {
+        let max_records = max_records.max(1);
         Self {
             nodes: BTreeMap::new(),
-            max_records: max_records.max(1),
+            max_records,
+            max_active: max_records,
+            active: 0,
         }
+    }
+
+    /// 调低/调高同时运行的上限；记录总数仍受 `max_records` 约束。
+    pub fn with_active_limit(mut self, max_active: usize) -> Self {
+        self.max_active = max_active.max(1).min(self.max_records);
+        self
     }
 
     pub fn len(&self) -> usize {
@@ -134,12 +164,33 @@ impl RemoteAgentTree {
         self.nodes.is_empty()
     }
 
+    pub fn active_count(&self) -> usize {
+        self.active
+    }
+
+    pub fn max_active(&self) -> usize {
+        self.max_active
+    }
+
     pub fn snapshot(&self) -> Vec<RemoteAgentRecord> {
         self.nodes.values().cloned().collect()
     }
 
     pub fn record(&self, agent_id: &str) -> Option<&RemoteAgentRecord> {
         self.nodes.get(agent_id)
+    }
+
+    /// 把已登记的 agent 推进到终态；未知 ID 或已终态时是幂等的 no-op。
+    pub fn finish(&mut self, agent_id: &str, state: RemoteAgentState) {
+        if state.is_active() {
+            return;
+        }
+        if let Some(record) = self.nodes.get_mut(agent_id)
+            && record.state.is_active()
+        {
+            record.state = state;
+            self.active = self.active.saturating_sub(1);
+        }
     }
 
     /// 登记一个身份；同 ID 同内容重复登记是幂等的，不覆盖已有记录。
@@ -198,6 +249,12 @@ impl RemoteAgentTree {
                 max: self.max_records,
             });
         }
+        if self.active >= self.max_active {
+            return Err(RemoteAgentTreeError::ActiveLimit {
+                active: self.active,
+                max: self.max_active,
+            });
+        }
         self.nodes.insert(
             identity.agent_id.clone(),
             RemoteAgentRecord {
@@ -207,9 +264,10 @@ impl RemoteAgentTree {
                 tier: identity.tier.clone(),
                 task: task.to_owned(),
                 parent_external,
-                state: "registered".into(),
+                state: RemoteAgentState::Running,
             },
         );
+        self.active += 1;
         Ok(())
     }
 }
@@ -279,6 +337,51 @@ mod tests {
             RemoteAgentTreeError::UnknownLocalParent { .. }
         ));
         assert!(tree.is_empty());
+    }
+
+    #[test]
+    fn active_limit_counts_only_running_agents() {
+        let mut tree = RemoteAgentTree::new(10).with_active_limit(1);
+        tree.register(&identity("0001000500000001", None, 1), "t1")
+            .unwrap();
+        assert_eq!(tree.active_count(), 1);
+        let error = tree
+            .register(&identity("0001000500000002", None, 1), "t2")
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            RemoteAgentTreeError::ActiveLimit { active: 1, max: 1 }
+        ));
+        assert_eq!(tree.len(), 1);
+
+        tree.finish("0001000500000001", RemoteAgentState::Completed);
+        assert_eq!(tree.active_count(), 0);
+        assert_eq!(
+            tree.record("0001000500000001").unwrap().state,
+            RemoteAgentState::Completed
+        );
+        tree.register(&identity("0001000500000002", None, 1), "t2")
+            .unwrap();
+        assert_eq!(tree.active_count(), 1);
+        // 终态节点的同身份重试不重复占活跃配额。
+        tree.register(&identity("0001000500000001", None, 1), "t1")
+            .unwrap();
+        assert_eq!(tree.active_count(), 1);
+    }
+
+    #[test]
+    fn finish_is_idempotent_and_ignores_unknown_ids() {
+        let mut tree = RemoteAgentTree::new(10);
+        tree.finish("0001000500000099", RemoteAgentState::Failed);
+        tree.register(&identity("0001000500000001", None, 1), "t1")
+            .unwrap();
+        tree.finish("0001000500000001", RemoteAgentState::Failed);
+        tree.finish("0001000500000001", RemoteAgentState::Completed);
+        assert_eq!(tree.active_count(), 0);
+        assert_eq!(
+            tree.record("0001000500000001").unwrap().state,
+            RemoteAgentState::Failed
+        );
     }
 
     #[test]
