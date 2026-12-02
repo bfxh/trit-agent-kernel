@@ -50,7 +50,7 @@ const DEFAULT_AGENT_CACHE_TTL: Duration = Duration::from_secs(5);
 
 struct AgentSnapshotCache {
     ttl: Duration,
-    value: Option<(Instant, GlobalAgentSnapshot)>,
+    value: Option<(Instant, Arc<GlobalAgentSnapshot>)>,
 }
 
 impl AgentSnapshotCache {
@@ -58,12 +58,12 @@ impl AgentSnapshotCache {
         Self { ttl, value: None }
     }
 
-    fn fresh(&self) -> Option<GlobalAgentSnapshot> {
+    fn fresh(&self) -> Option<Arc<GlobalAgentSnapshot>> {
         let (at, snapshot) = self.value.as_ref()?;
-        (at.elapsed() < self.ttl).then(|| snapshot.clone())
+        (at.elapsed() < self.ttl).then(|| Arc::clone(snapshot))
     }
 
-    fn store(&mut self, snapshot: GlobalAgentSnapshot) {
+    fn store(&mut self, snapshot: Arc<GlobalAgentSnapshot>) {
         self.value = Some((Instant::now(), snapshot));
     }
 }
@@ -516,10 +516,11 @@ fn dispatch(
                         Some(snapshot) => snapshot,
                         None => match crate::sync_agent_fleet(machines) {
                             Ok(snapshot) => {
+                                let snapshot = Arc::new(snapshot);
                                 let mut cache = agent_cache
                                     .lock()
                                     .unwrap_or_else(|poison| poison.into_inner());
-                                cache.store(snapshot.clone());
+                                cache.store(Arc::clone(&snapshot));
                                 snapshot
                             }
                             Err(error) => {
@@ -535,7 +536,7 @@ fn dispatch(
                     }
                 }
             };
-            match serde_json::to_value(&snapshot) {
+            match serde_json::to_value(snapshot.as_ref()) {
                 Ok(value) => respond_json(stream, 200, "OK", &value, origin),
                 Err(error) => {
                     respond_error(stream, 500, "agent_sync_failed", &error.to_string(), origin)
