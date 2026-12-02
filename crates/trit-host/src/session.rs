@@ -112,6 +112,14 @@ pub enum SessionEvent {
         #[serde(default)]
         reason: Option<String>,
     },
+    /// 一轮反事实信用结论；只落摘要，不把可回放轨迹写进日志。
+    CreditObserved {
+        task: String,
+        verdict: Ternary,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        net_bp: Option<i64>,
+        band_bp: i64,
+    },
     /// 门链结论：派发前（`pre`）或 run 后复核（`post`）。
     ///
     /// 事件刻意只带判定摘要，不带完整报告；完整报告用 `report` 指向落盘路径。
@@ -277,6 +285,7 @@ pub fn recovery_context_for_session(
         hooks: Vec::new(),
         cache: Some(cache_ledger_from_records(&records)),
         gate_chains: gate_chains_from_records(&records),
+        credits: credit_records_from_records(&records),
     })
 }
 
@@ -285,6 +294,29 @@ pub fn gate_chains_from_records(records: &[SessionRecord]) -> Vec<GateChainRecor
     records
         .iter()
         .filter_map(|record| gate_chain_record(&record.event))
+        .collect()
+}
+
+/// 从事件里提取逐轮信用结论，供恢复包与 fleet 汇总使用。
+pub fn credit_records_from_records(
+    records: &[SessionRecord],
+) -> Vec<crate::credit_feed::CreditRecord> {
+    records
+        .iter()
+        .filter_map(|record| match &record.event {
+            SessionEvent::CreditObserved {
+                task,
+                verdict,
+                net_bp,
+                band_bp,
+            } => Some(crate::credit_feed::CreditRecord {
+                task: task.clone(),
+                verdict: *verdict,
+                net_bp: *net_bp,
+                band_bp: *band_bp,
+            }),
+            _ => None,
+        })
         .collect()
 }
 
@@ -733,6 +765,7 @@ impl<M: Model, T: ToolExecutor> Session<M, T> {
             hooks: Vec::new(),
             cache,
             gate_chains: self.state().gate_chains.clone(),
+            credits: credit_records_from_records(&self.log.load()?),
         })
     }
 

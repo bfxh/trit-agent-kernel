@@ -375,6 +375,8 @@ pub fn state_layer(records: &[SessionRecord]) -> StateLayer {
             }
             // 门链结论不改变 turn 状态机；它只作为审计事件留在日志里。
             SessionEvent::GateChain { .. } => {}
+            // 信用结论是旁路观测，不改变 turn 状态机。
+            SessionEvent::CreditObserved { .. } => {}
         }
     }
 

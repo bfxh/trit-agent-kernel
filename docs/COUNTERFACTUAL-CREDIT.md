@@ -132,6 +132,22 @@ cargo test -p trit-host
 | 2 | 把 `StepCredit.verdict` 接进 `ShadowLearner` 的排序键：安全优先 + 优势加权（见 §11，已实现） | `tests/shadow_learn_credit.rs` 契约测试 |
 | 3 | 把裁决接进 `tick` 的干预排序：同桶内前移，`Unknown` 不进排序（见 §10，已实现） | `tests/intervention_signal.rs` 契约测试 |
 | 4 | host 侧按轮接线：决策输入 + 结局拼成轨迹对，喂 `observe_with_credit`（见 §12，已实现） | `crates/trit-host/tests/credit_feed.rs` |
+| 5 | 信用结论落 session 事件、恢复包与 fleet 汇总（见 §13，已实现） | `tests/credit_feed.rs` + `session_fleet_run` 单测 |
+
+## 13. 批 5：信用进恢复包与 fleet 汇总（已实现）
+
+批 4 的接线只在进程内累计，supervisor 重连或 fleet 汇总时看不到“上一轮被判无效”。批 5 把每轮裁决写成一条紧凑的 session 事件，并从事件按需重建：
+
+- 事件：`SessionEvent::CreditObserved { task, verdict, net_bp, band_bp }`，只落摘要，不落可回放轨迹；旧日志不需要迁移。
+- 汇总结构：`CreditRecord`（单轮）、`CreditSummary`（轮数 / 三态分布 / 平均净优势 / 逐策略优势）、`PolicyAdvantage`（策略名 / 优势分 / 步数 / 一致率）。
+- 恢复包：`RecoveryContext.credits`（`#[serde(default)]`，旧包为空），提供 `latest_credit()` 与 `credit_summary()`；`Session::recovery_context()` 与 `recovery_context_for_session()` 都从日志重建。
+- fleet 汇总：`FleetRunOutcome.credit: Option<CreditSummary>`，在 run 结束时从 `session_dir` 下各任务 session 文件聚合；没有信用事件时保持 `None`，不改变既有输出契约。
+- 学习器侧：`CreditFeed::summary()` 给出同一口径的实时视图（含逐策略优势）；`CreditFeed` 整体可序列化，便于调试与离线复盘。
+
+不做：不改 `HeadlessConfig` 与各任务的注入方式（避免为 14 处字面量构造点扩散改动）；不改派发、不训练、不把信用分回写内核权重。fleet 只在已落盘的 session 事件上聚合，进程崩溃丢失的尾部事件不会被伪造。
+
+验收：`tests/credit_feed.rs` 新增 4 条（汇总计数与策略优势、记录聚合、host 每轮落事件、恢复包带信用）；`session_fleet_run` 单测 `credit_summary_aggregates_task_sessions`。
+
 
 ## 11. 批 2：优势加权选策（已实现）
 

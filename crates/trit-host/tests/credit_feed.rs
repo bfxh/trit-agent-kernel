@@ -209,6 +209,89 @@ fn outcome(call_id: &str, passed: bool) -> ToolOutcome {
 }
 
 #[test]
+fn summary_counts_verdicts_and_policy_advantage() {
+    let mut feed = feed(1);
+    let tasks = vec![task("t1")];
+    feed.observe(&pre(&tasks), &after(CheckResult::Refuted))
+        .unwrap();
+    feed.observe(&pre(&tasks), &after(CheckResult::Passed))
+        .unwrap();
+
+    let summary = feed.summary().unwrap();
+    assert_eq!(summary.turns, 2);
+    assert_eq!(summary.unknown_turns, 1);
+    assert_eq!(summary.true_turns, 1);
+    assert_eq!(summary.policies.len(), 1);
+    assert_eq!(summary.policies[0].policy, "baseline");
+    assert_eq!(summary.policies[0].advantage_bp, Some(10_000));
+    assert_eq!(summary.policies[0].steps, 2);
+}
+
+#[test]
+fn summary_from_records_aggregates_net_mean() {
+    let records = vec![
+        trit_host::CreditRecord {
+            task: "a".into(),
+            verdict: Ternary::True,
+            net_bp: Some(4_000),
+            band_bp: 500,
+        },
+        trit_host::CreditRecord {
+            task: "a".into(),
+            verdict: Ternary::False,
+            net_bp: Some(-2_000),
+            band_bp: 500,
+        },
+        trit_host::CreditRecord {
+            task: "b".into(),
+            verdict: Ternary::Unknown,
+            net_bp: None,
+            band_bp: 500,
+        },
+    ];
+    let summary = trit_host::CreditSummary::from_records(&records);
+    assert_eq!(summary.turns, 3);
+    assert_eq!(summary.true_turns, 1);
+    assert_eq!(summary.false_turns, 1);
+    assert_eq!(summary.unknown_turns, 1);
+    assert_eq!(summary.mean_net_bp, Some(1_000));
+}
+
+#[test]
+fn host_writes_credit_events_and_recovery_carries_them() {
+    let path = std::env::temp_dir().join(format!(
+        "trit-credit-events-{}-{}.jsonl",
+        std::process::id(),
+        line!()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let mut log = trit_host::SessionLog::open(&path).unwrap();
+
+    let model = ScriptedModel::new(vec![proposal(), proposal()]);
+    let tools = ScriptedTools::new(vec![outcome("call-1", false), outcome("call-1", true)]);
+    let mut host = AgentHost::new(model, tools).with_credit_feed(Some(feed(1)));
+
+    host.run_turn_with_session(&turn_spec(), &mut log).unwrap();
+    host.run_turn_with_session(&turn_spec(), &mut log).unwrap();
+
+    let records = log.load().unwrap();
+    let credits = trit_host::credit_records_from_records(&records);
+    assert_eq!(credits.len(), 2, "每轮一条信用事件");
+    assert_eq!(credits[1].verdict, Ternary::True);
+    assert!(credits[1].net_bp.unwrap() > 0);
+
+    let recovery = trit_host::recovery_context_for_session(&path).unwrap();
+    assert_eq!(recovery.credits.len(), 2);
+    assert_eq!(recovery.latest_credit().unwrap().verdict, Ternary::True);
+    let summary = recovery.credit_summary();
+    assert_eq!(summary.turns, 2);
+    assert_eq!(summary.unknown_turns, 1);
+    assert_eq!(summary.true_turns, 1);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn host_feeds_each_turn_into_the_learner() {
     let model = ScriptedModel::new(vec![proposal(), proposal(), proposal()]);
     let tools = ScriptedTools::new(vec![

@@ -7,6 +7,7 @@
 //!
 //! 不改派发：学习器只产出推荐；接线本身只读宿主已有状态。
 
+use serde::{Deserialize, Serialize};
 use trit_orch::counterfactual::{
     ReturnSpec, StepCost, StepCredit, WorldModelConfig, estimate_credit,
 };
@@ -15,8 +16,68 @@ use trit_orch::{
     ShadowLearner, ShadowPolicy, Snapshot, TaskSpec, Ternary, TraceStep, builtin,
 };
 
+/// 一轮信用事件的紧凑记录；只存结论，不存可回放的原始轨迹。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreditRecord {
+    pub task: String,
+    pub verdict: Ternary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_bp: Option<i64>,
+    pub band_bp: i64,
+}
+
+/// 跨轮 / 跨任务的信用汇总。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreditSummary {
+    pub turns: u64,
+    pub true_turns: u64,
+    pub unknown_turns: u64,
+    pub false_turns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_net_bp: Option<i64>,
+    /// 按策略的优势视图；只从活的学习器取，纯记录汇总时为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policies: Vec<PolicyAdvantage>,
+}
+
+impl CreditSummary {
+    /// 从 session 里的紧凑信用事件汇总；供 fleet / 恢复包使用。
+    pub fn from_records(records: &[CreditRecord]) -> Self {
+        let mut summary = Self::default();
+        let mut net_sum: i128 = 0;
+        let mut net_count: u64 = 0;
+        for record in records {
+            summary.turns = summary.turns.saturating_add(1);
+            match record.verdict {
+                Ternary::True => summary.true_turns = summary.true_turns.saturating_add(1),
+                Ternary::Unknown => summary.unknown_turns = summary.unknown_turns.saturating_add(1),
+                Ternary::False => summary.false_turns = summary.false_turns.saturating_add(1),
+            }
+            if let Some(net) = record.net_bp {
+                net_sum += i128::from(net);
+                net_count = net_count.saturating_add(1);
+            }
+        }
+        if net_count > 0 {
+            summary.mean_net_bp = Some((net_sum / i128::from(net_count)) as i64);
+        }
+        summary
+    }
+}
+
+/// 单个策略的优势视图。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyAdvantage {
+    pub policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advantage_bp: Option<i64>,
+    pub steps: usize,
+    pub agreed_bp: u32,
+}
+
 /// 信用接线的配置。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CreditFeedConfig {
     /// 回报口径（与 CLI 同一套 basis point 语义）。
     pub spec: ReturnSpec,
@@ -72,7 +133,7 @@ pub struct TurnObservation {
 }
 
 /// 一轮的反事实结论。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnCredit {
     /// 本步裁决；`Unknown` 表示落在噪声带内或样本不足。
     pub verdict: Ternary,
@@ -85,7 +146,7 @@ pub struct TurnCredit {
 }
 
 /// 按轮累积的信用观测器。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreditFeed {
     config: CreditFeedConfig,
     steps: Vec<TraceStep>,
@@ -156,6 +217,52 @@ impl CreditFeed {
 
     pub fn learning(&self) -> PolicyLearning {
         self.learner.learn()
+    }
+
+    /// 当前累计的信用汇总：轮数、裁决分布、平均净优势与逐策略优势。
+    pub fn summary(&self) -> Result<CreditSummary, Error> {
+        let report = estimate_credit(
+            &self.steps,
+            self.config.spec,
+            self.config.model,
+            &self.costs,
+        )?;
+        let mut summary = CreditSummary {
+            turns: self.turns,
+            ..CreditSummary::default()
+        };
+        let mut net_sum: i128 = 0;
+        let mut net_count: u64 = 0;
+        for (index, step) in report.steps.iter().enumerate() {
+            if index % 2 == 1 {
+                // 偶数下标是决策步，奇数是同一轮的结果观测步，不重复计数。
+                continue;
+            }
+            match step.verdict {
+                Ternary::True => summary.true_turns = summary.true_turns.saturating_add(1),
+                Ternary::Unknown => summary.unknown_turns = summary.unknown_turns.saturating_add(1),
+                Ternary::False => summary.false_turns = summary.false_turns.saturating_add(1),
+            }
+            if let Some(net) = step.net_bp {
+                net_sum += i128::from(net);
+                net_count = net_count.saturating_add(1);
+            }
+        }
+        if net_count > 0 {
+            summary.mean_net_bp = Some((net_sum / i128::from(net_count)) as i64);
+        }
+        summary.policies = self
+            .learner
+            .evaluations()
+            .into_iter()
+            .map(|evaluation| PolicyAdvantage {
+                advantage_bp: evaluation.advantage(),
+                steps: evaluation.report.steps,
+                agreed_bp: evaluation.agreement_bp(),
+                policy: evaluation.policy().to_owned(),
+            })
+            .collect();
+        Ok(summary)
     }
 
     /// 观测一轮并返回该轮的裁决；第一步没有历史样本时必然是 `Unknown`。

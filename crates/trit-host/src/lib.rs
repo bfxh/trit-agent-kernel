@@ -811,6 +811,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
     /// 把本轮结局折算成观测；失败只留痕，不打断已经成功的 turn。
     fn observe_credit(
         &mut self,
+        session: &mut Option<&mut SessionLog>,
         pre: Option<&crate::credit_feed::TurnSnapshot>,
         outcome: &TurnOutcome,
     ) {
@@ -824,8 +825,24 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             tokens: outcome.metrics.tokens_total,
             wall_ms: outcome.metrics.elapsed_ms,
         };
-        if let Err(error) = feed.observe(pre, &after) {
-            feed.record_error(error.to_string());
+        match feed.observe(pre, &after) {
+            Ok(Some(turn)) => {
+                let task = pre
+                    .tasks
+                    .first()
+                    .map_or_else(|| outcome.task.clone(), |task| task.task.id.clone());
+                let _ = self.log(
+                    session,
+                    SessionEvent::CreditObserved {
+                        task,
+                        verdict: turn.verdict,
+                        net_bp: turn.net_bp,
+                        band_bp: turn.band_bp,
+                    },
+                );
+            }
+            Ok(None) => {}
+            Err(error) => feed.record_error(error.to_string()),
         }
     }
 
@@ -1568,7 +1585,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                     text: proposal.text.clone(),
                     metrics,
                 };
-                self.observe_credit(credit_input.as_ref(), &outcome);
+                self.observe_credit(&mut session, credit_input.as_ref(), &outcome);
                 return Ok(outcome);
             }
         }
@@ -2161,7 +2178,10 @@ pub use context_tools::{
     AgentContextPlanner, AgentContextTools, CachePressurePolicy, ContextAddRecord,
     ContextReadRecord, ContextReadTools, LowHitPolicy,
 };
-pub use credit_feed::{CreditFeed, CreditFeedConfig, TurnCredit, TurnObservation, TurnSnapshot};
+pub use credit_feed::{
+    CreditFeed, CreditFeedConfig, CreditRecord, CreditSummary, PolicyAdvantage, TurnCredit,
+    TurnObservation, TurnSnapshot,
+};
 pub use diagnostics::{
     DiagnosticsOptions, DiagnosticsReport, JournalDiagnostics, KernelVersions, LiveMcpDiagnostics,
     LiveMcpProbe, ProjectionDiagnostics, SessionDiagnostics, TOOL_CAPABILITIES, ToolCapability,
@@ -2248,8 +2268,8 @@ pub use separation::{
 pub use serve::{Route, ServeConfig, ServeError, ServeHeaders, authorize, route};
 pub use session::{
     GateChainPhase, GateChainRecord, SESSION_SCHEMA, Session, SessionEvent, SessionLog,
-    SessionRecord, SessionState, TurnRecord, TurnResume, recover, recovery_context_for_session,
-    resume_turn,
+    SessionRecord, SessionState, TurnRecord, TurnResume, credit_records_from_records, recover,
+    recovery_context_for_session, resume_turn,
 };
 pub use session_advance::{
     AdvanceDial, AdvanceOptions, AdvanceReport, SESSION_ADVANCE_SCHEMA, advance, plan_from_scan,
