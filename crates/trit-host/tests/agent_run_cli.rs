@@ -1,0 +1,165 @@
+//! `agent-run` 的进程级回归：dry-run 展开任务，`--apply` 真正发一帧到远端。
+
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let mut path = std::env::temp_dir();
+    path.push(format!(
+        "trit-agent-run-{tag}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn write_machines(path: &PathBuf, bind: &str) {
+    let machines = serde_json::json!([{
+        "machine_id": 1,
+        "kernel_epoch": 5,
+        "endpoint": {"url": format!("http://{bind}/run")},
+        "max_agents": 10
+    }]);
+    std::fs::write(path, machines.to_string()).unwrap();
+}
+
+fn write_two_machines(path: &PathBuf) {
+    let machines = serde_json::json!([
+        {
+            "machine_id": 1,
+            "kernel_epoch": 5,
+            "endpoint": {"url": "http://127.0.0.1:1/run"},
+            "max_agents": 2
+        },
+        {
+            "machine_id": 2,
+            "kernel_epoch": 5,
+            "endpoint": {"url": "http://127.0.0.1:2/run"},
+            "max_agents": 2
+        }
+    ]);
+    std::fs::write(path, machines.to_string()).unwrap();
+}
+
+#[test]
+fn dry_run_interleaves_machines_instead_of_filling_the_first_one() {
+    let dir = temp_dir("interleave");
+    let machines = dir.join("machines.json");
+    write_two_machines(&machines);
+    let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("agent-run")
+        .arg("--machines")
+        .arg(&machines)
+        .arg("--count")
+        .arg("4")
+        .output()
+        .expect("spawn agent-run");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    let tasks = report["tasks"].as_array().unwrap();
+    let machine_ids: Vec<u64> = tasks
+        .iter()
+        .map(|task| task["machine_id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(machine_ids, vec![1, 2, 1, 2]);
+}
+
+#[test]
+fn dry_run_expands_tasks_without_contacting_machines() {
+    let dir = temp_dir("dry");
+    let machines = dir.join("machines.json");
+    write_machines(&machines, "127.0.0.1:1");
+    let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("agent-run")
+        .arg("--machines")
+        .arg(&machines)
+        .arg("--count")
+        .arg("3")
+        .arg("--task")
+        .arg("worker")
+        .output()
+        .expect("spawn agent-run");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    assert_eq!(report["dry_run"], true);
+    assert_eq!(report["requested"], 3);
+    let tasks = report["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 3);
+    assert_eq!(tasks[0]["task"], "worker-0001");
+    assert_eq!(tasks[2]["task"], "worker-0003");
+}
+
+#[test]
+fn apply_sends_one_real_subagent_frame() {
+    let dir = temp_dir("apply");
+    let machines = dir.join("machines.json");
+    let mut server = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("remote-echo")
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .arg("--once")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn remote-echo");
+    let stdout = server.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let value: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    let bind = value["bind"].as_str().unwrap().to_string();
+    write_machines(&machines, &bind);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("agent-run")
+        .arg("--machines")
+        .arg(&machines)
+        .arg("--count")
+        .arg("1")
+        .arg("--task")
+        .arg("worker")
+        .arg("--epoch")
+        .arg("5")
+        .arg("--goal")
+        .arg("ship")
+        .arg("--workers")
+        .arg("1")
+        .arg("--apply")
+        .output()
+        .expect("spawn agent-run");
+    let status = server.wait().expect("wait remote-echo");
+    assert!(status.success(), "remote-echo failed: {status}");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    assert_eq!(report["dry_run"], false);
+    assert_eq!(report["requested"], 1);
+    assert_eq!(report["completed"], 1);
+    assert_eq!(report["failed"], 0);
+    let results = report["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["task"], "worker-0001");
+    assert_eq!(results[0]["machine_id"], 1);
+    assert_eq!(results[0]["completed"], true);
+}

@@ -139,6 +139,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     if command == "agent-plan" {
         return run_agent_plan(args);
     }
+    if command == "agent-run" {
+        return run_agent_run(args);
+    }
     if command == "plan-exec" {
         return run_plan_exec(args);
     }
@@ -1782,6 +1785,11 @@ fn usage() {
          agent-plan: trit-host agent-plan --machines <machines.json> --count N\n\
          reads [{{\"machine_id\":1,\"kernel_epoch\":0,\"endpoint\":{{\"url\":\"https://...\"}},\"max_agents\":512}}]\n\
          and prints how many agents go to each remote machine; bearer tokens are never printed.\n\
+         agent-run: trit-host agent-run --machines <machines.json> --count N [--task <id>] [--epoch N]\n\
+         [--goal <text>] [--workers N] [--apply]\n\
+         dry-run prints the per-machine task list; --apply sends one subagent frame per agent to\n\
+         the planned remote endpoints and reports each response. The same trit-host kernel must\n\
+         be running on those endpoints.\n\
          tools: trit-host tools [--mcp-config <json>] [--compact]\n\
          lists built-in tools; with --mcp-config starts MCP servers and lists external tools\n\
          (server/tool/description/read_only_hint) without entering the tool loop.\n\
@@ -5357,6 +5365,228 @@ fn run_agent_plan(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
         "machines": plans,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+/// `agent-run --machines <machines.json> --count N [--task <id>] [--epoch N]
+///   [--goal <text>] [--workers N] [--apply]`
+///
+/// 默认只做 dry-run：把容量计划展开成每台机器的任务清单。加 `--apply` 后按
+/// `MachineDirectory` 的计划，把每个 agent 作为一个 subagent 帧 POST 到对应端点。
+/// 远程机必须跑同一版本的 `trit-host`（`remote-echo` / `remote-exec` / `serve`）。
+fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut machines_path: Option<PathBuf> = None;
+    let mut count: Option<usize> = None;
+    let mut base_task = String::from("agent");
+    let mut epoch: u64 = 1;
+    let mut goal = String::from("remote agent");
+    let mut workers = 8usize;
+    let mut apply = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--machines" => machines_path = Some(PathBuf::from(next(&mut args, "--machines")?)),
+            "--count" => count = Some(next(&mut args, "--count")?.parse()?),
+            "--task" => base_task = next(&mut args, "--task")?,
+            "--epoch" => epoch = next(&mut args, "--epoch")?.parse()?,
+            "--goal" => goal = next(&mut args, "--goal")?,
+            "--workers" => workers = next(&mut args, "--workers")?.parse()?,
+            "--apply" => apply = true,
+            other => return Err(fail(format!("unknown agent-run argument: {other}"))),
+        }
+    }
+    let machines_path = machines_path.ok_or_else(|| fail("agent-run requires --machines"))?;
+    let count = count.ok_or_else(|| fail("agent-run requires --count"))?;
+    if base_task.trim().is_empty() {
+        return Err(fail("--task must not be blank"));
+    }
+    if epoch == 0 {
+        return Err(fail("--epoch must be positive"));
+    }
+    let workers = workers.clamp(1, MAX_SUBAGENT_WORKERS);
+    let text = std::fs::read_to_string(&machines_path)?;
+    let machines: Vec<trit_host::RemoteMachine> = serde_json::from_str(&text)
+        .map_err(|error| fail(format!("agent-run machines JSON: {error}")))?;
+    let mut directory = trit_host::MachineDirectory::new(machines)
+        .map_err(|error| fail(format!("agent-run: {error}")))?;
+    let plans = directory
+        .plan(count)
+        .map_err(|error| fail(format!("agent-run: {error}")))?;
+
+    // 先按机器记录数量，再跨机交替展开：任务名按实际派发顺序递增，
+    // worker 不会先把第一台机器打满。
+    let mut per_machine: Vec<(u16, trit_orch::RemoteEndpoint, usize)> = Vec::new();
+    for plan in &plans {
+        let endpoint = directory
+            .endpoint(plan.machine_id)
+            .ok_or_else(|| fail(format!("machine {} has no endpoint", plan.machine_id)))?
+            .clone();
+        per_machine.push((plan.machine_id, endpoint, plan.count));
+    }
+    let max_tasks = per_machine
+        .iter()
+        .map(|(_, _, count)| *count)
+        .max()
+        .unwrap_or(0);
+    let mut assignments: Vec<(u16, String, trit_orch::RemoteEndpoint)> = Vec::with_capacity(count);
+    let mut sequence = 0usize;
+    for index in 0..max_tasks {
+        for (machine_id, endpoint, machine_count) in &per_machine {
+            if index < *machine_count {
+                sequence += 1;
+                assignments.push((
+                    *machine_id,
+                    format!("{base_task}-{sequence:04}"),
+                    endpoint.clone(),
+                ));
+            }
+        }
+    }
+
+    if !apply {
+        let preview: Vec<_> = assignments
+            .iter()
+            .map(|(machine_id, task, _)| {
+                serde_json::json!({ "machine_id": machine_id, "task": task })
+            })
+            .collect();
+        let report = serde_json::json!({
+            "dry_run": true,
+            "requested": count,
+            "total_capacity": directory.total_capacity(),
+            "total_allocated": directory.total_allocated(),
+            "available": directory.available(),
+            "machines": plans,
+            "tasks": preview,
+        });
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    // 截断 goal，和 remote_request_for 的 capsule 预算保持一致。
+    let mut goal = goal;
+    if goal.chars().count() > 256 {
+        goal = goal.chars().take(256).collect();
+    }
+    let capsule = trit_orch::ContextCapsule::inherit(
+        vec![trit_orch::CapsuleEntry {
+            key: "goal".into(),
+            value: goal,
+        }],
+        &["goal"],
+        512,
+    )
+    .map_err(|error| fail(format!("agent-run goal: {error}")))?;
+
+    let total = assignments.len();
+    let queue = std::sync::Arc::new(std::sync::Mutex::new(
+        assignments
+            .into_iter()
+            .collect::<std::collections::VecDeque<_>>(),
+    ));
+    let results = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut handles = Vec::new();
+    for _ in 0..workers.min(total) {
+        let queue = std::sync::Arc::clone(&queue);
+        let results = std::sync::Arc::clone(&results);
+        let capsule = capsule.clone();
+        handles.push(std::thread::spawn(move || {
+            loop {
+                let next = match queue.lock() {
+                    Ok(mut queue) => queue.pop_front(),
+                    Err(_) => None,
+                };
+                let Some((machine_id, task, endpoint)) = next else {
+                    break;
+                };
+                let profile = trit_orch::SubagentProfile {
+                    name: format!("{task}@m{machine_id:04}"),
+                    access: trit_orch::AccessMode::ReadOnly,
+                    write_roots: Vec::new(),
+                    tools: vec!["read_file".into()],
+                    max_tokens: 4096,
+                };
+                let request = trit_orch::SubagentRequest {
+                    task: task.clone(),
+                    epoch,
+                    capsule: capsule.clone(),
+                    profile,
+                };
+                let value = match trit_host::run_remote_subagent_reply(&endpoint, &request) {
+                    Ok(reply) => {
+                        let completed =
+                            matches!(reply.result.status, trit_orch::DelegationStatus::Completed);
+                        serde_json::json!({
+                            "machine_id": machine_id,
+                            "task": task,
+                            "completed": completed,
+                            "status": reply.result.status,
+                            "digest": reply.result.digest,
+                            "tokens": reply.result.tokens,
+                            "model": reply.model,
+                            "usage": reply.usage,
+                            "content_bytes": reply.content.len(),
+                            "lease_lost": reply.lease_lost,
+                            "deadline_exceeded": reply.deadline_exceeded,
+                        })
+                    }
+                    Err(error) => serde_json::json!({
+                        "machine_id": machine_id,
+                        "task": task,
+                        "completed": false,
+                        "error": error.to_string(),
+                    }),
+                };
+                if let Ok(mut results) = results.lock() {
+                    results.push(value);
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        if handle.join().is_err() {
+            return Err(fail("agent-run worker panicked"));
+        }
+    }
+    let mut results = std::sync::Arc::try_unwrap(results)
+        .map_err(|_| fail("agent-run results still shared"))?
+        .into_inner()
+        .map_err(|_| fail("agent-run results poisoned"))?;
+    results.sort_by(|left, right| {
+        let left = (
+            left["machine_id"].as_u64(),
+            left["task"].as_str().unwrap_or_default(),
+        );
+        let right = (
+            right["machine_id"].as_u64(),
+            right["task"].as_str().unwrap_or_default(),
+        );
+        left.cmp(&right)
+    });
+    let completed = results
+        .iter()
+        .filter(|value| value["completed"].as_bool() == Some(true))
+        .count();
+    // 一次性命令：所有请求结束后归还计划占用的容量，避免目录状态悬空。
+    for plan in &plans {
+        directory
+            .release(plan.machine_id, plan.count)
+            .map_err(|error| fail(format!("agent-run release: {error}")))?;
+    }
+    let report = serde_json::json!({
+        "dry_run": false,
+        "requested": count,
+        "completed": completed,
+        "failed": total - completed,
+        "total_capacity": directory.total_capacity(),
+        "available": directory.available(),
+        "results": results,
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    if completed != total {
+        return Err(fail(format!(
+            "agent-run: {completed}/{total} remote agents completed"
+        )));
+    }
     Ok(())
 }
 

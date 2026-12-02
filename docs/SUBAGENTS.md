@@ -125,8 +125,9 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   给每台远程机分配独立机器号；不同机器的同序号节点不会撞 ID。`MachineDirectory` 用同一套
   `machine_id` 管理远程机清单与容量：`agent-plan --machines <machines.json> --count N` 会按
   `max_agents` 把 N 个 agent 均分到各机器，总容量不足时整批失败，不输出半份计划；计划只
-  带 endpoint URL，不打印 bearer token。容量分配是纯策略层，实际 HTTP 派发仍由
-  `remote_fleet` / `session-fleet-remote` 完成。
+  带 endpoint URL，不打印 bearer token 或 URL userinfo。`agent-run` 默认 dry-run 展开每台
+  机器的任务清单；加 `--apply` 后按同一份计划把每个 agent 作为一帧 POST 到对应端点，
+  远程机必须跑同一版本的 `trit-host`（`remote-echo` / `remote-exec` / `serve`）。
 - **规模上限（可调）**：默认 `max_depth=8`、`max_children=1024`、`max_batch=4096`、
   `max_agents=65536`、事件缓冲 16384。`with_limits` / `with_agent_limit` /
   `with_batch_limit` / `with_event_limit` 可按机器内存和配额改；`SpawnBatch.count` 就是
@@ -152,9 +153,10 @@ println!("{}", tree.node(id).expect("just spawned").handle());
 ## 4.6 迁移边界
 
 `session_migration` 目前是 bundle + 纯计划，`remote_subagent` 是 HTTP 远程帧；两者都不是
-SSH / WiFi 迁移。跨机执行走 `remote_fleet`：同一 `trit-host` 版本的远程端点按 subagent 帧
-接收任务，`MachineDirectory` 只决定每台机器分多少 agent。把运行中的 `AgentRegistry` 整棵
-树搬到另一台机器仍未接线；需要同一套 workspace bundle 和显式凭据，不能靠复制内存对象。
+SSH / WiFi 迁移。跨机执行走 `remote_fleet` / `agent-run --apply`：同一 `trit-host` 版本的
+远程端点按 subagent 帧接收任务，`MachineDirectory` 决定每台机器分多少 agent。把运行中的
+`AgentRegistry` 整棵树搬到另一台机器仍未接线；需要同一套 workspace bundle 和显式凭据，
+不能靠复制内存对象。
 
 ## 5. 检查
 
