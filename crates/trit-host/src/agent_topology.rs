@@ -2,8 +2,9 @@
 //!
 //! 解决的问题不是“再写一套调度”，而是给已经存在的子智能体进程补上四件事：
 //!
-//! 1. **身份**：32 位机器 ID + 人类别名。别名是主键，ID 是协议里的稳定句柄；
-//!    列表永远同时显示 `alias#hex`，避免用户对着 32 位数字猜“这是谁”。
+//! 1. **身份**：64 位全局句柄（machine_id + kernel_epoch + local_seq）+ 人类别名。
+//!    别名是主键，ID 是协议里的稳定句柄；单机显示 `alias#hex`，跨机显示
+//!    `alias@m0001#hex`，避免用户对着长数字猜“这是谁”。
 //! 2. **层级**：父/子、深度上限、单父并发子数上限；嵌套只在运行时展开，不写进
 //!    静态计划。
 //! 3. **能力边界**：弱档默认只读、禁止改代码、禁止安全扫描；模型默认跟随主模型，
@@ -30,14 +31,21 @@ use crate::ReasoningEffort;
 pub const MIN_FREE_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
 /// 每个新子智能体的额外预留；默认 0，宿主可按模型/工具规模调高。
 pub const DEFAULT_PER_AGENT_MEMORY_RESERVE_BYTES: u64 = 0;
-/// 默认最大嵌套深度：root 为 0，最深子智能体为 3。
-pub const MAX_AGENT_DEPTH: u32 = 3;
-/// 默认单父并发子智能体上限。
-pub const MAX_AGENT_CHILDREN: usize = 8;
-/// 一次批量 spawn 的硬上限，防止命令行里一个数字就开出几千个节点。
-pub const MAX_SPAWN_BATCH: usize = 32;
+/// 默认最大嵌套深度：root 为 0。深嵌套不是常态，仍可用 `with_limits` 调整。
+pub const MAX_AGENT_DEPTH: u32 = 8;
+/// 默认单父并发子智能体上限。上千个 worker 可以挂在同一个主节点下。
+pub const MAX_AGENT_CHILDREN: usize = 1024;
+/// 一次批量 spawn 的默认上限；可用 `with_batch_limit` 调整。
+pub const MAX_SPAWN_BATCH: usize = 4096;
+/// 单机注册表默认节点上限；跨机总量由调度器按配额分配。
+pub const MAX_AGENTS: usize = 65_536;
 /// 事件环形缓冲的默认上限；超过后丢最旧事件，避免事件日志无限涨内存。
-pub const MAX_AGENT_EVENTS: usize = 1024;
+pub const MAX_AGENT_EVENTS: usize = 16_384;
+
+/// 64 位 ID 的位布局：高 16 位机器号，中 16 位内核代，低 32 位本机序号。
+pub const MACHINE_ID_BITS: u32 = 16;
+pub const KERNEL_EPOCH_BITS: u32 = 16;
+pub const LOCAL_SEQUENCE_BITS: u32 = 32;
 
 /// 拓扑层错误。全部 fail closed，不把未知选择器猜成某个 agent。
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -89,66 +97,102 @@ pub enum AgentTopologyError {
     MemoryLow { available: u64, required: u64 },
     #[error("model provider/model must not be blank")]
     BlankModel,
-    #[error("selector {selector:?} is not a valid 32-bit agent id")]
+    #[error("selector {selector:?} is not a valid 64-bit agent id")]
     InvalidAgentId { selector: String },
+    #[error("agent id space exhausted for this machine/epoch")]
+    AgentIdSpaceExhausted,
+    #[error("registry already has {current} agents, max {max}")]
+    AgentLimit { current: usize, max: usize },
     #[error("agent event message must not be blank")]
     BlankEvent,
 }
 
-/// 32 位机器 ID；JSON 中按 8 位十六进制字符串读写。
+/// 64 位全局 ID：`machine_id(16) | kernel_epoch(16) | local_seq(32)`。
 ///
-/// 单独看 32 位数字很难映射到名字，所以对外展示永远用
-/// [`AgentNode::handle`]：`alias#hex`。`AgentId` 只给协议和日志用。
+/// 32 位只够单机哈希句柄；跨机时没有命名空间，不同机器会撞号。这里把机器号
+/// 和内核代编进高位，单机仍可用 32 位序号，千级/万级节点不需要额外映射表。
+/// JSON 中按 16 位十六进制字符串读写；对外展示用 [`AgentNode::handle`]。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct AgentId(u32);
+pub struct AgentId(u64);
 
 impl AgentId {
-    pub const fn from_raw(value: u32) -> Self {
+    const MACHINE_SHIFT: u32 = 48;
+    const EPOCH_SHIFT: u32 = 32;
+    const SEQUENCE_MASK: u64 = 0xffff_ffff;
+
+    pub const fn from_raw(value: u64) -> Self {
         Self(value)
     }
 
-    pub const fn raw(self) -> u32 {
+    pub const fn from_parts(machine_id: u16, kernel_epoch: u16, sequence: u32) -> Self {
+        Self(
+            ((machine_id as u64) << Self::MACHINE_SHIFT)
+                | ((kernel_epoch as u64) << Self::EPOCH_SHIFT)
+                | (sequence as u64),
+        )
+    }
+
+    pub const fn raw(self) -> u64 {
         self.0
     }
 
-    pub fn hex(self) -> String {
-        format!("{:08x}", self.0)
+    pub const fn machine_id(self) -> u16 {
+        (self.0 >> Self::MACHINE_SHIFT) as u16
     }
 
-    /// 解析 `#1a2b3c4d`、`0x1a2b3c4d` 或 1..=8 位十六进制；纯数字也接受十进制。
-    /// 选择器是否允许前缀匹配由 [`AgentRegistry::resolve`] 决定，不在这里放宽。
-    pub fn parse(value: &str) -> Result<Self, AgentTopologyError> {
+    pub const fn kernel_epoch(self) -> u16 {
+        (self.0 >> Self::EPOCH_SHIFT) as u16
+    }
+
+    pub const fn sequence(self) -> u32 {
+        (self.0 & Self::SEQUENCE_MASK) as u32
+    }
+
+    pub fn hex(self) -> String {
+        format!("{:016x}", self.0)
+    }
+
+    /// 单机内短句柄：只取低 32 位序号，便于日志和 UI 复制。
+    pub fn short_hex(self) -> String {
+        format!("{:08x}", self.sequence())
+    }
+
+    /// 强制按十六进制解析 `#hex` / `0xhex` / 纯 hex；JSON 序列化后的句柄走这里，
+    /// 不会把 `0000000000000010` 误当十进制 10。
+    pub fn parse_hex(value: &str) -> Result<Self, AgentTopologyError> {
         let value = value.trim();
-        let (value, hex_prefixed) = if let Some(value) = value.strip_prefix('#') {
-            (value, true)
-        } else if let Some(value) = value.strip_prefix("0x") {
-            (value, true)
-        } else {
-            (value, false)
-        };
-        if value.is_empty() {
+        let value = value
+            .strip_prefix('#')
+            .or_else(|| value.strip_prefix("0x"))
+            .unwrap_or(value);
+        if value.is_empty() || value.len() > 16 || !value.chars().all(|ch| ch.is_ascii_hexdigit()) {
             return Err(AgentTopologyError::InvalidAgentId {
                 selector: value.to_owned(),
             });
         }
-        if !hex_prefixed && value.chars().all(|ch| ch.is_ascii_digit()) {
-            let raw: u32 = value
+        let raw =
+            u64::from_str_radix(value, 16).map_err(|_| AgentTopologyError::InvalidAgentId {
+                selector: value.to_owned(),
+            })?;
+        Ok(Self(raw))
+    }
+
+    /// 选择器解析：`#hex` / `0xhex` 强制十六进制；纯数字接受十进制；其余按十六进制。
+    /// 选择器是否允许前缀匹配由 [`AgentRegistry::resolve`] 决定，不在这里放宽。
+    pub fn parse(value: &str) -> Result<Self, AgentTopologyError> {
+        let value = value.trim();
+        if value.starts_with('#') || value.starts_with("0x") {
+            return Self::parse_hex(value);
+        }
+        if !value.is_empty() && value.chars().all(|ch| ch.is_ascii_digit()) {
+            let raw: u64 = value
                 .parse()
                 .map_err(|_| AgentTopologyError::InvalidAgentId {
                     selector: value.to_owned(),
                 })?;
             return Ok(Self(raw));
         }
-        if value.len() > 8 || !value.chars().all(|ch| ch.is_ascii_hexdigit()) {
-            return Err(AgentTopologyError::InvalidAgentId {
-                selector: value.to_owned(),
-            });
-        }
-        let raw =
-            u32::from_str_radix(value, 16).map_err(|_| AgentTopologyError::InvalidAgentId {
-                selector: value.to_owned(),
-            })?;
-        Ok(Self(raw))
+        Self::parse_hex(value)
     }
 }
 
@@ -171,15 +215,16 @@ impl<'de> Deserialize<'de> for AgentId {
             type Value = AgentId;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an 8-digit hex agent id")
+                formatter.write_str("a 16-digit hex agent id")
             }
 
             fn visit_str<E: de::Error>(self, value: &str) -> Result<AgentId, E> {
-                AgentId::parse(value).map_err(E::custom)
+                // JSON 里我们只写 16 位 hex；不要按十进制解释。
+                AgentId::parse_hex(value).map_err(E::custom)
             }
 
             fn visit_u64<E: de::Error>(self, value: u64) -> Result<AgentId, E> {
-                Ok(AgentId::from_raw(value as u32))
+                Ok(AgentId::from_raw(value))
             }
         }
         deserializer.deserialize_any(IdVisitor)
@@ -522,9 +567,24 @@ pub struct AgentNode {
 }
 
 impl AgentNode {
-    /// 对外展示的唯一推荐形式：`alias#hex`。
+    /// 单机展示形式：`alias#16hex`。别名仍是主键，ID 只用于协议和日志。
     pub fn handle(&self) -> String {
         format!("{}#{}", self.alias, self.id.hex())
+    }
+
+    /// 跨机展示形式：`alias@m0001#16hex`，机器号来自 ID 高位。
+    pub fn qualified_handle(&self) -> String {
+        format!(
+            "{}@m{:04x}#{}",
+            self.alias,
+            self.id.machine_id(),
+            self.id.hex()
+        )
+    }
+
+    /// 日志/UI 短形式：`alias#8hex`，只在同一 machine+epoch 内唯一。
+    pub fn short_handle(&self) -> String {
+        format!("{}#{}", self.alias, self.id.short_hex())
     }
 
     pub fn is_active(&self) -> bool {
@@ -679,23 +739,42 @@ pub struct AgentRegistry {
     main: AgentId,
     lineage: ModelLineage,
     memory: MemoryPolicy,
+    machine_id: u16,
+    kernel_epoch: u16,
     max_depth: u32,
     max_children: usize,
+    max_agents: usize,
+    max_batch: usize,
     max_events: usize,
     next_seq: u64,
+    next_agent_seq: u32,
     events: VecDeque<AgentEvent>,
     next_event: u64,
 }
 
 impl AgentRegistry {
     /// 建一棵只有一个主智能体的树。主节点可写整个 workspace；子节点默认只读。
+    ///
+    /// 这是单机默认命名空间（machine_id=0, epoch=0）。跨机部署用
+    /// [`AgentRegistry::new_in_namespace`] 给每台机器分配唯一 machine_id。
     pub fn new(
         main_alias: impl Into<String>,
         main_model: ModelBinding,
     ) -> Result<Self, AgentTopologyError> {
+        Self::new_in_namespace(main_alias, main_model, 0, 0)
+    }
+
+    /// 建一棵带全局命名空间的树：`machine_id` 区分远程机，`kernel_epoch` 区分
+    /// 同一台机器上的内核重启/换代，低 32 位是本机序号。
+    pub fn new_in_namespace(
+        main_alias: impl Into<String>,
+        main_model: ModelBinding,
+        machine_id: u16,
+        kernel_epoch: u16,
+    ) -> Result<Self, AgentTopologyError> {
         let alias = normalize_alias(main_alias.into())?;
         main_model.validate()?;
-        let main = AgentId::from_raw(derive_id(None, &alias));
+        let main = AgentId::from_parts(machine_id, kernel_epoch, 0);
         let mut aliases = BTreeMap::new();
         aliases.insert(alias.to_lowercase(), main);
         let node = AgentNode {
@@ -728,10 +807,15 @@ impl AgentRegistry {
             main,
             lineage: ModelLineage::new(main_model),
             memory: MemoryPolicy::default(),
+            machine_id,
+            kernel_epoch,
             max_depth: MAX_AGENT_DEPTH,
             max_children: MAX_AGENT_CHILDREN,
+            max_agents: MAX_AGENTS,
+            max_batch: MAX_SPAWN_BATCH,
             max_events: MAX_AGENT_EVENTS,
             next_seq: 1,
+            next_agent_seq: 1,
             events: VecDeque::new(),
             next_event: 1,
         };
@@ -745,6 +829,24 @@ impl AgentRegistry {
         self
     }
 
+    /// 调单机节点上限。上千个 worker 需要这个值大于实际节点数。
+    pub fn with_agent_limit(mut self, max_agents: usize) -> Self {
+        self.max_agents = max_agents.max(2);
+        self
+    }
+
+    /// 调单次批量 spawn 上限；`SpawnBatch.count` 不能超过它。
+    pub fn with_batch_limit(mut self, max_batch: usize) -> Self {
+        self.max_batch = max_batch.max(1);
+        self
+    }
+
+    /// 调事件缓冲上限；高并发时按需放大，避免进度事件把 spawn 事件挤掉。
+    pub fn with_event_limit(mut self, max_events: usize) -> Self {
+        self.max_events = max_events.max(1);
+        self
+    }
+
     pub fn with_memory_policy(mut self, memory: MemoryPolicy) -> Self {
         self.memory = memory;
         self
@@ -752,6 +854,18 @@ impl AgentRegistry {
 
     pub fn main_id(&self) -> AgentId {
         self.main
+    }
+
+    pub fn machine_id(&self) -> u16 {
+        self.machine_id
+    }
+
+    pub fn kernel_epoch(&self) -> u16 {
+        self.kernel_epoch
+    }
+
+    pub fn max_agents(&self) -> usize {
+        self.max_agents
     }
 
     pub fn memory_policy(&self) -> &MemoryPolicy {
@@ -800,22 +914,19 @@ impl AgentRegistry {
         if let Ok(id) = self.resolve_alias(selector) {
             return Ok(id);
         }
-        // `alias#hex` 是 UI 里推荐展示的 handle，也允许直接粘贴回来。
-        if let Some((alias, id)) = selector.split_once('#')
+        // `alias#hex` / `alias#8hex` 是 UI 里推荐展示的 handle，允许直接粘贴回来。
+        if let Some((alias, id_part)) = selector.split_once('#')
             && !alias.is_empty()
-            && let Ok(id) = AgentId::parse(id)
-            && self
-                .resolve_alias(alias)
-                .is_ok_and(|resolved| resolved == id)
+            && let Ok(resolved) = self.resolve_alias(alias)
+            && let Some(node) = self.nodes.get(&resolved)
+            && (AgentId::parse_hex(id_part).is_ok_and(|id| id == resolved)
+                || node.id.short_hex().eq_ignore_ascii_case(id_part))
         {
-            return Ok(id);
+            return Ok(resolved);
         }
-        let id_part = selector.strip_prefix('#').unwrap_or(selector);
-        if selector.starts_with('#')
-            || selector.starts_with("0x")
-            || (id_part.len() == 8 && id_part.chars().all(|ch| ch.is_ascii_hexdigit()))
-        {
-            if let Ok(id) = AgentId::parse(id_part)
+        // 带 `#` / `0x` 的写法强制走十六进制，避免 `#123` 被当十进制。
+        if selector.starts_with('#') || selector.starts_with("0x") {
+            if let Ok(id) = AgentId::parse_hex(selector)
                 && self.nodes.contains_key(&id)
             {
                 return Ok(id);
@@ -828,12 +939,23 @@ impl AgentRegistry {
                 return Ok(id);
             }
         }
-        let hex = selector.strip_prefix('#').unwrap_or(selector);
+        let hex = selector
+            .strip_prefix('#')
+            .or_else(|| selector.strip_prefix("0x"))
+            .unwrap_or(selector);
         if hex.len() >= 4 && hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            if let Ok(id) = AgentId::parse_hex(hex)
+                && self.nodes.contains_key(&id)
+            {
+                return Ok(id);
+            }
             let candidates: Vec<AgentId> = self
                 .nodes
                 .keys()
-                .filter(|id| id.hex().starts_with(&hex.to_ascii_lowercase()))
+                .filter(|id| {
+                    id.hex().starts_with(&hex.to_ascii_lowercase())
+                        || id.short_hex().starts_with(&hex.to_ascii_lowercase())
+                })
                 .copied()
                 .collect();
             match candidates.as_slice() {
@@ -884,10 +1006,10 @@ impl AgentRegistry {
         batch: &SpawnBatch,
         available_memory: Option<u64>,
     ) -> Result<Vec<AgentId>, AgentTopologyError> {
-        if batch.count == 0 || batch.count > MAX_SPAWN_BATCH {
+        if batch.count == 0 || batch.count > self.max_batch {
             return Err(AgentTopologyError::BatchTooLarge {
                 count: batch.count,
-                max: MAX_SPAWN_BATCH,
+                max: self.max_batch,
             });
         }
         self.memory.check(available_memory, batch.count)?;
@@ -912,6 +1034,12 @@ impl AgentRegistry {
         parent: AgentId,
         request: &SpawnRequest,
     ) -> Result<AgentId, AgentTopologyError> {
+        if self.nodes.len() >= self.max_agents {
+            return Err(AgentTopologyError::AgentLimit {
+                current: self.nodes.len(),
+                max: self.max_agents,
+            });
+        }
         let parent_node =
             self.nodes
                 .get(&parent)
@@ -966,7 +1094,7 @@ impl AgentRegistry {
         self.check_sibling_scope(parent, &request.permissions)?;
         let model = self.lineage.child(request.tier, &request.model);
         model.binding.validate()?;
-        let id = self.allocate_id(parent, &alias);
+        let id = self.allocate_id()?;
         let node = AgentNode {
             id,
             alias: alias.clone(),
@@ -990,14 +1118,17 @@ impl AgentRegistry {
         Ok(id)
     }
 
-    fn allocate_id(&self, parent: AgentId, alias: &str) -> AgentId {
-        let mut raw = derive_id(Some(parent), alias);
+    fn allocate_id(&mut self) -> Result<AgentId, AgentTopologyError> {
         loop {
-            let id = AgentId::from_raw(raw);
+            let sequence = self.next_agent_seq;
+            self.next_agent_seq = self
+                .next_agent_seq
+                .checked_add(1)
+                .ok_or(AgentTopologyError::AgentIdSpaceExhausted)?;
+            let id = AgentId::from_parts(self.machine_id, self.kernel_epoch, sequence);
             if !self.nodes.contains_key(&id) {
-                return id;
+                return Ok(id);
             }
-            raw = raw.wrapping_add(1);
         }
     }
 
@@ -1352,19 +1483,6 @@ fn scopes_overlap(left: Option<&str>, right: Option<&str>) -> bool {
         || right.strip_prefix(&format!("{left}/")).is_some()
 }
 
-fn derive_id(parent: Option<AgentId>, alias: &str) -> u32 {
-    let mut hash = 0x811c9dc5u32;
-    if let Some(parent) = parent {
-        hash ^= parent.raw();
-        hash = hash.wrapping_mul(0x01000193);
-    }
-    for byte in alias.to_lowercase().bytes() {
-        hash ^= u32::from(byte);
-        hash = hash.wrapping_mul(0x01000193);
-    }
-    if hash == 0 { 1 } else { hash }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1396,18 +1514,103 @@ mod tests {
         let node = registry.node(ui).unwrap();
         assert_eq!(node.alias, "UI");
         assert_eq!(node.handle(), format!("UI#{}", node.id.hex()));
-        assert_eq!(node.id.raw() & 0xffff_ffff, node.id.raw());
+        assert_eq!(node.id.machine_id(), 0);
+        assert_eq!(node.id.kernel_epoch(), 0);
+        assert_eq!(node.id.sequence(), 1);
 
         assert_eq!(registry.resolve("ui").unwrap(), ui);
         assert_eq!(registry.resolve("@UI").unwrap(), ui);
         assert_eq!(registry.resolve(&node.id.to_string()).unwrap(), ui);
         assert_eq!(registry.resolve(&node.id.hex()).unwrap(), ui);
+        assert_eq!(registry.resolve(&node.short_handle()).unwrap(), ui);
         assert_eq!(
-            registry.resolve(&node.id.hex()[..4]).unwrap(),
+            registry.resolve(&node.id.short_hex()[4..]).unwrap(),
             ui,
-            "4-char hex prefix is the minimum"
+            "4-char short-hex prefix is the minimum"
         );
         assert!(registry.resolve("nobody").is_err());
+    }
+
+    #[test]
+    fn agent_id_encodes_machine_epoch_and_sequence() {
+        let id = AgentId::from_parts(0x1234, 0xabcd, 0xdead_beef);
+        assert_eq!(id.hex(), "1234abcddeadbeef");
+        assert_eq!(id.short_hex(), "deadbeef");
+        assert_eq!(id.machine_id(), 0x1234);
+        assert_eq!(id.kernel_epoch(), 0xabcd);
+        assert_eq!(id.sequence(), 0xdead_beef);
+        assert_eq!(AgentId::parse("#1234abcddeadbeef").unwrap(), id);
+        assert_eq!(AgentId::parse("0x1234abcddeadbeef").unwrap(), id);
+        assert_eq!(
+            AgentId::parse(&id.raw().to_string()).unwrap(),
+            id,
+            "plain decimal is accepted"
+        );
+        assert!(AgentId::parse("#1234abcddeadbeef00").is_err());
+        assert_eq!(AgentId::parse("0000000000000010").unwrap().raw(), 10);
+        assert_eq!(
+            AgentId::parse_hex("0000000000000010").unwrap(),
+            AgentId::from_raw(0x10)
+        );
+        assert_eq!(serde_json::to_string(&id).unwrap(), "\"1234abcddeadbeef\"");
+        assert_eq!(
+            serde_json::from_str::<AgentId>("\"0000000000000010\"").unwrap(),
+            AgentId::from_raw(0x10)
+        );
+    }
+
+    #[test]
+    fn namespace_keeps_remote_machines_disjoint() {
+        let a = AgentRegistry::new_in_namespace("main", model(), 1, 2).unwrap();
+        let b = AgentRegistry::new_in_namespace("main", model(), 2, 2).unwrap();
+        assert_ne!(a.main_id(), b.main_id());
+        assert_eq!(a.main_id().machine_id(), 1);
+        assert_eq!(a.main_id().kernel_epoch(), 2);
+        assert_eq!(
+            a.node(a.main_id()).unwrap().qualified_handle(),
+            "main@m0001#0001000200000000"
+        );
+        assert_eq!(
+            b.node(b.main_id()).unwrap().qualified_handle(),
+            "main@m0002#0002000200000000"
+        );
+    }
+
+    #[test]
+    fn thousand_workers_fit_and_batch_count_is_adjustable() {
+        let mut registry = AgentRegistry::new("main", model())
+            .unwrap()
+            .with_agent_limit(2048);
+        let main = registry.main_id();
+        let batch = SpawnBatch {
+            count: 1000,
+            request: child("worker"),
+        };
+        let ids = registry
+            .spawn_many(main, &batch, Some(MIN_FREE_MEMORY_BYTES + 1024 * 1024))
+            .unwrap();
+        assert_eq!(ids.len(), 1000);
+        assert_eq!(registry.active_count(), 1001);
+        assert_eq!(registry.node(ids[0]).unwrap().alias, "worker-01");
+        assert_eq!(registry.node(ids[999]).unwrap().alias, "worker-1000");
+        assert_eq!(registry.node(ids[999]).unwrap().id.sequence(), 1000);
+        assert!(registry.can_spawn_child(main));
+    }
+
+    #[test]
+    fn agent_limit_fails_closed_before_exceeding_quota() {
+        let mut registry = AgentRegistry::new("main", model())
+            .unwrap()
+            .with_agent_limit(2);
+        let main = registry.main_id();
+        spawn(&mut registry, main, child("first"));
+        let error = registry
+            .spawn(main, &child("second"), memory())
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AgentTopologyError::AgentLimit { current: 2, max: 2 }
+        ));
     }
 
     #[test]

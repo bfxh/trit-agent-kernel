@@ -46,7 +46,7 @@ trit-host subagent-fanout --workspace <dir> --agents codex,claude-code \
 ]
 ```
 
-- `--workers` 控制并行数；任务按 `--agents` 轮转或按任务里的 `agent` 指定。
+- `--workers` 控制并行数，范围 1..=1024；任务按 `--agents` 轮转或按任务里的 `agent` 指定。
 - `--depth` 是剩余嵌套层数，默认从 `TRIT_SUBAGENT_DEPTH` 读，缺省 1；实际执行时每个子进程
   会拿到 `TRIT_SUBAGENT_DEPTH = depth - 1`，因此子智能体还能继续往下开，直到 0 拒绝。
 - `--min-free-memory-mb` 默认 1024；实际执行前读系统可用内存，低于该值或读数未知都失败关闭。
@@ -84,8 +84,8 @@ trit-host subagent-fanout --workspace <dir> --agents codex,claude-code \
 
 ## 4. 嵌套与安全边界
 
-- 子智能体可以再派生子智能体；最大深度 3（`--depth` 或 `TRIT_SUBAGENT_DEPTH`），超过直接拒绝。
-- 每层 fanout 把剩余深度减一后写进子进程环境：父 `depth=3` → 子 `TRIT_SUBAGENT_DEPTH=2`；
+- 子智能体可以再派生子智能体；最大深度默认 8（`--depth` 或 `TRIT_SUBAGENT_DEPTH`），超过直接拒绝。
+- 每层 fanout 把剩余深度减一后写进子进程环境：父 `depth=8` → 子 `TRIT_SUBAGENT_DEPTH=7`；
   到 `0` 时子进程直接拒绝，不再往下开。
 - 子进程默认清空继承环境（`child_env::sanitize_with`），只额外传入
   `TRIT_SUBAGENT_DEPTH` / `TRIT_AGENT_ALIAS` / `TRIT_AGENT_TIER` 这三个运行时字段；
@@ -116,9 +116,18 @@ println!("{}", tree.node(id).expect("just spawned").handle());
 // ui-worker#1a2b3c4d
 ```
 
-- **ID 与别名**：`AgentId` 是 32 位句柄，JSON 按 8 位十六进制读写；对外展示统一为
-  `alias#hex`。解析顺序是精确别名 / `@alias` → `#hex` / `0xhex` → 十进制 → 8 位 hex →
-  至少 4 位 hex 前缀；前缀有歧义时列出全部 `alias#id` 候选，不猜。
+- **ID 与别名**：`AgentId` 是 64 位全局句柄，布局是 `machine_id(16) | kernel_epoch(16) |
+  local_seq(32)`；JSON 按 16 位十六进制读写。单机展示 `alias#16hex`，跨机展示
+  `alias@m0001#16hex`，短句柄 `alias#8hex` 只用于同机日志。解析顺序是精确别名 /
+  `@alias` → `#hex` / `0xhex` → 十进制 → 至少 4 位完整或短 hex 前缀；前缀有歧义时列出
+  全部候选，不猜。
+- **跨机命名**：`AgentRegistry::new_in_namespace(alias, model, machine_id, kernel_epoch)`
+  给每台远程机分配独立机器号；不同机器的同序号节点不会撞 ID。机器号只解决命名，
+  真正的远程分发/迁移仍未接。
+- **规模上限（可调）**：默认 `max_depth=8`、`max_children=1024`、`max_batch=4096`、
+  `max_agents=65536`、事件缓冲 16384。`with_limits` / `with_agent_limit` /
+  `with_batch_limit` / `with_event_limit` 可按机器内存和配额改；`SpawnBatch.count` 就是
+  “一次开多少个”的分配数量。
 - **批量 spawn**：`SpawnBatch { count, request }` 对应命令行的“前面数字”；别名自动编号
   `worker-01`、`worker-02`。批次先整体检查内存，再克隆树逐个插入，全部成功才提交。
 - **模型谱系**：`ModelLineage` 有 `main` / `weak` / `interaction` 三个位；主模型变更只影响

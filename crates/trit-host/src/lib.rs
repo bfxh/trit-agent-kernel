@@ -2079,9 +2079,9 @@ pub mod tools;
 pub use agent_topology::{
     AgentEvent, AgentEventKind, AgentId, AgentLifecycle, AgentNode, AgentPermissions,
     AgentRegistry, AgentTaskKind, AgentTier, AgentTopologyError, MAX_AGENT_CHILDREN,
-    MAX_AGENT_DEPTH, MAX_AGENT_EVENTS, MAX_SPAWN_BATCH, MIN_FREE_MEMORY_BYTES, MemoryPermit,
-    MemoryPolicy, ModelBinding, ModelLineage, ModelSelection, ModelSnapshot, ModelSource,
-    SpawnBatch, SpawnRequest, SystemMemory,
+    MAX_AGENT_DEPTH, MAX_AGENT_EVENTS, MAX_AGENTS, MAX_SPAWN_BATCH, MIN_FREE_MEMORY_BYTES,
+    MemoryPermit, MemoryPolicy, ModelBinding, ModelLineage, ModelSelection, ModelSnapshot,
+    ModelSource, SpawnBatch, SpawnRequest, SystemMemory,
 };
 pub use trit_orch::{RemoteNode, SelectionPressure};
 

@@ -5069,7 +5069,9 @@ fn plan_exec_model(
 /// `ReadWrite` → 直接用 `LocalTools` 且 `allow_write = true`。响应状态只有
 /// `judgment.is_complete()` 为 true 时才是 `Completed`。
 /// 子智能体最大嵌套深度：超过即拒绝，避免递归无限派发。
-const MAX_SUBAGENT_DEPTH: u32 = 3;
+const MAX_SUBAGENT_DEPTH: u32 = 8;
+/// 单次 fanout 的最大并发 worker；总任务数仍由 tasks 数组长度决定。
+const MAX_SUBAGENT_WORKERS: usize = 1024;
 
 /// `subagent-fanout --workspace <dir> --agents codex,claude-code [--tasks <json|->]
 ///   [--workers N] [--depth N] [--min-free-memory-mb N] [--timeout-ms N] [--dry-run]`
@@ -5112,7 +5114,7 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
         return Err(fail("--min-free-memory-mb must be positive"));
     }
     // 并发上限：避免一个 --workers 参数就开上千线程。
-    let workers = workers.clamp(1, 32);
+    let workers = workers.clamp(1, MAX_SUBAGENT_WORKERS);
     let specs: Vec<_> = agents
         .split(',')
         .map(str::trim)
