@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use trit_host::{
-    RemotePlanConfig, run_remote_plan, run_remote_subagent, run_remote_subagent_reply_scoped,
+    RemoteAgentState, RemotePlanConfig, fetch_remote_agent_snapshot, run_remote_plan,
+    run_remote_subagent, run_remote_subagent_reply_scoped,
 };
 use trit_orch::{
     AccessMode, CancelToken, CapsuleEntry, ContextCapsule, Plan, RemoteEndpoint, RemoteNode,
-    SubagentProfile, SubagentRequest, Task, TaskSpec,
+    SubagentIdentity, SubagentProfile, SubagentRequest, Task, TaskSpec,
 };
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -295,5 +296,44 @@ fn remote_plan_dispatches_to_a_real_executor() {
     );
 
     let _ = std::fs::remove_dir_all(&workspace);
+    let _ = std::fs::remove_dir_all(&scripts);
+}
+
+#[test]
+fn remote_exec_registers_identity_and_marks_completed() {
+    let root = temp_dir("identity-root");
+    let scripts = temp_dir("identity-scripts");
+    let base = script(&scripts);
+    std::fs::copy(&base, scripts.join("t1.json")).unwrap();
+    let node = spawn_task_exec(&root, &scripts.join("{task}.json"), false);
+    let endpoint = RemoteEndpoint {
+        url: format!("{}/run", node.base),
+        auth_token: None,
+        timeout_secs: 30,
+    };
+    let mut request = request_for(&task("t1"));
+    request.identity = Some(SubagentIdentity {
+        agent_id: "0001000b00000001".into(),
+        parent_id: None,
+        depth: 1,
+        tier: "strong".into(),
+    });
+
+    // 真实 subagent-run 执行：写文件 + 差分证据判定，不是 echo。
+    let result = run_remote_subagent(&endpoint, &request).unwrap();
+    assert!(result.reusable(), "{:?}", result.status);
+    assert_eq!(
+        std::fs::read_to_string(root.join("t1").join("a.txt")).unwrap(),
+        "hello-remote"
+    );
+
+    let snapshot = fetch_remote_agent_snapshot(&endpoint).unwrap();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].agent_id, "0001000b00000001");
+    assert_eq!(snapshot[0].state, RemoteAgentState::Completed);
+    assert_eq!(snapshot[0].task, "t1");
+
+    drop(node);
+    let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&scripts);
 }
