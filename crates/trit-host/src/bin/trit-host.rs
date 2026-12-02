@@ -1793,7 +1793,7 @@ fn usage() {
          and prints how many agents go to each remote machine; bearer tokens are never printed.\n\
          agent-run: trit-host agent-run --machines <machines.json> --count N [--task <id>] [--epoch N]\n\
          [--goal <text>] [--workers N] [--parent-id <hex>] [--depth N] [--tier main|strong|weak|interaction]\n\
-         [--apply] [--verify]\n\
+         [--apply] [--verify] [--results-dir <dir>]\n\
          dry-run prints the per-machine task list; --apply sends one subagent frame per agent to\n\
          the planned remote endpoints and reports each response. --verify additionally reads the\n\
          remote /agents/page snapshot page by page and fails if any dispatched agent_id is missing\n\
@@ -5522,6 +5522,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     let mut depth: u32 = 1;
     let mut tier = String::from("strong");
     let mut verify = false;
+    let mut results_dir: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--machines" => machines_path = Some(PathBuf::from(next(&mut args, "--machines")?)),
@@ -5534,6 +5535,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             "--depth" => depth = next(&mut args, "--depth")?.parse()?,
             "--tier" => tier = next(&mut args, "--tier")?,
             "--verify" => verify = true,
+            "--results-dir" => results_dir = Some(PathBuf::from(next(&mut args, "--results-dir")?)),
             "--apply" => apply = true,
             other => return Err(fail(format!("unknown agent-run argument: {other}"))),
         }
@@ -5559,6 +5561,13 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     }
     if verify && !apply {
         return Err(fail("--verify requires --apply"));
+    }
+    if results_dir.is_some() && !apply {
+        return Err(fail("--results-dir requires --apply"));
+    }
+    if let Some(dir) = &results_dir {
+        std::fs::create_dir_all(dir)
+            .map_err(|error| fail(format!("create --results-dir {}: {error}", dir.display())))?;
     }
     let workers = workers.clamp(1, MAX_SUBAGENT_WORKERS);
     let text = std::fs::read_to_string(&machines_path)?;
@@ -5786,6 +5795,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         let queue = std::sync::Arc::clone(&queue);
         let results = std::sync::Arc::clone(&results);
         let capsule = capsule.clone();
+        let results_dir = results_dir.clone();
         handles.push(std::thread::spawn(move || {
             loop {
                 let next = match queue.lock() {
@@ -5821,7 +5831,10 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                     Ok(reply) => {
                         let completed =
                             matches!(reply.result.status, trit_orch::DelegationStatus::Completed);
-                        serde_json::json!({
+                        let persisted = results_dir.as_deref().map(|dir| {
+                            persist_agent_result(dir, machine_id, &task, &agent_id, &reply)
+                        });
+                        let mut value = serde_json::json!({
                             "machine_id": machine_id,
                             "task": task,
                             "agent_id": agent_id,
@@ -5834,15 +5847,26 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                             "content_bytes": reply.content.len(),
                             "lease_lost": reply.lease_lost,
                             "deadline_exceeded": reply.deadline_exceeded,
+                        });
+                        if let Some(Err(error)) = persisted {
+                            value["persist_error"] = serde_json::Value::String(error.to_string());
+                        }
+                        value
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        if let Some(dir) = results_dir.as_deref() {
+                            let _ =
+                                persist_agent_error(dir, machine_id, &task, &agent_id, &message);
+                        }
+                        serde_json::json!({
+                            "machine_id": machine_id,
+                            "task": task,
+                            "agent_id": agent_id,
+                            "completed": false,
+                            "error": message,
                         })
                     }
-                    Err(error) => serde_json::json!({
-                        "machine_id": machine_id,
-                        "task": task,
-                        "agent_id": agent_id,
-                        "completed": false,
-                        "error": error.to_string(),
-                    }),
                 };
                 if let Ok(mut results) = results.lock() {
                     results.push(value);
@@ -5873,6 +5897,10 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     let completed = results
         .iter()
         .filter(|value| value["completed"].as_bool() == Some(true))
+        .count();
+    let persist_errors = results
+        .iter()
+        .filter(|value| value.get("persist_error").is_some())
         .count();
     let mut verified = 0usize;
     if verify {
@@ -5907,15 +5935,82 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         "total_capacity": directory.total_capacity(),
         "available": directory.available(),
         "quotas": quotas,
+        "results_dir": results_dir.as_ref().map(|path| path.display().to_string()),
+        "persist_errors": persist_errors,
         "results": results,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
+    if persist_errors > 0 {
+        return Err(fail(format!(
+            "agent-run: {persist_errors} result(s) could not be written to --results-dir"
+        )));
+    }
     if completed != total {
         return Err(fail(format!(
             "agent-run: {completed}/{total} remote agents completed"
         )));
     }
     Ok(())
+}
+
+/// 主机侧结果落盘：`<results-dir>/<agent_id>/result.json` + `content.bin`。
+///
+/// 先写内容，最后写 `result.json` 作为提交标记；目录名只使用 16 位十六进制 agent_id，
+/// 不接受任务名里的路径片段。远程回包已经携带完整内容，因此主机不需要再向子机拉结果。
+fn persist_agent_result(
+    root: &Path,
+    machine_id: u16,
+    task: &str,
+    agent_id: &str,
+    reply: &trit_host::RemoteReply,
+) -> std::io::Result<()> {
+    let dir = root.join(agent_id);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("content.bin"), &reply.content)?;
+    let value = serde_json::json!({
+        "schema": "trit.agent-result.v1",
+        "machine_id": machine_id,
+        "task": task,
+        "agent_id": agent_id,
+        "status": reply.result.status,
+        "digest": reply.result.digest,
+        "tokens": reply.result.tokens,
+        "model": reply.model,
+        "usage": reply.usage,
+        "content_bytes": reply.content.len(),
+        "content_path": "content.bin",
+        "lease_lost": reply.lease_lost,
+        "deadline_exceeded": reply.deadline_exceeded,
+    });
+    write_result_json(&dir.join("result.json"), &value)
+}
+
+fn persist_agent_error(
+    root: &Path,
+    machine_id: u16,
+    task: &str,
+    agent_id: &str,
+    error: &str,
+) -> std::io::Result<()> {
+    let dir = root.join(agent_id);
+    std::fs::create_dir_all(&dir)?;
+    let value = serde_json::json!({
+        "schema": "trit.agent-result.v1",
+        "machine_id": machine_id,
+        "task": task,
+        "agent_id": agent_id,
+        "completed": false,
+        "error": error,
+    });
+    write_result_json(&dir.join("result.json"), &value)
+}
+
+fn write_result_json(path: &Path, value: &serde_json::Value) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
 }
 
 fn run_subagent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {

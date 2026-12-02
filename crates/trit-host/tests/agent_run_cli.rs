@@ -519,3 +519,57 @@ fn read_bind(server: &mut std::process::Child) -> String {
     let value: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
     value["bind"].as_str().unwrap().to_string()
 }
+
+#[test]
+fn apply_results_dir_writes_result_and_content() {
+    let dir = temp_dir("results");
+    let machines = dir.join("machines.json");
+    let results = dir.join("results");
+    let mut server = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("remote-echo")
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn remote-echo");
+    let bind = read_bind(&mut server);
+    write_machines(&machines, &bind);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("agent-run")
+        .arg("--machines")
+        .arg(&machines)
+        .arg("--count")
+        .arg("1")
+        .arg("--task")
+        .arg("persisted")
+        .arg("--epoch")
+        .arg("5")
+        .arg("--apply")
+        .arg("--results-dir")
+        .arg(&results)
+        .output()
+        .expect("spawn agent-run");
+    let _ = server.kill();
+    let _ = server.wait();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    assert_eq!(report["persist_errors"], 0);
+    let agent_id = report["results"][0]["agent_id"].as_str().unwrap();
+    let agent_dir = results.join(agent_id);
+    let content = std::fs::read(agent_dir.join("content.bin")).unwrap();
+    assert_eq!(content, b"remote echo persisted-0001@5");
+    let result: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(agent_dir.join("result.json")).unwrap())
+            .unwrap();
+    assert_eq!(result["schema"], "trit.agent-result.v1");
+    assert_eq!(result["task"], "persisted-0001");
+    assert_eq!(result["agent_id"], agent_id);
+    assert_eq!(result["content_bytes"], 28);
+}
