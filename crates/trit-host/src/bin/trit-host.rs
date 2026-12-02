@@ -145,6 +145,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     if command == "agent-list" {
         return run_agent_list(args);
     }
+    if command == "agent-sync" {
+        return run_agent_sync(args);
+    }
     if command == "plan-exec" {
         return run_plan_exec(args);
     }
@@ -1802,6 +1805,11 @@ fn usage() {
          agent-list: trit-host agent-list --endpoint <url> [--token <token>] [--timeout N]\n\
          [--offset N] [--limit N] [--state running|completed|failed|aborted|deferred]\n\
          reads one page of the remote /agents/page snapshot and prints {{total, offset, limit, records}}.\n\
+         agent-sync: trit-host agent-sync --machines <machines.json> [--out <path>]\n\
+         reads every machine's /agents/page and /agents/quota, validates that each agent_id\n\
+         belongs to its machine, and prints one global snapshot {{schema, total, active, records, machines}}.\n\
+         A machine that fails is reported in machines[*] with ok=false; the other machines still\n\
+         contribute records. This is the main computer's read-only cross-machine view.\n\
          tools: trit-host tools [--mcp-config <json>] [--compact]\n\
          lists built-in tools; with --mcp-config starts MCP servers and lists external tools\n\
          (server/tool/description/read_only_hint) without entering the tool loop.\n\
@@ -5398,39 +5406,6 @@ fn run_agent_plan(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
     Ok(())
 }
 
-/// `agent-list` 使用的页大小；也是 `agent-run` 分批读取远端快照的步长。
-const AGENT_PAGE_FETCH_LIMIT: usize = 1000;
-
-/// 逐页读取 `/agents/page`，拼出完整快照。`agent-run` 的 seed/verify 用它，
-/// 避免一次接收几十 MB 的单体 `GET /agents` 响应。
-fn fetch_all_agent_records(
-    endpoint: &trit_orch::RemoteEndpoint,
-) -> Result<Vec<trit_host::RemoteAgentRecord>, String> {
-    fetch_all_agent_records_with_limit(endpoint, AGENT_PAGE_FETCH_LIMIT)
-}
-
-fn fetch_all_agent_records_with_limit(
-    endpoint: &trit_orch::RemoteEndpoint,
-    page_limit: usize,
-) -> Result<Vec<trit_host::RemoteAgentRecord>, String> {
-    let mut offset = 0usize;
-    let mut records = Vec::new();
-    loop {
-        let page = trit_host::fetch_remote_agent_page(endpoint, offset, page_limit, None)
-            .map_err(|error| error.to_string())?;
-        let total = page.total;
-        if page.records.is_empty() {
-            break;
-        }
-        offset += page.records.len();
-        records.extend(page.records);
-        if records.len() >= total {
-            break;
-        }
-    }
-    Ok(records)
-}
-
 fn parse_agent_state(value: &str) -> Result<trit_host::RemoteAgentState, Box<dyn Error>> {
     match value {
         "running" => Ok(trit_host::RemoteAgentState::Running),
@@ -5485,6 +5460,45 @@ fn run_agent_list(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
     let page = trit_host::fetch_remote_agent_page(&endpoint, offset, limit, state)
         .map_err(|error| fail(format!("agent-list: {error}")))?;
     println!("{}", serde_json::to_string_pretty(&page)?);
+    Ok(())
+}
+
+/// `agent-sync --machines <machines.json> [--out <path>]`
+///
+/// 主计算机的只读聚合：按机器逐页读 `/agents/page`，再读 `/agents/quota`，
+/// 校验每条 `agent_id` 的 machine_id/epoch 与来源机器一致，最后输出一张全局表。
+/// 单机失败不会抹掉其他机器的记录，失败原因留在 `machines[*].error`。
+fn run_agent_sync(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut machines_path: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--machines" => machines_path = Some(PathBuf::from(next(&mut args, "--machines")?)),
+            "--out" => out = Some(PathBuf::from(next(&mut args, "--out")?)),
+            other => return Err(fail(format!("unknown agent-sync argument: {other}"))),
+        }
+    }
+    let machines_path = machines_path.ok_or_else(|| fail("agent-sync requires --machines"))?;
+    let text = std::fs::read_to_string(&machines_path)?;
+    let machines: Vec<trit_host::RemoteMachine> = serde_json::from_str(&text)
+        .map_err(|error| fail(format!("agent-sync machines JSON: {error}")))?;
+    // 复用目录校验：重复 machine_id、非法 endpoint 在这里就失败，而不是等聚合到一半。
+    trit_host::MachineDirectory::new(machines.clone())
+        .map_err(|error| fail(format!("agent-sync: {error}")))?;
+    let snapshot = trit_host::sync_agent_fleet(&machines)
+        .map_err(|error| fail(format!("agent-sync: {error}")))?;
+    let json = serde_json::to_string_pretty(&snapshot)?;
+    if let Some(path) = out {
+        std::fs::write(&path, format!("{json}\n"))?;
+        eprintln!(
+            "agent-sync: wrote {} records from {} machines to {}",
+            snapshot.total,
+            snapshot.machines.len(),
+            path.display()
+        );
+    } else {
+        println!("{json}");
+    }
     Ok(())
 }
 
@@ -5557,12 +5571,13 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     // agent-run 又从 local_seq=1 开始撞旧记录。dry-run 不联网，保持从 1 预览。
     if apply {
         for machine in &machines {
-            let snapshot = fetch_all_agent_records(&machine.endpoint).map_err(|error| {
-                fail(format!(
-                    "agent-run seed machine m{:04}: {error}",
-                    machine.machine_id
-                ))
-            })?;
+            let snapshot =
+                trit_host::fetch_all_agent_records(&machine.endpoint).map_err(|error| {
+                    fail(format!(
+                        "agent-run seed machine m{:04}: {error}",
+                        machine.machine_id
+                    ))
+                })?;
             let mut next_seq = 1u64;
             for record in &snapshot {
                 let id = trit_host::AgentId::parse_hex(&record.agent_id).map_err(|error| {
@@ -5862,7 +5877,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     let mut verified = 0usize;
     if verify {
         for (machine_id, endpoint, ids) in &expected {
-            let snapshot = fetch_all_agent_records(endpoint).map_err(|error| {
+            let snapshot = trit_host::fetch_all_agent_records(endpoint).map_err(|error| {
                 fail(format!(
                     "agent-run verify machine m{machine_id:04}: {error}"
                 ))
@@ -6047,70 +6062,6 @@ mod tests {
         let catalog = load_context_catalog(&path).unwrap();
         assert_eq!(catalog.len(), 1);
         let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn fetch_all_agent_records_walks_multiple_pages() {
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut buffer = [0_u8; 1024];
-                let read = stream.read(&mut buffer).unwrap();
-                let request = String::from_utf8_lossy(&buffer[..read]);
-                let target = request.split_whitespace().nth(1).unwrap();
-                let offset: usize = target
-                    .split("offset=")
-                    .nth(1)
-                    .unwrap()
-                    .split('&')
-                    .next()
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                let records: Vec<serde_json::Value> = (offset..(offset + 2).min(3))
-                    .map(|index| {
-                        serde_json::json!({
-                            "agent_id": format!("0001000d0000000{}", index + 1),
-                            "parent_id": null,
-                            "depth": 1,
-                            "tier": "strong",
-                            "task": format!("t{index}"),
-                            "parent_external": false,
-                            "state": "completed",
-                        })
-                    })
-                    .collect();
-                let body = serde_json::to_vec(&serde_json::json!({
-                    "total": 3,
-                    "offset": offset,
-                    "limit": 2,
-                    "records": records,
-                }))
-                .unwrap();
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                )
-                .unwrap();
-                stream.write_all(&body).unwrap();
-            }
-        });
-        let endpoint = trit_orch::RemoteEndpoint {
-            url: format!("http://{address}/run"),
-            auth_token: None,
-            timeout_secs: 5,
-        };
-        let records = fetch_all_agent_records_with_limit(&endpoint, 2).unwrap();
-        server.join().unwrap();
-        assert_eq!(records.len(), 3);
-        assert_eq!(records[0].agent_id, "0001000d00000001");
-        assert_eq!(records[2].agent_id, "0001000d00000003");
     }
 
     #[test]

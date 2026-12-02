@@ -144,6 +144,13 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   逐台分页读取快照，发现任何一个已派发的 `agent_id` 不在远端树里就失败，而不是只看 HTTP 200。`GET /agents/quota` 返回同一张表的
   `records / max_records / active / max_active`，用于派发前核对真实配额。分页目前仍在服务端扫描
   整棵 `BTreeMap`，只是减少单次响应体积；十万级记录还需要状态索引。
+- **主计算机全局视图**：主计算机用 `agent-sync --machines <machines.json> [--out <path>]`
+  逐台读取 `/agents/page` 和 `/agents/quota`，合并成
+  `{schema: "trit.agent-sync.v1", total, active, records, machines}`。每条记录带来源
+  `machine_id / kernel_epoch`，并用 `agent_id` 的高位校验它确实属于这台机器；发现跨机重复 ID
+  或机器/epoch 不匹配就拒绝，不做静默改名。单台机器失败不会抹掉其他机器的记录，失败原因留在
+  `machines[*].error`，`ok=false`；调用方可以据此提示“部分视图”。这是只读视图，不派发、不改
+  远端状态；任务结果和工作区文件还没有并进这张表，见 4.6 的同步边界。
 - **活跃配额**：远端机的 `RemoteServerConfig::max_agents`（`remote-echo` / `remote-exec`
   的 `--max-agents N`）是同时 `running` 的 agent 上限；新身份超过上限直接 400，
   已有身份重试或终态重试不占新名额。请求正常结束落 `completed`，失败落 `failed`，提前断开
@@ -213,6 +220,7 @@ SSH / WiFi 迁移。跨机执行走 `remote_fleet` / `agent-run --apply`：同�
 cargo test -p trit-host --lib remote_agent_tree
 cargo test -p trit-host --test remote_subagent echo_server_registers_identity_in_shared_tree
 cargo test -p trit-host --test agent_run_cli apply_verify_reads_remote_agent_tree
+cargo test -p trit-host --test agent_run_cli agent_sync_merges_identity_and_quota_from_two_machines
 cargo test -p trit-host --lib subagent_cli
 cargo test -p trit-orch --lib subagent
 trit-host subagent-fanout --dry-run --agents codex,claude-code --tasks tasks.json

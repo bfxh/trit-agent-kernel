@@ -1994,6 +1994,7 @@ pub fn run_headless_with_policy<M: Model>(
 }
 
 pub mod agent_fleet;
+pub mod agent_sync;
 pub mod agent_topology;
 #[cfg(windows)]
 pub mod appcontainer;
@@ -2080,6 +2081,11 @@ pub mod tool_policy;
 pub mod tools;
 pub use agent_fleet::{
     AgentFleetError, MachineDirectory, MachinePlan, RemoteMachine, default_machine_agents,
+};
+pub use agent_sync::{
+    AGENT_SYNC_PAGE_LIMIT, AGENT_SYNC_SCHEMA, AgentSyncError, GlobalAgentRecord,
+    GlobalAgentSnapshot, MachineAgentSync, count_global_states, fetch_all_agent_records,
+    fetch_all_agent_records_with_limit, sync_agent_fleet,
 };
 pub use agent_topology::{
     AgentEvent, AgentEventKind, AgentId, AgentLifecycle, AgentNode, AgentPermissions,

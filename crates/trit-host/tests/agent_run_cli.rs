@@ -414,3 +414,108 @@ fn apply_rejects_batch_before_dispatch_when_remote_quota_is_smaller() {
         "no partial report should be printed on quota failure"
     );
 }
+
+#[test]
+fn agent_sync_merges_identity_and_quota_from_two_machines() {
+    let dir = temp_dir("sync");
+    let machines = dir.join("machines.json");
+    let out = dir.join("global.json");
+    let mut server_one = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("remote-echo")
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn first remote-echo");
+    let mut server_two = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("remote-echo")
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn second remote-echo");
+    let bind_one = read_bind(&mut server_one);
+    let bind_two = read_bind(&mut server_two);
+    let fleet = serde_json::json!([
+        {
+            "machine_id": 1,
+            "kernel_epoch": 5,
+            "endpoint": {"url": format!("http://{bind_one}/run")},
+            "max_agents": 10
+        },
+        {
+            "machine_id": 2,
+            "kernel_epoch": 5,
+            "endpoint": {"url": format!("http://{bind_two}/run")},
+            "max_agents": 10
+        }
+    ]);
+    std::fs::write(&machines, fleet.to_string()).unwrap();
+
+    let run = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("agent-run")
+        .arg("--machines")
+        .arg(&machines)
+        .arg("--count")
+        .arg("4")
+        .arg("--task")
+        .arg("sync")
+        .arg("--epoch")
+        .arg("5")
+        .arg("--workers")
+        .arg("2")
+        .arg("--apply")
+        .output()
+        .expect("spawn agent-run");
+    assert!(
+        run.status.success(),
+        "agent-run stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let sync = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("agent-sync")
+        .arg("--machines")
+        .arg(&machines)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .expect("spawn agent-sync");
+    let _ = server_one.kill();
+    let _ = server_two.kill();
+    let _ = server_one.wait();
+    let _ = server_two.wait();
+    assert!(
+        sync.status.success(),
+        "agent-sync stderr: {}",
+        String::from_utf8_lossy(&sync.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(report["schema"], "trit.agent-sync.v1");
+    assert_eq!(report["total"], 4);
+    assert_eq!(report["active"], 0);
+    assert_eq!(report["machines"].as_array().unwrap().len(), 2);
+    for machine in report["machines"].as_array().unwrap() {
+        assert_eq!(machine["ok"], true);
+        assert_eq!(machine["record_count"], 2);
+        assert_eq!(machine["quota"]["max_active"], 65536);
+    }
+    let records = report["records"].as_array().unwrap();
+    assert_eq!(records.len(), 4);
+    assert_eq!(records[0]["record"]["agent_id"], "0001000500000001");
+    assert_eq!(records[1]["record"]["agent_id"], "0001000500000002");
+    assert_eq!(records[2]["record"]["agent_id"], "0002000500000001");
+    assert_eq!(records[3]["record"]["agent_id"], "0002000500000002");
+}
+
+fn read_bind(server: &mut std::process::Child) -> String {
+    let stdout = server.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let value: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    value["bind"].as_str().unwrap().to_string()
+}
