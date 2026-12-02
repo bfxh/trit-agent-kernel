@@ -1,0 +1,281 @@
+//! 远端 agent 树的轻量注册表。
+//!
+//! `remote_serve` 每收到一帧带 `identity` 的请求，就在共享注册表里登记节点：
+//!
+//! - `agent_id` 不能重复；同一 ID 完全相同的重试是幂等的，父/深度/任务不同则冲突；
+//! - 如果 `parent_id` 已经在本机注册，子节点深度必须等于父节点深度 + 1；
+//! - 父节点不在本机时按“外部父节点”接受，支持父节点在另一台机器上的跨机树；
+//! - 节点数有上限，超过后拒绝，避免远端被无界身份帧撑爆内存。
+//!
+//! 这里只记录身份结构，不执行任务，也不决定生命周期；真正执行仍由
+//! `remote_serve` 的 Echo/Exec 路径完成。
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+use thiserror::Error;
+
+use trit_orch::SubagentIdentity;
+
+/// 默认最多保留多少个远端 agent 身份；和单机 `MAX_AGENTS` 对齐。
+pub const MAX_REMOTE_AGENT_RECORDS: usize = 65_536;
+
+/// 一个远端 agent 的注册记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemoteAgentRecord {
+    pub agent_id: String,
+    pub parent_id: Option<String>,
+    pub depth: u32,
+    pub tier: String,
+    /// 该身份对应的任务 ID；同一 agent_id 重试必须一致。
+    pub task: String,
+    /// 父节点不在本机注册表里（通常在其他机器上）。
+    pub parent_external: bool,
+    /// 注册状态；当前只有 `registered`，执行状态由上层另记。
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RemoteAgentTreeError {
+    #[error("agent {agent_id} is already registered with a different identity")]
+    Conflict { agent_id: String },
+    #[error(
+        "agent {agent_id} depth {depth} does not match parent {parent_id} depth {parent_depth}"
+    )]
+    ParentDepthMismatch {
+        agent_id: String,
+        parent_id: String,
+        depth: u32,
+        parent_depth: u32,
+    },
+    #[error("remote agent tree is full ({max} records)")]
+    Capacity { max: usize },
+    #[error("agent depth must be at least 1")]
+    ZeroDepth,
+    #[error(
+        "agent {agent_id} references parent {parent_id} on the same machine, but it is not registered"
+    )]
+    UnknownLocalParent { agent_id: String, parent_id: String },
+}
+
+/// 线程安全由调用方（`RemoteServer` 的 `Mutex`）提供；本类型只做纯策略。
+#[derive(Debug, Clone)]
+pub struct RemoteAgentTree {
+    nodes: BTreeMap<String, RemoteAgentRecord>,
+    max_records: usize,
+}
+
+impl RemoteAgentTree {
+    pub fn new(max_records: usize) -> Self {
+        Self {
+            nodes: BTreeMap::new(),
+            max_records: max_records.max(1),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn snapshot(&self) -> Vec<RemoteAgentRecord> {
+        self.nodes.values().cloned().collect()
+    }
+
+    pub fn record(&self, agent_id: &str) -> Option<&RemoteAgentRecord> {
+        self.nodes.get(agent_id)
+    }
+
+    /// 登记一个身份；同 ID 同内容重复登记是幂等的，不覆盖已有记录。
+    pub fn register(
+        &mut self,
+        identity: &SubagentIdentity,
+        task: &str,
+    ) -> Result<(), RemoteAgentTreeError> {
+        if identity.depth == 0 {
+            return Err(RemoteAgentTreeError::ZeroDepth);
+        }
+        if let Some(existing) = self.nodes.get(&identity.agent_id) {
+            let same = existing.parent_id == identity.parent_id
+                && existing.depth == identity.depth
+                && existing.tier == identity.tier
+                && existing.task == task;
+            return if same {
+                Ok(())
+            } else {
+                Err(RemoteAgentTreeError::Conflict {
+                    agent_id: identity.agent_id.clone(),
+                })
+            };
+        }
+
+        let mut parent_external = false;
+        if let Some(parent_id) = identity.parent_id.as_deref() {
+            match self.nodes.get(parent_id) {
+                Some(parent) => {
+                    let expected = parent.depth.saturating_add(1);
+                    if identity.depth != expected {
+                        return Err(RemoteAgentTreeError::ParentDepthMismatch {
+                            agent_id: identity.agent_id.clone(),
+                            parent_id: parent_id.to_owned(),
+                            depth: identity.depth,
+                            parent_depth: parent.depth,
+                        });
+                    }
+                }
+                None => {
+                    // 父子同属一台机器时，父节点必须已经在本机注册；否则就是 ID 写错
+                    // 或父节点漏发。只有跨 machine_id 才允许外部父节点。
+                    if same_machine(&identity.agent_id, parent_id) {
+                        return Err(RemoteAgentTreeError::UnknownLocalParent {
+                            agent_id: identity.agent_id.clone(),
+                            parent_id: parent_id.to_owned(),
+                        });
+                    }
+                    parent_external = true;
+                }
+            }
+        }
+
+        if self.nodes.len() >= self.max_records {
+            return Err(RemoteAgentTreeError::Capacity {
+                max: self.max_records,
+            });
+        }
+        self.nodes.insert(
+            identity.agent_id.clone(),
+            RemoteAgentRecord {
+                agent_id: identity.agent_id.clone(),
+                parent_id: identity.parent_id.clone(),
+                depth: identity.depth,
+                tier: identity.tier.clone(),
+                task: task.to_owned(),
+                parent_external,
+                state: "registered".into(),
+            },
+        );
+        Ok(())
+    }
+}
+
+fn same_machine(left: &str, right: &str) -> bool {
+    match (left.get(..4), right.get(..4)) {
+        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity(agent_id: &str, parent_id: Option<&str>, depth: u32) -> SubagentIdentity {
+        SubagentIdentity {
+            agent_id: agent_id.into(),
+            parent_id: parent_id.map(Into::into),
+            depth,
+            tier: "strong".into(),
+        }
+    }
+
+    #[test]
+    fn parent_and_child_register_with_depth_check() {
+        let mut tree = RemoteAgentTree::new(10);
+        tree.register(&identity("0001000500000001", None, 1), "t1")
+            .unwrap();
+        tree.register(
+            &identity("0001000500000002", Some("0001000500000001"), 2),
+            "t2",
+        )
+        .unwrap();
+        assert_eq!(tree.len(), 2);
+        let child = tree.record("0001000500000002").unwrap();
+        assert_eq!(child.parent_id.as_deref(), Some("0001000500000001"));
+        assert_eq!(child.depth, 2);
+        assert!(!child.parent_external);
+    }
+
+    #[test]
+    fn unknown_parent_is_external_and_depth_is_not_checked() {
+        let mut tree = RemoteAgentTree::new(10);
+        tree.register(
+            &identity("0002000500000001", Some("0001000500000099"), 3),
+            "t1",
+        )
+        .unwrap();
+        let record = tree.record("0002000500000001").unwrap();
+        assert!(record.parent_external);
+        assert_eq!(record.parent_id.as_deref(), Some("0001000500000099"));
+        assert_eq!(record.depth, 3);
+    }
+
+    #[test]
+    fn unknown_parent_on_same_machine_is_rejected() {
+        let mut tree = RemoteAgentTree::new(10);
+        let error = tree
+            .register(
+                &identity("0001000500000002", Some("0001000500000099"), 2),
+                "t1",
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            RemoteAgentTreeError::UnknownLocalParent { .. }
+        ));
+        assert!(tree.is_empty());
+    }
+
+    #[test]
+    fn existing_parent_rejects_wrong_depth() {
+        let mut tree = RemoteAgentTree::new(10);
+        tree.register(&identity("0001000500000001", None, 1), "t1")
+            .unwrap();
+        let error = tree
+            .register(
+                &identity("0001000500000002", Some("0001000500000001"), 3),
+                "t2",
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            RemoteAgentTreeError::ParentDepthMismatch {
+                parent_depth: 1,
+                depth: 3,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn duplicate_identity_is_idempotent_but_conflicts_are_rejected() {
+        let mut tree = RemoteAgentTree::new(10);
+        tree.register(&identity("0001000500000001", None, 1), "t1")
+            .unwrap();
+        tree.register(&identity("0001000500000001", None, 1), "t1")
+            .unwrap();
+        let error = tree
+            .register(&identity("0001000500000001", None, 1), "other")
+            .unwrap_err();
+        assert!(matches!(error, RemoteAgentTreeError::Conflict { .. }));
+    }
+
+    #[test]
+    fn zero_depth_and_capacity_fail_closed() {
+        let mut tree = RemoteAgentTree::new(1);
+        let error = tree
+            .register(&identity("0001000500000001", None, 0), "t1")
+            .unwrap_err();
+        assert!(matches!(error, RemoteAgentTreeError::ZeroDepth));
+
+        tree.register(&identity("0001000500000002", None, 1), "t2")
+            .unwrap();
+        let error = tree
+            .register(&identity("0001000500000003", None, 1), "t3")
+            .unwrap_err();
+        assert!(matches!(error, RemoteAgentTreeError::Capacity { max: 1 }));
+        assert_eq!(tree.len(), 1);
+    }
+}

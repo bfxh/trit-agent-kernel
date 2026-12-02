@@ -15,7 +15,8 @@ use trit_host::{
 };
 use trit_orch::{
     AccessMode, CancelToken, CapsuleEntry, ContextCapsule, DelegationStatus, RemoteEndpoint,
-    SubagentProfile, SubagentRequest, SubagentResponse, Task, TaskSpec, decode_frame, encode_frame,
+    SubagentIdentity, SubagentProfile, SubagentRequest, SubagentResponse, Task, TaskSpec,
+    decode_frame, encode_frame,
 };
 
 fn task(id: &str, epoch: u64) -> TaskSpec {
@@ -1146,4 +1147,81 @@ fn cancellation_reaches_slow_server_and_returns_aborted() {
     );
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn echo_server_registers_identity_in_shared_tree() {
+    // 身份合法时不仅执行，还要能落进远端共享注册表；这是跨机树重建的入口。
+    let server = Arc::new(RemoteServer::bind(RemoteServerConfig::new("127.0.0.1:0")).unwrap());
+    let address = server.addr().unwrap();
+    let serving = Arc::clone(&server);
+    let handle = std::thread::spawn(move || {
+        let _ = serving.serve_once();
+    });
+
+    let identity = SubagentIdentity {
+        agent_id: "0001000100000001".into(),
+        parent_id: None,
+        depth: 1,
+        tier: "strong".into(),
+    };
+    let request = request().with_identity(identity.clone());
+    let reply = run_remote_subagent_reply(
+        &endpoint(&format!("http://{address}/run"), None, 5),
+        &request,
+    )
+    .unwrap();
+    assert!(matches!(reply.result.status, DelegationStatus::Completed));
+
+    handle.join().unwrap();
+    let snapshot = server.agent_snapshot();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].agent_id, identity.agent_id);
+    assert_eq!(snapshot[0].depth, 1);
+    assert_eq!(snapshot[0].tier, "strong");
+    assert_eq!(snapshot[0].task, "a");
+    assert!(!snapshot[0].parent_external);
+}
+
+#[test]
+fn echo_server_rejects_conflicting_identity_without_overwriting() {
+    // 同一个 agent_id 第二次换了深度：400，共享树保持第一次的结构。
+    let server = Arc::new(RemoteServer::bind(RemoteServerConfig::new("127.0.0.1:0")).unwrap());
+    let address = server.addr().unwrap();
+    let serving = Arc::clone(&server);
+    let handle = std::thread::spawn(move || {
+        let _ = serving.serve_connections(2);
+    });
+    let endpoint = endpoint(&format!("http://{address}/run"), None, 5);
+
+    let first = SubagentIdentity {
+        agent_id: "0001000100000001".into(),
+        parent_id: None,
+        depth: 1,
+        tier: "strong".into(),
+    };
+    let reply = run_remote_subagent_reply(&endpoint, &request().with_identity(first)).unwrap();
+    assert!(matches!(reply.result.status, DelegationStatus::Completed));
+
+    let conflicting = SubagentIdentity {
+        agent_id: "0001000100000001".into(),
+        parent_id: None,
+        depth: 2,
+        tier: "strong".into(),
+    };
+    let reply =
+        run_remote_subagent_reply(&endpoint, &request().with_identity(conflicting)).unwrap();
+    assert!(
+        matches!(
+            &reply.result.status,
+            DelegationStatus::Failed { message } if message.contains("400")
+        ),
+        "conflicting identity must be rejected with HTTP 400, got {:?}",
+        reply.result.status
+    );
+
+    handle.join().unwrap();
+    let snapshot = server.agent_snapshot();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].depth, 1);
 }

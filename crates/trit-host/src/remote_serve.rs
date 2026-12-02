@@ -82,6 +82,7 @@ use crate::http_read::{
     DEFAULT_REQUEST_READ_TIMEOUT, DeadlineStream, HeaderReadError, IO_TIMEOUT, MAX_HEADER_BYTES,
     MAX_HEADER_LINE_BYTES, MAX_HEADERS, finish_early_rejection, is_timeout, read_http_line,
 };
+use crate::remote_agent_tree::{MAX_REMOTE_AGENT_RECORDS, RemoteAgentTree};
 use crate::remote_ledger::{self, Claim};
 use crate::remote_subagent::{
     CANCEL_PATH, DEADLINE_EXCEEDED_HEADER, HEALTH_PATH, LEASE_LOST_HEADER, idempotency_scope,
@@ -628,6 +629,7 @@ pub struct RemoteServer {
     cancels: Arc<ActiveCancels>,
     gates: Arc<KeyGates>,
     executions: Arc<AtomicU64>,
+    agents: Arc<Mutex<RemoteAgentTree>>,
     slots: Arc<ConnectionSlots>,
 }
 
@@ -719,6 +721,7 @@ impl RemoteServer {
             cancels: Arc::default(),
             gates: Arc::default(),
             executions: Arc::default(),
+            agents: Arc::new(Mutex::new(RemoteAgentTree::new(MAX_REMOTE_AGENT_RECORDS))),
             slots,
         })
     }
@@ -731,6 +734,14 @@ impl RemoteServer {
     /// 未命中缓存、真正进入执行阶段的请求数；用于观测与并发语义测试。
     pub fn executed_requests(&self) -> u64 {
         self.executions.load(Ordering::SeqCst)
+    }
+
+    /// 当前远端注册的 agent 身份快照；按 agent_id 升序。
+    pub fn agent_snapshot(&self) -> Vec<crate::remote_agent_tree::RemoteAgentRecord> {
+        self.agents
+            .lock()
+            .map(|agents| agents.snapshot())
+            .unwrap_or_default()
     }
 
     /// 服务一个连接后返回；测试与单次演示用。
@@ -747,6 +758,7 @@ impl RemoteServer {
             &self.cancels,
             &self.gates,
             &self.executions,
+            &self.agents,
         )
     }
 
@@ -765,6 +777,7 @@ impl RemoteServer {
             let cancels = Arc::clone(&self.cancels);
             let gates = Arc::clone(&self.gates);
             let executions = Arc::clone(&self.executions);
+            let agents = Arc::clone(&self.agents);
             workers.push(std::thread::spawn(move || {
                 let _slot = slot;
                 let _task = crate::background::register("remote-serve-conn");
@@ -776,6 +789,7 @@ impl RemoteServer {
                     &cancels,
                     &gates,
                     &executions,
+                    &agents,
                 );
             }));
         }
@@ -805,6 +819,7 @@ impl RemoteServer {
             let cancels = Arc::clone(&self.cancels);
             let gates = Arc::clone(&self.gates);
             let executions = Arc::clone(&self.executions);
+            let agents = Arc::clone(&self.agents);
             std::thread::spawn(move || {
                 let _slot = slot;
                 let _task = crate::background::register("remote-serve-conn");
@@ -816,6 +831,7 @@ impl RemoteServer {
                     &cancels,
                     &gates,
                     &executions,
+                    &agents,
                 );
             });
         }
@@ -831,6 +847,7 @@ fn handle(
     cancels: &ActiveCancels,
     gates: &KeyGates,
     executions: &AtomicU64,
+    agents: &Mutex<RemoteAgentTree>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -986,6 +1003,16 @@ fn handle(
         },
     };
     let dedupe = idempotency.is_some();
+    // 幂等键核对通过后才登记身份：坏键不会在树里留下幽灵节点。
+    if let Some(identity) = request.identity.as_ref() {
+        let mut tree = match agents.lock() {
+            Ok(tree) => tree,
+            Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
+        };
+        if tree.register(identity, &request.task).is_err() {
+            return respond(&mut stream, 400, "Bad Request", b"");
+        }
+    }
     let _cancel_scope = dedupe.then(|| cancels.scope(&key));
     // 即使没有幂等键也保留一个本地取消令牌，执行时限与 Exec 子进程共用它。
     let token = _cancel_scope

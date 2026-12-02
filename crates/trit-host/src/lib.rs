@@ -2038,6 +2038,7 @@ pub mod provider_health;
 pub mod provider_stream;
 pub mod reasoning;
 pub mod reasonix_wire;
+pub mod remote_agent_tree;
 pub mod remote_fleet;
 pub mod remote_ledger;
 pub mod remote_serve;
@@ -2180,6 +2181,9 @@ pub use reasonix_wire::{
     REASONIX_EVENT_KINDS, REASONIX_WIRE_VERSION, ReasonixWireProvider, WireCacheDiagnostics,
     WireContractError, WireEvent, WireFixture, WireTool, WireUsage, parse_fixture,
     parse_wire_events,
+};
+pub use remote_agent_tree::{
+    MAX_REMOTE_AGENT_RECORDS, RemoteAgentRecord, RemoteAgentTree, RemoteAgentTreeError,
 };
 pub use remote_fleet::{
     MAX_HEALTH_PROBE_CONCURRENCY, RemoteAttempt, RemoteHealthFlusher, RemoteHealthReport,
