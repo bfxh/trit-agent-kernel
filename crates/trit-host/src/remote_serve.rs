@@ -845,6 +845,9 @@ impl RemoteServer {
             max_records: 0,
             active: 0,
             max_active: 0,
+            terminal: 0,
+            terminal_limit: None,
+            terminal_over_limit: 0,
         })
     }
 
@@ -1238,7 +1241,7 @@ impl AgentStore {
         state: Option<RemoteAgentState>,
         after: Option<&str>,
     ) -> Result<RemoteAgentPage, AgentStoreError> {
-        let tree = self.lock()?;
+        let mut tree = self.lock()?;
         Ok(match after {
             Some(after) => tree.page_after(Some(after), limit, state),
             None => tree.page(offset, limit, state),

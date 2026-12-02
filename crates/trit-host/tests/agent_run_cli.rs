@@ -521,6 +521,108 @@ fn read_bind(server: &mut std::process::Child) -> String {
 }
 
 #[test]
+fn apply_results_dir_pulls_workspace_artifacts() {
+    let dir = temp_dir("results-artifacts");
+    let root = dir.join("remote-root");
+    let scripts = dir.join("scripts");
+    let machines = dir.join("machines.json");
+    let results = dir.join("results");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&scripts).unwrap();
+    let script = scripts.join("write.json");
+    let proposals = serde_json::json!([{
+        "tool_calls": [{
+            "call_id": "w1",
+            "tool": "write_file",
+            "read_only": false,
+            "paths": ["notes.txt"],
+            "content": "workspace payload"
+        }],
+        "completion": {
+            "criteria": [{
+                "id": "c1",
+                "kind": {
+                    "kind": "diff",
+                    "paths": ["notes.txt"],
+                    "evidence": [{"path": "notes.txt", "locator": "L1"}],
+                },
+            }],
+        },
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "cache_hit_tokens": 8,
+            "cache_miss_tokens": 2,
+            "estimated": false
+        }
+    }]);
+    std::fs::write(&script, proposals.to_string()).unwrap();
+
+    let mut server = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("remote-exec")
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .arg("--workspace-root")
+        .arg(&root)
+        .arg("--script")
+        .arg(&script)
+        .arg("--exec-timeout-secs")
+        .arg("10")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn remote-exec");
+    let bind = read_bind(&mut server);
+    write_machines(&machines, &bind);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("agent-run")
+        .arg("--machines")
+        .arg(&machines)
+        .arg("--count")
+        .arg("1")
+        .arg("--task")
+        .arg("artifact")
+        .arg("--epoch")
+        .arg("5")
+        .arg("--access")
+        .arg("read-write")
+        .arg("--write-root")
+        .arg("notes.txt")
+        .arg("--apply")
+        .arg("--results-dir")
+        .arg(&results)
+        .output()
+        .expect("spawn agent-run");
+    let _ = server.kill();
+    let _ = server.wait();
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    assert_eq!(report["artifact_errors"], 0);
+    let result = &report["results"][0];
+    assert_eq!(result["artifact_files"], 1);
+    assert_eq!(result["artifact_bytes"], 17);
+    assert_eq!(result["artifact_path"], "workspace");
+    let agent_id = result["agent_id"].as_str().unwrap();
+    let agent_dir = results.join(agent_id);
+    assert_eq!(
+        std::fs::read_to_string(agent_dir.join("workspace").join("notes.txt")).unwrap(),
+        "workspace payload"
+    );
+    let persisted: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(agent_dir.join("result.json")).unwrap())
+            .unwrap();
+    assert_eq!(persisted["artifact_files"], 1);
+    assert_eq!(persisted["artifact_bytes"], 17);
+}
+
+#[test]
 fn apply_results_dir_writes_result_and_content() {
     let dir = temp_dir("results");
     let machines = dir.join("machines.json");
@@ -563,6 +665,12 @@ fn apply_results_dir_writes_result_and_content() {
     assert_eq!(report["persist_errors"], 0);
     // remote-echo 没有工作区，stderr 端点回 404；这不是错误，只是没有日志可拉。
     assert_eq!(report["stderr_errors"], 0);
+    // 工作区 manifest 同样 404：没有产物可拉，不是下载失败。
+    assert_eq!(report["artifact_errors"], 0);
+    assert_eq!(
+        report["artifact_max_bytes"],
+        trit_host::DEFAULT_ARTIFACT_DOWNLOAD_BYTES
+    );
     let agent_id = report["results"][0]["agent_id"].as_str().unwrap();
     let agent_dir = results.join(agent_id);
     let content = std::fs::read(agent_dir.join("content.bin")).unwrap();

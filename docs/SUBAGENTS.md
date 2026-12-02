@@ -129,6 +129,8 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   机器的任务清单；加 `--apply` 后按同一份计划把每个 agent 作为一帧 POST 到对应端点，
   每帧带 `agent_id / parent_id / depth / tier` 结构化身份（`--parent-id` / `--depth` /
   `--tier` 可调），远程机必须跑同一版本的 `trit-host`（`remote-echo` / `remote-exec` / `serve`）。
+  任务 profile 默认只读（只允许 `read_file`）；显式 `--access read-write --write-root <relative>`
+  才允许子机在声明的写根内使用 `write_file` 产出工作区文件，写根之外的路径仍被拒绝。
   远端的 `remote_serve` 会把合法身份登记进共享 `RemoteAgentTree`：同一 `agent_id` 重试幂等，
   同 ID 但父节点/深度/任务不同直接 400；父节点已在本机时校验 `子深度 = 父深度 + 1`，父节点
   不在本机且 `machine_id` 不同时按“外部父节点”接受，用于父节点在另一台机器上的跨机树；
@@ -139,23 +141,26 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   `{total, offset, limit, after, next_after, has_more, records}`，`limit` 默认 100、
   范围 1..=1000，`state` 可取 `running/completed/failed/aborted/deferred`，`total` 是过滤后
   的总数。连续翻页应用游标：`?after=<上一页最后一条 agent_id>&limit=N`，只从游标之后取，
-  复杂度 `O(log n + limit)`，不随翻页深度增长；`offset` 仍保留用于兼容，但每次会从表头跳过
-  `offset` 条，大 offset 不适合批量扫描。`offset` 与 `after` 互斥，`after` 必须是 16 位十六
+  复杂度 `O(log n + limit)`，不随翻页深度增长；`offset` 仍保留用于兼容，但服务端会先懒
+  构建按 `agent_id` 排序的秩索引（带状态过滤时按状态分桶），再用切片定位；写操作会让
+  索引失效，下一次 offset 分页重建一次，不再每次从表头 `skip(offset)`。`offset` 与 `after` 互斥，`after` 必须是 16 位十六
   进制 agent_id。`/agents` 仍返回全量数组，供旧客户端使用；`agent-run --apply` 的 seed 和
   `--verify` 已改为游标分页（每页 1000 条），避免一次接收全量响应。`agent-list --endpoint
   <url> [--offset N] [--after <agent_id>] [--limit N] [--state ...]` 直接打印一页分页对象，
   用于人工核对。`agent-run --apply --verify` 会在派发后逐台分页读取快照，发现任何一个已派发
   的 `agent_id` 不在远端树里就失败，而不是只看 HTTP 200。`GET /agents/quota` 返回同一张表的
-  `records / max_records / active / max_active`，用于派发前核对真实配额。`/agents/page`
-  带 `state` 过滤时直接命中按状态分桶的 ID 索引，只跳过 `offset` 个 ID；不带过滤时走
-  `BTreeMap` 有序迭代。两条路径都不再遍历整张表；内存里多维护一份状态索引。
+  `records / max_records / active / max_active`，以及 `terminal / terminal_limit /
+  terminal_over_limit`（父记录被运行时子节点引用时会暂时超出软目标，见终态淘汰）。
+  `/agents/page` 带 `state` 过滤时直接命中按状态分桶的 ID 索引；不带过滤时走 `BTreeMap`
+  有序迭代。offset 秩索引和状态索引各多维护一份缓存，写操作会整体失效。
 - **主计算机全局视图**：主计算机用 `agent-sync --machines <machines.json> [--out <path>]`
   逐台读取 `/agents/page` 和 `/agents/quota`，合并成
   `{schema: "trit.agent-sync.v1", total, active, records, machines}`。每条记录带来源
   `machine_id / kernel_epoch`，并用 `agent_id` 的高位校验它确实属于这台机器；发现跨机重复 ID
   或机器/epoch 不匹配就拒绝，不做静默改名。单台机器失败不会抹掉其他机器的记录，失败原因留在
   `machines[*].error`，`ok=false`；调用方可以据此提示“部分视图”。这是只读视图，不派发、不改
-  远端状态；任务结果和工作区文件还没有并进这张表，见 4.6 的同步边界。
+  远端状态；任务结果和工作区文件走 `agent-run --results-dir` / `agent-artifacts` 的单独通道，
+  不塞进这张身份表。
 - **结果落盘**：主计算机的 `agent-run --apply --results-dir <dir>` 会把每个远程回包写到
   `<dir>/<agent_id>/result.json` 与 `content.bin`；`result.json` 最后写入，作为提交标记，
   包含 `status / digest / tokens / model / usage / content_bytes`。失败请求也会写
@@ -166,7 +171,12 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   配了 `--results-dir` 时，`agent-run` 会在收到回包后自动向 `GET /agents/<id>/stderr` 拉一次
   sidecar，写到 `<dir>/<agent_id>/stderr.log`，并在 `result.json` 里记 `stderr_bytes /
   stderr_path`。工作区未配置或该 agent 没有日志时端点回 404，落盘照常完成；网络/协议错误记
-  `stderr_error` 并计入报告 `stderr_errors`，但不会把已成功的任务结果判成失败。
+  `stderr_error` 并计入报告 `stderr_errors`，但不会把已成功的任务结果判成失败。同一阶段还会
+  拉工作区 manifest，把产物写到 `<dir>/<agent_id>/workspace/`，在 `result.json` 记
+  `artifact_files / artifact_bytes / artifact_path / artifact_truncated / artifact_shared`；
+  单 agent 默认总预算 64 MiB，`--results-artifact-max-bytes N` 可调（`0` 关闭）。manifest
+  404 视为没有产物；超预算或下载失败记 `artifact_error` 并计入 `artifact_errors`，同样不会
+  推翻任务结果。
 - **工作区产物端点**：`remote-exec` 带身份执行时，工作区固定为
   `<workspace-root>/<agent_id>/<task>`。同一 Bearer 鉴权下：
   `GET /agents/<agent_id>/workspace` 返回 `{agent_id, files:[{path,size,modified_unix_ms}],
@@ -197,7 +207,7 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   计划数量超过远端 `max_active - active` 或记录总数上限时整批失败，不产生半份派发。因此
   `machines.json` 的 `max_agents` 只是计划容量，服务端 `--max-agents` 才是实际闸门，两者
   不一致时以更小者为准。报告里的 `quotas` 记录每台机器派发前的 `active / max_active /
-  records / max_records`。`remote-echo --once` 只接一个连接，不能同时承载配额查询和任务帧，
+  records / max_records / terminal / terminal_limit / terminal_over_limit`。`remote-echo --once` 只接一个连接，不能同时承载配额查询和任务帧，
   需要多 agent 派发时不要加 `--once`。
 - **重复派发与序号接续**：`agent-run --apply` 在计划前先按页读完每台机器的 `/agents/page`，用其中
   仍为 `running` 的记录数作为已用容量、用目标 `machine_id + kernel_epoch` 下最大的
@@ -221,7 +231,10 @@ println!("{}", tree.node(id).expect("just spawned").handle());
 - **终态淘汰**：`remote-echo` / `remote-exec` 的 `--terminal-retention N` 限制保留多少条终态
   记录，超出后按 `finished_seq`（完成时间）从早到晚删除，而不是按 `agent_id` 排序；`running`
   记录不受影响，活跃配额也不变。仍然被其他节点引用的终态父记录会跳过，先淘汰叶子，避免快照
-  出现悬空 `parent_id`；父子链会从叶子往上逐层收掉。`finished_seq` 随记录一起落快照和追加
+  出现悬空 `parent_id`；父子链会从叶子往上逐层收掉。因此上限是软目标：极端情况下所有终态
+  记录都还是有 `running` 子节点的父记录时，会暂时停在 `terminal-retention` 之上，等子节点
+  结束后立即回收；`/agents/quota` 的 `terminal / terminal_limit / terminal_over_limit` 会
+  暴露这块溢出，记录总数仍受 `max_records` 硬上限约束。`finished_seq` 随记录一起落快照和追加
   日志，重启后淘汰顺序不变；旧快照没有该字段时按加载顺序补号。`0` 表示终态即删，未配置时只
   受 65536 条记录总数约束。重启加载时会按当前上限立即裁剪内存，下一次登记/终态再把裁剪后的
   表原子写回文件；因此缩小上限后旧文件不会永久撑满记录容量。

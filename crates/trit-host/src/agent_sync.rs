@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -147,9 +148,19 @@ pub fn fetch_remote_agent_workspace(
     endpoint: &RemoteEndpoint,
     agent_id: &str,
 ) -> Result<RemoteArtifactManifest, AgentError> {
+    fetch_remote_agent_workspace_optional(endpoint, agent_id)?
+        .ok_or_else(|| AgentError::Provider("remote workspace is not configured".into()))
+}
+
+/// 同 [`fetch_remote_agent_workspace`]，但把 HTTP 404（未配置 workspace 或
+/// 该 agent 没有工作区）映射为 `Ok(None)`，便于结果落盘做 best-effort。
+pub fn fetch_remote_agent_workspace_optional(
+    endpoint: &RemoteEndpoint,
+    agent_id: &str,
+) -> Result<Option<RemoteArtifactManifest>, AgentError> {
     validate_artifact_agent_id(agent_id)?;
     let path = format!("/agents/{agent_id}/workspace");
-    fetch_remote_artifact_json(endpoint, &path)
+    fetch_remote_artifact_json_optional(endpoint, &path)
 }
 
 /// 读取工作区里的单个文件；`path` 是 manifest 中的相对路径。
@@ -256,10 +267,141 @@ pub fn fetch_remote_agent_stderr(
     Ok(Some(bytes))
 }
 
-fn fetch_remote_artifact_json<T: DeserializeOwned>(
+/// 一个已下载的工作区文件；`path` 是 manifest 里的相对路径。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteArtifactDownloadFile {
+    pub path: String,
+    pub bytes: u64,
+}
+
+/// 把某个 agent 的工作区拉回本地后的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteArtifactDownload {
+    pub directory: PathBuf,
+    pub files: Vec<RemoteArtifactDownloadFile>,
+    pub total_bytes: u64,
+    pub truncated: bool,
+    /// 单工作区模式为 true：整个 workspace 被下载，不是 agent 私有目录。
+    pub shared: bool,
+}
+
+/// 读取远端 manifest 并把文件写到 `target`。远端没有工作区（404）时返回
+/// `Ok(None)`；manifest 总量超过 `max_bytes` 或任一文件失败时返回错误，调用方
+/// 可以把它当作 best-effort 失败，不推翻已经成功的任务结果。
+///
+/// 路径按 manifest 再做一次本机校验：拒绝绝对路径、`..` 和反斜杠；写入使用
+/// 同目录临时文件 + rename，避免中途留下半个文件。
+pub fn download_remote_agent_workspace(
+    endpoint: &RemoteEndpoint,
+    agent_id: &str,
+    target: &Path,
+    max_bytes: u64,
+) -> Result<Option<RemoteArtifactDownload>, AgentError> {
+    if max_bytes == 0 {
+        return Err(AgentError::Provider(
+            "artifact download budget must be positive".into(),
+        ));
+    }
+    let Some(manifest) = fetch_remote_agent_workspace_optional(endpoint, agent_id)? else {
+        return Ok(None);
+    };
+    if manifest.total_bytes > max_bytes {
+        return Err(AgentError::Provider(format!(
+            "workspace artifacts total {} bytes exceed budget {max_bytes}",
+            manifest.total_bytes
+        )));
+    }
+    std::fs::create_dir_all(target).map_err(|error| {
+        AgentError::Provider(format!(
+            "create artifact directory {}: {error}",
+            target.display()
+        ))
+    })?;
+    let target_root = target.canonicalize().map_err(|error| {
+        AgentError::Provider(format!(
+            "canonicalize artifact directory {}: {error}",
+            target.display()
+        ))
+    })?;
+    let mut written = Vec::with_capacity(manifest.files.len());
+    let mut total = 0u64;
+    for file in &manifest.files {
+        let relative = safe_artifact_relative_path(&file.path).ok_or_else(|| {
+            AgentError::Provider(format!("manifest contains unsafe path {:?}", file.path))
+        })?;
+        let destination = target_root.join(&relative);
+        let parent = destination.parent().ok_or_else(|| {
+            AgentError::Provider(format!("artifact path has no parent: {:?}", file.path))
+        })?;
+        std::fs::create_dir_all(parent).map_err(|error| {
+            AgentError::Provider(format!(
+                "create artifact parent {}: {error}",
+                parent.display()
+            ))
+        })?;
+        let canonical_parent = parent.canonicalize().map_err(|error| {
+            AgentError::Provider(format!(
+                "canonicalize artifact parent {}: {error}",
+                parent.display()
+            ))
+        })?;
+        if !canonical_parent.starts_with(&target_root) {
+            return Err(AgentError::Provider(format!(
+                "artifact path escapes output directory: {:?}",
+                file.path
+            )));
+        }
+        let bytes = fetch_remote_agent_artifact(endpoint, agent_id, &file.path)?;
+        if bytes.len() as u64 > max_bytes.saturating_sub(total) {
+            return Err(AgentError::Provider(format!(
+                "artifact {:?} exceeds remaining budget",
+                file.path
+            )));
+        }
+        let tmp = destination.with_extension(format!("tmp-{}", std::process::id()));
+        std::fs::write(&tmp, &bytes).map_err(|error| {
+            AgentError::Provider(format!("write artifact {:?}: {error}", file.path))
+        })?;
+        std::fs::rename(&tmp, &destination).map_err(|error| {
+            AgentError::Provider(format!("commit artifact {:?}: {error}", file.path))
+        })?;
+        total += bytes.len() as u64;
+        written.push(RemoteArtifactDownloadFile {
+            path: file.path.clone(),
+            bytes: bytes.len() as u64,
+        });
+    }
+    Ok(Some(RemoteArtifactDownload {
+        directory: target_root,
+        files: written,
+        total_bytes: total,
+        truncated: manifest.truncated,
+        shared: manifest.shared,
+    }))
+}
+
+fn safe_artifact_relative_path(value: &str) -> Option<PathBuf> {
+    if value.is_empty() || value.contains('\0') || value.contains('\\') {
+        return None;
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(value) => clean.push(value),
+            _ => return None,
+        }
+    }
+    (!clean.as_os_str().is_empty()).then_some(clean)
+}
+
+fn fetch_remote_artifact_json_optional<T: DeserializeOwned>(
     endpoint: &RemoteEndpoint,
     path: &str,
-) -> Result<T, AgentError> {
+) -> Result<Option<T>, AgentError> {
     endpoint.validate()?;
     let url = agent_base_url(&endpoint.url, path);
     let agent = crate::remote_subagent::agent_for(endpoint.timeout_secs);
@@ -269,6 +411,7 @@ fn fetch_remote_artifact_json<T: DeserializeOwned>(
     }
     let response = match call.call() {
         Ok(response) => response,
+        Err(ureq::Error::Status(404, _)) => return Ok(None),
         Err(ureq::Error::Status(code, _)) => {
             return Err(AgentError::Provider(format!(
                 "remote workspace endpoint rejected with HTTP {code}"
@@ -280,6 +423,9 @@ fn fetch_remote_artifact_json<T: DeserializeOwned>(
             )));
         }
     };
+    if response.status() == 404 {
+        return Ok(None);
+    }
     if !(200..300).contains(&response.status()) {
         return Err(AgentError::Provider(format!(
             "remote workspace endpoint returned HTTP {}",
@@ -290,6 +436,7 @@ fn fetch_remote_artifact_json<T: DeserializeOwned>(
         .into_string()
         .map_err(|error| AgentError::Provider(format!("read remote workspace: {error}")))?;
     serde_json::from_str(&text)
+        .map(Some)
         .map_err(|error| AgentError::Provider(format!("parse remote workspace: {error}")))
 }
 
@@ -521,6 +668,27 @@ mod tests {
             global("0001000e00000004", RemoteAgentState::Aborted),
         ];
         assert_eq!(count_global_states(&records), (1, 2, 1));
+    }
+
+    #[test]
+    fn artifact_relative_paths_reject_escape_forms() {
+        assert_eq!(
+            safe_artifact_relative_path("notes/a.txt"),
+            Some(std::path::PathBuf::from("notes/a.txt"))
+        );
+        for value in [
+            "",
+            "../a.txt",
+            "/tmp/a.txt",
+            "notes/../../a.txt",
+            "notes\\a.txt",
+            "notes/a\0.txt",
+        ] {
+            assert!(
+                safe_artifact_relative_path(value).is_none(),
+                "unsafe path accepted: {value:?}"
+            );
+        }
     }
 
     fn global(agent_id: &str, state: RemoteAgentState) -> GlobalAgentRecord {

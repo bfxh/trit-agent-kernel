@@ -2085,9 +2085,10 @@ pub use agent_fleet::{
 pub use agent_sync::{
     AGENT_SYNC_PAGE_LIMIT, AGENT_SYNC_SCHEMA, AgentSyncError, DEFAULT_ARTIFACT_DOWNLOAD_BYTES,
     GlobalAgentRecord, GlobalAgentSnapshot, MAX_REMOTE_ARTIFACT_BYTES, MachineAgentSync,
-    RemoteArtifactFile, RemoteArtifactManifest, count_global_states, fetch_all_agent_records,
+    RemoteArtifactDownload, RemoteArtifactDownloadFile, RemoteArtifactFile, RemoteArtifactManifest,
+    count_global_states, download_remote_agent_workspace, fetch_all_agent_records,
     fetch_all_agent_records_with_limit, fetch_remote_agent_artifact, fetch_remote_agent_stderr,
-    fetch_remote_agent_workspace, sync_agent_fleet,
+    fetch_remote_agent_workspace, fetch_remote_agent_workspace_optional, sync_agent_fleet,
 };
 pub use agent_topology::{
     AgentEvent, AgentEventKind, AgentId, AgentLifecycle, AgentNode, AgentPermissions,

@@ -1796,11 +1796,16 @@ fn usage() {
          and prints how many agents go to each remote machine; bearer tokens are never printed.\n\
          agent-run: trit-host agent-run --machines <machines.json> --count N [--task <id>] [--epoch N]\n\
          [--goal <text>] [--workers N] [--parent-id <hex>] [--depth N] [--tier main|strong|weak|interaction]\n\
-         [--apply] [--verify] [--results-dir <dir>]\n\
+         [--access read-only|read-write] [--write-root <relative>] [--apply] [--verify]\n\
+         [--results-dir <dir>] [--results-artifact-max-bytes N]\n\
          dry-run prints the per-machine task list; --apply sends one subagent frame per agent to\n\
          the planned remote endpoints and reports each response. --verify additionally reads the\n\
          remote /agents/page snapshot page by page and fails if any dispatched agent_id is missing\n\
          from the tree. Every frame carries a structured agent_id / parent_id / depth / tier identity.\n\
+         Tasks default to a read-only profile; --access read-write plus one or more --write-root\n\
+         <relative> lets the child produce workspace artifacts inside the declared roots.\n\
+         --results-dir writes each reply, stderr sidecar and workspace artifacts; artifact downloads\n\
+         are best-effort and limited per agent by --results-artifact-max-bytes (default 64 MiB, 0 disables).\n\
          --apply seeds local_seq after the remote tree's existing identities (also read page by page),\n\
          so repeated runs do not reuse old agent ids; idempotency is scoped by agent_id, so the same\n\
          --task in a new batch is not replayed from the server cache. The same trit-host kernel must\n\
@@ -5705,11 +5710,14 @@ fn safe_artifact_relative_path(value: &str) -> Option<PathBuf> {
 
 /// `agent-run --machines <machines.json> --count N [--task <id>] [--epoch N]
 ///   [--goal <text>] [--workers N] [--parent-id <hex>] [--depth N] [--tier ...]
-///   [--apply] [--verify]`
+///   [--access read-only|read-write] [--write-root <relative>] [--apply] [--verify]
+///   [--results-dir <dir>] [--results-artifact-max-bytes N]`
 ///
 /// 默认只做 dry-run：把容量计划展开成每台机器的任务清单。加 `--apply` 后按
 /// `MachineDirectory` 的计划，把每个 agent 作为一个 subagent 帧 POST 到对应端点。
 /// 加 `--verify` 后再按页读远端 `/agents/page`，逐个核对派发的 agent_id 是否已挂进树。
+/// 配 `--results-dir` 时逐 agent 落盘回包内容、stderr sidecar 和工作区产物。
+/// 任务 profile 默认只读；显式 `--access read-write` + `--write-root` 才允许子机写工作区。
 /// 远程机必须跑同一版本的 `trit-host`（`remote-echo` / `remote-exec` / `serve`）。
 fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut machines_path: Option<PathBuf> = None;
@@ -5724,6 +5732,9 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     let mut tier = String::from("strong");
     let mut verify = false;
     let mut results_dir: Option<PathBuf> = None;
+    let mut artifact_max_bytes = trit_host::DEFAULT_ARTIFACT_DOWNLOAD_BYTES;
+    let mut access = String::from("read-only");
+    let mut write_roots: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--machines" => machines_path = Some(PathBuf::from(next(&mut args, "--machines")?)),
@@ -5735,8 +5746,13 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             "--parent-id" => parent_id = Some(next(&mut args, "--parent-id")?),
             "--depth" => depth = next(&mut args, "--depth")?.parse()?,
             "--tier" => tier = next(&mut args, "--tier")?,
+            "--access" => access = next(&mut args, "--access")?,
+            "--write-root" => write_roots.push(next(&mut args, "--write-root")?),
             "--verify" => verify = true,
             "--results-dir" => results_dir = Some(PathBuf::from(next(&mut args, "--results-dir")?)),
+            "--results-artifact-max-bytes" => {
+                artifact_max_bytes = next(&mut args, "--results-artifact-max-bytes")?.parse()?
+            }
             "--apply" => apply = true,
             other => return Err(fail(format!("unknown agent-run argument: {other}"))),
         }
@@ -5755,6 +5771,41 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     if !matches!(tier.as_str(), "main" | "strong" | "weak" | "interaction") {
         return Err(fail(format!("unknown --tier: {tier}")));
     }
+    let read_write = match access.as_str() {
+        "read-only" => {
+            if !write_roots.is_empty() {
+                return Err(fail("--write-root requires --access read-write"));
+            }
+            false
+        }
+        "read-write" => {
+            if write_roots.is_empty() {
+                return Err(fail(
+                    "--access read-write requires at least one --write-root",
+                ));
+            }
+            true
+        }
+        other => return Err(fail(format!("unknown --access: {other}"))),
+    };
+    let probe_profile = trit_orch::SubagentProfile {
+        name: "agent-run".into(),
+        access: if read_write {
+            trit_orch::AccessMode::ReadWrite
+        } else {
+            trit_orch::AccessMode::ReadOnly
+        },
+        write_roots: write_roots.clone(),
+        tools: if read_write {
+            vec!["read_file".into(), "write_file".into()]
+        } else {
+            vec!["read_file".into()]
+        },
+        max_tokens: 1,
+    };
+    probe_profile
+        .validate()
+        .map_err(|error| fail(format!("agent-run profile: {error}")))?;
     if let Some(parent) = parent_id.as_deref() {
         if parent.len() != 16 || !parent.chars().all(|ch| ch.is_ascii_hexdigit()) {
             return Err(fail("--parent-id must be 16 hex digits"));
@@ -5880,6 +5931,9 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                 "max_active": quota.max_active,
                 "records": quota.records,
                 "max_records": quota.max_records,
+                "terminal": quota.terminal,
+                "terminal_limit": quota.terminal_limit,
+                "terminal_over_limit": quota.terminal_over_limit,
             }));
         }
     }
@@ -5991,12 +6045,15 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             .collect::<std::collections::VecDeque<_>>(),
     ));
     let results = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let write_roots = std::sync::Arc::new(write_roots);
     let mut handles = Vec::new();
     for _ in 0..workers.min(total) {
         let queue = std::sync::Arc::clone(&queue);
         let results = std::sync::Arc::clone(&results);
         let capsule = capsule.clone();
         let results_dir = results_dir.clone();
+        let write_roots = std::sync::Arc::clone(&write_roots);
+        let artifact_max_bytes = artifact_max_bytes;
         handles.push(std::thread::spawn(move || {
             loop {
                 let next = match queue.lock() {
@@ -6009,9 +6066,21 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                 let agent_id = identity.agent_id.clone();
                 let profile = trit_orch::SubagentProfile {
                     name: format!("{task}@m{machine_id:04}"),
-                    access: trit_orch::AccessMode::ReadOnly,
-                    write_roots: Vec::new(),
-                    tools: vec!["read_file".into()],
+                    access: if read_write {
+                        trit_orch::AccessMode::ReadWrite
+                    } else {
+                        trit_orch::AccessMode::ReadOnly
+                    },
+                    write_roots: if read_write {
+                        (*write_roots).clone()
+                    } else {
+                        Vec::new()
+                    },
+                    tools: if read_write {
+                        vec!["read_file".into(), "write_file".into()]
+                    } else {
+                        vec!["read_file".into()]
+                    },
                     max_tokens: 4096,
                 };
                 let request = trit_orch::SubagentRequest {
@@ -6033,16 +6102,49 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                         let completed =
                             matches!(reply.result.status, trit_orch::DelegationStatus::Completed);
                         // stderr 不在回包协议里；配了结果目录就顺带问服务端要 sidecar。
-                        // 拉不到不影响结果落盘，只在报告里留 `stderr_error`。
+                        // 工作区产物同样走独立端点，总量受 `--results-artifact-max-bytes`
+                        // 约束；两者都 best-effort，失败只记报告，不推翻任务结果。
                         let stderr = results_dir
                             .as_deref()
                             .map(|_| trit_host::fetch_remote_agent_stderr(&endpoint, &agent_id));
+                        let artifacts = results_dir.as_deref().map(|dir| {
+                            if artifact_max_bytes == 0 {
+                                Ok(None)
+                            } else {
+                                let target = dir.join(&agent_id).join("workspace");
+                                trit_host::download_remote_agent_workspace(
+                                    &endpoint,
+                                    &agent_id,
+                                    &target,
+                                    artifact_max_bytes,
+                                )
+                            }
+                        });
+                        let artifact_ref = artifacts
+                            .as_ref()
+                            .and_then(|result| result.as_ref().ok())
+                            .and_then(|result| result.as_ref());
+                        let artifact_error = artifacts
+                            .as_ref()
+                            .and_then(|result| result.as_ref().err())
+                            .map(|error| error.to_string());
                         let persisted = results_dir.as_deref().map(|dir| {
                             let bytes = match stderr.as_ref() {
                                 Some(Ok(Some(bytes))) => Some(bytes.as_slice()),
                                 _ => None,
                             };
-                            persist_agent_result(dir, machine_id, &task, &agent_id, &reply, bytes)
+                            persist_agent_result(
+                                dir,
+                                AgentResultPersist {
+                                    machine_id,
+                                    task: &task,
+                                    agent_id: &agent_id,
+                                    reply: &reply,
+                                    stderr: bytes,
+                                    artifacts: artifact_ref,
+                                    artifact_error: artifact_error.as_deref(),
+                                },
+                            )
                         });
                         let mut value = serde_json::json!({
                             "machine_id": machine_id,
@@ -6067,6 +6169,16 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                                     serde_json::Value::String(error.to_string());
                             }
                             _ => {}
+                        }
+                        if let Some(artifacts) = artifact_ref {
+                            value["artifact_files"] = serde_json::json!(artifacts.files.len());
+                            value["artifact_bytes"] = serde_json::json!(artifacts.total_bytes);
+                            value["artifact_path"] = serde_json::Value::String("workspace".into());
+                            value["artifact_truncated"] = serde_json::json!(artifacts.truncated);
+                            value["artifact_shared"] = serde_json::json!(artifacts.shared);
+                        }
+                        if let Some(error) = artifact_error.as_deref() {
+                            value["artifact_error"] = serde_json::Value::String(error.into());
                         }
                         if let Some(Err(error)) = persisted {
                             value["persist_error"] = serde_json::Value::String(error.to_string());
@@ -6126,6 +6238,10 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         .iter()
         .filter(|value| value.get("stderr_error").is_some())
         .count();
+    let artifact_errors = results
+        .iter()
+        .filter(|value| value.get("artifact_error").is_some())
+        .count();
     let mut verified = 0usize;
     if verify {
         for (machine_id, endpoint, ids) in &expected {
@@ -6162,6 +6278,8 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         "results_dir": results_dir.as_ref().map(|path| path.display().to_string()),
         "persist_errors": persist_errors,
         "stderr_errors": stderr_errors,
+        "artifact_errors": artifact_errors,
+        "artifact_max_bytes": artifact_max_bytes,
         "results": results,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -6178,19 +6296,33 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     Ok(())
 }
 
-/// 主机侧结果落盘：`<results-dir>/<agent_id>/result.json` + `content.bin`，
-/// 有 stderr sidecar 时再加 `stderr.log`。
-///
-/// 先写内容/日志，最后写 `result.json` 作为提交标记；目录名只使用 16 位十六进制 agent_id，
-/// 不接受任务名里的路径片段。远程回包已经携带完整内容，因此主机不需要再向子机拉结果。
-fn persist_agent_result(
-    root: &Path,
+/// `persist_agent_result` 的字段集合；避免把七个上下文参数摊在签名里。
+struct AgentResultPersist<'a> {
     machine_id: u16,
-    task: &str,
-    agent_id: &str,
-    reply: &trit_host::RemoteReply,
-    stderr: Option<&[u8]>,
-) -> std::io::Result<()> {
+    task: &'a str,
+    agent_id: &'a str,
+    reply: &'a trit_host::RemoteReply,
+    stderr: Option<&'a [u8]>,
+    artifacts: Option<&'a trit_host::RemoteArtifactDownload>,
+    artifact_error: Option<&'a str>,
+}
+
+/// 主机侧结果落盘：`<results-dir>/<agent_id>/result.json` + `content.bin`，
+/// 有 stderr sidecar 时再加 `stderr.log`，有工作区产物时写到 `workspace/`。
+///
+/// 先写内容/日志/产物，最后写 `result.json` 作为提交标记；目录名只使用 16 位
+/// 十六进制 agent_id，不接受任务名里的路径片段。远程回包已经携带完整内容，
+/// 因此主机不需要再向子机拉结果。
+fn persist_agent_result(root: &Path, result: AgentResultPersist<'_>) -> std::io::Result<()> {
+    let AgentResultPersist {
+        machine_id,
+        task,
+        agent_id,
+        reply,
+        stderr,
+        artifacts,
+        artifact_error,
+    } = result;
     let dir = root.join(agent_id);
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("content.bin"), &reply.content)?;
@@ -6213,6 +6345,16 @@ fn persist_agent_result(
         std::fs::write(dir.join("stderr.log"), stderr)?;
         value["stderr_bytes"] = serde_json::json!(stderr.len());
         value["stderr_path"] = serde_json::Value::String("stderr.log".into());
+    }
+    if let Some(artifacts) = artifacts {
+        value["artifact_files"] = serde_json::json!(artifacts.files.len());
+        value["artifact_bytes"] = serde_json::json!(artifacts.total_bytes);
+        value["artifact_path"] = serde_json::Value::String("workspace".into());
+        value["artifact_truncated"] = serde_json::json!(artifacts.truncated);
+        value["artifact_shared"] = serde_json::json!(artifacts.shared);
+    }
+    if let Some(error) = artifact_error {
+        value["artifact_error"] = serde_json::Value::String(error.into());
     }
     write_result_json(&dir.join("result.json"), &value)
 }

@@ -172,6 +172,14 @@ pub struct RemoteAgentQuota {
     pub max_records: usize,
     pub active: usize,
     pub max_active: usize,
+    /// 当前终态记录数；`terminal_limit` 为软目标，父记录仍被运行时子节点
+    /// 引用时会暂时超出，`terminal_over_limit` 就是超出量。
+    #[serde(default)]
+    pub terminal: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_limit: Option<usize>,
+    #[serde(default)]
+    pub terminal_over_limit: usize,
 }
 
 impl RemoteAgentQuota {
@@ -258,6 +266,24 @@ pub enum RemoteAgentTreeError {
     UnknownLocalParent { agent_id: String, parent_id: String },
 }
 
+/// offset 分页的秩索引缓存：`offset` 越大，越不能每次从表头 `skip`。
+///
+/// 只在调用 `page(offset > 0)` 时懒构建；排序结果与 `nodes` / `state_ids`
+/// 的 B 树顺序一致。写操作会整体失效，下一次 offset 分页重建。游标分页
+/// 不经过这里，仍然是 `O(log n + limit)`。
+#[derive(Debug, Clone, Default)]
+struct AgentPageIndex {
+    all: Option<Vec<String>>,
+    by_state: BTreeMap<RemoteAgentState, Vec<String>>,
+}
+
+impl AgentPageIndex {
+    fn invalidate(&mut self) {
+        self.all = None;
+        self.by_state.clear();
+    }
+}
+
 /// 线程安全由调用方（`RemoteServer` 的 `Mutex`）提供；本类型只做纯策略。
 #[derive(Debug, Clone)]
 pub struct RemoteAgentTree {
@@ -273,6 +299,8 @@ pub struct RemoteAgentTree {
     /// 按状态分桶的 ID 索引；`/agents/page?state=` 直接从这里取页，
     /// 不再为每次过滤扫描整棵 `nodes`。桶内仍按 `agent_id` 升序。
     state_ids: BTreeMap<RemoteAgentState, BTreeSet<String>>,
+    /// `page(offset > 0)` 的懒秩索引；写操作失效，避免每次从表头跳过。
+    page_index: AgentPageIndex,
     max_records: usize,
     max_active: usize,
     active: usize,
@@ -289,6 +317,7 @@ impl RemoteAgentTree {
             children: BTreeMap::new(),
             next_finish_seq: 1,
             state_ids: BTreeMap::new(),
+            page_index: AgentPageIndex::default(),
             max_records,
             max_active: max_records,
             active: 0,
@@ -445,11 +474,18 @@ impl RemoteAgentTree {
     }
 
     pub fn quota(&self) -> RemoteAgentQuota {
+        let terminal = self.terminal_order.len();
+        let terminal_over_limit = self
+            .terminal_limit
+            .map_or(0, |limit| terminal.saturating_sub(limit));
         RemoteAgentQuota {
             records: self.nodes.len(),
             max_records: self.max_records,
             active: self.active,
             max_active: self.max_active,
+            terminal,
+            terminal_limit: self.terminal_limit,
+            terminal_over_limit,
         }
     }
 
@@ -459,16 +495,74 @@ impl RemoteAgentTree {
 
     /// 按 `agent_id` 升序返回一页；`total` 是过滤后的总数。
     ///
-    /// 带状态过滤时直接命中 `state_ids` 状态桶，只跳过 `offset` 个 ID；
-    /// 不带过滤时走 `nodes` 的 B 树有序迭代。两条路径都不再遍历整张表。
-    /// 需要连续翻很多页时应改用 [`Self::page_after`]，避免 offset 每次从头跳过。
+    /// `offset == 0` 与游标分页走同一条 B 树迭代路径；`offset > 0` 先懒构建
+    /// 秩索引，再用切片定位，避免每次从表头 `skip(offset)`。写操作会让索引
+    /// 失效，下一次 offset 分页重建一次。需要连续翻很多页时仍应改用
+    /// [`Self::page_after`]，它不会因为 offset 深度增加而变慢。
     pub fn page(
-        &self,
+        &mut self,
         offset: usize,
         limit: usize,
         state: Option<RemoteAgentState>,
     ) -> RemoteAgentPage {
-        self.page_inner(offset, limit, None, state)
+        if offset == 0 {
+            return self.page_after(None, limit, state);
+        }
+        let total = match state {
+            None => self.nodes.len(),
+            Some(state) => self.state_ids.get(&state).map_or(0, BTreeSet::len),
+        };
+        let empty = |total: usize| RemoteAgentPage {
+            total,
+            offset,
+            limit,
+            after: None,
+            next_after: None,
+            has_more: false,
+            records: Vec::new(),
+        };
+        if offset >= total {
+            return empty(total);
+        }
+        let end = offset.saturating_add(limit.saturating_add(1)).min(total);
+        // 显式拆分字段借用：缓存需要 `&mut`，`nodes`/`state_ids` 只需要只读；
+        // 不能通过 `&mut self` 方法返回切片，否则后续读 `nodes` 会冲突。
+        let nodes = &self.nodes;
+        let state_ids = &self.state_ids;
+        let cache = &mut self.page_index;
+        let ids: &[String] = match state {
+            None => cache
+                .all
+                .get_or_insert_with(|| nodes.keys().cloned().collect()),
+            Some(state) => cache.by_state.entry(state).or_insert_with(|| {
+                state_ids
+                    .get(&state)
+                    .map(|ids| ids.iter().cloned().collect())
+                    .unwrap_or_default()
+            }),
+        };
+        let selected = &ids[offset..end];
+        let mut records = Vec::with_capacity(selected.len());
+        for agent_id in selected {
+            if let Some(record) = nodes.get(agent_id) {
+                records.push(record.clone());
+            }
+        }
+        let has_more = records.len() > limit;
+        if has_more {
+            records.truncate(limit);
+        }
+        RemoteAgentPage {
+            total,
+            offset,
+            limit,
+            after: None,
+            next_after: has_more
+                .then(|| records.last().map(|record| record.agent_id.clone()))
+                .flatten(),
+            has_more,
+            records,
+        }
     }
 
     /// 游标分页：`after` 是上一页最后一条 `agent_id`，只从它之后取，复杂度
@@ -479,16 +573,6 @@ impl RemoteAgentTree {
         limit: usize,
         state: Option<RemoteAgentState>,
     ) -> RemoteAgentPage {
-        self.page_inner(0, limit, after, state)
-    }
-
-    fn page_inner(
-        &self,
-        offset: usize,
-        limit: usize,
-        after: Option<&str>,
-        state: Option<RemoteAgentState>,
-    ) -> RemoteAgentPage {
         use std::ops::Bound;
 
         let start = match after {
@@ -497,7 +581,7 @@ impl RemoteAgentTree {
         };
         let empty = |total: usize| RemoteAgentPage {
             total,
-            offset,
+            offset: 0,
             limit,
             after: after.map(str::to_owned),
             next_after: None,
@@ -511,7 +595,6 @@ impl RemoteAgentTree {
                 for (_, record) in self
                     .nodes
                     .range((start, Bound::Unbounded))
-                    .skip(offset)
                     .take(limit.saturating_add(1))
                 {
                     records.push(record.clone());
@@ -525,7 +608,6 @@ impl RemoteAgentTree {
                 let total = ids.len();
                 for agent_id in ids
                     .range((start, Bound::Unbounded))
-                    .skip(offset)
                     .take(limit.saturating_add(1))
                 {
                     if let Some(record) = self.nodes.get(agent_id) {
@@ -546,7 +628,7 @@ impl RemoteAgentTree {
         };
         RemoteAgentPage {
             total,
-            offset,
+            offset: 0,
             limit,
             after: after.map(str::to_owned),
             next_after,
@@ -564,6 +646,7 @@ impl RemoteAgentTree {
     /// 悬空引用；正常淘汰只删叶子，不会走到这条路径。
     pub(crate) fn remove(&mut self, agent_id: &str) -> bool {
         if let Some(record) = self.nodes.remove(agent_id) {
+            self.page_index.invalidate();
             self.remove_from_state_index(agent_id, record.state);
             if record.state.is_active() {
                 self.active = self.active.saturating_sub(1);
@@ -616,6 +699,7 @@ impl RemoteAgentTree {
             }
         }
         self.next_finish_seq = next_seq;
+        self.page_index.invalidate();
         for agent_id in demoted {
             let seq = self
                 .nodes
@@ -665,6 +749,7 @@ impl RemoteAgentTree {
         if let Some(record) = self.nodes.get_mut(agent_id) {
             record.state = state;
             record.finished_seq = seq;
+            self.page_index.invalidate();
             self.active = self.active.saturating_sub(1);
             self.remove_from_state_index(agent_id, RemoteAgentState::Running);
             self.add_to_state_index(agent_id, state);
@@ -775,6 +860,7 @@ impl RemoteAgentTree {
                 finished_seq: 0,
             },
         );
+        self.page_index.invalidate();
         self.active += 1;
         self.add_to_state_index(&identity.agent_id, RemoteAgentState::Running);
         if let Some(parent_id) = identity.parent_id.as_deref() {
@@ -1424,6 +1510,42 @@ mod tests {
     }
 
     #[test]
+    fn offset_page_rebuilds_rank_index_after_mutations() {
+        let mut tree = RemoteAgentTree::new(20);
+        for index in 1..=5 {
+            tree.register(
+                &identity(&format!("000100110000000{index}"), None, 1),
+                &format!("rank{index}"),
+            )
+            .unwrap();
+        }
+        // 首次 offset 分页会建索引。
+        let page = tree.page(3, 2, None);
+        assert_eq!(page.records.len(), 2);
+        assert_eq!(page.records[0].agent_id, "0001001100000004");
+        assert_eq!(page.records[1].agent_id, "0001001100000005");
+
+        // 终态推进后状态桶变了，缓存必须失效；带过滤的 offset 也要正确。
+        tree.finish("0001001100000002", RemoteAgentState::Completed);
+        tree.finish("0001001100000004", RemoteAgentState::Completed);
+        let page = tree.page(0, 10, Some(RemoteAgentState::Completed));
+        assert_eq!(page.total, 2);
+        assert_eq!(page.records[0].agent_id, "0001001100000002");
+        // 状态桶的 offset 分页走缓存切片，也必须按桶内顺序定位。
+        let page = tree.page(1, 1, Some(RemoteAgentState::Completed));
+        assert_eq!(page.total, 2);
+        assert_eq!(page.records[0].agent_id, "0001001100000004");
+
+        // 新增 ID 后整体索引也要重建。
+        tree.register(&identity("0001001100000006", None, 1), "rank6")
+            .unwrap();
+        let page = tree.page(4, 2, None);
+        assert_eq!(page.total, 6);
+        assert_eq!(page.records[0].agent_id, "0001001100000005");
+        assert_eq!(page.records[1].agent_id, "0001001100000006");
+    }
+
+    #[test]
     fn cursor_page_walks_in_id_order_with_and_without_state_filter() {
         let mut tree = RemoteAgentTree::new(10);
         for index in 1..=5 {
@@ -1489,6 +1611,33 @@ mod tests {
         tree.finish("0001000f00000003", RemoteAgentState::Completed);
         assert!(tree.record("0001000f00000001").is_none());
         assert!(tree.record("0001000f00000003").is_some());
+        assert_eq!(tree.terminal_count(), 1);
+    }
+
+    #[test]
+    fn terminal_retention_reports_bounded_overflow_when_parents_are_pinned() {
+        let mut tree = RemoteAgentTree::new(20).with_terminal_limit(Some(1));
+        for index in 1..=2 {
+            let parent = format!("000100120000000{index}");
+            tree.register(&identity(&parent, None, 1), &format!("p{index}"))
+                .unwrap();
+            tree.register(
+                &identity(&format!("000100120000001{index}"), Some(&parent), 2),
+                &format!("c{index}"),
+            )
+            .unwrap();
+            tree.finish(&parent, RemoteAgentState::Completed);
+        }
+        // 两个父记录都已完成，但各自仍有 Running 子节点：都不能删。
+        let quota = tree.quota();
+        assert_eq!(quota.terminal, 2);
+        assert_eq!(quota.terminal_limit, Some(1));
+        assert_eq!(quota.terminal_over_limit, 1);
+
+        // 子节点结束后，父记录重新可淘汰，溢出会回收，但仍保留最新完成的父。
+        tree.finish("0001001200000011", RemoteAgentState::Completed);
+        tree.finish("0001001200000012", RemoteAgentState::Completed);
+        assert_eq!(tree.quota().terminal_over_limit, 0);
         assert_eq!(tree.terminal_count(), 1);
     }
 
@@ -1585,7 +1734,7 @@ mod tests {
                 RemoteAgentState::Completed,
             );
         }
-        let restored =
+        let mut restored =
             RemoteAgentTree::from_records(source.snapshot(), 10, 10, Some(1), true).unwrap();
         assert_eq!(restored.len(), 1);
         assert_eq!(restored.terminal_count(), 1);

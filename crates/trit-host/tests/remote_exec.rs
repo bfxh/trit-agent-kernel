@@ -369,6 +369,34 @@ fn remote_exec_registers_identity_and_marks_completed() {
     let (status, _) = http_get(&node.base, "/agents/0001000b00000002/workspace");
     assert_eq!(status, 404);
 
+    let downloaded = temp_dir("download");
+    let download = trit_host::download_remote_agent_workspace(
+        &endpoint,
+        "0001000b00000001",
+        &downloaded,
+        1024,
+    )
+    .unwrap()
+    .expect("workspace download");
+    assert_eq!(download.total_bytes, 12);
+    assert_eq!(download.files.len(), 1);
+    assert!(!download.shared);
+    assert_eq!(
+        std::fs::read_to_string(downloaded.join("a.txt")).unwrap(),
+        "hello-remote"
+    );
+    // 没有工作区的 agent 回 404：结果同步把它当作“没有产物”，不是错误。
+    assert!(
+        trit_host::download_remote_agent_workspace(
+            &endpoint,
+            "0001000b00000002",
+            &temp_dir("download-empty"),
+            1024,
+        )
+        .unwrap()
+        .is_none()
+    );
+
     let artifacts = root.join("artifacts");
     let pull = Command::new(env!("CARGO_BIN_EXE_trit-host"))
         .arg("agent-artifacts")
@@ -396,6 +424,7 @@ fn remote_exec_registers_identity_and_marks_completed() {
     drop(node);
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&scripts);
+    let _ = std::fs::remove_dir_all(&downloaded);
 }
 
 fn http_get(base: &str, path: &str) -> (u16, Vec<u8>) {
