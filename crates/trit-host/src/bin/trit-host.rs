@@ -1763,7 +1763,9 @@ fn usage() {
          [--max-concurrency N] [--workspace <dir>] [--allow-workspace <dir>]...\n\
          [--max-steps N] [--retry N] [--budget-tokens N] [--budget-cny F]\n\
          [--cache <path>] [--skill <name>]... [--skills-dir <dir>]\n\
-         [--apply] [--compact]\n\
+         [--provider <id|protocol|provider>] [--protocol <name>] [--model <name>]\n\
+         [--task-model <task-id=model>]... [--task-provider <task-id=provider>]...\n\
+         [--model-routes <json>] [--apply] [--compact]\n\
          dry-run prints the plan; --apply runs tasks through trit-orch fleet with the\n\
          OpenAI-compatible provider from the environment and stops starting after a failure.\n\
          Skills are planned per task from its objective; explicit --skill names win and\n\
