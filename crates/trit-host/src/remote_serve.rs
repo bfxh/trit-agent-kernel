@@ -84,7 +84,8 @@ use crate::http_read::{
     MAX_HEADER_LINE_BYTES, MAX_HEADERS, finish_early_rejection, is_timeout, read_http_line,
 };
 use crate::remote_agent_tree::{
-    AGENT_QUOTA_PATH, AGENTS_PATH, MAX_REMOTE_AGENT_RECORDS, RemoteAgentState, RemoteAgentTree,
+    AGENT_QUOTA_PATH, AGENTS_PATH, MAX_REMOTE_AGENT_RECORDS, RemoteAgentQuota, RemoteAgentRecord,
+    RemoteAgentState, RemoteAgentTree, load_remote_agent_tree, save_remote_agent_tree,
 };
 use crate::remote_ledger::{self, Claim};
 use crate::remote_subagent::{
@@ -525,6 +526,9 @@ pub struct RemoteServerConfig {
     /// 同时在运行的 agent 上限；和 `MachineDirectory` 的 `max_agents` 对齐。
     /// 超过后带身份的新帧直接 400，已登记的终态节点不再占用配额。
     pub max_agents: usize,
+    /// 可选的 agent 身份快照文件；配置后每次登记/终态都原子落盘，重启时恢复。
+    /// 单个服务进程独占写；上次进程遗留的 `running` 会在加载时降为 `aborted`。
+    pub agent_state_path: Option<PathBuf>,
     /// 同时在处理的连接上限；超限直接回 503，不再 spawn 线程。
     pub max_connections: usize,
     /// 本地幂等缓存的逻辑字节上限（key + 响应帧）；超限按写入顺序 FIFO 淘汰。
@@ -553,6 +557,7 @@ impl RemoteServerConfig {
             exec: None,
             exec_workspace_root: None,
             max_agents: MAX_REMOTE_AGENT_RECORDS,
+            agent_state_path: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_cache_bytes: DEFAULT_MAX_CACHE_BYTES,
             cache_ttl: Some(DEFAULT_CACHE_TTL),
@@ -603,6 +608,12 @@ impl RemoteServerConfig {
         self
     }
 
+    /// 设置 agent 身份快照文件；绑定服务时恢复，之后每次登记/终态原子写回。
+    pub fn with_agent_state(mut self, path: impl Into<PathBuf>) -> Self {
+        self.agent_state_path = Some(path.into());
+        self
+    }
+
     pub fn with_max_cache_bytes(mut self, max_cache_bytes: usize) -> Self {
         self.max_cache_bytes = max_cache_bytes.max(1);
         self
@@ -642,7 +653,7 @@ pub struct RemoteServer {
     cancels: Arc<ActiveCancels>,
     gates: Arc<KeyGates>,
     executions: Arc<AtomicU64>,
-    agents: Arc<Mutex<RemoteAgentTree>>,
+    agents: Arc<AgentStore>,
     slots: Arc<ConnectionSlots>,
 }
 
@@ -725,6 +736,8 @@ impl RemoteServer {
         }
         let auth = config.token.as_deref().map(bearer_digest);
         let max_agents = config.max_agents;
+        let agent_state_path = config.agent_state_path.clone();
+        let agents = Arc::new(AgentStore::new(max_agents, agent_state_path)?);
         let listener = TcpListener::bind(bind_addrs.as_slice())?;
         let slots = ConnectionSlots::new(config.max_connections);
         Ok(Self {
@@ -735,9 +748,7 @@ impl RemoteServer {
             cancels: Arc::default(),
             gates: Arc::default(),
             executions: Arc::default(),
-            agents: Arc::new(Mutex::new(
-                RemoteAgentTree::new(MAX_REMOTE_AGENT_RECORDS).with_active_limit(max_agents),
-            )),
+            agents,
             slots,
         })
     }
@@ -753,23 +764,18 @@ impl RemoteServer {
     }
 
     /// 当前远端注册的 agent 身份快照；按 agent_id 升序。
-    pub fn agent_snapshot(&self) -> Vec<crate::remote_agent_tree::RemoteAgentRecord> {
-        self.agents
-            .lock()
-            .map(|agents| agents.snapshot())
-            .unwrap_or_default()
+    pub fn agent_snapshot(&self) -> Vec<RemoteAgentRecord> {
+        self.agents.snapshot().unwrap_or_default()
     }
 
     /// 当前远端 agent 表的记录数与活跃配额。
-    pub fn agent_quota(&self) -> crate::remote_agent_tree::RemoteAgentQuota {
-        self.agents.lock().map(|agents| agents.quota()).unwrap_or(
-            crate::remote_agent_tree::RemoteAgentQuota {
-                records: 0,
-                max_records: 0,
-                active: 0,
-                max_active: 0,
-            },
-        )
+    pub fn agent_quota(&self) -> RemoteAgentQuota {
+        self.agents.quota().unwrap_or(RemoteAgentQuota {
+            records: 0,
+            max_records: 0,
+            active: 0,
+            max_active: 0,
+        })
     }
 
     /// 服务一个连接后返回；测试与单次演示用。
@@ -866,16 +872,88 @@ impl RemoteServer {
     }
 }
 
+/// agent 身份表的持久化写入失败与树规则错误的区分：前者回 500，后者回 400。
+#[derive(Debug)]
+enum AgentStoreError {
+    Tree,
+    Io(std::io::Error),
+}
+
+/// 共享身份树 + 可选落盘。所有变更都在树锁内完成，保证文件里的顺序与内存一致。
+struct AgentStore {
+    tree: Mutex<RemoteAgentTree>,
+    state_path: Option<PathBuf>,
+}
+
+impl AgentStore {
+    fn new(max_active: usize, state_path: Option<PathBuf>) -> std::io::Result<Self> {
+        let tree = match state_path.as_deref() {
+            Some(path) => load_remote_agent_tree(path, MAX_REMOTE_AGENT_RECORDS, max_active)?,
+            None => RemoteAgentTree::new(MAX_REMOTE_AGENT_RECORDS).with_active_limit(max_active),
+        };
+        Ok(Self {
+            tree: Mutex::new(tree),
+            state_path,
+        })
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, RemoteAgentTree>, AgentStoreError> {
+        self.tree
+            .lock()
+            .map_err(|_| AgentStoreError::Io(std::io::Error::other("agent tree lock poisoned")))
+    }
+
+    fn persist(&self, tree: &RemoteAgentTree) -> Result<(), AgentStoreError> {
+        let Some(path) = self.state_path.as_deref() else {
+            return Ok(());
+        };
+        save_remote_agent_tree(path, tree).map_err(AgentStoreError::Io)
+    }
+
+    fn register(
+        &self,
+        identity: &trit_orch::SubagentIdentity,
+        task: &str,
+    ) -> Result<(), AgentStoreError> {
+        let mut tree = self.lock()?;
+        let existed = tree.record(&identity.agent_id).is_some();
+        tree.register(identity, task)
+            .map_err(|_| AgentStoreError::Tree)?;
+        if let Err(error) = self.persist(&tree) {
+            // 新身份落盘失败就回滚并释放活跃配额；已有身份的重试不能误删旧记录。
+            if !existed {
+                tree.remove(&identity.agent_id);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn finish(&self, agent_id: &str, state: RemoteAgentState) -> Result<(), AgentStoreError> {
+        let mut tree = self.lock()?;
+        tree.finish(agent_id, state);
+        self.persist(&tree)
+    }
+
+    fn snapshot(&self) -> Result<Vec<RemoteAgentRecord>, AgentStoreError> {
+        Ok(self.lock()?.snapshot())
+    }
+
+    fn quota(&self) -> Result<RemoteAgentQuota, AgentStoreError> {
+        Ok(self.lock()?.quota())
+    }
+}
+
 /// 把一个已登记身份绑定到请求生命周期：正常结束显式落终态，提前返回/panic
 /// 由 Drop 落 `Aborted`，避免活跃配额永远不释放。
 struct AgentLease<'a> {
-    agents: &'a Mutex<RemoteAgentTree>,
+    agents: &'a AgentStore,
     agent_id: String,
     finished: bool,
 }
 
 impl<'a> AgentLease<'a> {
-    fn new(agents: &'a Mutex<RemoteAgentTree>, agent_id: &str) -> Self {
+    fn new(agents: &'a AgentStore, agent_id: &str) -> Self {
         Self {
             agents,
             agent_id: agent_id.to_owned(),
@@ -884,8 +962,8 @@ impl<'a> AgentLease<'a> {
     }
 
     fn finish(&mut self, state: RemoteAgentState) {
-        if let Ok(mut tree) = self.agents.lock() {
-            tree.finish(&self.agent_id, state);
+        if let Err(AgentStoreError::Io(error)) = self.agents.finish(&self.agent_id, state) {
+            eprintln!("remote agent state write failed: {error}");
         }
         self.finished = true;
     }
@@ -917,7 +995,7 @@ fn handle(
     cancels: &ActiveCancels,
     gates: &KeyGates,
     executions: &AtomicU64,
-    agents: &Mutex<RemoteAgentTree>,
+    agents: &AgentStore,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -1026,8 +1104,8 @@ fn handle(
 
     if is_agents {
         // 只读身份快照；不读任务帧、不执行、不登记幂等状态。
-        let snapshot = match agents.lock() {
-            Ok(tree) => tree.snapshot(),
+        let snapshot = match agents.snapshot() {
+            Ok(snapshot) => snapshot,
             Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
         };
         let body = match serde_json::to_vec(&snapshot) {
@@ -1039,8 +1117,8 @@ fn handle(
 
     if is_quota {
         // 只读配额；派发前校验实际 max_agents，不读任务帧。
-        let quota = match agents.lock() {
-            Ok(tree) => tree.quota(),
+        let quota = match agents.quota() {
+            Ok(quota) => quota,
             Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
         };
         let body = match serde_json::to_vec(&quota) {
@@ -1103,12 +1181,15 @@ fn handle(
     let dedupe = idempotency.is_some();
     // 幂等键核对通过后才登记身份：坏键不会在树里留下幽灵节点。
     let mut agent_lease = if let Some(identity) = request.identity.as_ref() {
-        let mut tree = match agents.lock() {
-            Ok(tree) => tree,
-            Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
-        };
-        if tree.register(identity, &request.task).is_err() {
-            return respond(&mut stream, 400, "Bad Request", b"");
+        match agents.register(identity, &request.task) {
+            Ok(()) => {}
+            Err(AgentStoreError::Tree) => {
+                return respond(&mut stream, 400, "Bad Request", b"");
+            }
+            Err(AgentStoreError::Io(error)) => {
+                eprintln!("remote agent state write failed: {error}");
+                return respond(&mut stream, 500, "Internal Server Error", b"");
+            }
         }
         Some(AgentLease::new(agents, &identity.agent_id))
     } else {

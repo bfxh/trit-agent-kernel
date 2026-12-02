@@ -149,6 +149,12 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   不一致时以更小者为准。报告里的 `quotas` 记录每台机器派发前的 `active / max_active /
   records / max_records`。`remote-echo --once` 只接一个连接，不能同时承载配额查询和任务帧，
   需要多 agent 派发时不要加 `--once`。
+- **重启恢复**：`remote-echo` / `remote-exec` 加 `--agent-state <path>` 后，身份树在每次登记
+  和终态时原子写回该文件（同目录临时文件 + rename），服务启动时自动加载。上次进程退出时仍是
+  `running` 的节点会在加载时降为 `aborted`，活跃配额从 0 重新计算，避免旧进程的请求永久占名额；
+  终态记录和父/深度/任务字段原样保留，`GET /agents` 与 `agent-run --apply --verify` 重启后仍可核对。
+  文件损坏会让服务启动失败，而不是静默从空表开始；符号链接目标会被拒绝。当前实现每次变更重写
+  整张表，适合单机数千节点；更大规模应换成增量日志。一个状态文件只能由一个服务进程写。
 - **规模上限（可调）**：默认 `max_depth=8`、`max_children=1024`、`max_batch=4096`、
   `max_agents=65536`、事件缓冲 16384。`with_limits` / `with_agent_limit` /
   `with_batch_limit` / `with_event_limit` 可按机器内存和配额改；`SpawnBatch.count` 就是

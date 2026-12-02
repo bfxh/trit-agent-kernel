@@ -7,10 +7,12 @@
 //! - 父节点不在本机时按“外部父节点”接受，支持父节点在另一台机器上的跨机树；
 //! - 节点数有上限，超过后拒绝，避免远端被无界身份帧撑爆内存。
 //!
-//! 这里只记录身份结构，不执行任务，也不决定生命周期；真正执行仍由
-//! `remote_serve` 的 Echo/Exec 路径完成。
+//! 这里记录身份结构与生命周期，不执行任务；真正执行仍由 `remote_serve` 的
+//! Echo/Exec 路径完成。
 
 use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
@@ -187,6 +189,52 @@ impl RemoteAgentTree {
         }
     }
 
+    /// 从落盘快照恢复；上次进程退出时仍为 `Running` 的节点一律降为 `Aborted`，
+    /// 因为对应的请求已经随进程消失，不能继续占活跃配额。
+    pub(crate) fn from_records(
+        records: Vec<RemoteAgentRecord>,
+        max_records: usize,
+        max_active: usize,
+    ) -> std::io::Result<Self> {
+        if records.len() > max_records {
+            return Err(invalid_data(format!(
+                "remote agent state has {} records, limit is {max_records}",
+                records.len()
+            )));
+        }
+        let mut tree = Self::new(max_records).with_active_limit(max_active);
+        for mut record in records {
+            let identity = SubagentIdentity {
+                agent_id: record.agent_id.clone(),
+                parent_id: record.parent_id.clone(),
+                depth: record.depth,
+                tier: record.tier.clone(),
+            };
+            identity
+                .validate()
+                .map_err(|error| invalid_data(format!("invalid restored identity: {error}")))?;
+            if record.depth == 0 {
+                return Err(invalid_data(format!(
+                    "restored agent {} has zero depth",
+                    record.agent_id
+                )));
+            }
+            if tree.nodes.contains_key(&record.agent_id) {
+                return Err(invalid_data(format!(
+                    "restored agent state repeats {}",
+                    record.agent_id
+                )));
+            }
+            if record.state.is_active() {
+                record.state = RemoteAgentState::Aborted;
+            }
+            tree.nodes.insert(record.agent_id.clone(), record);
+        }
+        // 所有持久化的活跃态都已降级，恢复后的活跃计数从 0 开始。
+        tree.active = 0;
+        Ok(tree)
+    }
+
     /// 调低/调高同时运行的上限；记录总数仍受 `max_records` 约束。
     pub fn with_active_limit(mut self, max_active: usize) -> Self {
         self.max_active = max_active.max(1).min(self.max_records);
@@ -224,6 +272,17 @@ impl RemoteAgentTree {
 
     pub fn record(&self, agent_id: &str) -> Option<&RemoteAgentRecord> {
         self.nodes.get(agent_id)
+    }
+
+    /// 撤销一条尚未完成落盘的登记；用于持久化失败时回滚活跃配额。
+    pub(crate) fn remove(&mut self, agent_id: &str) -> bool {
+        if let Some(record) = self.nodes.remove(agent_id) {
+            if record.state.is_active() {
+                self.active = self.active.saturating_sub(1);
+            }
+            return true;
+        }
+        false
     }
 
     /// 把已登记的 agent 推进到终态；未知 ID 或已终态时是幂等的 no-op。
@@ -323,6 +382,67 @@ fn same_machine(left: &str, right: &str) -> bool {
         (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
         _ => false,
     }
+}
+
+fn invalid_data(message: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
+}
+
+/// 从 `path` 读取身份快照；文件不存在时返回空表。拒绝符号链接目标。
+pub(crate) fn load_remote_agent_tree(
+    path: &Path,
+    max_records: usize,
+    max_active: usize,
+) -> std::io::Result<RemoteAgentTree> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing symlink agent state {}", path.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RemoteAgentTree::new(max_records).with_active_limit(max_active));
+        }
+        Err(error) => return Err(error),
+    }
+    let bytes = std::fs::read(path)?;
+    if bytes.is_empty() {
+        return Ok(RemoteAgentTree::new(max_records).with_active_limit(max_active));
+    }
+    let records: Vec<RemoteAgentRecord> = serde_json::from_slice(&bytes)
+        .map_err(|error| invalid_data(format!("parse agent state {}: {error}", path.display())))?;
+    RemoteAgentTree::from_records(records, max_records, max_active)
+}
+
+/// 原子写身份快照：同目录临时文件写完再 rename 覆盖目标。
+pub(crate) fn save_remote_agent_tree(path: &Path, tree: &RemoteAgentTree) -> std::io::Result<()> {
+    if let Ok(metadata) = std::fs::symlink_metadata(path)
+        && metadata.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing symlink agent state {}", path.display()),
+        ));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec_pretty(&tree.snapshot())
+        .map_err(|error| invalid_data(format!("encode agent state: {error}")))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("agents.json");
+    let temporary = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    let mut file = std::fs::File::create(&temporary)?;
+    file.write_all(&bytes)?;
+    file.flush()?;
+    drop(file);
+    std::fs::rename(&temporary, path)
 }
 
 #[cfg(test)]
@@ -510,5 +630,29 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, RemoteAgentTreeError::Capacity { max: 1 }));
         assert_eq!(tree.len(), 1);
+    }
+
+    #[test]
+    fn restored_running_records_are_demoted_to_aborted() {
+        let mut source = RemoteAgentTree::new(10).with_active_limit(2);
+        source
+            .register(&identity("0001000700000001", None, 1), "t1")
+            .unwrap();
+        source
+            .register(&identity("0001000700000002", None, 1), "t2")
+            .unwrap();
+        source.finish("0001000700000002", RemoteAgentState::Completed);
+
+        let restored = RemoteAgentTree::from_records(source.snapshot(), 10, 2).unwrap();
+        assert_eq!(restored.active_count(), 0);
+        assert_eq!(restored.len(), 2);
+        assert_eq!(
+            restored.record("0001000700000001").unwrap().state,
+            RemoteAgentState::Aborted
+        );
+        assert_eq!(
+            restored.record("0001000700000002").unwrap().state,
+            RemoteAgentState::Completed
+        );
     }
 }
