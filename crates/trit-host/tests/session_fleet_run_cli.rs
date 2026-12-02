@@ -257,6 +257,40 @@ fn explicit_model_does_not_require_provider_model_env() {
 }
 
 #[test]
+fn explicit_model_without_provider_does_not_require_model_env() {
+    let dir = temp_dir("implicit-provider-model");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_trit-host"));
+    for key in [
+        "TRIT_API_KEY",
+        "TRIT_MODEL",
+        "TRIT_PROTOCOL",
+        "TRIT_BASE_URL",
+        "OPENAI_API_KEY",
+        "OPENAI_MODEL",
+        "OPENAI_BASE_URL",
+    ] {
+        command.env_remove(key);
+    }
+    command.env("OPENAI_API_KEY", "test-key").args([
+        "session-fleet-run",
+        "--root",
+        dir.to_str().unwrap(),
+        "--model",
+        "weak-base",
+        "--compact",
+    ]);
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["model"], "weak-base");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn budget_usd_is_echoed_and_validated() {
     let dir = temp_dir("budget-usd");
     let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))
