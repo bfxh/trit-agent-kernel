@@ -66,6 +66,7 @@ pub use context::{
     CompactionBlock, CompactionDecision, ContextFacts, DEFAULT_THRESHOLD_BP, MAX_THRESHOLD_BP,
     MIN_THRESHOLD_BP, Obligation, Overflow, Tier, compaction_gate,
 };
+pub use counterfactual::{CounterfactualSignal, TaskSignal};
 pub use delegation::{
     AccessMode, CapsuleEntry, ContextCapsule, DelegationDecision, DelegationInput,
     DelegationResult, DelegationStatus, SubagentProfile, digest_hex, should_delegate,
@@ -89,6 +90,7 @@ pub use flip_rates::{FlipPrior, FlipRates, ScorePolicy};
 pub use guidance::guidance_from_text;
 pub use intervention::{
     Intervention, InterventionAction, InterventionPlan, InterventionPolicy, plan_interventions,
+    plan_interventions_with_signal,
 };
 pub use lanes::{LaneDispute, LaneDriver, LaneReport, LaneState, resolve_lanes};
 pub use mass::{UndecidedMass, undecided_mass};
@@ -134,7 +136,7 @@ pub use subagent::{
     Dissent, MAX_FRAME_BYTES, RemoteEndpoint, StackPolicy, StackReport, SubagentRequest,
     SubagentResponse, SubagentUsage, decode_frame, encode_frame, exit_status, validate_stack,
 };
-pub use tick::{Tick, TickInput, tick};
+pub use tick::{Tick, TickInput, tick, tick_with_counterfactual};
 pub use trace::{
     Actor, AppendOutcome, CausalChain, ClaimAction, ClaimRecord, CoordinationFold, EffectRecord,
     EventId, FinishCounts, HandoffRecord, Hlc, LogicalTime, ObligationOutcome, ObligationRecord,

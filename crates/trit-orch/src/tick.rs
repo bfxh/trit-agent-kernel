@@ -5,10 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    AdherenceReport, AdmissionObligation, ClaimSet, Error, GuidanceMetrics, InterventionPlan,
-    InterventionPolicy, Ledger, Limits, Phase, Plan, Selection, SelectionPressure, Snapshot,
-    TaskBrief, TraceLog, check_adherence, check_adherence_with_trace, plan_interventions,
-    task_brief,
+    AdherenceReport, AdmissionObligation, ClaimSet, CounterfactualSignal, Error, GuidanceMetrics,
+    InterventionPlan, InterventionPolicy, Ledger, Limits, Phase, Plan, Selection,
+    SelectionPressure, Snapshot, TaskBrief, TraceLog, check_adherence, check_adherence_with_trace,
+    plan_interventions_with_signal, task_brief,
 };
 
 pub struct TickInput<'a> {
@@ -49,6 +49,25 @@ pub fn tick_with_pressure(
     input: TickInput<'_>,
     pressure: SelectionPressure,
 ) -> Result<Tick, Error> {
+    tick_full(input, pressure, None)
+}
+
+/// 带反事实信号的 `tick`。
+///
+/// 信号只影响干预计划**同桶内的任务顺序**；选批、`held` 集合与义务优先级都不变。
+/// 信号为 `None` 时与 [`tick`] 逐字节一致。
+pub fn tick_with_counterfactual(
+    input: TickInput<'_>,
+    signal: Option<&CounterfactualSignal>,
+) -> Result<Tick, Error> {
+    tick_full(input, SelectionPressure::Normal, signal)
+}
+
+fn tick_full(
+    input: TickInput<'_>,
+    pressure: SelectionPressure,
+    signal: Option<&CounterfactualSignal>,
+) -> Result<Tick, Error> {
     let selection = match input.claims {
         Some(claims) => input.plan.select_with_effects_and_claims_and_pressure(
             input.snapshot,
@@ -73,7 +92,7 @@ pub fn tick_with_pressure(
     let adherence = check_briefed(&input);
     let mut guidance_metrics = GuidanceMetrics::default();
     guidance_metrics.observe(&adherence);
-    let interventions = plan_interventions(&adherence, input.intervention);
+    let interventions = plan_interventions_with_signal(&adherence, input.intervention, signal);
     let mut seen = BTreeSet::new();
     let mut obligations = Vec::new();
     for obligation in selection

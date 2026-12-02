@@ -1,6 +1,6 @@
 # 反事实信用分配（counterfactual credit）
 
-状态：首批只读估算器已实现。实现见 `crates/trit-orch/src/counterfactual.rs`，CLI 见 `trit-orch counterfactual`。
+状态：首批只读估算器已实现，批 3 的干预排序信号已接入。实现见 `crates/trit-orch/src/counterfactual.rs`，CLI 见 `trit-orch counterfactual`。
 
 ## 1. 为什么
 
@@ -130,4 +130,18 @@ cargo test -p trit-host
 | 批次 | 内容 | 验收 |
 | --- | --- | --- |
 | 2 | 把 `StepCredit.verdict` 接进 `ShadowLearner`：安全优先 + 优势加权选策 | 原 `shadow_learn` 测试保持绿 |
-| 3 | 把优势接进 `tick` 的干预排序（`P(flip)/cost` 增加优势项，`Unknown` 不进排序） | 干预计划快照测试 |
+| 3 | 把裁决接进 `tick` 的干预排序：同桶内前移，`Unknown` 不进排序（见 §10，已实现） | `tests/intervention_signal.rs` 契约测试 |
+
+## 10. 批 3：接进 `tick` 的干预排序（已实现）
+
+`CounterfactualSignal` 把报告按任务聚合：`true_steps / unknown_steps / false_steps` 与净优势中位数 `median_net_bp`。一步的裁决是整批任务的联合判断，因此同一 `StepCredit` 里的任务共享计数；`Unknown` 单独计，不进「已定步」分母。
+
+接入面：
+
+- `plan_interventions_with_signal(reports, policy, Some(&signal))`；
+- `tick_with_counterfactual(input, Some(&signal))`，`tick` / `tick_with_pressure` 签名不变；
+- 只改**同桶内顺序**：多数已定步为 `False`（`false_steps > true_steps`）的任务前移，其余按任务 ID 升序；
+- 不改动作分级（`acted > ignored > below` 不变）、不改 `held` 集合、不改义务 `priority`（`Escalate=100` / `Measure=60` 保持默认）；
+- `Unknown`、平票、无信号：输出与旧实现逐字节一致（稳定排序 + `absent_signal_is_byte_identical` 兜底）。
+
+不做：不因「没跑赢基线」升级成 `Quarantine`，也不新增 `held`——「无效」不等于「不安全」，否则会污染 `held` 的派发语义。

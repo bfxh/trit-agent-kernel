@@ -542,3 +542,71 @@ fn full_key(task: &TaskSpec) -> String {
 fn ops_key(task: &TaskSpec) -> String {
     format!("ops={}", effect_operations(task).join(","))
 }
+
+/// 单个任务的反事实信号。只供排序消费，不参与裁决。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSignal {
+    pub task: String,
+    pub true_steps: usize,
+    pub unknown_steps: usize,
+    pub false_steps: usize,
+    /// 该任务参与步骤里可计算净优势的中位数；没有样本时为 `None`。
+    pub median_net_bp: Option<i64>,
+}
+
+/// 按任务聚合的反事实信号。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CounterfactualSignal {
+    pub tasks: BTreeMap<String, TaskSignal>,
+}
+
+impl CounterfactualSignal {
+    /// 从报告聚合：逐步的裁决记到该步所有任务名下。
+    ///
+    /// 一步的裁决是整批任务的联合判断，因此同一 `StepCredit` 里的任务共享同一计数；
+    /// `Unknown` 单独计，不进「已定步」分母。
+    pub fn from_report(report: &CounterfactualReport) -> Self {
+        let mut tasks: BTreeMap<String, TaskSignal> = BTreeMap::new();
+        let mut nets: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+        for step in &report.steps {
+            for credit in &step.tasks {
+                let entry = tasks
+                    .entry(credit.task.clone())
+                    .or_insert_with(|| TaskSignal {
+                        task: credit.task.clone(),
+                        true_steps: 0,
+                        unknown_steps: 0,
+                        false_steps: 0,
+                        median_net_bp: None,
+                    });
+                match step.verdict {
+                    Ternary::True => entry.true_steps += 1,
+                    Ternary::Unknown => entry.unknown_steps += 1,
+                    Ternary::False => entry.false_steps += 1,
+                }
+                if let Some(net) = step.net_bp {
+                    nets.entry(credit.task.clone()).or_default().push(net);
+                }
+            }
+        }
+        for (task, mut values) in nets {
+            values.sort_unstable();
+            if let Some(entry) = tasks.get_mut(&task) {
+                // 偶数取中位偏小的一侧，避免浮点与溢出。
+                entry.median_net_bp = Some(values[(values.len() - 1) / 2]);
+            }
+        }
+        Self { tasks }
+    }
+
+    pub fn task(&self, task: &str) -> Option<&TaskSignal> {
+        self.tasks.get(task)
+    }
+
+    /// 只有「已定步里 `False` 占多数」才算前移信号；平票、全 `Unknown`、无信号都不前移。
+    pub fn is_mostly_false(&self, task: &str) -> bool {
+        self.tasks
+            .get(task)
+            .is_some_and(|signal| signal.false_steps > signal.true_steps)
+    }
+}
