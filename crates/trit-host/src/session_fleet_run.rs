@@ -20,6 +20,7 @@ use trit_orch::{
 
 use crate::cost::{self, BudgetAlert, CostEstimate, PriceTable};
 use crate::fleet_runner::fleet_error_from_agent;
+use crate::model_routes::FleetModelRoutes;
 
 use crate::openai::{OpenAiConfig, OpenAiProvider};
 use crate::provider::{ProviderModel, default_tools};
@@ -183,6 +184,9 @@ pub fn build_plan(report: &SessionFleetReport) -> Result<Plan, AgentError> {
 }
 
 /// 执行调度计划；每个任务一个独立 session，provider 配置由调用方从环境构造。
+///
+/// 兼容入口：所有子任务共用同一份 provider/model 配置。需要按任务路由时用
+/// [`execute_fleet_with_routes`]。
 pub fn execute_fleet(
     report: &SessionFleetReport,
     workspace: &Path,
@@ -190,6 +194,29 @@ pub fn execute_fleet(
     config: OpenAiConfig,
     options: FleetRunOptions,
 ) -> Result<FleetRunOutcome, AgentError> {
+    execute_fleet_with_routes(
+        report,
+        workspace,
+        session_dir,
+        config,
+        options,
+        FleetModelRoutes::default(),
+    )
+}
+
+/// 执行调度计划，并按 `routes` 给每个子任务选择 provider/model。
+///
+/// 路由表只覆盖模型选择；fleet 的依赖、并发、预算和失败语义不变。
+pub fn execute_fleet_with_routes(
+    report: &SessionFleetReport,
+    workspace: &Path,
+    session_dir: &Path,
+    config: OpenAiConfig,
+    options: FleetRunOptions,
+    routes: FleetModelRoutes,
+) -> Result<FleetRunOutcome, AgentError> {
+    let task_ids: Vec<String> = report.tasks.iter().map(|task| task.id.clone()).collect();
+    routes.validate(&task_ids)?;
     let cancel = CancelToken::new();
     // Ctrl-C 只做协作式取消；安装失败（例如已安装）不阻止执行。
     let _ = crate::cancel_guard::install(cancel.clone());
@@ -200,6 +227,7 @@ pub fn execute_fleet(
         session_dir,
         config.clone(),
         &options,
+        &routes,
         cancel.clone(),
     )?;
     let mut attempts = 1usize;
@@ -224,6 +252,7 @@ pub fn execute_fleet(
             session_dir,
             config.clone(),
             &options,
+            &routes,
             cancel.clone(),
         )?;
         attempts += 1;
@@ -419,11 +448,15 @@ fn execute_once(
     session_dir: &Path,
     config: OpenAiConfig,
     options: &FleetRunOptions,
+    routes: &FleetModelRoutes,
     cancel: CancelToken,
 ) -> Result<FleetRunOutcome, AgentError> {
     reject_symlink(session_dir).map_err(AgentError::SessionState)?;
     let plan = build_plan(report)?;
-    let provider = OpenAiProvider::new(config);
+    let task_ids: Vec<String> = report.tasks.iter().map(|task| task.id.clone()).collect();
+    // 先为每个任务解析出最终 provider 配置：provider 缺凭据会在启动任何任务前失败，
+    // 不会跑一半才发现某条弱模型路由没有 API key。
+    let resolved_models = routes.resolve_for_tasks(&config, &task_ids)?;
     let (fallback_workspace, workspaces) =
         resolve_task_workspaces(report, workspace, &options.allowed_workspaces)?;
     let parents: BTreeMap<String, String> = report
@@ -451,8 +484,10 @@ fn execute_once(
         if cancel.is_cancelled() {
             return Err(FleetJobError::unknown("cancelled before start"));
         }
-        let provider = provider.clone();
-        let model = ProviderModel::with_tools(provider, default_tools());
+        let config = resolved_models.get(&task.task.id).cloned().ok_or_else(|| {
+            FleetJobError::unknown(format!("model route missing for task {}", task.task.id))
+        })?;
+        let model = ProviderModel::with_tools(OpenAiProvider::new(config), default_tools());
         let workspace = workspaces
             .get(&task.task.id)
             .cloned()

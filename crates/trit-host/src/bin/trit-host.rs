@@ -8,15 +8,16 @@ use trit_host::tools::{LocalTools, SandboxCommand, WorkspaceConfig};
 use trit_host::{
     AgentContext, AgentContextPlanner, AgentContextTools, AgentHost, CacheLedger,
     CachePressurePolicy, CacheWindow, CheckpointStore, CheckpointingTools, ClaimingTools,
-    ContextPolicy, ContextRequest, ExecutorSetup, GitCheckpointStore, GitCheckpointingTools,
-    HeadlessConfig, InMemoryContext, LowHitPolicy, McpToolExecutor, Model, ModelProfile,
-    MutationJournal, OpenAiConfig, OpenAiProvider, OpenAiSamplingHandler, OperationLease,
-    PlanExecuteConfig, Proposal, Protocol, ProviderModel, ReasoningEffort, ReasonixWireProvider,
-    RecoveryContext, ResolvedContext, RewindScope, SamplingHandler, ScriptedModel, SearchOrder,
-    SelectionPressure, Sensitivity, Session, SupervisorConfig, SupervisorRuntime, ToolCatalog,
-    ToolExecutor, ToolSpec, WireEvent, WriteClaim, WriteGuard, default_tools, parse_wire_events,
-    planner_catalog_specs, recovery_context_for_session, rewind_session_git_with_policy,
-    rewind_session_with_policy, run_plan_then_execute_with,
+    ContextPolicy, ContextRequest, ExecutorSetup, FleetModelRoutes, GitCheckpointStore,
+    GitCheckpointingTools, HeadlessConfig, InMemoryContext, LowHitPolicy, McpToolExecutor, Model,
+    ModelProfile, MutationJournal, OpenAiConfig, OpenAiProvider, OpenAiSamplingHandler,
+    OperationLease, PlanExecuteConfig, Proposal, Protocol, ProviderModel, ReasoningEffort,
+    ReasonixWireProvider, RecoveryContext, ResolvedContext, RewindScope, SamplingHandler,
+    ScriptedModel, SearchOrder, SelectionPressure, Sensitivity, Session, SupervisorConfig,
+    SupervisorRuntime, TaskModelRoute, ToolCatalog, ToolExecutor, ToolSpec, WireEvent, WriteClaim,
+    WriteGuard, default_tools, parse_wire_events, planner_catalog_specs,
+    recovery_context_for_session, rewind_session_git_with_policy, rewind_session_with_policy,
+    run_plan_then_execute_with,
 };
 use trit_orch::alignment::AlignmentOptions;
 use trit_orch::gate_chain::{
@@ -1288,6 +1289,20 @@ fn next(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, B
         .ok_or_else(|| fail(format!("{flag} requires a value")))
 }
 
+/// 解析 `task-id=value`。任务 id 与值都不允许空；值里可以出现 `=`（模型名通常没有，
+/// 但自建网关的别名不排除）。
+fn parse_task_model_arg(raw: String, flag: &str) -> Result<(String, String), Box<dyn Error>> {
+    let (task, value) = raw
+        .split_once('=')
+        .ok_or_else(|| fail(format!("{flag} must be <task-id>=<value>")))?;
+    let task = task.trim();
+    let value = value.trim();
+    if task.is_empty() || value.is_empty() {
+        return Err(fail(format!("{flag} must be <task-id>=<value>")));
+    }
+    Ok((task.to_owned(), value.to_owned()))
+}
+
 fn apply_write_guard(
     tools: Box<dyn ToolExecutor>,
     guard: Option<WriteGuard>,
@@ -2021,6 +2036,12 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
     let mut skills_dir = PathBuf::from(".");
     let mut skills_dir_set = false;
     let mut skill_names: Vec<String> = Vec::new();
+    let mut provider_arg: Option<String> = None;
+    let mut protocol_arg: Option<String> = None;
+    let mut default_model: Option<String> = None;
+    let mut task_model_args: Vec<(String, String)> = Vec::new();
+    let mut task_provider_args: Vec<(String, String)> = Vec::new();
+    let mut model_routes_path: Option<PathBuf> = None;
     let mut apply = false;
     let mut compact = false;
     while let Some(arg) = args.next() {
@@ -2085,6 +2106,24 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
                 skills_dir_set = true;
             }
             "--skill" => skill_names.push(next(&mut args, "--skill")?),
+            "--provider" => provider_arg = Some(next(&mut args, "--provider")?),
+            "--protocol" => protocol_arg = Some(next(&mut args, "--protocol")?),
+            "--model" => default_model = Some(next(&mut args, "--model")?),
+            "--task-model" => {
+                task_model_args.push(parse_task_model_arg(
+                    next(&mut args, "--task-model")?,
+                    "--task-model",
+                )?);
+            }
+            "--task-provider" => {
+                task_provider_args.push(parse_task_model_arg(
+                    next(&mut args, "--task-provider")?,
+                    "--task-provider",
+                )?);
+            }
+            "--model-routes" => {
+                model_routes_path = Some(PathBuf::from(next(&mut args, "--model-routes")?))
+            }
             other => {
                 return Err(fail(format!("unknown session-fleet-run argument: {other}")));
             }
@@ -2117,6 +2156,39 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
     if budget_tokens > 0 {
         trit_host::apply_budget(&mut fleet, budget_tokens).map_err(fail)?;
     }
+    let task_ids: Vec<String> = fleet.tasks.iter().map(|task| task.id.clone()).collect();
+    let mut model_routes = match model_routes_path.as_deref() {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).map_err(|error| {
+                fail(format!("read --model-routes {}: {error}", path.display()))
+            })?;
+            serde_json::from_str::<FleetModelRoutes>(&text).map_err(|error| {
+                fail(format!("parse --model-routes {}: {error}", path.display()))
+            })?
+        }
+        None => FleetModelRoutes::default(),
+    };
+    if let Some(model) = default_model.as_ref() {
+        let default = model_routes
+            .default
+            .get_or_insert_with(TaskModelRoute::default);
+        default.model = Some(model.clone());
+    }
+    for (task_id, model) in task_model_args {
+        let route = model_routes
+            .tasks
+            .entry(task_id)
+            .or_insert_with(TaskModelRoute::default);
+        route.model = Some(model);
+    }
+    for (task_id, provider) in task_provider_args {
+        let route = model_routes
+            .tasks
+            .entry(task_id)
+            .or_insert_with(TaskModelRoute::default);
+        route.provider = Some(provider);
+    }
+    model_routes.validate(&task_ids)?;
     let workspace = workspace.unwrap_or_else(|| roots[0].clone());
     let skills = if skills_dir_set || !skill_names.is_empty() {
         Some(trit_host::discover_skills_with(
@@ -2135,6 +2207,9 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
             "retry": retries,
             "budget_tokens": budget_tokens,
             "budget_usd": budget_usd,
+            "provider": provider_arg.clone(),
+            "model": default_model.clone(),
+            "model_routes": model_routes.clone(),
             "skills": skills.as_ref().map(|scan| serde_json::json!({
                 "root": scan.root.display().to_string(),
                 "count": scan.sources.len(),
@@ -2157,8 +2232,41 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
         println!("{text}");
         return Ok(());
     }
-    let config = trit_host::OpenAiConfig::from_env()?;
-    let outcome = trit_host::execute_fleet(
+    let provider_protocol = match provider_arg.as_deref() {
+        Some(provider) => Some(
+            trit_host::model_routes::protocol_for_provider(provider)
+                .map_err(|error| fail(error.to_string()))?,
+        ),
+        None => None,
+    };
+    let explicit_protocol = match protocol_arg.as_deref() {
+        Some(name) => Some(Protocol::parse(name).map_err(|error| fail(error.to_string()))?),
+        None => None,
+    };
+    if let (Some(provider), Some(explicit)) = (provider_protocol, explicit_protocol) {
+        if provider != explicit {
+            return Err(fail(format!(
+                "--provider selects protocol {} but --protocol is {}",
+                provider.as_str(),
+                explicit.as_str()
+            )));
+        }
+    }
+    let protocol = explicit_protocol.or(provider_protocol);
+    let mut config = match protocol {
+        Some(protocol) => {
+            let mut config =
+                trit_host::OpenAiConfig::from_env_for_model(protocol, default_model.as_deref())?;
+            // `from_env_for` 允许 TRIT_PROTOCOL 覆盖；命令行显式选择的协议优先。
+            config.protocol = protocol;
+            config
+        }
+        None => trit_host::OpenAiConfig::from_env()?,
+    };
+    if let Some(model) = default_model.as_ref() {
+        config.model = model.clone();
+    }
+    let outcome = trit_host::execute_fleet_with_routes(
         &fleet,
         &workspace,
         &roots[0],
@@ -2172,6 +2280,7 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
             skills,
             skill_names,
         },
+        model_routes,
     )?;
     // 执行会话已写 `<task>.jsonl.meta`（parent），扫描后自动回填结果侧车。
     let scanned = scan_for(&roots, cache.as_deref())?;

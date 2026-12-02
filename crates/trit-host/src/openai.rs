@@ -274,11 +274,24 @@ impl OpenAiConfig {
         Self::from_env_for(Protocol::OpenAiChat)
     }
 
+    /// 按协议读环境变量；显式 `model` 优先于 `TRIT_MODEL` / 厂商 `*_MODEL`，
+    /// 因此按任务路由到不同 provider 时不必为每个厂商额外设置模型变量。
+    pub fn from_env_for_model(protocol: Protocol, model: Option<&str>) -> Result<Self, AgentError> {
+        Self::from_env_for_model_inner(protocol, model)
+    }
+
     /// 按协议读环境变量：`TRIT_*` 通用优先，其次该协议的厂商前缀。
     ///
     /// 缺 key / 缺 model 一律 fail closed，并在报错里点明该配哪个变量，
     /// 不会悄悄回落到别的厂商凭据。
     pub fn from_env_for(protocol: Protocol) -> Result<Self, AgentError> {
+        Self::from_env_for_model_inner(protocol, None)
+    }
+
+    fn from_env_for_model_inner(
+        protocol: Protocol,
+        model_override: Option<&str>,
+    ) -> Result<Self, AgentError> {
         let protocol = match std::env::var("TRIT_PROTOCOL") {
             Ok(name) if !name.trim().is_empty() => Protocol::parse(&name)?,
             _ if protocol == Protocol::OpenAiChat => {
@@ -431,12 +444,18 @@ impl OpenAiConfig {
                 ))
             })?
         };
-        let model = env_first(&["TRIT_MODEL", model_env]).ok_or_else(|| {
-            AgentError::Provider(format!(
-                "{model_env} is not set for protocol {}; set {model_env} or TRIT_MODEL",
-                protocol.as_str()
-            ))
-        })?;
+        let model = match model_override
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(model) => model.to_owned(),
+            None => env_first(&["TRIT_MODEL", model_env]).ok_or_else(|| {
+                AgentError::Provider(format!(
+                    "{model_env} is not set for protocol {}; set {model_env} or TRIT_MODEL",
+                    protocol.as_str()
+                ))
+            })?,
+        };
         let mut base_url =
             env_first(&["TRIT_BASE_URL", base_env]).unwrap_or_else(|| default_base.to_owned());
         if protocol == Protocol::AzureOpenAi {
