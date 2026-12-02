@@ -7,17 +7,33 @@ use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, ShadowPolicy, ShadowReport, TraceStep, policy::builtin, replay};
+use crate::{
+    Error, ShadowPolicy, ShadowReport, Ternary, TraceStep, policy::builtin, replay,
+    replay_with_flags,
+};
 
 /// 单个策略在整段语料上的回放评估。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyEvaluation {
     pub report: ShadowReport,
+    /// 反事实优势分（basis point，`[-10000, 10000]`）。
+    ///
+    /// 只在接了信用语料时才有值；`None` 表示没有可用的已定步，排序时按 0 处理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advantage_bp: Option<i64>,
 }
 
 impl PolicyEvaluation {
     pub fn from_report(report: ShadowReport) -> Self {
-        Self { report }
+        Self {
+            report,
+            advantage_bp: None,
+        }
+    }
+
+    pub fn with_advantage(mut self, advantage_bp: i64) -> Self {
+        self.advantage_bp = Some(advantage_bp);
+        self
     }
 
     pub fn policy(&self) -> &str {
@@ -28,6 +44,11 @@ impl PolicyEvaluation {
         self.report.is_safe()
     }
 
+    /// 反事实优势分；没有已定步时为 `None`。
+    pub fn advantage(&self) -> Option<i64> {
+        self.advantage_bp
+    }
+
     /// 与内核完全一致的步数占比（basis points）。
     pub fn agreement_bp(&self) -> u32 {
         if self.report.steps == 0 {
@@ -35,6 +56,51 @@ impl PolicyEvaluation {
         }
         ((self.report.agreed_steps as u64 * 10_000) / self.report.steps as u64) as u32
     }
+}
+
+/// 反事实优势累计：有符号点数与已定步数。
+///
+/// 每步按裁决计分：`True` 步同意 +1、反对 −1；`False` 步同意 −1、反对 +1；
+/// `Unknown` 不计分也不进分母。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreditScore {
+    pub points: i64,
+    pub decided: u64,
+}
+
+impl CreditScore {
+    pub fn add(&mut self, other: &CreditScore) {
+        self.points = self.points.saturating_add(other.points);
+        self.decided = self.decided.saturating_add(other.decided);
+    }
+
+    /// 折成 basis point；没有已定步时为 `None`。
+    pub fn advantage_bp(self) -> Option<i64> {
+        if self.decided == 0 {
+            return None;
+        }
+        Some(self.points.saturating_mul(10_000) / self.decided as i64)
+    }
+}
+
+/// 按逐步一致位与逐步裁决算优势累计。`flags` 短于 `verdicts` 的位置按不一致处理。
+pub fn credit_score(flags: &[bool], verdicts: &[Ternary]) -> CreditScore {
+    let mut score = CreditScore::default();
+    for (index, verdict) in verdicts.iter().enumerate() {
+        let agreed = flags.get(index).copied().unwrap_or(false);
+        match verdict {
+            Ternary::Unknown => {}
+            Ternary::True => {
+                score.decided += 1;
+                score.points += if agreed { 1 } else { -1 };
+            }
+            Ternary::False => {
+                score.decided += 1;
+                score.points += if agreed { -1 } else { 1 };
+            }
+        }
+    }
+    score
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +142,48 @@ pub fn evaluate_policies(
         .collect()
 }
 
+/// 带反事实裁决的评估：额外给出每个策略的优势分。
+///
+/// `verdicts` 与 `steps` 一一对应；短于语料时，缺的步按 `Unknown` 处理。
+pub fn evaluate_policies_with_credit(
+    steps: &[TraceStep],
+    policies: &[&dyn ShadowPolicy],
+    verdicts: &[Ternary],
+) -> Result<Vec<PolicyEvaluation>, Error> {
+    let (mut evaluations, scores) = evaluate_with_credit(steps, policies, verdicts)?;
+    for evaluation in &mut evaluations {
+        if let Some(advantage_bp) = scores
+            .get(evaluation.policy())
+            .and_then(|score| score.advantage_bp())
+        {
+            evaluation.advantage_bp = Some(advantage_bp);
+        }
+    }
+    Ok(evaluations)
+}
+
+/// 评估 + 原始分数；原始分数保留 `points/decided`，供学习器跨批累计。
+fn evaluate_with_credit(
+    steps: &[TraceStep],
+    policies: &[&dyn ShadowPolicy],
+    verdicts: &[Ternary],
+) -> Result<(Vec<PolicyEvaluation>, BTreeMap<String, CreditScore>), Error> {
+    let mut evaluations = Vec::with_capacity(policies.len());
+    let mut scores = BTreeMap::new();
+    for policy in policies {
+        let (report, flags) = replay_with_flags(*policy, steps)?;
+        let name = report.policy.clone();
+        let score = credit_score(&flags, verdicts);
+        let evaluation = PolicyEvaluation::from_report(report);
+        // 没有已定步就不落账，避免给旧的纯报告路径写进空信用。
+        if score.decided > 0 {
+            scores.insert(name, score);
+        }
+        evaluations.push(evaluation);
+    }
+    Ok((evaluations, scores))
+}
+
 pub fn learn_policy(
     steps: &[TraceStep],
     policies: &[&dyn ShadowPolicy],
@@ -90,6 +198,28 @@ pub fn learn_builtin_policies(
     let owned = resolve_builtin(names)?;
     let refs: Vec<&dyn ShadowPolicy> = owned.iter().map(|policy| policy.as_ref()).collect();
     learn_policy(steps, &refs)
+}
+
+/// 带反事实裁决的选策：安全过滤不变，优势分做第一排序键。
+pub fn learn_policy_with_credit(
+    steps: &[TraceStep],
+    policies: &[&dyn ShadowPolicy],
+    verdicts: &[Ternary],
+) -> Result<PolicyLearning, Error> {
+    Ok(choose_policy(&evaluate_policies_with_credit(
+        steps, policies, verdicts,
+    )?))
+}
+
+/// 带反事实裁决的内置策略选策。
+pub fn learn_builtin_policies_with_credit(
+    steps: &[TraceStep],
+    names: &[&str],
+    verdicts: &[Ternary],
+) -> Result<PolicyLearning, Error> {
+    let owned = resolve_builtin(names)?;
+    let refs: Vec<&dyn ShadowPolicy> = owned.iter().map(|policy| policy.as_ref()).collect();
+    learn_policy_with_credit(steps, &refs, verdicts)
 }
 
 fn resolve_builtin(names: &[&str]) -> Result<Vec<Box<dyn ShadowPolicy>>, Error> {
@@ -109,6 +239,9 @@ fn resolve_builtin(names: &[&str]) -> Result<Vec<Box<dyn ShadowPolicy>>, Error> 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShadowLearner {
     reports: BTreeMap<String, ShadowReport>,
+    /// 反事实优势累计（原始点数与已定步数，跨批相加）。
+    #[serde(default)]
+    credits: BTreeMap<String, CreditScore>,
     #[serde(default)]
     batches: VecDeque<Batch>,
     #[serde(default)]
@@ -119,6 +252,8 @@ pub struct ShadowLearner {
 struct Batch {
     steps: usize,
     reports: BTreeMap<String, ShadowReport>,
+    #[serde(default)]
+    credits: BTreeMap<String, CreditScore>,
 }
 
 impl ShadowLearner {
@@ -176,7 +311,46 @@ impl ShadowLearner {
         if !expected.is_empty() && expected != actual {
             return Err(Error::LearnPolicySetChanged { expected, actual });
         }
-        self.absorb_observation(&batch, weight);
+        self.absorb_observation(&batch, &BTreeMap::new(), weight);
+        Ok(())
+    }
+
+    /// 带反事实裁决的累积：额外记每步优势分，供 `learn` 排序使用。
+    pub fn observe_with_credit(
+        &mut self,
+        steps: &[TraceStep],
+        policies: &[&dyn ShadowPolicy],
+        verdicts: &[Ternary],
+    ) -> Result<(), Error> {
+        self.observe_weighted_with_credit(steps, policies, verdicts, 1)
+    }
+
+    /// 带反事实裁决与样本权重的累积；权重等价于把该批回放 `w` 次。
+    pub fn observe_weighted_with_credit(
+        &mut self,
+        steps: &[TraceStep],
+        policies: &[&dyn ShadowPolicy],
+        verdicts: &[Ternary],
+        weight: u32,
+    ) -> Result<(), Error> {
+        if weight == 0 || policies.is_empty() {
+            return Ok(());
+        }
+        let (evaluations, credits) = evaluate_with_credit(steps, policies, verdicts)?;
+        let mut batch: BTreeMap<String, ShadowReport> = BTreeMap::new();
+        for evaluation in evaluations {
+            let name = evaluation.policy().to_owned();
+            if batch.contains_key(&name) {
+                return Err(Error::DuplicateShadowPolicy { name });
+            }
+            batch.insert(name, evaluation.report);
+        }
+        let actual: Vec<String> = batch.keys().cloned().collect();
+        let expected: Vec<String> = self.reports.keys().cloned().collect();
+        if !expected.is_empty() && expected != actual {
+            return Err(Error::LearnPolicySetChanged { expected, actual });
+        }
+        self.absorb_observation(&batch, &credits, weight);
         Ok(())
     }
 
@@ -235,16 +409,23 @@ impl ShadowLearner {
         Ok(())
     }
 
-    fn absorb_observation(&mut self, batch: &BTreeMap<String, ShadowReport>, weight: u32) {
+    fn absorb_observation(
+        &mut self,
+        batch: &BTreeMap<String, ShadowReport>,
+        credits: &BTreeMap<String, CreditScore>,
+        weight: u32,
+    ) {
         let steps = batch.values().next().map_or(0, |report| report.steps);
         for _ in 0..weight {
             if self.window.is_some() && steps > 0 {
                 self.batches.push_back(Batch {
                     steps,
                     reports: batch.clone(),
+                    credits: credits.clone(),
                 });
             }
             merge_batch(&mut self.reports, batch);
+            merge_credits(&mut self.credits, credits);
         }
         self.trim();
     }
@@ -261,6 +442,7 @@ impl ShadowLearner {
             None => {
                 for _ in 0..times {
                     merge_batch(&mut self.reports, &other.reports);
+                    merge_credits(&mut self.credits, &other.credits);
                 }
             }
         }
@@ -268,10 +450,13 @@ impl ShadowLearner {
 
     fn rebuild(&mut self) {
         let mut reports = BTreeMap::new();
+        let mut credits = BTreeMap::new();
         for batch in &self.batches {
             merge_batch(&mut reports, &batch.reports);
+            merge_credits(&mut credits, &batch.credits);
         }
         self.reports = reports;
+        self.credits = credits;
     }
 
     fn trim(&mut self) {
@@ -293,9 +478,18 @@ impl ShadowLearner {
 
     pub fn evaluations(&self) -> Vec<PolicyEvaluation> {
         self.reports
-            .values()
-            .cloned()
-            .map(PolicyEvaluation::from_report)
+            .iter()
+            .map(|(name, report)| {
+                let mut evaluation = PolicyEvaluation::from_report(report.clone());
+                if let Some(advantage_bp) = self
+                    .credits
+                    .get(name)
+                    .and_then(|score| score.advantage_bp())
+                {
+                    evaluation.advantage_bp = Some(advantage_bp);
+                }
+                evaluation
+            })
             .collect()
     }
 
@@ -321,6 +515,12 @@ fn merge_batch(into: &mut BTreeMap<String, ShadowReport>, batch: &BTreeMap<Strin
                 into.insert(policy.clone(), report.clone());
             }
         }
+    }
+}
+
+fn merge_credits(into: &mut BTreeMap<String, CreditScore>, batch: &BTreeMap<String, CreditScore>) {
+    for (policy, score) in batch {
+        into.entry(policy.clone()).or_default().add(score);
     }
 }
 
@@ -393,8 +593,10 @@ pub fn choose_policy(evaluations: &[PolicyEvaluation]) -> PolicyLearning {
 }
 
 fn compare(left: &PolicyEvaluation, right: &PolicyEvaluation) -> Ordering {
-    left.agreement_bp()
-        .cmp(&right.agreement_bp())
+    left.advantage()
+        .unwrap_or(0)
+        .cmp(&right.advantage().unwrap_or(0))
+        .then_with(|| left.agreement_bp().cmp(&right.agreement_bp()))
         .then_with(|| right.report.skipped.len().cmp(&left.report.skipped.len()))
         .then_with(|| {
             right

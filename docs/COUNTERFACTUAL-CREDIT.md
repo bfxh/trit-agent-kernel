@@ -1,6 +1,6 @@
 # 反事实信用分配（counterfactual credit）
 
-状态：首批只读估算器已实现，批 3 的干预排序信号已接入。实现见 `crates/trit-orch/src/counterfactual.rs`，CLI 见 `trit-orch counterfactual`。
+状态：首批只读估算器已实现，批 3 的干预排序信号与批 2 的优势加权选策已接入。实现见 `crates/trit-orch/src/counterfactual.rs`，CLI 见 `trit-orch counterfactual`。
 
 ## 1. 为什么
 
@@ -129,8 +129,20 @@ cargo test -p trit-host
 
 | 批次 | 内容 | 验收 |
 | --- | --- | --- |
-| 2 | 把 `StepCredit.verdict` 接进 `ShadowLearner`：安全优先 + 优势加权选策 | 原 `shadow_learn` 测试保持绿 |
+| 2 | 把 `StepCredit.verdict` 接进 `ShadowLearner` 的排序键：安全优先 + 优势加权（见 §11，已实现） | `tests/shadow_learn_credit.rs` 契约测试 |
 | 3 | 把裁决接进 `tick` 的干预排序：同桶内前移，`Unknown` 不进排序（见 §10，已实现） | `tests/intervention_signal.rs` 契约测试 |
+
+## 11. 批 2：优势加权选策（已实现）
+
+`replay_with_flags` 逐步返回「该策略是否与内核一致」；把一致位与逐步裁决相乘，得到每个策略的优势分：
+
+- 计分：`True` 步同意 +1、反对 −1；`False` 步同意 −1、反对 +1；`Unknown` 不计分也不进分母；
+- 归一：`advantage_bp = points × 10000 / decided`，整数截断，范围 `[-10000, 10000]`；`decided = 0` 时为 `None`；
+- 排序：`choose_policy` 先做安全过滤（不变），再比优势分，之后才回到旧的一致率 / 漏派 / 顺序 / 拒绝 / 停止；
+- 无信用语料时全部为 `None`，按 0 比较，排序与旧实现逐字节一致；
+- 学习器：`observe_with_credit` / `observe_weighted_with_credit` 跨批累计原始 `points/decided`；窗口淘汰重建、`merge` 与 `merge_weighted` 同步累计；旧序列化数据缺 `credits` 字段时按空处理。
+
+不做：优势分不回写成内核权重、不参与派发；`ShadowLearner` 仍只产出推荐。
 
 ## 10. 批 3：接进 `tick` 的干预排序（已实现）
 

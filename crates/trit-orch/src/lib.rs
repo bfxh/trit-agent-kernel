@@ -125,11 +125,12 @@ pub use receipt::{
 };
 pub use remote::{NodeLease, NodeOutcome, NodeSnapshot, NodeTable, RemoteNode};
 pub use repo::{RepoIdentity, RepoRole, ScopeDecision, gate as repo_gate};
-pub use shadow::{ShadowReport, TraceStep, TraceStore, replay};
+pub use shadow::{ShadowReport, TraceStep, TraceStore, replay, replay_with_flags};
 pub use shadow_learn::{
-    PolicyEvaluation, PolicyLearnDeferReason, PolicyLearnDeferral, PolicyLearning,
-    PolicyRecommendation, ShadowLearner, choose_policy, evaluate_policies, learn_builtin_policies,
-    learn_policy,
+    CreditScore, PolicyEvaluation, PolicyLearnDeferReason, PolicyLearnDeferral, PolicyLearning,
+    PolicyRecommendation, ShadowLearner, choose_policy, credit_score, evaluate_policies,
+    evaluate_policies_with_credit, learn_builtin_policies, learn_builtin_policies_with_credit,
+    learn_policy, learn_policy_with_credit,
 };
 pub use status::Counts;
 pub use subagent::{
