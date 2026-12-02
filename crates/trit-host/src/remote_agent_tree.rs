@@ -27,7 +27,7 @@ pub const AGENTS_PATH: &str = "/agents";
 /// 只读配额路径；返回记录数、活跃数与上限，不读任务帧。
 pub const AGENT_QUOTA_PATH: &str = "/agents/quota";
 
-/// 分页快照路径；支持 `offset`、`limit`、`state` 查询参数。
+/// 分页快照路径；支持 `offset`/`after`、`limit`、`state` 查询参数。
 pub const AGENT_PAGE_PATH: &str = "/agents/page";
 
 /// 分页默认条数。
@@ -62,6 +62,29 @@ pub fn fetch_remote_agent_page(
     state: Option<RemoteAgentState>,
 ) -> Result<RemoteAgentPage, AgentError> {
     let mut path = format!("{AGENT_PAGE_PATH}?offset={offset}&limit={limit}");
+    if let Some(state) = state {
+        path.push_str("&state=");
+        path.push_str(state.as_str());
+    }
+    fetch_remote_json(endpoint, &path, "page")
+}
+
+/// 游标分页：`after` 是上一页最后一条 `agent_id`；`None` 表示第一页。
+/// 服务端只从游标之后取一页，复杂度不随翻页深度增长。
+pub fn fetch_remote_agent_page_after(
+    endpoint: &RemoteEndpoint,
+    after: Option<&str>,
+    limit: usize,
+    state: Option<RemoteAgentState>,
+) -> Result<RemoteAgentPage, AgentError> {
+    let mut path = format!("{AGENT_PAGE_PATH}?limit={limit}");
+    if let Some(after) = after {
+        crate::AgentId::parse_hex(after).map_err(|error| {
+            AgentError::Provider(format!("invalid agent page cursor {after}: {error}"))
+        })?;
+        path.push_str("&after=");
+        path.push_str(after);
+    }
     if let Some(state) = state {
         path.push_str("&state=");
         path.push_str(state.as_str());
@@ -164,11 +187,21 @@ impl RemoteAgentQuota {
 }
 
 /// 一页远端 agent 快照；`total` 是过滤后的总数，不受 `offset/limit` 影响。
+///
+/// `after` 是本次请求的游标（上一页最后一条 `agent_id`）；`next_after` 只在
+/// `has_more` 为 true 时出现。旧客户端只认 `offset`，新客户端用游标避免大 offset
+/// 每次从表头跳过。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteAgentPage {
     pub total: usize,
     pub offset: usize,
     pub limit: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_after: Option<String>,
+    #[serde(default)]
+    pub has_more: bool,
     pub records: Vec<RemoteAgentRecord>,
 }
 
@@ -185,12 +218,18 @@ pub struct RemoteAgentRecord {
     pub parent_external: bool,
     /// 当前生命周期；`Running` 计入活跃配额。
     pub state: RemoteAgentState,
+    /// 终态推进序号，从 1 单调递增；只有终态记录非 0，用于按完成顺序淘汰。
+    /// 旧快照没有该字段时按 `agent_id` 顺序补号，保持可重复的恢复顺序。
+    #[serde(default)]
+    pub finished_seq: u64,
 }
 
 /// 一次终态推进的结果；`evicted` 是为满足终态上限而被删除的旧记录。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemoteAgentFinish {
     pub changed: bool,
+    /// 本次终态推进分配的序号；`changed = false` 时为 0。
+    pub finished_seq: u64,
     pub evicted: Vec<String>,
 }
 
@@ -223,8 +262,14 @@ pub enum RemoteAgentTreeError {
 #[derive(Debug, Clone)]
 pub struct RemoteAgentTree {
     nodes: BTreeMap<String, RemoteAgentRecord>,
-    /// 终态记录按 agent_id 排序；用于按最旧序号优先淘汰。
-    terminal_ids: BTreeSet<String>,
+    /// 终态记录按完成顺序 `(finished_seq, agent_id)` 排序；用于按完成时间淘汰。
+    terminal_order: BTreeSet<(u64, String)>,
+    /// 其中没有子节点的终态记录；淘汰只从可淘汰集合里取，保证不会先删父节点。
+    evictable_terminals: BTreeSet<(u64, String)>,
+    /// 父节点 -> 子节点索引；用于判断父节点是否仍被引用。
+    children: BTreeMap<String, BTreeSet<String>>,
+    /// 下一条终态推进序号。
+    next_finish_seq: u64,
     /// 按状态分桶的 ID 索引；`/agents/page?state=` 直接从这里取页，
     /// 不再为每次过滤扫描整棵 `nodes`。桶内仍按 `agent_id` 升序。
     state_ids: BTreeMap<RemoteAgentState, BTreeSet<String>>,
@@ -239,7 +284,10 @@ impl RemoteAgentTree {
         let max_records = max_records.max(1);
         Self {
             nodes: BTreeMap::new(),
-            terminal_ids: BTreeSet::new(),
+            terminal_order: BTreeSet::new(),
+            evictable_terminals: BTreeSet::new(),
+            children: BTreeMap::new(),
+            next_finish_seq: 1,
             state_ids: BTreeMap::new(),
             max_records,
             max_active: max_records,
@@ -267,6 +315,23 @@ impl RemoteAgentTree {
             )));
         }
         let mut tree = Self::new(max_records).with_active_limit(max_active);
+        let mut records = records;
+        // 旧快照没有 `finished_seq`：按加载顺序（即快照里的 agent_id 升序）补号，
+        // 保证同一份旧文件每次恢复得到同样的淘汰顺序。
+        let mut next_seq = records
+            .iter()
+            .map(|record| record.finished_seq)
+            .max()
+            .unwrap_or(0);
+        for record in &mut records {
+            if record.state.is_active() {
+                record.finished_seq = 0;
+            } else if record.finished_seq == 0 {
+                next_seq = next_seq.saturating_add(1);
+                record.finished_seq = next_seq;
+            }
+        }
+        tree.next_finish_seq = next_seq.saturating_add(1);
         for mut record in records {
             let identity = SubagentIdentity {
                 agent_id: record.agent_id.clone(),
@@ -291,9 +356,8 @@ impl RemoteAgentTree {
             }
             if demote_running && record.state.is_active() {
                 record.state = RemoteAgentState::Aborted;
-            }
-            if !record.state.is_active() {
-                tree.terminal_ids.insert(record.agent_id.clone());
+                next_seq = next_seq.saturating_add(1);
+                record.finished_seq = next_seq;
             }
             tree.state_ids
                 .entry(record.state)
@@ -301,10 +365,44 @@ impl RemoteAgentTree {
                 .insert(record.agent_id.clone());
             tree.nodes.insert(record.agent_id.clone(), record);
         }
+        tree.next_finish_seq = next_seq.saturating_add(1);
+        tree.rebuild_child_index();
         // 加载器负责在重放完日志后降级；这里只保证初始活跃计数不从旧进程继承。
         tree.active = 0;
         tree = tree.with_terminal_limit(terminal_limit);
         Ok(tree)
+    }
+
+    /// 重建父子索引和终态可淘汰集合；只在整表加载时调用。
+    fn rebuild_child_index(&mut self) {
+        self.children.clear();
+        self.terminal_order.clear();
+        self.evictable_terminals.clear();
+        let pairs: Vec<(String, String)> = self
+            .nodes
+            .values()
+            .filter_map(|record| {
+                record
+                    .parent_id
+                    .as_ref()
+                    .map(|parent| (parent.clone(), record.agent_id.clone()))
+            })
+            .collect();
+        for (parent, child) in pairs {
+            self.children.entry(parent).or_default().insert(child);
+        }
+        let terminals: Vec<(u64, String)> = self
+            .nodes
+            .values()
+            .filter(|record| !record.state.is_active())
+            .map(|record| (record.finished_seq, record.agent_id.clone()))
+            .collect();
+        for (seq, agent_id) in terminals {
+            self.terminal_order.insert((seq, agent_id.clone()));
+            if self.children.get(&agent_id).is_none_or(BTreeSet::is_empty) {
+                self.evictable_terminals.insert((seq, agent_id));
+            }
+        }
     }
 
     /// 调低/调高同时运行的上限；记录总数仍受 `max_records` 约束。
@@ -314,7 +412,8 @@ impl RemoteAgentTree {
     }
 
     /// 限制保留多少条终态记录；`None` 表示不淘汰，只受 `max_records` 约束。
-    /// 超出时按 `agent_id` 最小（序号最旧）优先删除。`Some(0)` 表示终态即删。
+    /// 超出时按 `finished_seq` 从小到大（完成时间最早）优先删除，但仍然被其他
+    /// 节点引用的父记录会跳过，避免产生悬空 `parent_id`。`Some(0)` 表示终态即删。
     pub fn with_terminal_limit(mut self, terminal_limit: Option<usize>) -> Self {
         self.terminal_limit = terminal_limit.map(|limit| limit.min(self.max_records));
         let _ = self.enforce_terminal_limit();
@@ -334,7 +433,7 @@ impl RemoteAgentTree {
     }
 
     pub fn terminal_count(&self) -> usize {
-        self.terminal_ids.len()
+        self.terminal_order.len()
     }
 
     pub fn terminal_limit(&self) -> Option<usize> {
@@ -362,45 +461,96 @@ impl RemoteAgentTree {
     ///
     /// 带状态过滤时直接命中 `state_ids` 状态桶，只跳过 `offset` 个 ID；
     /// 不带过滤时走 `nodes` 的 B 树有序迭代。两条路径都不再遍历整张表。
+    /// 需要连续翻很多页时应改用 [`Self::page_after`]，避免 offset 每次从头跳过。
     pub fn page(
         &self,
         offset: usize,
         limit: usize,
         state: Option<RemoteAgentState>,
     ) -> RemoteAgentPage {
-        let (total, records) = match state {
-            None => (
-                self.nodes.len(),
-                self.nodes
-                    .values()
+        self.page_inner(offset, limit, None, state)
+    }
+
+    /// 游标分页：`after` 是上一页最后一条 `agent_id`，只从它之后取，复杂度
+    /// `O(log n + limit)`，不随翻页深度增长。`after = None` 等价于第一页。
+    pub fn page_after(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+        state: Option<RemoteAgentState>,
+    ) -> RemoteAgentPage {
+        self.page_inner(0, limit, after, state)
+    }
+
+    fn page_inner(
+        &self,
+        offset: usize,
+        limit: usize,
+        after: Option<&str>,
+        state: Option<RemoteAgentState>,
+    ) -> RemoteAgentPage {
+        use std::ops::Bound;
+
+        let start = match after {
+            Some(after) => Bound::Excluded(after.to_owned()),
+            None => Bound::Unbounded,
+        };
+        let empty = |total: usize| RemoteAgentPage {
+            total,
+            offset,
+            limit,
+            after: after.map(str::to_owned),
+            next_after: None,
+            has_more: false,
+            records: Vec::new(),
+        };
+        let mut records = Vec::with_capacity(limit.saturating_add(1));
+        let total = match state {
+            None => {
+                let total = self.nodes.len();
+                for (_, record) in self
+                    .nodes
+                    .range((start, Bound::Unbounded))
                     .skip(offset)
-                    .take(limit)
-                    .cloned()
-                    .collect(),
-            ),
+                    .take(limit.saturating_add(1))
+                {
+                    records.push(record.clone());
+                }
+                total
+            }
             Some(state) => {
                 let Some(ids) = self.state_ids.get(&state) else {
-                    return RemoteAgentPage {
-                        total: 0,
-                        offset,
-                        limit,
-                        records: Vec::new(),
-                    };
+                    return empty(0);
                 };
                 let total = ids.len();
-                let records = ids
-                    .iter()
+                for agent_id in ids
+                    .range((start, Bound::Unbounded))
                     .skip(offset)
-                    .take(limit)
-                    .filter_map(|agent_id| self.nodes.get(agent_id).cloned())
-                    .collect();
-                (total, records)
+                    .take(limit.saturating_add(1))
+                {
+                    if let Some(record) = self.nodes.get(agent_id) {
+                        records.push(record.clone());
+                    }
+                }
+                total
             }
+        };
+        let has_more = records.len() > limit;
+        if has_more {
+            records.truncate(limit);
+        }
+        let next_after = if has_more {
+            records.last().map(|record| record.agent_id.clone())
+        } else {
+            None
         };
         RemoteAgentPage {
             total,
             offset,
             limit,
+            after: after.map(str::to_owned),
+            next_after,
+            has_more,
             records,
         }
     }
@@ -410,33 +560,74 @@ impl RemoteAgentTree {
     }
 
     /// 撤销一条尚未完成落盘的登记；用于持久化失败时回滚活跃配额。
+    /// 也用于重放日志里已经淘汰的 ID。删除父节点时保留其子节点，子节点会变成
+    /// 悬空引用；正常淘汰只删叶子，不会走到这条路径。
     pub(crate) fn remove(&mut self, agent_id: &str) -> bool {
         if let Some(record) = self.nodes.remove(agent_id) {
             self.remove_from_state_index(agent_id, record.state);
             if record.state.is_active() {
                 self.active = self.active.saturating_sub(1);
             } else {
-                self.terminal_ids.remove(agent_id);
+                self.terminal_order
+                    .remove(&(record.finished_seq, agent_id.to_owned()));
+                self.evictable_terminals
+                    .remove(&(record.finished_seq, agent_id.to_owned()));
             }
+            self.detach_from_parent(agent_id, record.parent_id.as_deref());
+            self.children.remove(agent_id);
             return true;
         }
         false
+    }
+
+    /// 从父节点的子索引里摘掉一个 ID；父节点若已是终态且不再有子节点，
+    /// 重新回到可淘汰集合。
+    fn detach_from_parent(&mut self, agent_id: &str, parent_id: Option<&str>) {
+        let Some(parent_id) = parent_id else {
+            return;
+        };
+        let Some(children) = self.children.get_mut(parent_id) else {
+            return;
+        };
+        children.remove(agent_id);
+        if !children.is_empty() {
+            return;
+        }
+        self.children.remove(parent_id);
+        if let Some(parent) = self.nodes.get(parent_id)
+            && !parent.state.is_active()
+        {
+            self.evictable_terminals
+                .insert((parent.finished_seq, parent_id.to_owned()));
+        }
     }
 
     /// 重启加载完成后，把上次进程遗留的 `Running` 全部降为 `Aborted`，
     /// 活跃计数归零；追加日志重放出的 running 也必须走这一步。
     pub(crate) fn abort_running_on_load(&mut self) {
         let mut demoted = Vec::new();
+        let mut next_seq = self.next_finish_seq;
         for (agent_id, record) in &mut self.nodes {
             if record.state.is_active() {
                 record.state = RemoteAgentState::Aborted;
+                record.finished_seq = next_seq;
+                next_seq = next_seq.saturating_add(1);
                 demoted.push(agent_id.clone());
             }
         }
+        self.next_finish_seq = next_seq;
         for agent_id in demoted {
+            let seq = self
+                .nodes
+                .get(&agent_id)
+                .map(|record| record.finished_seq)
+                .unwrap_or(0);
             self.remove_from_state_index(&agent_id, RemoteAgentState::Running);
             self.add_to_state_index(&agent_id, RemoteAgentState::Aborted);
-            self.terminal_ids.insert(agent_id);
+            self.terminal_order.insert((seq, agent_id.clone()));
+            if self.children.get(&agent_id).is_none_or(BTreeSet::is_empty) {
+                self.evictable_terminals.insert((seq, agent_id));
+            }
         }
         self.active = 0;
         let _ = self.enforce_terminal_limit();
@@ -444,20 +635,47 @@ impl RemoteAgentTree {
 
     /// 把已登记的 agent 推进到终态；未知 ID 或已终态时是幂等的 no-op。
     pub fn finish(&mut self, agent_id: &str, state: RemoteAgentState) -> RemoteAgentFinish {
+        self.finish_at(agent_id, state, None)
+    }
+
+    /// 同一终态推进，但允许日志重放显式指定原序号，保证重启后的淘汰顺序不变。
+    pub(crate) fn finish_at(
+        &mut self,
+        agent_id: &str,
+        state: RemoteAgentState,
+        at_seq: Option<u64>,
+    ) -> RemoteAgentFinish {
         if state.is_active() {
             return RemoteAgentFinish::default();
         }
-        if let Some(record) = self.nodes.get_mut(agent_id)
-            && record.state.is_active()
-        {
+        // 未知 ID / 已终态是 no-op，不消耗终态序号。
+        let active = self
+            .nodes
+            .get(agent_id)
+            .is_some_and(|record| record.state.is_active());
+        if !active {
+            return RemoteAgentFinish::default();
+        }
+        let seq = at_seq
+            .filter(|seq| *seq > 0)
+            .unwrap_or(self.next_finish_seq);
+        if seq >= self.next_finish_seq {
+            self.next_finish_seq = seq.saturating_add(1);
+        }
+        if let Some(record) = self.nodes.get_mut(agent_id) {
             record.state = state;
+            record.finished_seq = seq;
             self.active = self.active.saturating_sub(1);
             self.remove_from_state_index(agent_id, RemoteAgentState::Running);
             self.add_to_state_index(agent_id, state);
-            self.terminal_ids.insert(agent_id.to_owned());
+            self.terminal_order.insert((seq, agent_id.to_owned()));
+            if self.children.get(agent_id).is_none_or(BTreeSet::is_empty) {
+                self.evictable_terminals.insert((seq, agent_id.to_owned()));
+            }
             let evicted = self.enforce_terminal_limit();
             return RemoteAgentFinish {
                 changed: true,
+                finished_seq: seq,
                 evicted,
             };
         }
@@ -469,15 +687,15 @@ impl RemoteAgentTree {
             return Vec::new();
         };
         let mut evicted = Vec::new();
-        while self.terminal_ids.len() > limit {
-            let Some(oldest) = self.terminal_ids.iter().next().cloned() else {
+        while self.terminal_order.len() > limit {
+            // 只从“没有子节点”的终态记录里取，父节点先留着；子节点淘汰后
+            // 父节点会重新进入可淘汰集合，所以链式父子也能逐层收掉。
+            let Some((seq, agent_id)) = self.evictable_terminals.iter().next().cloned() else {
                 break;
             };
-            self.terminal_ids.remove(&oldest);
-            if let Some(record) = self.nodes.remove(&oldest) {
-                self.remove_from_state_index(&oldest, record.state);
-            }
-            evicted.push(oldest);
+            self.evictable_terminals.remove(&(seq, agent_id.clone()));
+            self.remove(&agent_id);
+            evicted.push(agent_id);
         }
         evicted
     }
@@ -554,10 +772,24 @@ impl RemoteAgentTree {
                 task: task.to_owned(),
                 parent_external,
                 state: RemoteAgentState::Running,
+                finished_seq: 0,
             },
         );
         self.active += 1;
         self.add_to_state_index(&identity.agent_id, RemoteAgentState::Running);
+        if let Some(parent_id) = identity.parent_id.as_deref() {
+            self.children
+                .entry(parent_id.to_owned())
+                .or_default()
+                .insert(identity.agent_id.clone());
+            // 父节点可能已经是终态；重新有子节点后不能再当作可淘汰叶子。
+            if let Some(parent) = self.nodes.get(parent_id)
+                && !parent.state.is_active()
+            {
+                self.evictable_terminals
+                    .remove(&(parent.finished_seq, parent_id.to_owned()));
+            }
+        }
         Ok(())
     }
 
@@ -623,6 +855,8 @@ pub(crate) enum AgentJournalOp {
     Finish {
         agent_id: String,
         state: RemoteAgentState,
+        #[serde(default)]
+        finished_seq: u64,
         #[serde(default)]
         evicted: Vec<String>,
     },
@@ -910,6 +1144,7 @@ pub(crate) fn load_remote_agent_tree(
             AgentJournalOp::Finish {
                 agent_id,
                 state,
+                finished_seq,
                 evicted,
             } => {
                 if state.is_active() {
@@ -917,7 +1152,7 @@ pub(crate) fn load_remote_agent_tree(
                         "agent journal finishes {agent_id} with active state"
                     )));
                 }
-                let outcome = tree.finish(&agent_id, state);
+                let outcome = tree.finish_at(&agent_id, state, Some(finished_seq));
                 if !outcome.changed {
                     return Err(invalid_data(format!(
                         "agent journal finishes unknown or terminal {agent_id}"
@@ -1189,6 +1424,120 @@ mod tests {
     }
 
     #[test]
+    fn cursor_page_walks_in_id_order_with_and_without_state_filter() {
+        let mut tree = RemoteAgentTree::new(10);
+        for index in 1..=5 {
+            tree.register(
+                &identity(&format!("0001000c0000000{index}"), None, 1),
+                &format!("t{index}"),
+            )
+            .unwrap();
+        }
+        tree.finish("0001000c00000001", RemoteAgentState::Completed);
+        tree.finish("0001000c00000003", RemoteAgentState::Completed);
+
+        let first = tree.page_after(None, 2, None);
+        assert_eq!(first.total, 5);
+        assert_eq!(first.records.len(), 2);
+        assert_eq!(first.records[0].agent_id, "0001000c00000001");
+        assert_eq!(first.records[1].agent_id, "0001000c00000002");
+        assert!(first.has_more);
+        assert_eq!(first.next_after.as_deref(), Some("0001000c00000002"));
+
+        let second = tree.page_after(first.next_after.as_deref(), 2, None);
+        assert_eq!(second.records.len(), 2);
+        assert_eq!(second.records[0].agent_id, "0001000c00000003");
+        assert_eq!(second.records[1].agent_id, "0001000c00000004");
+        assert!(second.has_more);
+
+        let third = tree.page_after(second.next_after.as_deref(), 2, None);
+        assert_eq!(third.records.len(), 1);
+        assert_eq!(third.records[0].agent_id, "0001000c00000005");
+        assert!(!third.has_more);
+        assert!(third.next_after.is_none());
+
+        let first = tree.page_after(None, 1, Some(RemoteAgentState::Completed));
+        assert_eq!(first.total, 2);
+        assert_eq!(first.records[0].agent_id, "0001000c00000001");
+        assert!(first.has_more);
+        let second = tree.page_after(
+            first.next_after.as_deref(),
+            1,
+            Some(RemoteAgentState::Completed),
+        );
+        assert_eq!(second.records[0].agent_id, "0001000c00000003");
+        assert!(!second.has_more);
+    }
+
+    #[test]
+    fn terminal_retention_evicts_by_finish_order_not_id_order() {
+        let mut tree = RemoteAgentTree::new(10).with_terminal_limit(Some(1));
+        for index in 1..=3 {
+            tree.register(
+                &identity(&format!("0001000f0000000{index}"), None, 1),
+                &format!("t{index}"),
+            )
+            .unwrap();
+        }
+        // 完成顺序与 ID 顺序相反：2 先完成，1 其次，3 最后。
+        tree.finish("0001000f00000002", RemoteAgentState::Completed);
+        tree.finish("0001000f00000001", RemoteAgentState::Completed);
+        // 上限 1：第二个完成时应淘汰更早完成的 2，而不是 ID 更小的 1。
+        assert!(tree.record("0001000f00000002").is_none());
+        assert!(tree.record("0001000f00000001").is_some());
+
+        tree.finish("0001000f00000003", RemoteAgentState::Completed);
+        assert!(tree.record("0001000f00000001").is_none());
+        assert!(tree.record("0001000f00000003").is_some());
+        assert_eq!(tree.terminal_count(), 1);
+    }
+
+    #[test]
+    fn terminal_retention_keeps_parents_that_still_have_children() {
+        let mut tree = RemoteAgentTree::new(10).with_terminal_limit(Some(1));
+        tree.register(&identity("0001001000000001", None, 1), "parent")
+            .unwrap();
+        tree.register(
+            &identity("0001001000000002", Some("0001001000000001"), 2),
+            "child",
+        )
+        .unwrap();
+        tree.finish("0001001000000001", RemoteAgentState::Completed);
+        tree.finish("0001001000000002", RemoteAgentState::Completed);
+        // 父节点先完成，但仍有子节点，不能先被删；先淘汰叶子 child。
+        assert!(tree.record("0001001000000001").is_some());
+        assert!(tree.record("0001001000000002").is_none());
+        assert_eq!(tree.terminal_count(), 1);
+
+        let restored =
+            RemoteAgentTree::from_records(tree.snapshot(), 10, 10, Some(1), true).unwrap();
+        let parent = restored.record("0001001000000001").unwrap();
+        assert_eq!(parent.depth, 1);
+        assert_eq!(parent.finished_seq, 1);
+    }
+
+    #[test]
+    fn terminal_retention_persists_finish_order_across_restore() {
+        let mut source = RemoteAgentTree::new(10);
+        source
+            .register(&identity("0001001100000001", None, 1), "a")
+            .unwrap();
+        source
+            .register(&identity("0001001100000002", None, 1), "b")
+            .unwrap();
+        source.finish("0001001100000002", RemoteAgentState::Completed);
+        source.finish("0001001100000001", RemoteAgentState::Completed);
+        assert_eq!(source.record("0001001100000002").unwrap().finished_seq, 1);
+        assert_eq!(source.record("0001001100000001").unwrap().finished_seq, 2);
+
+        let restored =
+            RemoteAgentTree::from_records(source.snapshot(), 10, 10, Some(1), true).unwrap();
+        // 恢复后仍先淘汰完成更早的 2，而不是 ID 更小的 1。
+        assert!(restored.record("0001001100000002").is_none());
+        assert!(restored.record("0001001100000001").is_some());
+    }
+
+    #[test]
     fn state_index_tracks_finish_remove_and_abort() {
         let mut tree = RemoteAgentTree::new(10);
         for index in 1..=4 {
@@ -1314,6 +1663,7 @@ mod tests {
                 AgentJournalOp::Finish {
                     agent_id: "0001000900000002".into(),
                     state: RemoteAgentState::Completed,
+                    finished_seq: 0,
                     evicted: Vec::new(),
                 },
             ),
@@ -1371,6 +1721,7 @@ mod tests {
                 AgentJournalOp::Finish {
                     agent_id: record_a.agent_id.clone(),
                     state: RemoteAgentState::Completed,
+                    finished_seq: 0,
                     evicted: Vec::new(),
                 },
             ),
@@ -1440,6 +1791,7 @@ mod tests {
                 AgentJournalOp::Finish {
                     agent_id: "0001000b00000001".into(),
                     state: RemoteAgentState::Failed,
+                    finished_seq: 0,
                     evicted: Vec::new(),
                 },
             ),

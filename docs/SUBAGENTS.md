@@ -136,12 +136,16 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   不含模型绑定、权限和写域，但记录生命周期 `state`：`running / completed / failed / aborted /
   deferred`，只有 `running` 计入活跃配额。`GET /agents`（同一 Bearer 鉴权）返回身份与状态
   快照；`GET /agents/page?offset=N&limit=N&state=completed` 返回分页对象
-  `{total, offset, limit, records}`，`limit` 默认 100、范围 1..=1000，`state` 可取
-  `running/completed/failed/aborted/deferred`，`total` 是过滤后的总数；`/agents` 仍返回全量
-  数组，供旧客户端使用；`agent-run --apply` 的 seed 和 `--verify` 已改为按每页 1000 条读取
-  `/agents/page`，避免一次接收全量响应。`agent-list --endpoint <url> [--offset N] [--limit N]
-  [--state ...]` 直接打印一页分页对象，用于人工核对。`agent-run --apply --verify` 会在派发后
-  逐台分页读取快照，发现任何一个已派发的 `agent_id` 不在远端树里就失败，而不是只看 HTTP 200。`GET /agents/quota` 返回同一张表的
+  `{total, offset, limit, after, next_after, has_more, records}`，`limit` 默认 100、
+  范围 1..=1000，`state` 可取 `running/completed/failed/aborted/deferred`，`total` 是过滤后
+  的总数。连续翻页应用游标：`?after=<上一页最后一条 agent_id>&limit=N`，只从游标之后取，
+  复杂度 `O(log n + limit)`，不随翻页深度增长；`offset` 仍保留用于兼容，但每次会从表头跳过
+  `offset` 条，大 offset 不适合批量扫描。`offset` 与 `after` 互斥，`after` 必须是 16 位十六
+  进制 agent_id。`/agents` 仍返回全量数组，供旧客户端使用；`agent-run --apply` 的 seed 和
+  `--verify` 已改为游标分页（每页 1000 条），避免一次接收全量响应。`agent-list --endpoint
+  <url> [--offset N] [--after <agent_id>] [--limit N] [--state ...]` 直接打印一页分页对象，
+  用于人工核对。`agent-run --apply --verify` 会在派发后逐台分页读取快照，发现任何一个已派发
+  的 `agent_id` 不在远端树里就失败，而不是只看 HTTP 200。`GET /agents/quota` 返回同一张表的
   `records / max_records / active / max_active`，用于派发前核对真实配额。`/agents/page`
   带 `state` 过滤时直接命中按状态分桶的 ID 索引，只跳过 `offset` 个 ID；不带过滤时走
   `BTreeMap` 有序迭代。两条路径都不再遍历整张表；内存里多维护一份状态索引。
@@ -159,16 +163,21 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   固定为 16 位十六进制 `agent_id`，不接任务名做路径。子进程 stderr 不进回包协议，而是落
   workspace 的 `stderr.log`（前缀最多 64 KiB，截断时追加 `... [stderr truncated]`）；
   单 `--workspace` 模式写到 `<workspace>/.agent-stderr/<agent_id>.log`，避免并发任务互相覆盖。
-  主计算机用 `agent-artifacts` 拉日志，不把 stderr 混进 `result.json`。
+  配了 `--results-dir` 时，`agent-run` 会在收到回包后自动向 `GET /agents/<id>/stderr` 拉一次
+  sidecar，写到 `<dir>/<agent_id>/stderr.log`，并在 `result.json` 里记 `stderr_bytes /
+  stderr_path`。工作区未配置或该 agent 没有日志时端点回 404，落盘照常完成；网络/协议错误记
+  `stderr_error` 并计入报告 `stderr_errors`，但不会把已成功的任务结果判成失败。
 - **工作区产物端点**：`remote-exec` 带身份执行时，工作区固定为
   `<workspace-root>/<agent_id>/<task>`。同一 Bearer 鉴权下：
   `GET /agents/<agent_id>/workspace` 返回 `{agent_id, files:[{path,size,modified_unix_ms}],
   total_bytes, truncated, shared}`（最多 4096 个文件，不返回绝对路径，跳过符号链接）；
   单 `--workspace` 模式没有 per-agent 目录，端点回退到整个 workspace 并置 `shared: true`，
   `GET /agents/<agent_id>/file?path=<urlencoded relative path>` 返回单个文件的原始字节，
-  超过 16 MiB 回 413。文件路径必须是 workspace 内的相对路径，`..`、绝对路径、反斜杠和
-  指向 workspace 外的符号链接都会被拒绝。主计算机用
-  `agent-artifacts --endpoint <url> --agent-id <id> [--out <dir>] [--path <relative>]`
+  超过 16 MiB 回 413。`GET /agents/<agent_id>/stderr` 直接返回该 agent 的 stderr sidecar
+  （`text/plain`），服务端自己按 per-agent / 单 `--workspace` 模式定位文件，调用方不用猜
+  相对路径；没有日志回 404，符号链接和逃出 workspace 的目标分别回 403。文件路径必须是
+  workspace 内的相对路径，`..`、绝对路径、反斜杠和指向 workspace 外的符号链接都会被拒绝。
+  主计算机用 `agent-artifacts --endpoint <url> --agent-id <id> [--out <dir>] [--path <relative>]`
   拉取 manifest 或整组文件；下载前会重新校验相对路径，落盘用临时文件 + rename，
   默认总预算 64 MiB（`--max-bytes` 可调）。注意 `shared: true` 时 manifest 会包含同一
   workspace 里其他任务的文件，不能当作 agent 私有目录来信任。
@@ -210,9 +219,12 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   进程写：启动时对 `<state>.lock` 取独占文件锁，第二个进程会直接启动失败；锁文件保留在
   快照旁，进程退出/Drop 时自动释放。追加日志的 `flush` 仍依赖操作系统页缓存，不保证掉电零丢失。
 - **终态淘汰**：`remote-echo` / `remote-exec` 的 `--terminal-retention N` 限制保留多少条终态
-  记录，超出后按 `agent_id` 最小（序号最旧）优先删除；`running` 记录不受影响，活跃配额也不变。
-  `0` 表示终态即删，未配置时只受 65536 条记录总数约束。重启加载时会按当前上限立即裁剪内存，
-  下一次登记/终态再把裁剪后的表原子写回文件；因此缩小上限后旧文件不会永久撑满记录容量。
+  记录，超出后按 `finished_seq`（完成时间）从早到晚删除，而不是按 `agent_id` 排序；`running`
+  记录不受影响，活跃配额也不变。仍然被其他节点引用的终态父记录会跳过，先淘汰叶子，避免快照
+  出现悬空 `parent_id`；父子链会从叶子往上逐层收掉。`finished_seq` 随记录一起落快照和追加
+  日志，重启后淘汰顺序不变；旧快照没有该字段时按加载顺序补号。`0` 表示终态即删，未配置时只
+  受 65536 条记录总数约束。重启加载时会按当前上限立即裁剪内存，下一次登记/终态再把裁剪后的
+  表原子写回文件；因此缩小上限后旧文件不会永久撑满记录容量。
 - **规模上限（可调）**：默认 `max_depth=8`、`max_children=1024`、`max_batch=4096`、
   `max_agents=65536`、事件缓冲 16384。`with_limits` / `with_agent_limit` /
   `with_batch_limit` / `with_event_limit` 可按机器内存和配额改；`SpawnBatch.count` 就是

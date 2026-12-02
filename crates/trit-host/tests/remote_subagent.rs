@@ -12,9 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use trit_host::{
     FRAME_CONTENT_TYPE, IDEMPOTENCY_HEADER, MAX_RESPONSE_BYTES, RemoteAgentRecord,
     RemoteAgentState, RemoteMode, RemoteServer, RemoteServerConfig, fetch_remote_agent_page,
-    fetch_remote_agent_quota, fetch_remote_agent_snapshot, probe_remote_health,
-    run_remote_subagent, run_remote_subagent_reply, run_remote_subagent_reply_cancellable,
-    run_remote_subagent_reply_scoped,
+    fetch_remote_agent_page_after, fetch_remote_agent_quota, fetch_remote_agent_snapshot,
+    probe_remote_health, run_remote_subagent, run_remote_subagent_reply,
+    run_remote_subagent_reply_cancellable, run_remote_subagent_reply_scoped,
 };
 use trit_orch::{
     AccessMode, CancelToken, CapsuleEntry, ContextCapsule, DelegationStatus, RemoteEndpoint,
@@ -1206,7 +1206,7 @@ fn agent_page_endpoint_filters_and_pages() {
     let address = server.addr().unwrap();
     let serving = Arc::clone(&server);
     let handle = std::thread::spawn(move || {
-        let _ = serving.serve_connections(4);
+        let _ = serving.serve_connections(6);
     });
     let endpoint = endpoint(&format!("http://{address}/run"), None, 5);
     for index in 1..=3 {
@@ -1234,6 +1234,18 @@ fn agent_page_endpoint_filters_and_pages() {
     assert_eq!(page.records.len(), 1);
     assert_eq!(page.records[0].agent_id, "0001000b00000002");
     assert_eq!(page.records[0].state, RemoteAgentState::Completed);
+
+    let first = fetch_remote_agent_page_after(&endpoint, None, 2, None).unwrap();
+    assert_eq!(first.total, 3);
+    assert_eq!(first.records.len(), 2);
+    assert!(first.has_more);
+    assert_eq!(first.next_after.as_deref(), Some("0001000b00000002"));
+    let second =
+        fetch_remote_agent_page_after(&endpoint, first.next_after.as_deref(), 2, None).unwrap();
+    assert_eq!(second.records.len(), 1);
+    assert_eq!(second.records[0].agent_id, "0001000b00000003");
+    assert!(!second.has_more);
+    assert!(second.next_after.is_none());
     handle.join().unwrap();
 }
 
@@ -1553,6 +1565,7 @@ fn stale_running_record_is_aborted_on_restart_and_frees_quota() {
         task: "stale@1".into(),
         parent_external: false,
         state: RemoteAgentState::Running,
+        finished_seq: 0,
     };
     std::fs::write(&state_path, serde_json::to_vec(&[stale]).unwrap()).unwrap();
 

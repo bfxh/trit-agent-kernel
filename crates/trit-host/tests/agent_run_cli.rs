@@ -561,6 +561,8 @@ fn apply_results_dir_writes_result_and_content() {
     let report: serde_json::Value =
         serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
     assert_eq!(report["persist_errors"], 0);
+    // remote-echo 没有工作区，stderr 端点回 404；这不是错误，只是没有日志可拉。
+    assert_eq!(report["stderr_errors"], 0);
     let agent_id = report["results"][0]["agent_id"].as_str().unwrap();
     let agent_dir = results.join(agent_id);
     let content = std::fs::read(agent_dir.join("content.bin")).unwrap();

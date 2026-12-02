@@ -4,7 +4,10 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 
-use trit_host::{RemoteServer, RemoteServerConfig, SubagentProcessConfig, run_remote_subagent};
+use trit_host::{
+    RemoteAgentRecord, RemoteAgentState, RemoteServer, RemoteServerConfig, SubagentProcessConfig,
+    run_remote_subagent,
+};
 use trit_orch::{
     AccessMode, CapsuleEntry, ContextCapsule, RemoteEndpoint, SubagentIdentity, SubagentProfile,
     SubagentRequest, Task, TaskSpec,
@@ -150,17 +153,73 @@ fn exec_writes_stderr_sidecar_and_exposes_it() {
         "sidecar warning\n"
     );
 
-    let mut config = RemoteServerConfig::new("127.0.0.1:0");
-    config.artifact_workspace = Some(workspace.clone());
+    let mut config =
+        RemoteServerConfig::new("127.0.0.1:0").with_exec(SubagentProcessConfig::new("/bin/sh"));
+    config.exec_workspace_root = Some(root.clone());
+    config.agent_state_path = Some(state.clone());
+    let server = RemoteServer::bind(config).unwrap();
+    let addr = server.addr().unwrap();
+    let handle = std::thread::spawn(move || server.serve_connections(2));
+    let (status, body) = http_get(addr, &format!("/agents/{agent_id}/file?path=stderr.log"));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, "sidecar warning\n");
+    let (status, body) = http_get(addr, &format!("/agents/{agent_id}/stderr"));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, "sidecar warning\n");
+    handle.join().unwrap().unwrap();
+
+    let mut config =
+        RemoteServerConfig::new("127.0.0.1:0").with_exec(SubagentProcessConfig::new("/bin/sh"));
+    config.exec_workspace_root = Some(root.clone());
     config.agent_state_path = Some(state);
     let server = RemoteServer::bind(config).unwrap();
     let addr = server.addr().unwrap();
     let handle = std::thread::spawn(move || server.serve_once());
-    let (status, body) = http_get(addr, &format!("/agents/{agent_id}/file?path=stderr.log"));
+    let endpoint = RemoteEndpoint {
+        url: format!("http://{addr}/run"),
+        auth_token: None,
+        timeout_secs: 30,
+    };
+    let stderr = trit_host::fetch_remote_agent_stderr(&endpoint, agent_id).unwrap();
+    assert_eq!(stderr.as_deref(), Some("sidecar warning\n".as_bytes()));
     handle.join().unwrap().unwrap();
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body, "sidecar warning\n");
 
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&scripts);
+}
+
+#[test]
+fn shared_workspace_stderr_endpoint_reports_per_agent_log() {
+    let shared = temp_dir("shared");
+    let state_dir = temp_dir("shared-state");
+    let agent_id = "0001000b0000000b";
+    let log_dir = shared.join(".agent-stderr");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::write(log_dir.join(format!("{agent_id}.log")), "shared warning\n").unwrap();
+    let state_path = state_dir.join("agents.json");
+    let record = RemoteAgentRecord {
+        agent_id: agent_id.into(),
+        parent_id: None,
+        depth: 1,
+        tier: "strong".into(),
+        task: "shared-task".into(),
+        parent_external: false,
+        state: RemoteAgentState::Completed,
+        finished_seq: 1,
+    };
+    std::fs::write(&state_path, serde_json::to_vec(&[record]).unwrap()).unwrap();
+
+    let mut config = RemoteServerConfig::new("127.0.0.1:0");
+    config.artifact_workspace = Some(shared.clone());
+    config.agent_state_path = Some(state_path);
+    let server = RemoteServer::bind(config).unwrap();
+    let addr = server.addr().unwrap();
+    let handle = std::thread::spawn(move || server.serve_once());
+    let (status, body) = http_get(addr, &format!("/agents/{agent_id}/stderr"));
+    handle.join().unwrap().unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, "shared warning\n");
+
+    let _ = std::fs::remove_dir_all(&shared);
+    let _ = std::fs::remove_dir_all(&state_dir);
 }

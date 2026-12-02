@@ -77,6 +77,7 @@ use trit_orch::{
     SubagentResponse, decode_frame, encode_frame,
 };
 
+use crate::AgentId;
 use crate::auth::{AUTH_DIGEST_LEN, authorization_matches, bearer_digest};
 use crate::connection_limit::{ConnectionSlots, DEFAULT_MAX_CONNECTIONS};
 use crate::http_read::{
@@ -536,7 +537,8 @@ pub struct RemoteServerConfig {
     /// 单个服务进程独占写；上次进程遗留的 `running` 会在加载时降为 `aborted`。
     pub agent_state_path: Option<PathBuf>,
     /// 终态记录保留上限；`None` 表示只受记录总数上限约束。
-    /// 超出后按 `agent_id` 最小（序号最旧）优先淘汰，仅影响审计历史，不释放活跃配额。
+    /// 超出后按 `finished_seq`（完成时间）从早到晚淘汰，仍被引用的父记录跳过；
+    /// 仅影响审计历史，不释放活跃配额。
     pub terminal_retention: Option<usize>,
     /// 同时在处理的连接上限；超限直接回 503，不再 spawn 线程。
     pub max_connections: usize,
@@ -804,11 +806,34 @@ impl RemoteServer {
         state: Option<RemoteAgentState>,
     ) -> RemoteAgentPage {
         self.agents
-            .page(offset, limit, state)
+            .page(offset, limit, state, None)
             .unwrap_or(RemoteAgentPage {
                 total: 0,
                 offset,
                 limit,
+                after: None,
+                next_after: None,
+                has_more: false,
+                records: Vec::new(),
+            })
+    }
+
+    /// 游标分页的一页身份快照；`after` 为上一页最后一条 `agent_id`。
+    pub fn agent_page_after(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+        state: Option<RemoteAgentState>,
+    ) -> RemoteAgentPage {
+        self.agents
+            .page(0, limit, state, after)
+            .unwrap_or(RemoteAgentPage {
+                total: 0,
+                offset: 0,
+                limit,
+                after: after.map(str::to_owned),
+                next_after: None,
+                has_more: false,
                 records: Vec::new(),
             })
     }
@@ -1190,6 +1215,7 @@ impl AgentStore {
             op: AgentJournalOp::Finish {
                 agent_id: agent_id.to_owned(),
                 state,
+                finished_seq: outcome.finished_seq,
                 evicted: outcome.evicted,
             },
         };
@@ -1210,8 +1236,13 @@ impl AgentStore {
         offset: usize,
         limit: usize,
         state: Option<RemoteAgentState>,
+        after: Option<&str>,
     ) -> Result<RemoteAgentPage, AgentStoreError> {
-        Ok(self.lock()?.page(offset, limit, state))
+        let tree = self.lock()?;
+        Ok(match after {
+            Some(after) => tree.page_after(Some(after), limit, state),
+            None => tree.page(offset, limit, state),
+        })
     }
 
     fn quota(&self) -> Result<RemoteAgentQuota, AgentStoreError> {
@@ -1256,12 +1287,18 @@ impl Drop for AgentLease<'_> {
     }
 }
 
-fn parse_agent_page_query(
-    query: &str,
-) -> Result<(usize, usize, Option<RemoteAgentState>), &'static str> {
+struct AgentPageQuery {
+    offset: usize,
+    limit: usize,
+    state: Option<RemoteAgentState>,
+    after: Option<String>,
+}
+
+fn parse_agent_page_query(query: &str) -> Result<AgentPageQuery, &'static str> {
     let mut offset = 0usize;
     let mut limit = DEFAULT_AGENT_PAGE_LIMIT;
     let mut state = None;
+    let mut after = None;
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let Some((name, value)) = pair.split_once('=') else {
             return Err("agent page query requires key=value");
@@ -1287,10 +1324,24 @@ fn parse_agent_page_query(
                     _ => return Err("unknown agent page state"),
                 });
             }
+            "after" => {
+                if AgentId::parse_hex(value).is_err() {
+                    return Err("invalid agent page cursor");
+                }
+                after = Some(value.to_owned());
+            }
             _ => return Err("unknown agent page query parameter"),
         }
     }
-    Ok((offset, limit, state))
+    if after.is_some() && offset != 0 {
+        return Err("agent page offset and after are mutually exclusive");
+    }
+    Ok(AgentPageQuery {
+        offset,
+        limit,
+        state,
+        after,
+    })
 }
 
 fn agent_state_for(status: &DelegationStatus) -> RemoteAgentState {
@@ -1313,6 +1364,7 @@ const MAX_ARTIFACT_DEPTH: usize = 32;
 enum AgentArtifactKind {
     Workspace,
     File,
+    Stderr,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -1332,7 +1384,8 @@ struct AgentWorkspaceManifest {
     shared: bool,
 }
 
-/// 解析 `/agents/<16hex>/workspace` 与 `/agents/<16hex>/file`。
+/// 解析 `/agents/<16hex>/workspace`、`/agents/<16hex>/file` 与
+/// `/agents/<16hex>/stderr`。
 fn parse_agent_artifact_path(path: &str) -> Option<(String, AgentArtifactKind)> {
     let rest = path.strip_prefix("/agents/")?;
     let (agent_id, tail) = rest.split_once('/')?;
@@ -1342,6 +1395,7 @@ fn parse_agent_artifact_path(path: &str) -> Option<(String, AgentArtifactKind)> 
     let kind = match tail {
         "workspace" => AgentArtifactKind::Workspace,
         "file" => AgentArtifactKind::File,
+        "stderr" => AgentArtifactKind::Stderr,
         _ => return None,
     };
     Some((agent_id.to_string(), kind))
@@ -1425,6 +1479,51 @@ fn handle_agent_artifact(
                 Err(_) => return respond(stream, 500, "Internal Server Error", b""),
             };
             respond_bytes(stream, 200, "OK", "application/octet-stream", &body)
+        }
+        AgentArtifactKind::Stderr => {
+            // 服务端自己知道当前是 per-agent 工作区还是单 `--workspace` 模式，
+            // 主计算机不需要猜日志落在哪个相对路径。
+            let sidecar = if config.exec_workspace_root.is_some() {
+                workspace.join("stderr.log")
+            } else {
+                workspace
+                    .join(".agent-stderr")
+                    .join(format!("{}.log", record.agent_id))
+            };
+            let metadata = match std::fs::symlink_metadata(&sidecar) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return respond(stream, 404, "Not Found", b"stderr not found");
+                }
+                Err(_) => return respond(stream, 500, "Internal Server Error", b""),
+            };
+            if metadata.file_type().is_symlink() {
+                return respond(stream, 403, "Forbidden", b"stderr is a symlink");
+            }
+            if !metadata.is_file() {
+                return respond(stream, 400, "Bad Request", b"stderr is not a file");
+            }
+            if metadata.len() > MAX_ARTIFACT_FILE_BYTES {
+                return respond(stream, 413, "Payload Too Large", b"stderr too large");
+            }
+            // 单工作区模式的 `.agent-stderr` 也可能是指向工作区外的符号链接；
+            // 规范化后必须仍在 workspace 内，和 file 端点同一套边界。
+            let root = match workspace.canonicalize() {
+                Ok(root) => root,
+                Err(_) => return respond(stream, 500, "Internal Server Error", b""),
+            };
+            let target = match sidecar.canonicalize() {
+                Ok(target) => target,
+                Err(_) => return respond(stream, 404, "Not Found", b"stderr not found"),
+            };
+            if !target.starts_with(&root) {
+                return respond(stream, 403, "Forbidden", b"stderr escapes workspace");
+            }
+            let body = match std::fs::read(&target) {
+                Ok(body) => body,
+                Err(_) => return respond(stream, 500, "Internal Server Error", b""),
+            };
+            respond_bytes(stream, 200, "OK", "text/plain; charset=utf-8", &body)
         }
     }
 }
@@ -1737,13 +1836,18 @@ fn handle(
 
     if is_page {
         // 分页/过滤只影响传输量，不读任务帧，也不改变身份表。
-        let (offset, limit, state) = match parse_agent_page_query(query) {
+        let page_query = match parse_agent_page_query(query) {
             Ok(page) => page,
             Err(message) => {
                 return respond(&mut stream, 400, "Bad Request", message.as_bytes());
             }
         };
-        let page = match agents.page(offset, limit, state) {
+        let page = match agents.page(
+            page_query.offset,
+            page_query.limit,
+            page_query.state,
+            page_query.after.as_deref(),
+        ) {
             Ok(page) => page,
             Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
         };
@@ -2373,16 +2477,24 @@ mod tests {
 
     #[test]
     fn agent_page_query_defaults_and_parses_filters() {
-        let (offset, limit, state) = parse_agent_page_query("").unwrap();
-        assert_eq!(offset, 0);
-        assert_eq!(limit, DEFAULT_AGENT_PAGE_LIMIT);
-        assert!(state.is_none());
+        let query = parse_agent_page_query("").unwrap();
+        assert_eq!(query.offset, 0);
+        assert_eq!(query.limit, DEFAULT_AGENT_PAGE_LIMIT);
+        assert!(query.state.is_none());
+        assert!(query.after.is_none());
 
-        let (offset, limit, state) =
-            parse_agent_page_query("offset=1&limit=7&state=aborted").unwrap();
-        assert_eq!(offset, 1);
-        assert_eq!(limit, 7);
-        assert_eq!(state, Some(RemoteAgentState::Aborted));
+        let query = parse_agent_page_query("offset=1&limit=7&state=aborted").unwrap();
+        assert_eq!(query.offset, 1);
+        assert_eq!(query.limit, 7);
+        assert_eq!(query.state, Some(RemoteAgentState::Aborted));
+        assert!(query.after.is_none());
+
+        let query =
+            parse_agent_page_query("after=0001000b00000001&limit=7&state=completed").unwrap();
+        assert_eq!(query.offset, 0);
+        assert_eq!(query.limit, 7);
+        assert_eq!(query.state, Some(RemoteAgentState::Completed));
+        assert_eq!(query.after.as_deref(), Some("0001000b00000001"));
     }
 
     #[test]
@@ -2394,6 +2506,8 @@ mod tests {
             "state=unknown",
             "other=1",
             "limit",
+            "after=not-hex",
+            "after=0001000b00000001&offset=2",
         ] {
             assert!(
                 parse_agent_page_query(query).is_err(),

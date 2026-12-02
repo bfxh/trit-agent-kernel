@@ -18,7 +18,7 @@ use trit_orch::RemoteEndpoint;
 
 use crate::{
     AgentError, AgentId, RemoteAgentQuota, RemoteAgentRecord, RemoteAgentState, RemoteMachine,
-    fetch_remote_agent_page, fetch_remote_agent_quota,
+    fetch_remote_agent_page, fetch_remote_agent_page_after, fetch_remote_agent_quota,
 };
 
 /// 主计算机拉取子机快照时使用的页大小；与服务端上限一致。
@@ -109,18 +109,35 @@ pub fn fetch_all_agent_records_with_limit(
         ));
     }
     let mut offset = 0usize;
+    let mut after: Option<String> = None;
     let mut records = Vec::new();
     loop {
-        let page = fetch_remote_agent_page(endpoint, offset, page_limit, None)?;
+        let page = match after.as_deref() {
+            Some(cursor) => {
+                fetch_remote_agent_page_after(endpoint, Some(cursor), page_limit, None)?
+            }
+            None if offset == 0 => fetch_remote_agent_page_after(endpoint, None, page_limit, None)?,
+            None => fetch_remote_agent_page(endpoint, offset, page_limit, None)?,
+        };
         let total = page.total;
         if page.records.is_empty() {
             break;
         }
         offset += page.records.len();
         records.extend(page.records);
-        if records.len() >= total {
-            break;
+        if page.has_more {
+            match page.next_after {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+            continue;
         }
+        // 兼容旧版远端：没有游标字段、has_more 恒为 false 时退回 offset 翻页。
+        if records.len() < total {
+            after = None;
+            continue;
+        }
+        break;
     }
     Ok(records)
 }
@@ -185,6 +202,58 @@ pub fn fetch_remote_agent_artifact(
         )));
     }
     Ok(bytes)
+}
+
+/// 拉取某个 agent 的 stderr sidecar；服务端未配置工作区或该 agent 没产生日志时
+/// 返回 `Ok(None)`。per-agent 与单 `--workspace` 模式的路径差异由服务端处理。
+pub fn fetch_remote_agent_stderr(
+    endpoint: &RemoteEndpoint,
+    agent_id: &str,
+) -> Result<Option<Vec<u8>>, AgentError> {
+    validate_artifact_agent_id(agent_id)?;
+    let path = format!("/agents/{agent_id}/stderr");
+    endpoint.validate()?;
+    let url = agent_base_url(&endpoint.url, &path);
+    let agent = crate::remote_subagent::agent_for(endpoint.timeout_secs);
+    let mut call = agent.get(&url).set("Accept", "text/plain");
+    if let Some(token) = endpoint.auth_token.as_deref() {
+        call = call.set("Authorization", &format!("Bearer {token}"));
+    }
+    let response = match call.call() {
+        Ok(response) => response,
+        Err(ureq::Error::Status(404, _)) => return Ok(None),
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(AgentError::Provider(format!(
+                "remote stderr endpoint rejected with HTTP {code}"
+            )));
+        }
+        Err(ureq::Error::Transport(error)) => {
+            return Err(AgentError::Provider(format!(
+                "remote stderr endpoint unreachable: {error}"
+            )));
+        }
+    };
+    if response.status() == 404 {
+        return Ok(None);
+    }
+    if !(200..300).contains(&response.status()) {
+        return Err(AgentError::Provider(format!(
+            "remote stderr endpoint returned HTTP {}",
+            response.status()
+        )));
+    }
+    let reader = response.into_reader();
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_REMOTE_ARTIFACT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| AgentError::Provider(format!("read remote stderr: {error}")))?;
+    if bytes.len() as u64 > MAX_REMOTE_ARTIFACT_BYTES {
+        return Err(AgentError::Provider(format!(
+            "remote stderr exceeds {MAX_REMOTE_ARTIFACT_BYTES} bytes"
+        )));
+    }
+    Ok(Some(bytes))
 }
 
 fn fetch_remote_artifact_json<T: DeserializeOwned>(
@@ -386,16 +455,14 @@ mod tests {
                 let read = stream.read(&mut buffer).unwrap();
                 let request = String::from_utf8_lossy(&buffer[..read]);
                 let target = request.split_whitespace().nth(1).unwrap();
-                let offset: usize = target
-                    .split("offset=")
+                let start: usize = target
+                    .split("after=")
                     .nth(1)
-                    .unwrap()
-                    .split('&')
-                    .next()
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                let records: Vec<serde_json::Value> = (offset..(offset + 2).min(3))
+                    .and_then(|value| value.split('&').next())
+                    .map(|value| value.get(15..16).unwrap().parse::<usize>().unwrap())
+                    .unwrap_or(0);
+                let end = (start + 2).min(3);
+                let records: Vec<serde_json::Value> = (start..end)
                     .map(|index| {
                         serde_json::json!({
                             "agent_id": format!("0001000d0000000{}", index + 1),
@@ -408,10 +475,18 @@ mod tests {
                         })
                     })
                     .collect();
+                let has_more = end < 3;
+                let next_after = if has_more {
+                    serde_json::Value::String(format!("0001000d0000000{end}"))
+                } else {
+                    serde_json::Value::Null
+                };
                 let body = serde_json::to_vec(&serde_json::json!({
                     "total": 3,
-                    "offset": offset,
+                    "offset": 0,
                     "limit": 2,
+                    "has_more": has_more,
+                    "next_after": next_after,
                     "records": records,
                 }))
                 .unwrap();
@@ -460,6 +535,7 @@ mod tests {
                 task: "t".into(),
                 parent_external: false,
                 state,
+                finished_seq: if state.is_active() { 0 } else { 1 },
             },
         }
     }

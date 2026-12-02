@@ -2086,8 +2086,8 @@ pub use agent_sync::{
     AGENT_SYNC_PAGE_LIMIT, AGENT_SYNC_SCHEMA, AgentSyncError, DEFAULT_ARTIFACT_DOWNLOAD_BYTES,
     GlobalAgentRecord, GlobalAgentSnapshot, MAX_REMOTE_ARTIFACT_BYTES, MachineAgentSync,
     RemoteArtifactFile, RemoteArtifactManifest, count_global_states, fetch_all_agent_records,
-    fetch_all_agent_records_with_limit, fetch_remote_agent_artifact, fetch_remote_agent_workspace,
-    sync_agent_fleet,
+    fetch_all_agent_records_with_limit, fetch_remote_agent_artifact, fetch_remote_agent_stderr,
+    fetch_remote_agent_workspace, sync_agent_fleet,
 };
 pub use agent_topology::{
     AgentEvent, AgentEventKind, AgentId, AgentLifecycle, AgentNode, AgentPermissions,
@@ -2194,7 +2194,7 @@ pub use remote_agent_tree::{
     AGENT_PAGE_PATH, AGENT_QUOTA_PATH, AGENTS_PATH, DEFAULT_AGENT_PAGE_LIMIT, MAX_AGENT_PAGE_LIMIT,
     MAX_REMOTE_AGENT_RECORDS, RemoteAgentPage, RemoteAgentQuota, RemoteAgentRecord,
     RemoteAgentState, RemoteAgentTree, RemoteAgentTreeError, fetch_remote_agent_page,
-    fetch_remote_agent_quota, fetch_remote_agent_snapshot,
+    fetch_remote_agent_page_after, fetch_remote_agent_quota, fetch_remote_agent_snapshot,
 };
 pub use remote_fleet::{
     MAX_HEALTH_PROBE_CONCURRENCY, RemoteAttempt, RemoteHealthFlusher, RemoteHealthReport,

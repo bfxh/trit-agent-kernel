@@ -5455,14 +5455,16 @@ fn parse_agent_state(value: &str) -> Result<trit_host::RemoteAgentState, Box<dyn
 }
 
 /// `agent-list --endpoint <url> [--token <token>] [--timeout N]
-///   [--offset N] [--limit N] [--state running|completed|failed|aborted|deferred]`
+///   [--offset N] [--after <agent_id>] [--limit N] [--state running|completed|failed|aborted|deferred]`
 ///
-/// 只取一页；输出与服务端 `/agents/page` 相同的 `{total, offset, limit, records}`。
+/// 只取一页；输出与服务端 `/agents/page` 相同的
+/// `{total, offset, limit, after, next_after, has_more, records}`。
 fn run_agent_list(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut endpoint: Option<String> = None;
     let mut token: Option<String> = None;
     let mut timeout_secs = 30u64;
     let mut offset = 0usize;
+    let mut after: Option<String> = None;
     let mut limit = trit_host::DEFAULT_AGENT_PAGE_LIMIT;
     let mut state = None;
     while let Some(arg) = args.next() {
@@ -5471,6 +5473,7 @@ fn run_agent_list(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
             "--token" => token = Some(next(&mut args, "--token")?),
             "--timeout" => timeout_secs = next(&mut args, "--timeout")?.parse()?,
             "--offset" => offset = next(&mut args, "--offset")?.parse()?,
+            "--after" => after = Some(next(&mut args, "--after")?),
             "--limit" => limit = next(&mut args, "--limit")?.parse()?,
             "--state" => state = Some(parse_agent_state(&next(&mut args, "--state")?)?),
             other => return Err(fail(format!("unknown agent-list argument: {other}"))),
@@ -5486,6 +5489,9 @@ fn run_agent_list(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
     if timeout_secs == 0 {
         return Err(fail("--timeout must be positive"));
     }
+    if after.is_some() && offset != 0 {
+        return Err(fail("--offset and --after are mutually exclusive"));
+    }
     let endpoint = trit_orch::RemoteEndpoint {
         url: endpoint_url,
         auth_token: token,
@@ -5494,8 +5500,13 @@ fn run_agent_list(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
     endpoint
         .validate()
         .map_err(|error| fail(format!("agent-list endpoint: {error}")))?;
-    let page = trit_host::fetch_remote_agent_page(&endpoint, offset, limit, state)
-        .map_err(|error| fail(format!("agent-list: {error}")))?;
+    let page = match after.as_deref() {
+        Some(cursor) => {
+            trit_host::fetch_remote_agent_page_after(&endpoint, Some(cursor), limit, state)
+        }
+        None => trit_host::fetch_remote_agent_page(&endpoint, offset, limit, state),
+    }
+    .map_err(|error| fail(format!("agent-list: {error}")))?;
     println!("{}", serde_json::to_string_pretty(&page)?);
     Ok(())
 }
@@ -6021,8 +6032,17 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                     Ok(reply) => {
                         let completed =
                             matches!(reply.result.status, trit_orch::DelegationStatus::Completed);
+                        // stderr 不在回包协议里；配了结果目录就顺带问服务端要 sidecar。
+                        // 拉不到不影响结果落盘，只在报告里留 `stderr_error`。
+                        let stderr = results_dir
+                            .as_deref()
+                            .map(|_| trit_host::fetch_remote_agent_stderr(&endpoint, &agent_id));
                         let persisted = results_dir.as_deref().map(|dir| {
-                            persist_agent_result(dir, machine_id, &task, &agent_id, &reply)
+                            let bytes = match stderr.as_ref() {
+                                Some(Ok(Some(bytes))) => Some(bytes.as_slice()),
+                                _ => None,
+                            };
+                            persist_agent_result(dir, machine_id, &task, &agent_id, &reply, bytes)
                         });
                         let mut value = serde_json::json!({
                             "machine_id": machine_id,
@@ -6038,6 +6058,16 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                             "lease_lost": reply.lease_lost,
                             "deadline_exceeded": reply.deadline_exceeded,
                         });
+                        match stderr.as_ref() {
+                            Some(Ok(Some(bytes))) => {
+                                value["stderr_bytes"] = serde_json::json!(bytes.len());
+                            }
+                            Some(Err(error)) => {
+                                value["stderr_error"] =
+                                    serde_json::Value::String(error.to_string());
+                            }
+                            _ => {}
+                        }
                         if let Some(Err(error)) = persisted {
                             value["persist_error"] = serde_json::Value::String(error.to_string());
                         }
@@ -6092,6 +6122,10 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         .iter()
         .filter(|value| value.get("persist_error").is_some())
         .count();
+    let stderr_errors = results
+        .iter()
+        .filter(|value| value.get("stderr_error").is_some())
+        .count();
     let mut verified = 0usize;
     if verify {
         for (machine_id, endpoint, ids) in &expected {
@@ -6127,6 +6161,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         "quotas": quotas,
         "results_dir": results_dir.as_ref().map(|path| path.display().to_string()),
         "persist_errors": persist_errors,
+        "stderr_errors": stderr_errors,
         "results": results,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -6143,9 +6178,10 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     Ok(())
 }
 
-/// 主机侧结果落盘：`<results-dir>/<agent_id>/result.json` + `content.bin`。
+/// 主机侧结果落盘：`<results-dir>/<agent_id>/result.json` + `content.bin`，
+/// 有 stderr sidecar 时再加 `stderr.log`。
 ///
-/// 先写内容，最后写 `result.json` 作为提交标记；目录名只使用 16 位十六进制 agent_id，
+/// 先写内容/日志，最后写 `result.json` 作为提交标记；目录名只使用 16 位十六进制 agent_id，
 /// 不接受任务名里的路径片段。远程回包已经携带完整内容，因此主机不需要再向子机拉结果。
 fn persist_agent_result(
     root: &Path,
@@ -6153,11 +6189,12 @@ fn persist_agent_result(
     task: &str,
     agent_id: &str,
     reply: &trit_host::RemoteReply,
+    stderr: Option<&[u8]>,
 ) -> std::io::Result<()> {
     let dir = root.join(agent_id);
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("content.bin"), &reply.content)?;
-    let value = serde_json::json!({
+    let mut value = serde_json::json!({
         "schema": "trit.agent-result.v1",
         "machine_id": machine_id,
         "task": task,
@@ -6172,6 +6209,11 @@ fn persist_agent_result(
         "lease_lost": reply.lease_lost,
         "deadline_exceeded": reply.deadline_exceeded,
     });
+    if let Some(stderr) = stderr {
+        std::fs::write(dir.join("stderr.log"), stderr)?;
+        value["stderr_bytes"] = serde_json::json!(stderr.len());
+        value["stderr_path"] = serde_json::Value::String("stderr.log".into());
+    }
     write_result_json(&dir.join("result.json"), &value)
 }
 
