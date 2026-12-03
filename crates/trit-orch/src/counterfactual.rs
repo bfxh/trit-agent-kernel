@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::policy::{Proposal, ShadowContext, ShadowPolicy};
 use crate::{
     Effect, Error, EvidenceVerdict, Ledger, Observation, Plan, TaskSpec, Ternary, TraceStep,
     effect_operations,
@@ -276,6 +277,8 @@ pub enum CreditDeferReason {
     NoObservations,
     /// 有观测，但所有分组都没达到 `min_samples`。
     InsufficientSamples,
+    /// 没有提供任何候选策略。
+    NoPolicies,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -609,4 +612,289 @@ impl CounterfactualSignal {
             .get(task)
             .is_some_and(|signal| signal.false_steps > signal.true_steps)
     }
+}
+
+/// 一个策略在本步给出的替代动作，以及世界模型对该动作的期望。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionOption {
+    pub policy: String,
+    /// 该策略在本步会选的集合；已剔除会重发在途 / 已确认副作用的任务。
+    pub selected: Vec<String>,
+    /// 与内核实际选择是否不同（集合或顺序）。
+    pub changed: bool,
+    /// 被安全过滤掉的额外任务（会重发 `Sending/Sent/Unknown/Confirmed` 的副作用）。
+    pub unsafe_extra: Vec<String>,
+    /// 世界模型对该集合的期望回报；任一任务没有预测时为 `None`。
+    pub expected_bp: Option<i64>,
+    /// 实际毛回报减该选项期望；不可比时为 `None`。
+    pub delta_bp: Option<i64>,
+    pub band_bp: i64,
+    /// `True` 表示实际更好，`False` 表示该替代更好，带内为 `Unknown`。
+    pub verdict: Ternary,
+    /// 参与期望的任务里最少的样本数；没有任务时为 0。
+    pub samples: u32,
+}
+
+/// 单步的反事实动作枚举。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepActions {
+    pub step: usize,
+    /// 内核实际选择。
+    pub actual: Vec<String>,
+    /// 实际毛回报；没有可观测后续时为 `None`。
+    pub realized_bp: Option<i64>,
+    pub options: Vec<ActionOption>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionTotals {
+    pub steps: usize,
+    pub options: usize,
+    pub changed: usize,
+    pub actual_better: usize,
+    pub alternative_better: usize,
+    pub unknown: usize,
+    /// 所有可比选项的 `delta_bp` 均值；没有样本时为 `None`。
+    pub mean_delta_bp: Option<i64>,
+}
+
+/// 反事实动作集报告：逐步列出影子策略的替代选择与模型期望。
+///
+/// 只做**单步 swap-in**：替代集合只用当前步的只读上下文生成，期望来自
+/// 同类历史基线；不重放下游轨迹，也不声称是因果效应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionReport {
+    pub spec: ReturnSpec,
+    pub config: WorldModelConfig,
+    pub steps: Vec<StepActions>,
+    pub totals: ActionTotals,
+    pub deferred: Option<CreditDeferral>,
+}
+
+/// 逐步枚举替代动作。模型只吸收当前步之前的观测，与实际信用估算同一口径。
+pub fn estimate_actions(
+    steps: &[TraceStep],
+    spec: ReturnSpec,
+    config: WorldModelConfig,
+    policies: &[Box<dyn ShadowPolicy>],
+) -> Result<ActionReport, Error> {
+    let mut report = ActionReport {
+        spec,
+        config,
+        steps: Vec::new(),
+        totals: ActionTotals::default(),
+        deferred: None,
+    };
+    if steps.is_empty() {
+        report.deferred = Some(CreditDeferral {
+            reason: CreditDeferReason::EmptyCorpus,
+            detail: "没有轨迹步骤；不枚举替代动作".to_owned(),
+        });
+        return Ok(report);
+    }
+    if policies.is_empty() {
+        report.deferred = Some(CreditDeferral {
+            reason: CreditDeferReason::NoPolicies,
+            detail: "没有候选策略；不枚举替代动作".to_owned(),
+        });
+        return Ok(report);
+    }
+
+    let mut model = EmpiricalWorldModel::new(config);
+    let mut observed_any = false;
+    let mut expected_any = false;
+    let mut delta_sum: i128 = 0;
+    let mut delta_count: usize = 0;
+
+    for (index, step) in steps.iter().enumerate() {
+        let plan = Plan::new(step.revision, step.tasks.clone())?;
+        let selection = plan.select_with_effects(&step.snapshot, &step.limits, &step.ledger)?;
+        let next = steps
+            .get(index + 1)
+            .filter(|next| next.revision == step.revision);
+
+        let realized = next.and_then(|next| {
+            let mut total = 0i64;
+            let mut observed = 0usize;
+            for id in &selection.selected {
+                let Some(task) = step.tasks.iter().find(|task| &task.task.id == id) else {
+                    continue;
+                };
+                let outcome = observe(task, &next.ledger, next.snapshot.observations.get(id));
+                if outcome == TaskOutcome::Unobservable {
+                    continue;
+                }
+                observed += 1;
+                total = total.saturating_add(value_of(outcome, spec));
+            }
+            (observed > 0).then_some(total)
+        });
+        observed_any |= realized.is_some();
+
+        let context = ShadowContext {
+            selection: &selection,
+            tasks: &step.tasks,
+            ledger: &step.ledger,
+            limits: &step.limits,
+        };
+        let mut options = Vec::with_capacity(policies.len());
+        for policy in policies {
+            let proposal = policy.propose(&context);
+            let (selected, unsafe_extra) =
+                alternative_selection(&proposal, &selection.selected, &step.tasks, &step.ledger);
+            let changed = selected != selection.selected;
+            let (expected_bp, variance, samples) =
+                expected_selection(&selected, &step.tasks, &model, spec);
+            if expected_bp.is_some() {
+                expected_any = true;
+            }
+            let band_bp = variance.isqrt() as i64 + spec.band_floor_bp;
+            let delta_bp = match (realized, expected_bp) {
+                (Some(realized), Some(expected)) => Some(realized.saturating_sub(expected)),
+                _ => None,
+            };
+            let verdict = match delta_bp {
+                Some(delta) if delta > band_bp => Ternary::True,
+                Some(delta) if delta < -band_bp => Ternary::False,
+                _ => Ternary::Unknown,
+            };
+            if let Some(delta) = delta_bp {
+                delta_sum += i128::from(delta);
+                delta_count += 1;
+            }
+            report.totals.options += 1;
+            if changed {
+                report.totals.changed += 1;
+            }
+            match verdict {
+                Ternary::True => report.totals.actual_better += 1,
+                Ternary::False => report.totals.alternative_better += 1,
+                Ternary::Unknown => report.totals.unknown += 1,
+            }
+            options.push(ActionOption {
+                policy: policy.name().to_owned(),
+                selected,
+                changed,
+                unsafe_extra,
+                expected_bp,
+                delta_bp,
+                band_bp,
+                verdict,
+                samples,
+            });
+        }
+
+        report.steps.push(StepActions {
+            step: index,
+            actual: selection.selected.clone(),
+            realized_bp: realized,
+            options,
+        });
+
+        if let Some(next) = next {
+            model.absorb(step, next, &selection.selected);
+        }
+    }
+
+    report.totals.steps = report.steps.len();
+    report.totals.mean_delta_bp =
+        (delta_count > 0).then(|| (delta_sum / delta_count as i128) as i64);
+    report.deferred = if !observed_any {
+        Some(CreditDeferral {
+            reason: CreditDeferReason::NoObservations,
+            detail: "没有可观测的后续状态；不比较替代动作".to_owned(),
+        })
+    } else if !expected_any {
+        Some(CreditDeferral {
+            reason: CreditDeferReason::InsufficientSamples,
+            detail: format!(
+                "所有候选任务的样本都不足 min_samples={}；不猜",
+                config.min_samples
+            ),
+        })
+    } else {
+        None
+    };
+    Ok(report)
+}
+
+/// 把策略提议折成一个可执行的替代集合：额外任务先做安全过滤，再统一顺序。
+fn alternative_selection(
+    proposal: &Proposal,
+    actual: &[String],
+    tasks: &[TaskSpec],
+    ledger: &Ledger,
+) -> (Vec<String>, Vec<String>) {
+    let mut selected: Vec<String> = actual
+        .iter()
+        .filter(|id| !proposal.skip.iter().any(|skip| skip == *id))
+        .cloned()
+        .collect();
+    let mut unsafe_extra = Vec::new();
+    let mut extras = Vec::new();
+    for id in &proposal.extra {
+        if selected.iter().any(|selected| selected == id) || extras.iter().any(|extra| extra == id)
+        {
+            continue;
+        }
+        let Some(task) = tasks.iter().find(|task| &task.task.id == id) else {
+            continue;
+        };
+        // 会重发效果可能已发生的操作：不可执行，不能进反事实动作集。
+        let in_flight = effect_operations(task).into_iter().any(|operation| {
+            matches!(
+                ledger.state(operation),
+                Some(Effect::Sending | Effect::Sent | Effect::Unknown | Effect::Confirmed)
+            )
+        });
+        if in_flight {
+            unsafe_extra.push(id.clone());
+        } else {
+            extras.push(id.clone());
+        }
+    }
+    // 新加的任务按计划里的原始顺序排，不按策略的提议顺序。
+    extras.sort_by_key(|id| {
+        tasks
+            .iter()
+            .position(|task| &task.task.id == id)
+            .unwrap_or(usize::MAX)
+    });
+    selected.extend(extras);
+    if let Some(order) = &proposal.order {
+        let set: std::collections::BTreeSet<&str> = selected.iter().map(String::as_str).collect();
+        let order_set: std::collections::BTreeSet<&str> =
+            order.iter().map(String::as_str).collect();
+        if order_set == set && order_set.len() == order.len() {
+            selected.clone_from(order);
+        }
+    }
+    (selected, unsafe_extra)
+}
+
+/// 用世界模型给一个替代集合估期望与方差；任一任务缺预测就整体弃权。
+fn expected_selection(
+    selected: &[String],
+    tasks: &[TaskSpec],
+    model: &EmpiricalWorldModel,
+    spec: ReturnSpec,
+) -> (Option<i64>, u128, u32) {
+    if selected.is_empty() {
+        return (Some(0), 0, 0);
+    }
+    let mut expected = 0i64;
+    let mut variance = 0u128;
+    let mut samples = u32::MAX;
+    for id in selected {
+        let Some(task) = tasks.iter().find(|task| &task.task.id == id) else {
+            return (None, 0, 0);
+        };
+        let Some(prediction) = model.predict(task) else {
+            return (None, 0, 0);
+        };
+        expected = expected.saturating_add(expected_value(&prediction, spec));
+        variance = variance.saturating_add(variance_value_bp2(&prediction, spec.swing_bp()));
+        samples = samples.min(prediction.samples);
+    }
+    (Some(expected), variance, samples)
 }

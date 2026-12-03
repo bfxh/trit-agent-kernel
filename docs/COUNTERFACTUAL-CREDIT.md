@@ -14,7 +14,7 @@
 - **确定性**：全整数 basis point，无浮点、无随机数；同一输入必得同一输出。
 - **look back**：模型只吸收当前步之前的观测，绝不用当前步的结果给自己做基线。
 - **弃权优先**：样本不足、读不到结果、优势落在噪声带内，一律 `Unknown`，不猜。
-- **不是因果结论**：首批量的是"相对同类基线的偏差"。要判同一噪声下的因果效应，需要反事实动作集与更强的世界模型（后续批次）。
+- **不是因果结论**：前五批量的是"相对同类基线的偏差"。批 6 能枚举单步替代动作与模型期望（§14），但仍不重放下游轨迹；要判同一噪声下的因果效应，需要完整的反事实动作集与更强的世界模型。
 
 ## 3. 输入契约
 
@@ -122,7 +122,7 @@ cargo test -p trit-host
 ## 8. 首批不做
 
 - 不改 `select` / `dispatch`，不把裁决回写成策略权重；
-- 不做反事实动作集（swap-in）与同一噪声耦合；那是第二批世界模型的输入；
+- 首批不做完整反事实动作集（swap-in）与同一噪声耦合；批 6 只做了单步枚举与模型期望（§14），不重放下游。
 - 不接入 provider 热路径，不做在线模型训练；session 侧接线见 §12（只喂影子学习器，不改派发）。
 
 ## 9. 后续批次
@@ -133,6 +133,7 @@ cargo test -p trit-host
 | 3 | 把裁决接进 `tick` 的干预排序：同桶内前移，`Unknown` 不进排序（见 §10，已实现） | `tests/intervention_signal.rs` 契约测试 |
 | 4 | host 侧按轮接线：决策输入 + 结局拼成轨迹对，喂 `observe_with_credit`（见 §12，已实现） | `crates/trit-host/tests/credit_feed.rs` |
 | 5 | 信用结论落 session 事件、恢复包与 fleet 汇总（见 §13，已实现） | `tests/credit_feed.rs` + `session_fleet_run` 单测 |
+| 6 | 反事实动作集：逐步枚举影子策略的替代选择与模型期望（见 §14，已实现） | `tests/counterfactual_actions.rs` |
 
 ## 13. 批 5：信用进恢复包与 fleet 汇总（已实现）
 
@@ -147,6 +148,21 @@ cargo test -p trit-host
 不做：不改 `HeadlessConfig` 与各任务的注入方式（避免为 14 处字面量构造点扩散改动）；不改派发、不训练、不把信用分回写内核权重。fleet 只在已落盘的 session 事件上聚合，进程崩溃丢失的尾部事件不会被伪造。
 
 验收：`tests/credit_feed.rs` 新增 4 条（汇总计数与策略优势、记录聚合、host 每轮落事件、恢复包带信用）；`session_fleet_run` 单测 `credit_summary_aggregates_task_sessions`。
+
+## 14. 批 6：反事实动作集（已实现）
+
+前五批只问「实际这一步相对同类基线怎么样」。批 6 再往前一步：如果当时换一个影子策略，模型会怎么选、期望多少、实际是否更好。
+
+- API：`counterfactual::estimate_actions(steps, spec, config, policies)`，报告 `ActionReport` / `StepActions` / `ActionOption`；
+- 替代集合：每步用内核的 `select_with_effects` 结果作实际，再让每个影子策略基于同一份只读上下文提议；`extra` 只接受计划里存在的任务，`skip` 只删除实际已选的任务，`order` 只有在集合完全一致时才采用；
+- 安全过滤：额外任务若声明了 `Sending / Sent / Unknown / Confirmed` 的副作用，不进入可执行替代集，单列在 `unsafe_extra`；这防止「换策略」变成重发扣款一类危险动作；
+- 期望与裁决：替代集合的期望由同一个经验世界模型给出，任一任务缺预测就整体弃权；`delta_bp = 实际毛回报 − 替代期望`，`|delta|` 不超过噪声带时 `Unknown`，否则 `True` 表示实际更好、`False` 表示替代更好；
+- 口径边界：这是**单步 swap-in**，不是完整反事实轨迹。替代动作只换当前步的集合 / 顺序，不重放下游，也不声称因果效应；成本未折进 `delta_bp`，报告只做决策对照。
+- CLI：`trit-orch counterfactual-actions`，输入 `{ steps, spec?, config?, policies? }`；不传 `policies` 时枚举 `baseline / longest_first / eager / critical_path`，未知策略名 fail closed。
+
+不做：不改派发；不把替代动作真的执行；不把 `delta_bp` 回写学习器或内核权重。
+
+验收：`tests/counterfactual_actions.rs` 8 条（基线同选、空替代、在途副作用过滤、仅换顺序、空语料 / 无策略、单步无观测、确定性、CLI 正反例）。
 
 
 ## 11. 批 2：优势加权选策（已实现）

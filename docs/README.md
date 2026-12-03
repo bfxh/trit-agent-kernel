@@ -49,7 +49,7 @@
 | [SESSION-ORCHESTRATION.md](SESSION-ORCHESTRATION.md) | 已实现 | `session_scan` / `session_plan` / `session_dispatch` / `session_fleet` / `session_run` / `session_callback` / `session_verify`、`remote_ledger` 预算 |
 | [SESSION-ARCHIVE.md](SESSION-ARCHIVE.md) | 已实现 | `crates/trit-host/src/session_archive.rs`、`trit-host session-archive` |
 | [HALLUCINATION-REDUCTION.md](HALLUCINATION-REDUCTION.md) | 设计文档 + 已实现映射 | 证据 rails / 完成裁决 / trace / cache ledger |
-| [COUNTERFACTUAL-CREDIT.md](COUNTERFACTUAL-CREDIT.md) | 只读估算器、影子优势排序、`tick` 干预信号、host 侧 `CreditFeed` 接线、信用进恢复包与 fleet 汇总均已实现；反事实动作集与策略回写待后续批次 | `crates/trit-orch/src/counterfactual.rs`、`crates/trit-host/src/credit_feed.rs`、`trit-orch counterfactual` CLI、`tests/intervention_signal.rs`、`tests/shadow_learn_credit.rs`、`tests/credit_feed.rs` |
+| [COUNTERFACTUAL-CREDIT.md](COUNTERFACTUAL-CREDIT.md) | 只读估算器、影子优势排序、`tick` 干预信号、host 侧 `CreditFeed` 接线、信用进恢复包与 fleet 汇总、反事实动作集枚举均已实现；策略回写待后续批次 | `crates/trit-orch/src/counterfactual.rs`、`crates/trit-host/src/credit_feed.rs`、`trit-orch counterfactual` / `counterfactual-actions` CLI、`tests/intervention_signal.rs`、`tests/shadow_learn_credit.rs`、`tests/credit_feed.rs`、`tests/counterfactual_actions.rs` |
 
 ## 维护规则
 
