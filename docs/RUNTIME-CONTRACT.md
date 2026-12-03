@@ -247,6 +247,7 @@ trit-host run \
 cargo test -p trit-policy
 cargo test -p trit-host --test runtime_policy
 cargo test -p trit-host --test policy_cli
+cargo test -p trit-host --test runtime_policy_cli
 cargo test -p trit-host --lib
 ```
 

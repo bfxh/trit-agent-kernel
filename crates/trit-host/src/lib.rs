@@ -332,6 +332,18 @@ pub trait ToolExecutor {
             .collect()
     }
 
+    /// 取出包装层产生的审计事件；默认没有。
+    ///
+    /// 只有 `PolicyTools` 这类最外层包装器实现它；宿主在工具结束后取走并落 session。
+    fn drain_session_events(&mut self) -> Vec<crate::session::SessionEvent> {
+        Vec::new()
+    }
+
+    /// 取出策略层产生的义务；默认没有。宿主在工具结束后映射成 `AdmissionObligation`。
+    fn drain_policy_obligations(&mut self) -> Vec<trit_policy::PolicyObligation> {
+        Vec::new()
+    }
+
     /// 新一轮开始；检查点/审计工具可在这里准备状态。
     fn begin_turn(&mut self, _turn: usize, _objective: &str) -> Result<(), AgentError> {
         Ok(())
@@ -350,6 +362,14 @@ impl<T: ToolExecutor + ?Sized> ToolExecutor for Box<T> {
 
     fn execute_batch(&mut self, requests: &[ToolRequest]) -> Vec<Result<ToolOutcome, AgentError>> {
         (**self).execute_batch(requests)
+    }
+
+    fn drain_session_events(&mut self) -> Vec<crate::session::SessionEvent> {
+        (**self).drain_session_events()
+    }
+
+    fn drain_policy_obligations(&mut self) -> Vec<trit_policy::PolicyObligation> {
+        (**self).drain_policy_obligations()
     }
 
     fn begin_turn(&mut self, turn: usize, objective: &str) -> Result<(), AgentError> {
@@ -856,6 +876,30 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             observer(&event);
         }
         log_session(session, event)
+    }
+
+    /// 工具包装层产生的审计事件（目前是策略证书）按发生顺序落 session；
+    /// 同时把 `Defer` 的义务映射为 `AdmissionObligation` 并入本轮 rebasis。
+    fn drain_policy_events(
+        &mut self,
+        session: &mut Option<&mut SessionLog>,
+        rebasis: &mut Vec<AdmissionObligation>,
+        task: &str,
+    ) -> Result<(), AgentError> {
+        let events = self.tools.drain_session_events();
+        for event in events {
+            self.log(session, event)?;
+        }
+        let obligations = self.tools.drain_policy_obligations();
+        if obligations.is_empty() {
+            return Ok(());
+        }
+        for obligation in admission_obligations(task, &obligations) {
+            if !rebasis.iter().any(|existing| existing.id == obligation.id) {
+                rebasis.push(obligation);
+            }
+        }
+        Ok(())
     }
 
     fn cancelled(&self) -> bool {
@@ -1395,6 +1439,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             } else {
                 Vec::new()
             };
+            self.drain_policy_events(&mut session, &mut rebasis, &turn.task)?;
             for (index, request) in proposal.tool_calls.iter().enumerate() {
                 // 非并行路径逐条执行：每条请求前检查取消；并行批次已在执行前统一检查，
                 // 这里不能提前返回，否则会丢掉已执行批次的回执。
@@ -1458,7 +1503,9 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                     }
                 } else {
                     self.tools.execute(request)
-                }?;
+                };
+                self.drain_policy_events(&mut session, &mut rebasis, &turn.task)?;
+                let outcome = outcome?;
                 if outcome.call_id != request.call_id {
                     return Err(AgentError::ToolMismatch {
                         expected: request.call_id.clone(),
@@ -2046,7 +2093,7 @@ pub fn run_headless_with_policy<M: Model>(
     let claim = config.write_guard.as_ref().map(|guard| guard.claim.clone());
     let tools = crate::tools::LocalTools::new(config.workspace)?;
     let tools = crate::permissions::wrap_claim(tools, config.write_guard);
-    let tools = policy.apply(tools);
+    let tools = policy.apply_with_context(tools, &turn.task, claim.clone());
     let mut host = AgentHost::new(model, tools)
         .with_max_steps(config.max_steps)
         .with_context(config.context)
@@ -2113,6 +2160,7 @@ pub mod remote_fleet;
 pub mod remote_ledger;
 pub mod remote_serve;
 pub mod remote_subagent;
+pub mod runtime_policy;
 pub mod sampling;
 pub mod separation;
 pub mod serve;
@@ -2260,6 +2308,7 @@ pub use remote_subagent::{
     run_remote_subagent_reply_cancellable_scoped, run_remote_subagent_reply_scoped,
     validate_idempotency_scope,
 };
+pub use runtime_policy::{PolicyTools, admission_obligations};
 pub use sampling::OpenAiSamplingHandler;
 pub use separation::{
     PLAN_TOOL, READ_ONLY_TOOLS, ReadOnlyCatalog, ReadOnlyTools, SessionPaths, is_read_only_tool,
@@ -2356,6 +2405,10 @@ pub use supervisor::{
     SupervisorStatus,
 };
 pub use tool_policy::ToolPolicy;
+pub use trit_policy::{
+    Certificate as PolicyCertificate, FactKey, FactSet, FactValue, ObligationSubject, Policy,
+    PolicyEffect, PolicyError, PolicyObligation, PolicyRule, Predicate, Trigger as PolicyTrigger,
+};
 
 #[cfg(test)]
 mod claim_backing_tests;
