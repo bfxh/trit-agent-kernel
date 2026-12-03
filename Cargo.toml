@@ -4,6 +4,7 @@ members = [
     "crates/trit-core",
     "crates/trit-schedule",
     "crates/trit-orch",
+    "crates/trit-policy",
     "crates/trit-reasonix",
     "crates/trit-host",
     "crates/trit-subagent",
@@ -21,6 +22,7 @@ repository = "https://github.com/bfxh/trit-agent-kernel"
 trit-core = { path = "crates/trit-core", version = "0.1.0" }
 trit-schedule = { path = "crates/trit-schedule", version = "0.1.0" }
 trit-orch = { path = "crates/trit-orch", version = "0.1.0" }
+trit-policy = { path = "crates/trit-policy", version = "0.1.0" }
 trit-reasonix = { path = "crates/trit-reasonix", version = "0.1.0" }
 trit-host = { path = "crates/trit-host", version = "0.1.0" }
 trit-test-support = { path = "crates/trit-test-support", version = "0.1.0" }

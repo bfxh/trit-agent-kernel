@@ -1201,7 +1201,7 @@ Reasonix 适配层 `trit-reasonix` 已落地 usage/完成声明映射。
 | 影子学习（P5.1–P5.5） | `shadow_learn.rs` | 已落地：语料评估、安全门控推荐、Deferred fail-closed、确定性排序；`ShadowLearner` 增量累积、与拼接回放等价、跨宿主合并、加权观测/合并（等价重复回放）、长期窗口（opt-in、整批丢弃、安全性有界） |
 | 计划补丁与 epoch 作废 | `plan.rs`、`model.rs` | 已落地：base_revision、in-flight 保护、epoch bump、同定义替换不 bump epoch、ID 去重、环校验 |
 | 义务 → PlanPatch | `obligation_plan.rs`（`ObligationTaskPolicy` / `plan_patch_for_obligations` / `plan_patch_for_obligations_with_claims` / `ObligationTaskLink`）、`evidence_writeback.rs` | 已落地：八种 kind + Pending 目标 + 原生 `resolves/produces` + link 回写（epoch rebase、`min_assertions` 下限、按 source 幂等）+ 按 kind 资源覆盖 + 认领路径映射（缺路径的 Claim deferred） |
-| 授权策略的构建期证明 | `crates/trit-policy/src/lib.rs` | 已落地 |
+| 运行时三值策略 | `crates/trit-policy`（AST/FactSet/K3/冲突/证书）、`crates/trit-host/src/runtime_policy.rs`（`PolicyTools`） | P1/P2 已落地；P3 `pre_tool` opt-in 已接 `run --policy`；其余 trigger、证据分级、风险信号见 [RUNTIME-CONTRACT.md](RUNTIME-CONTRACT.md) |
 | 义务作为一等对象 | `src/obligation.rs`（`AdmissionObligation`、`ObligationKind`、`obligations_for`） | 已落地：八种义务都有生产点，带 cost / owner / deadline / EDF 排期；统一 Verdict 证书未单独建模 |
 | claim 接入选批 | `claim.rs`（`ClaimSet`）、`plan.rs`（`select_with_claims`）、`selection.rs` | 已落地：未声明/过期/未覆盖 → Unknown + Claim 义务；他人有效认领 → False |
 | 效果门（在途不重发） | `selection.rs`（`effect_gate`）、`plan.rs`（`select_with_effects`） | 已落地：按 `EffectSpec` 逐操作检查；Sending/Sent/Unknown → Reconcile；Confirmed → 拒绝重发 |
