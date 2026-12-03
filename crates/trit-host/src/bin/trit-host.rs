@@ -209,6 +209,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut mcp_sampling = false;
     let mut mcp_sampling_model: Option<String> = None;
     let mut hooks_path: Option<PathBuf> = None;
+    let mut runtime_policy_path: Option<PathBuf> = None;
     let mut skill_name: Option<String> = None;
     let mut skills_dir = PathBuf::from(".");
     let mut skills_dir_set = false;
@@ -398,6 +399,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 mcp_sampling_model = Some(next(&mut args, "--mcp-sampling-model")?);
             }
             "--hooks" => hooks_path = Some(PathBuf::from(next(&mut args, "--hooks")?)),
+            "--policy" => runtime_policy_path = Some(PathBuf::from(next(&mut args, "--policy")?)),
             "--skill" => skill_name = Some(next(&mut args, "--skill")?),
             "--skills-dir" => {
                 skills_dir = PathBuf::from(next(&mut args, "--skills-dir")?);
@@ -418,6 +420,16 @@ fn run() -> Result<(), Box<dyn Error>> {
     let hook_registry = hooks_path
         .as_ref()
         .map(|path| load_hook_registry(path))
+        .transpose()?;
+    let runtime_policy = runtime_policy_path
+        .as_ref()
+        .map(|path| {
+            let text = std::fs::read_to_string(path)
+                .map_err(|error| fail(format!("read policy {}: {error}", path.display())))?;
+            trit_host::Policy::from_json_str(&text)
+                .map(Arc::new)
+                .map_err(|error| fail(format!("parse policy {}: {error}", path.display())))
+        })
         .transpose()?;
     let mut objective = task.unwrap_or_else(|| "headless task".into());
     if let Some(name) = skill_name.as_deref() {
@@ -472,6 +484,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         hooks: hook_registry,
         allowed_tools: skill_tools,
         read_only: skill_read_only,
+        runtime_policy,
     };
     if allow_shell && sandbox.is_none() && !allow_unsandboxed_shell {
         return Err(fail(
@@ -1571,7 +1584,7 @@ fn usage() {
          [--cache-search-order keep|dynamic-first] \\\n    \
          [--cache-task-selection normal|low-cost] [--cache-ledger <json>] \\\n    \
          [--supervisor-config <json>] [--mcp-sampling [--mcp-sampling-model <name>]]] \\\n    \
-         [--hooks <json>] [--skill <name> [--skills-dir <dir>]]\n\n\
+         [--hooks <json>] [--policy <json>] [--skill <name> [--skills-dir <dir>]]\n\n\
          trit-host plan-exec --task <text> --workspace <dir> \\\n    \
          --planner-script <proposals.json> --script <proposals.json> \\\n    \
          [--allow-write [--write-journal]] [--hooks <json>] \\\n    \
@@ -1627,6 +1640,9 @@ fn usage() {
          (requires --write-journal).\n\
          --hooks: JSON array of hook specs; pre_tool deny fails the tool call, other\n\
          events only emit warnings (see docs/EXTENSIONS.md).\n\
+         --policy: trit.policy/1 JSON; pre_tool decisions are logged as policy_decided\n\
+         certificates. deny/defer block the call (defer also reports pending obligations),\n\
+         ask reuses the existing approver, and evaluation errors fail closed.\n\
          --skill: load SKILL.md under --skills-dir (default .) by name and append its\n\
          prompt to the objective; tools/read_only are enforced by ToolPolicy.\n\
          --resume reloads prior turns from --session and appends one new turn.\n\

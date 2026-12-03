@@ -377,6 +377,8 @@ pub fn state_layer(records: &[SessionRecord]) -> StateLayer {
             SessionEvent::GateChain { .. } => {}
             // 信用结论是旁路观测，不改变 turn 状态机。
             SessionEvent::CreditObserved { .. } => {}
+            // 策略证书是旁路审计，不改变 turn 状态机。
+            SessionEvent::PolicyDecided { .. } => {}
         }
     }
 

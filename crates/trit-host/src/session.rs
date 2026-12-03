@@ -142,6 +142,10 @@ pub enum SessionEvent {
         #[serde(default)]
         report: Option<String>,
     },
+    /// 一次运行时策略判定；证书里的命令文本已替换为摘要。
+    PolicyDecided {
+        certificate: trit_policy::Certificate,
+    },
 }
 
 /// 门链在 run 前后两个阶段。
