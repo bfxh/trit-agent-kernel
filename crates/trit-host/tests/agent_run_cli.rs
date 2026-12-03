@@ -608,6 +608,8 @@ fn apply_results_dir_pulls_workspace_artifacts() {
     let result = &report["results"][0];
     assert_eq!(result["artifact_files"], 1);
     assert_eq!(result["artifact_bytes"], 17);
+    assert_eq!(result["artifact_downloaded_bytes"], 17);
+    assert_eq!(result["artifact_reused"], false);
     assert_eq!(result["artifact_path"], "workspace");
     let agent_id = result["agent_id"].as_str().unwrap();
     let agent_dir = results.join(agent_id);
@@ -620,6 +622,154 @@ fn apply_results_dir_pulls_workspace_artifacts() {
             .unwrap();
     assert_eq!(persisted["artifact_files"], 1);
     assert_eq!(persisted["artifact_bytes"], 17);
+    assert_eq!(persisted["artifact_downloaded_bytes"], 17);
+    assert_eq!(persisted["artifact_reused"], false);
+}
+
+#[test]
+fn apply_results_dir_uses_shared_workspace_directory() {
+    let dir = temp_dir("shared-artifacts");
+    let root = dir.join("remote-root");
+    let scripts = dir.join("scripts");
+    let machines = dir.join("machines.json");
+    let results = dir.join("results");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&scripts).unwrap();
+    let script = scripts.join("write.json");
+    let proposals = serde_json::json!([{
+        "tool_calls": [{
+            "call_id": "w1",
+            "tool": "write_file",
+            "read_only": false,
+            "paths": ["notes.txt"],
+            "content": "workspace payload"
+        }],
+        "completion": {
+            "criteria": [{
+                "id": "c1",
+                "kind": {
+                    "kind": "diff",
+                    "paths": ["notes.txt"],
+                    "evidence": [{"path": "notes.txt", "locator": "L1"}],
+                },
+            }],
+        },
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "cache_hit_tokens": 8,
+            "cache_miss_tokens": 2,
+            "estimated": false
+        }
+    }]);
+    std::fs::write(&script, proposals.to_string()).unwrap();
+
+    let mut server = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("remote-exec")
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .arg("--workspace")
+        .arg(&root)
+        .arg("--script")
+        .arg(&script)
+        .arg("--exec-timeout-secs")
+        .arg("10")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn remote-exec");
+    let bind = read_bind(&mut server);
+    write_machines(&machines, &bind);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("agent-run")
+        .arg("--machines")
+        .arg(&machines)
+        .arg("--count")
+        .arg("1")
+        .arg("--task")
+        .arg("shared")
+        .arg("--epoch")
+        .arg("5")
+        .arg("--access")
+        .arg("read-write")
+        .arg("--write-root")
+        .arg("notes.txt")
+        .arg("--apply")
+        .arg("--results-dir")
+        .arg(&results)
+        .output()
+        .expect("spawn agent-run");
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    assert_eq!(report["artifact_errors"], 0);
+    let result = &report["results"][0];
+    assert_eq!(result["artifact_shared"], true);
+    assert_eq!(result["artifact_path"], "../_shared/m0001/workspace");
+    assert_eq!(result["artifact_downloaded_bytes"], 17);
+    let agent_id = result["agent_id"].as_str().unwrap();
+    let agent_dir = results.join(agent_id);
+    assert!(!agent_dir.join("workspace").exists());
+    assert_eq!(
+        std::fs::read_to_string(results.join("_shared/m0001/workspace/notes.txt")).unwrap(),
+        "workspace payload"
+    );
+
+    let artifacts = dir.join("artifacts");
+    let mut pull = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("agent-artifacts")
+        .arg("--endpoint")
+        .arg(format!("http://{bind}/run"))
+        .arg("--agent-id")
+        .arg(agent_id)
+        .arg("--out")
+        .arg(&artifacts)
+        .arg("--workers")
+        .arg("2")
+        .output()
+        .expect("spawn agent-artifacts");
+    assert!(
+        pull.status.success(),
+        "agent-artifacts stderr: {}",
+        String::from_utf8_lossy(&pull.stderr)
+    );
+    let pull_report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&pull.stdout)).unwrap();
+    assert_eq!(pull_report["shared"], true);
+    assert_eq!(pull_report["downloaded_bytes"], 17);
+    assert_eq!(pull_report["reused"], false);
+    assert_eq!(
+        std::fs::read_to_string(artifacts.join("_shared/m0001/workspace/notes.txt")).unwrap(),
+        "workspace payload"
+    );
+
+    pull = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("agent-artifacts")
+        .arg("--endpoint")
+        .arg(format!("http://{bind}/run"))
+        .arg("--agent-id")
+        .arg(agent_id)
+        .arg("--out")
+        .arg(&artifacts)
+        .output()
+        .expect("spawn agent-artifacts again");
+    assert!(
+        pull.status.success(),
+        "agent-artifacts stderr: {}",
+        String::from_utf8_lossy(&pull.stderr)
+    );
+    let pull_report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&pull.stdout)).unwrap();
+    assert_eq!(pull_report["downloaded_bytes"], 0);
+    assert_eq!(pull_report["reused"], true);
+    let _ = server.kill();
+    let _ = server.wait();
 }
 
 #[test]

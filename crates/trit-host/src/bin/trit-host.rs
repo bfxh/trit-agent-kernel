@@ -1797,7 +1797,7 @@ fn usage() {
          agent-run: trit-host agent-run --machines <machines.json> --count N [--task <id>] [--epoch N]\n\
          [--goal <text>] [--workers N] [--parent-id <hex>] [--depth N] [--tier main|strong|weak|interaction]\n\
          [--access read-only|read-write] [--write-root <relative>] [--apply] [--verify]\n\
-         [--results-dir <dir>] [--results-artifact-max-bytes N]\n\
+         [--results-dir <dir>] [--results-artifact-max-bytes N] [--results-artifact-workers N]\n\
          dry-run prints the per-machine task list; --apply sends one subagent frame per agent to\n\
          the planned remote endpoints and reports each response. --verify additionally reads the\n\
          remote /agents/page snapshot page by page and fails if any dispatched agent_id is missing\n\
@@ -1806,6 +1806,9 @@ fn usage() {
          <relative> lets the child produce workspace artifacts inside the declared roots.\n\
          --results-dir writes each reply, stderr sidecar and workspace artifacts; artifact downloads\n\
          are best-effort and limited per agent by --results-artifact-max-bytes (default 64 MiB, 0 disables).\n\
+         --results-artifact-workers sets per-workspace file concurrency (default 4, max 8); incomplete\n\
+         files resume from .trit-artifact-parts with Range requests, and shared workspaces are cached\n\
+         once under _shared/m<machine_id> instead of being copied into every agent directory.\n\
          --apply seeds local_seq after the remote tree's existing identities (also read page by page),\n\
          so repeated runs do not reuse old agent ids; idempotency is scoped by agent_id, so the same\n\
          --task in a new batch is not replayed from the server cache. The same trit-host kernel must\n\
@@ -1819,9 +1822,12 @@ fn usage() {
          A machine that fails is reported in machines[*] with ok=false; the other machines still\n\
          contribute records. This is the main computer's read-only cross-machine view.\n\
          agent-artifacts: trit-host agent-artifacts --endpoint <url> --agent-id <16hex>\n\
-         [--token <token>] [--timeout N] [--out <dir>] [--path <relative>] [--force] [--max-bytes N]\n\
+         [--token <token>] [--timeout N] [--out <dir>] [--path <relative>] [--force] [--max-bytes N] [--workers N]\n\
          reads the remote /agents/<id>/workspace manifest; with --out downloads the listed files\n\
-         into <out>/<agent_id>. --path downloads only one manifest path. Default output is the manifest.\n\
+         into <out>/<agent_id>, or <out>/_shared/m<machine_id>/workspace when the manifest is shared.\n\
+         --path downloads only one manifest path. Downloads resume from parts with Range and can run\n\
+         --workers files in parallel (default 4, max 8). --force allows a non-empty target and ignores\n\
+         the previous cache marker. Default output is the manifest.\n\
          tools: trit-host tools [--mcp-config <json>] [--compact]\n\
          lists built-in tools; with --mcp-config starts MCP servers and lists external tools\n\
          (server/tool/description/read_only_hint) without entering the tool loop.\n\
@@ -5558,8 +5564,9 @@ fn run_agent_sync(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
 /// `agent-artifacts --endpoint <url> --agent-id <16hex> [--out <dir>] [--path <relative>]`
 ///
 /// 先读远端 manifest，再按 manifest 下载。主计算机落盘前会重新做一次相对路径
-/// 检查，拒绝 `..`、绝对路径和反斜杠；写入用同目录临时文件 + rename，避免跟随
-/// 目标位置上的符号链接。
+/// 检查，拒绝 `..`、绝对路径和反斜杠；下载走断点续传和并行文件 worker，完成一个
+/// 文件才 rename 到目标。`shared: true` 的 workspace 落到 `<out>/_shared/mXXXX/workspace`，
+/// 多个 agent 共用缓存。
 fn run_agent_artifacts(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut endpoint_url: Option<String> = None;
     let mut token: Option<String> = None;
@@ -5569,6 +5576,7 @@ fn run_agent_artifacts(mut args: impl Iterator<Item = String>) -> Result<(), Box
     let mut path: Option<String> = None;
     let mut force = false;
     let mut max_bytes = trit_host::DEFAULT_ARTIFACT_DOWNLOAD_BYTES;
+    let mut workers = 4usize;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--endpoint" => endpoint_url = Some(next(&mut args, "--endpoint")?),
@@ -5579,6 +5587,7 @@ fn run_agent_artifacts(mut args: impl Iterator<Item = String>) -> Result<(), Box
             "--path" => path = Some(next(&mut args, "--path")?),
             "--force" => force = true,
             "--max-bytes" => max_bytes = next(&mut args, "--max-bytes")?.parse()?,
+            "--workers" => workers = next(&mut args, "--workers")?.parse()?,
             other => return Err(fail(format!("unknown agent-artifacts argument: {other}"))),
         }
     }
@@ -5589,6 +5598,12 @@ fn run_agent_artifacts(mut args: impl Iterator<Item = String>) -> Result<(), Box
     }
     if max_bytes == 0 {
         return Err(fail("--max-bytes must be positive"));
+    }
+    if !(1..=trit_host::MAX_ARTIFACT_DOWNLOAD_WORKERS).contains(&workers) {
+        return Err(fail(format!(
+            "--workers must be 1..={}",
+            trit_host::MAX_ARTIFACT_DOWNLOAD_WORKERS
+        )));
     }
     if path.is_some() && out.is_none() {
         return Err(fail("--path requires --out"));
@@ -5607,24 +5622,28 @@ fn run_agent_artifacts(mut args: impl Iterator<Item = String>) -> Result<(), Box
         println!("{}", serde_json::to_string_pretty(&manifest)?);
         return Ok(());
     };
-    if !force {
-        let target = out.join(&agent_id);
-        if target.exists() {
-            let empty = target
-                .read_dir()
-                .map(|mut entries| entries.next().is_none())
-                .unwrap_or(false);
-            if !empty {
-                return Err(fail(format!(
-                    "{} already exists and is not empty; pass --force to overwrite",
-                    target.display()
-                )));
-            }
+    let target = if manifest.shared {
+        let machine_id = trit_host::AgentId::parse_hex(&agent_id)
+            .map_err(|error| fail(format!("invalid agent id {agent_id}: {error}")))?
+            .machine_id();
+        out.join("_shared")
+            .join(format!("m{machine_id:04}"))
+            .join("workspace")
+    } else {
+        out.join(&agent_id)
+    };
+    if !force && !manifest.shared && target.exists() {
+        let empty = target
+            .read_dir()
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        if !empty {
+            return Err(fail(format!(
+                "{} already exists and is not empty; pass --force to overwrite",
+                target.display()
+            )));
         }
     }
-    let target = out.join(&agent_id);
-    std::fs::create_dir_all(&target)?;
-    let target_root = target.canonicalize()?;
     let selected: Vec<trit_host::RemoteArtifactFile> = match path.as_deref() {
         Some(path) => {
             let Some(file) = manifest.files.iter().find(|file| file.path == path) else {
@@ -5634,84 +5653,48 @@ fn run_agent_artifacts(mut args: impl Iterator<Item = String>) -> Result<(), Box
         }
         None => manifest.files.clone(),
     };
-    let expected: u64 = selected.iter().map(|file| file.size).sum();
-    if expected > max_bytes {
-        return Err(fail(format!(
-            "workspace artifacts total {expected} bytes exceed --max-bytes {max_bytes}"
-        )));
-    }
-    let mut written = Vec::new();
-    let mut total = 0u64;
-    for file in &selected {
-        let relative = safe_artifact_relative_path(&file.path)
-            .ok_or_else(|| fail(format!("manifest contains unsafe path {:?}", file.path)))?;
-        let destination = target_root.join(&relative);
-        let parent = destination
-            .parent()
-            .ok_or_else(|| fail(format!("artifact path has no parent: {:?}", file.path)))?;
-        std::fs::create_dir_all(parent)?;
-        let canonical_parent = parent.canonicalize()?;
-        if !canonical_parent.starts_with(&target_root) {
-            return Err(fail(format!(
-                "artifact path escapes output directory: {:?}",
-                file.path
-            )));
-        }
-        let bytes = trit_host::fetch_remote_agent_artifact(&endpoint, &agent_id, &file.path)
-            .map_err(|error| fail(format!("download {:?}: {error}", file.path)))?;
-        if bytes.len() as u64 > max_bytes.saturating_sub(total) {
-            return Err(fail(format!(
-                "artifact {:?} exceeds remaining --max-bytes budget",
-                file.path
-            )));
-        }
-        let tmp = destination.with_extension(format!("tmp-{}", std::process::id()));
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &destination)?;
-        total += bytes.len() as u64;
-        written.push(serde_json::json!({
-            "path": file.path,
-            "bytes": bytes.len(),
-        }));
-    }
+    let download = trit_host::download_remote_artifact_batch_with_options(
+        &endpoint,
+        &agent_id,
+        &target,
+        trit_host::RemoteArtifactBatch {
+            files: &selected,
+            shared: manifest.shared,
+            truncated: manifest.truncated,
+        },
+        max_bytes,
+        workers,
+        !force,
+    )
+    .map_err(|error| fail(format!("download workspace artifacts: {error}")))?;
+    let written: Vec<serde_json::Value> = download
+        .files
+        .iter()
+        .map(|file| {
+            serde_json::json!({
+                "path": file.path,
+                "bytes": file.bytes,
+            })
+        })
+        .collect();
     let report = serde_json::json!({
         "agent_id": agent_id,
-        "out": target.display().to_string(),
+        "out": download.directory.display().to_string(),
         "files": written,
-        "total_bytes": total,
-        "truncated": manifest.truncated,
-        "shared": manifest.shared,
+        "total_bytes": download.total_bytes,
+        "downloaded_bytes": download.downloaded_bytes,
+        "reused": download.reused,
+        "truncated": download.truncated,
+        "shared": download.shared,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 
-fn safe_artifact_relative_path(value: &str) -> Option<PathBuf> {
-    if value.is_empty() || value.contains('\0') || value.contains('\\') {
-        return None;
-    }
-    let path = Path::new(value);
-    if path.is_absolute() {
-        return None;
-    }
-    let mut clean = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(value) => clean.push(value),
-            _ => return None,
-        }
-    }
-    if clean.as_os_str().is_empty() {
-        None
-    } else {
-        Some(clean)
-    }
-}
-
 /// `agent-run --machines <machines.json> --count N [--task <id>] [--epoch N]
 ///   [--goal <text>] [--workers N] [--parent-id <hex>] [--depth N] [--tier ...]
 ///   [--access read-only|read-write] [--write-root <relative>] [--apply] [--verify]
-///   [--results-dir <dir>] [--results-artifact-max-bytes N]`
+///   [--results-dir <dir>] [--results-artifact-max-bytes N] [--results-artifact-workers N]`
 ///
 /// 默认只做 dry-run：把容量计划展开成每台机器的任务清单。加 `--apply` 后按
 /// `MachineDirectory` 的计划，把每个 agent 作为一个 subagent 帧 POST 到对应端点。
@@ -5733,6 +5716,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     let mut verify = false;
     let mut results_dir: Option<PathBuf> = None;
     let mut artifact_max_bytes = trit_host::DEFAULT_ARTIFACT_DOWNLOAD_BYTES;
+    let mut artifact_workers = 4usize;
     let mut access = String::from("read-only");
     let mut write_roots: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
@@ -5753,6 +5737,9 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             "--results-artifact-max-bytes" => {
                 artifact_max_bytes = next(&mut args, "--results-artifact-max-bytes")?.parse()?
             }
+            "--results-artifact-workers" => {
+                artifact_workers = next(&mut args, "--results-artifact-workers")?.parse()?
+            }
             "--apply" => apply = true,
             other => return Err(fail(format!("unknown agent-run argument: {other}"))),
         }
@@ -5767,6 +5754,12 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     }
     if !(1..=64).contains(&depth) {
         return Err(fail("--depth must be 1..=64"));
+    }
+    if !(1..=trit_host::MAX_ARTIFACT_DOWNLOAD_WORKERS).contains(&artifact_workers) {
+        return Err(fail(format!(
+            "--results-artifact-workers must be 1..={}",
+            trit_host::MAX_ARTIFACT_DOWNLOAD_WORKERS
+        )));
     }
     if !matches!(tier.as_str(), "main" | "strong" | "weak" | "interaction") {
         return Err(fail(format!("unknown --tier: {tier}")));
@@ -6112,11 +6105,17 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                                 Ok(None)
                             } else {
                                 let target = dir.join(&agent_id).join("workspace");
-                                trit_host::download_remote_agent_workspace(
+                                let shared = dir
+                                    .join("_shared")
+                                    .join(format!("m{machine_id:04}"))
+                                    .join("workspace");
+                                trit_host::download_remote_agent_workspace_with_options(
                                     &endpoint,
                                     &agent_id,
                                     &target,
+                                    Some(&shared),
                                     artifact_max_bytes,
+                                    artifact_workers,
                                 )
                             }
                         });
@@ -6173,7 +6172,12 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                         if let Some(artifacts) = artifact_ref {
                             value["artifact_files"] = serde_json::json!(artifacts.files.len());
                             value["artifact_bytes"] = serde_json::json!(artifacts.total_bytes);
-                            value["artifact_path"] = serde_json::Value::String("workspace".into());
+                            value["artifact_downloaded_bytes"] =
+                                serde_json::json!(artifacts.downloaded_bytes);
+                            value["artifact_reused"] = serde_json::json!(artifacts.reused);
+                            value["artifact_path"] = serde_json::Value::String(
+                                artifact_relative_path(machine_id, artifacts.shared),
+                            );
                             value["artifact_truncated"] = serde_json::json!(artifacts.truncated);
                             value["artifact_shared"] = serde_json::json!(artifacts.shared);
                         }
@@ -6242,6 +6246,14 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         .iter()
         .filter(|value| value.get("artifact_error").is_some())
         .count();
+    let artifact_downloaded_bytes = results
+        .iter()
+        .filter_map(|value| value["artifact_downloaded_bytes"].as_u64())
+        .sum::<u64>();
+    let artifacts_reused = results
+        .iter()
+        .filter(|value| value["artifact_reused"].as_bool() == Some(true))
+        .count();
     let mut verified = 0usize;
     if verify {
         for (machine_id, endpoint, ids) in &expected {
@@ -6280,6 +6292,9 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         "stderr_errors": stderr_errors,
         "artifact_errors": artifact_errors,
         "artifact_max_bytes": artifact_max_bytes,
+        "artifact_workers": artifact_workers,
+        "artifact_downloaded_bytes": artifact_downloaded_bytes,
+        "artifacts_reused": artifacts_reused,
         "results": results,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -6294,6 +6309,15 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         )));
     }
     Ok(())
+}
+
+/// 产物目录相对 `<results-dir>/<agent_id>/` 的路径。
+fn artifact_relative_path(machine_id: u16, shared: bool) -> String {
+    if shared {
+        format!("../_shared/m{machine_id:04}/workspace")
+    } else {
+        "workspace".into()
+    }
 }
 
 /// `persist_agent_result` 的字段集合；避免把七个上下文参数摊在签名里。
@@ -6349,7 +6373,10 @@ fn persist_agent_result(root: &Path, result: AgentResultPersist<'_>) -> std::io:
     if let Some(artifacts) = artifacts {
         value["artifact_files"] = serde_json::json!(artifacts.files.len());
         value["artifact_bytes"] = serde_json::json!(artifacts.total_bytes);
-        value["artifact_path"] = serde_json::Value::String("workspace".into());
+        value["artifact_downloaded_bytes"] = serde_json::json!(artifacts.downloaded_bytes);
+        value["artifact_reused"] = serde_json::json!(artifacts.reused);
+        value["artifact_path"] =
+            serde_json::Value::String(artifact_relative_path(machine_id, artifacts.shared));
         value["artifact_truncated"] = serde_json::json!(artifacts.truncated);
         value["artifact_shared"] = serde_json::json!(artifacts.shared);
     }
@@ -6499,6 +6526,15 @@ mod tests {
     use trit_host::{
         CacheClass, ContextDocument, ContextKind, ContextRef, ContextScope, Sensitivity,
     };
+
+    #[test]
+    fn shared_artifact_path_points_at_machine_cache() {
+        assert_eq!(
+            artifact_relative_path(7, true),
+            "../_shared/m0007/workspace"
+        );
+        assert_eq!(artifact_relative_path(7, false), "workspace");
+    }
 
     #[test]
     fn loads_context_catalog_json() {

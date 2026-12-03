@@ -363,6 +363,28 @@ fn remote_exec_registers_identity_and_marks_completed() {
     let (status, body) = http_get(&node.base, "/agents/0001000b00000001/file?path=a.txt");
     assert_eq!(status, 200);
     assert_eq!(body, b"hello-remote");
+    let (status, head, body) = http_get_with_headers(
+        &node.base,
+        "/agents/0001000b00000001/file?path=a.txt",
+        "Range: bytes=6-\r\n",
+    );
+    assert_eq!(status, 206);
+    assert!(head.contains("Content-Range: bytes 6-11/12"), "{head}");
+    assert_eq!(body, b"remote");
+    let (status, head, body) = http_get_with_headers(
+        &node.base,
+        "/agents/0001000b00000001/file?path=a.txt",
+        "Range: bytes=20-\r\n",
+    );
+    assert_eq!(status, 416);
+    assert!(head.contains("Content-Range: bytes */12"), "{head}");
+    assert!(body.is_empty());
+    let (status, _, _) = http_get_with_headers(
+        &node.base,
+        "/agents/0001000b00000001/file?path=a.txt",
+        "Range: bytes=0-1,4-5\r\n",
+    );
+    assert_eq!(status, 400);
 
     let (status, _) = http_get(&node.base, "/agents/0001000b00000001/file?path=..%2Fa.txt");
     assert_eq!(status, 400);
@@ -428,11 +450,16 @@ fn remote_exec_registers_identity_and_marks_completed() {
 }
 
 fn http_get(base: &str, path: &str) -> (u16, Vec<u8>) {
+    let (status, _, body) = http_get_with_headers(base, path, "");
+    (status, body)
+}
+
+fn http_get_with_headers(base: &str, path: &str, headers: &str) -> (u16, String, Vec<u8>) {
     let address = base.strip_prefix("http://").unwrap();
     let mut stream = TcpStream::connect(address).unwrap();
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\n{headers}Connection: close\r\n\r\n"
     )
     .unwrap();
     let mut response = Vec::new();
@@ -441,12 +468,12 @@ fn http_get(base: &str, path: &str) -> (u16, Vec<u8>) {
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
         .unwrap();
-    let head = String::from_utf8_lossy(&response[..split]);
+    let head = String::from_utf8_lossy(&response[..split]).to_string();
     let status = head
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse().ok())
         .unwrap();
-    (status, response[split + 4..].to_vec())
+    (status, head, response[split + 4..].to_vec())
 }

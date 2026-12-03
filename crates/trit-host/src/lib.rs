@@ -2014,6 +2014,7 @@ pub mod context_tools;
 pub mod cost;
 pub mod diagnostics;
 pub mod extensions;
+mod file_lock;
 pub mod fleet_runner;
 pub mod frontend_compat;
 pub mod git_checkpoint;
@@ -2084,9 +2085,11 @@ pub use agent_fleet::{
 };
 pub use agent_sync::{
     AGENT_SYNC_PAGE_LIMIT, AGENT_SYNC_SCHEMA, AgentSyncError, DEFAULT_ARTIFACT_DOWNLOAD_BYTES,
-    GlobalAgentRecord, GlobalAgentSnapshot, MAX_REMOTE_ARTIFACT_BYTES, MachineAgentSync,
-    RemoteArtifactDownload, RemoteArtifactDownloadFile, RemoteArtifactFile, RemoteArtifactManifest,
-    count_global_states, download_remote_agent_workspace, fetch_all_agent_records,
+    GlobalAgentRecord, GlobalAgentSnapshot, MAX_ARTIFACT_DOWNLOAD_WORKERS,
+    MAX_REMOTE_ARTIFACT_BYTES, MachineAgentSync, RemoteArtifactBatch, RemoteArtifactDownload,
+    RemoteArtifactDownloadFile, RemoteArtifactFile, RemoteArtifactManifest, count_global_states,
+    download_remote_agent_workspace, download_remote_agent_workspace_with_options,
+    download_remote_artifact_batch_with_options, fetch_all_agent_records,
     fetch_all_agent_records_with_limit, fetch_remote_agent_artifact, fetch_remote_agent_stderr,
     fetch_remote_agent_workspace, fetch_remote_agent_workspace_optional, sync_agent_fleet,
 };

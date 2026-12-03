@@ -172,25 +172,42 @@ println!("{}", tree.node(id).expect("just spawned").handle());
   sidecar，写到 `<dir>/<agent_id>/stderr.log`，并在 `result.json` 里记 `stderr_bytes /
   stderr_path`。工作区未配置或该 agent 没有日志时端点回 404，落盘照常完成；网络/协议错误记
   `stderr_error` 并计入报告 `stderr_errors`，但不会把已成功的任务结果判成失败。同一阶段还会
-  拉工作区 manifest，把产物写到 `<dir>/<agent_id>/workspace/`，在 `result.json` 记
-  `artifact_files / artifact_bytes / artifact_path / artifact_truncated / artifact_shared`；
-  单 agent 默认总预算 64 MiB，`--results-artifact-max-bytes N` 可调（`0` 关闭）。manifest
-  404 视为没有产物；超预算或下载失败记 `artifact_error` 并计入 `artifact_errors`，同样不会
-  推翻任务结果。
+  拉工作区 manifest：普通 per-agent 模式写到 `<dir>/<agent_id>/workspace/`；manifest 为
+  `shared: true` 时改写到 `<dir>/_shared/m<machine_id>/workspace`，多个 agent 共用一份，
+  不再按 agent 复制。`result.json` 记 `artifact_files / artifact_bytes / artifact_downloaded_bytes /
+  artifact_reused / artifact_path / artifact_truncated / artifact_shared`；`artifact_path` 是相对
+  `<dir>/<agent_id>/` 的路径（共享模式为 `../_shared/m<machine_id>/workspace`）。单 agent 默认
+  下载预算 64 MiB，`--results-artifact-max-bytes N` 可调（`0` 关闭）；`--results-artifact-workers N`
+  控制单工作区并行文件数（默认 4，上限 8）。manifest 404 视为没有产物；超预算或下载失败记
+  `artifact_error` 并计入 `artifact_errors`，同样不会推翻任务结果。
+- **断点续传与共享去重**：每个目标目录一把 `<parent>/.trit-artifact-download-<target>.lock`
+  跨进程独占锁；下载前读 `<parent>/.trit-artifact-cache-<target>.json`，只拉新增或
+  `size / modified_unix_ms` 变化的文件。未完成文件写在
+  `<parent>/.trit-artifact-parts-<target>/`，文件名带路径哈希、大小和 mtime，下次用
+  `Range: bytes=<已下载长度>-` 续传；服务端忽略 Range 返回 200 时自动截断重下。
+  workspace 目录里不会出现半成品，完成后才 rename 到目标。运行结束后无用的 part 会被清理；
+  远端删除的文件不会自动从本地共享目录删除，共享目录是“增量镜像”而不是严格镜像。
+  `<target>` 是目标目录的短哈希，同一个父目录下有多个 agent 目标时缓存不会互相覆盖。
 - **工作区产物端点**：`remote-exec` 带身份执行时，工作区固定为
   `<workspace-root>/<agent_id>/<task>`。同一 Bearer 鉴权下：
   `GET /agents/<agent_id>/workspace` 返回 `{agent_id, files:[{path,size,modified_unix_ms}],
   total_bytes, truncated, shared}`（最多 4096 个文件，不返回绝对路径，跳过符号链接）；
   单 `--workspace` 模式没有 per-agent 目录，端点回退到整个 workspace 并置 `shared: true`，
   `GET /agents/<agent_id>/file?path=<urlencoded relative path>` 返回单个文件的原始字节，
+  支持单段 `Range: bytes=<start>-[end]`：命中回 `206 Partial Content` 和
+  `Content-Range`，越界回 `416` 与 `Content-Range: bytes */<size>`，多段或坏头回 400；
   超过 16 MiB 回 413。`GET /agents/<agent_id>/stderr` 直接返回该 agent 的 stderr sidecar
   （`text/plain`），服务端自己按 per-agent / 单 `--workspace` 模式定位文件，调用方不用猜
   相对路径；没有日志回 404，符号链接和逃出 workspace 的目标分别回 403。文件路径必须是
   workspace 内的相对路径，`..`、绝对路径、反斜杠和指向 workspace 外的符号链接都会被拒绝。
-  主计算机用 `agent-artifacts --endpoint <url> --agent-id <id> [--out <dir>] [--path <relative>]`
-  拉取 manifest 或整组文件；下载前会重新校验相对路径，落盘用临时文件 + rename，
-  默认总预算 64 MiB（`--max-bytes` 可调）。注意 `shared: true` 时 manifest 会包含同一
-  workspace 里其他任务的文件，不能当作 agent 私有目录来信任。
+  主计算机用 `agent-artifacts --endpoint <url> --agent-id <id> [--out <dir>] [--path <relative>]
+  [--workers N]` 拉取 manifest 或整组文件；下载前会重新校验相对路径，默认总预算 64 MiB
+  （`--max-bytes` 可调），文件 worker 默认 4、上限 8。它复用同一套锁、缓存、parts 和 Range
+  续传；`--path` 只拉一个文件时也走续传。`--force` 允许写入非空目标并忽略上次的缓存标记
+  （已有完整 part 仍会直接提交）。`shared: true` 时落盘到
+  `<out>/_shared/m<machine_id>/workspace`，多个 agent 共用缓存，不再按 agent 复制；非共享
+  manifest 仍落到 `<out>/<agent_id>`。注意 `shared: true` 的 manifest 会包含同一 workspace 里
+  其他任务的文件，不能当作 agent 私有目录来信任。
 - **serve 的全局视图**：`trit-host serve --machines <machines.json>` 后，
   `GET /api/agents` 返回与 `agent-sync` 相同的 `trit.agent-sync.v1` 快照；未配置
   `--machines` 时回 503 `agent_sync_unconfigured`，不会返回空表让调用方误以为没有 agent。

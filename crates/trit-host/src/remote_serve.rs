@@ -65,7 +65,7 @@
 //!     与 Windows 设备名。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1411,6 +1411,7 @@ fn handle_agent_artifact(
     agent_id: &str,
     kind: AgentArtifactKind,
     query: &str,
+    range: Option<&str>,
 ) -> std::io::Result<()> {
     let record = match agents.record(agent_id) {
         Ok(Some(record)) => record,
@@ -1477,11 +1478,24 @@ fn handle_agent_artifact(
             if metadata.len() > MAX_ARTIFACT_FILE_BYTES {
                 return respond(stream, 413, "Payload Too Large", b"artifact too large");
             }
-            let body = match std::fs::read(&target) {
-                Ok(body) => body,
-                Err(_) => return respond(stream, 500, "Internal Server Error", b""),
+            let total = metadata.len();
+            let range = match range {
+                Some(value) => match parse_artifact_range(value, total) {
+                    Ok(range) => range,
+                    Err(()) => return respond(stream, 400, "Bad Request", b"invalid Range"),
+                },
+                None => ArtifactRange::Full,
             };
-            respond_bytes(stream, 200, "OK", "application/octet-stream", &body)
+            match range {
+                ArtifactRange::Full => {
+                    let end = total.saturating_sub(1);
+                    respond_file_slice(stream, 200, &target, 0, end, total, false)
+                }
+                ArtifactRange::Partial { start, end } => {
+                    respond_file_slice(stream, 206, &target, start, end, total, true)
+                }
+                ArtifactRange::Unsatisfiable => respond_range_unsatisfiable(stream, total),
+            }
         }
         AgentArtifactKind::Stderr => {
             // 服务端自己知道当前是 per-agent 工作区还是单 `--workspace` 模式，
@@ -1690,6 +1704,91 @@ fn safe_artifact_relative(value: &str) -> Option<PathBuf> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArtifactRange {
+    Full,
+    Partial { start: u64, end: u64 },
+    Unsatisfiable,
+}
+
+/// 只接受单段 `Range: bytes=...`，用于文件端点断点续传。
+///
+/// `bytes=<start>-`、`bytes=<start>-<end>`、`bytes=-<suffix>` 都支持；
+/// 多段、缺单位或非数字按 400 处理，越界按 416 处理。
+fn parse_artifact_range(value: &str, total: u64) -> Result<ArtifactRange, ()> {
+    let spec = value.strip_prefix("bytes=").ok_or(())?;
+    if spec.contains(',') {
+        return Err(());
+    }
+    let (start, end) = spec.split_once('-').ok_or(())?;
+    let start = start.trim();
+    let end = end.trim();
+    if start.is_empty() {
+        let suffix: u64 = end.parse().map_err(|_| ())?;
+        if suffix == 0 || total == 0 {
+            return Ok(ArtifactRange::Unsatisfiable);
+        }
+        let start = total.saturating_sub(suffix);
+        return Ok(ArtifactRange::Partial {
+            start,
+            end: total - 1,
+        });
+    }
+    let start: u64 = start.parse().map_err(|_| ())?;
+    if start >= total {
+        return Ok(ArtifactRange::Unsatisfiable);
+    }
+    let end = if end.is_empty() {
+        total - 1
+    } else {
+        end.parse::<u64>().map_err(|_| ())?.min(total - 1)
+    };
+    if end < start {
+        return Ok(ArtifactRange::Unsatisfiable);
+    }
+    Ok(ArtifactRange::Partial { start, end })
+}
+
+fn respond_file_slice(
+    stream: &mut TcpStream,
+    code: u16,
+    path: &Path,
+    start: u64,
+    end: u64,
+    total: u64,
+    partial: bool,
+) -> std::io::Result<()> {
+    let reason = if partial { "Partial Content" } else { "OK" };
+    let length = if total == 0 {
+        0
+    } else {
+        end.saturating_sub(start).saturating_add(1)
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/octet-stream\r\n\
+         Content-Length: {length}\r\nAccept-Ranges: bytes\r\n"
+    )?;
+    if partial {
+        write!(stream, "Content-Range: bytes {start}-{end}/{total}\r\n")?;
+    }
+    write!(stream, "Connection: close\r\n\r\n")?;
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(start))?;
+    std::io::copy(&mut file.take(length), stream)?;
+    stream.flush()
+}
+
+fn respond_range_unsatisfiable(stream: &mut TcpStream, total: u64) -> std::io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Type: application/octet-stream\r\n\
+         Content-Length: 0\r\nAccept-Ranges: bytes\r\n\
+         Content-Range: bytes */{total}\r\nConnection: close\r\n\r\n"
+    )?;
+    stream.flush()
+}
+
 /// 处理一个连接：解析请求头 → 鉴权 → 读一帧 → 幂等查缓存/执行 → 回一帧 → 关闭。
 fn handle(
     mut stream: TcpStream,
@@ -1746,6 +1845,7 @@ fn handle(
     let mut authorization: Option<String> = None;
     let mut idempotency: Option<String> = None;
     let mut origin: Option<String> = None;
+    let mut range: Option<String> = None;
     let mut header_count = 0;
     loop {
         let line = match read_http_line(&mut reader, MAX_HEADER_LINE_BYTES) {
@@ -1785,6 +1885,7 @@ fn handle(
             "authorization" => authorization = Some(value.to_string()),
             "x-trit-idempotency" => idempotency = Some(value.to_string()),
             "origin" => origin = Some(value.to_string()),
+            "range" => range = Some(value.to_string()),
             _ => {}
         }
     }
@@ -1862,7 +1963,15 @@ fn handle(
     }
 
     if let Some((agent_id, kind)) = artifact {
-        return handle_agent_artifact(&mut stream, config, agents, &agent_id, kind, query);
+        return handle_agent_artifact(
+            &mut stream,
+            config,
+            agents,
+            &agent_id,
+            kind,
+            query,
+            range.as_deref(),
+        );
     }
 
     let Some(length) = content_length else {
@@ -2608,5 +2717,39 @@ mod tests {
         assert!(safe_task_component("hooks").is_ok());
         assert!(safe_scope_component(".git").is_err());
         assert!(safe_scope_component("plan-a").is_ok());
+    }
+
+    #[test]
+    fn artifact_range_parses_single_open_suffix_and_clamped_segments() {
+        assert_eq!(
+            parse_artifact_range("bytes=0-", 12),
+            Ok(ArtifactRange::Partial { start: 0, end: 11 })
+        );
+        assert_eq!(
+            parse_artifact_range("bytes=6-", 12),
+            Ok(ArtifactRange::Partial { start: 6, end: 11 })
+        );
+        assert_eq!(
+            parse_artifact_range("bytes=6-99", 12),
+            Ok(ArtifactRange::Partial { start: 6, end: 11 })
+        );
+        assert_eq!(
+            parse_artifact_range("bytes=-4", 12),
+            Ok(ArtifactRange::Partial { start: 8, end: 11 })
+        );
+        assert_eq!(
+            parse_artifact_range("bytes=20-", 12),
+            Ok(ArtifactRange::Unsatisfiable)
+        );
+        assert_eq!(
+            parse_artifact_range("bytes=8-3", 12),
+            Ok(ArtifactRange::Unsatisfiable)
+        );
+        assert!(parse_artifact_range("bytes=0-1,4-5", 12).is_err());
+        assert!(parse_artifact_range("items=0-", 12).is_err());
+        assert_eq!(
+            parse_artifact_range("bytes=0-", 0),
+            Ok(ArtifactRange::Unsatisfiable)
+        );
     }
 }
