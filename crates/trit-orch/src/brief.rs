@@ -100,6 +100,7 @@ pub fn render_brief(brief: &TaskBrief) -> String {
         let _ = writeln!(out, "- resolves: {}", brief.resolves.join(", "));
     }
     let _ = writeln!(out, "- min_assertions: {}", brief.produces.min_assertions);
+    let _ = writeln!(out, "- required_class: {:?}", brief.produces.required_class);
     let _ = writeln!(out);
 
     let _ = writeln!(out, "## Effects");

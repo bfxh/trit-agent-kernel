@@ -91,6 +91,9 @@ pub fn plan_interventions_with_signal(
                 AdherenceViolation::EvidenceBelowSpec { .. } => {
                     below.insert(report.task.clone());
                 }
+                AdherenceViolation::EvidenceClassBelowSpec { .. } => {
+                    below.insert(report.task.clone());
+                }
             }
         }
     }

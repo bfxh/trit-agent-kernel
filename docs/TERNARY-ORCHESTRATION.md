@@ -228,8 +228,9 @@ task_brief(plan, selection, task) -> Result<TaskBrief, Error>
 
 **遵循度检查**：`check_adherence(brief, observation)` 只看当前观察；
 `check_adherence_with_trace(brief, observation, log, since_seq)` 只统计简报发出后的事件。
-判定三类偏离：`ActedWhileBlocked`（准入未过却产生证据 / 回执）、
+判定四类偏离：`ActedWhileBlocked`（准入未过却产生证据 / 回执）、
 `EvidenceBelowSpec`（声称完成但判定为 `Neither` 或断言数不足）、
+`EvidenceClassBelowSpec`（声称完成但某条 claim 没有达到 `required_class` 的硬证据）、
 `ObligationsIgnored`（有行动但义务没有对应 `ObligationFulfilled`）。
 每条偏离产出一条 subject 为 `adherence:*` 的 `Escalate` 义务；检查只读，不改内核状态，
 也不重复派发。
@@ -239,7 +240,7 @@ task_brief(plan, selection, task) -> Result<TaskBrief, Error>
 - 安全类（`ActedWhileBlocked`）优先分组；默认 `Quarantine`：任务进入 `held`，
   并产出一条分组 Escalate。`quarantine_unsafe = false` 时只升级、不隔离。
 - 被隔离任务不再叠加低优先级干预；`ObligationsIgnored` 分组升级；
-  `EvidenceBelowSpec` 转成可任务化的 `Measure`（subject `intervention:evidence_gap`），每个任务一条。
+  `EvidenceBelowSpec` 与 `EvidenceClassBelowSpec` 转成可任务化的 `Measure`（subject `intervention:evidence_gap`），每个任务一条。
 - `tick` 接收 `InterventionPolicy`；`interventions.held` 是“解除前不要重新派发”的建议，
   内核仍不持久化 held 状态，解除也由宿主决定。
 
@@ -249,7 +250,8 @@ task_brief(plan, selection, task) -> Result<TaskBrief, Error>
 [SupervisorAgent](https://arxiv.org/html/2510.26585v2) 用 LLM-free 过滤器在高风险点介入；
 [Agent Safety Should Be a Runtime Contract](https://arxiv.org/html/2608.11274) 把安全拆成
 preventive gate 与 evidential proof 两面。我们的干预是固定规则 + 事后证据对齐，
-尚无用户自定义规则、风险预测与干预效果评估。
+已有样本不足为 `Unknown` 的 `P_safe` 风险模型与风险义务；仍缺用户自定义规则、
+在线校准和真实轨迹上的干预效果评估。
 
 **生成与渲染**：`guidance_from_text` 是确定性规则抽取，不调用模型：
 
@@ -1201,7 +1203,7 @@ Reasonix 适配层 `trit-reasonix` 已落地 usage/完成声明映射。
 | 影子学习（P5.1–P5.5） | `shadow_learn.rs` | 已落地：语料评估、安全门控推荐、Deferred fail-closed、确定性排序；`ShadowLearner` 增量累积、与拼接回放等价、跨宿主合并、加权观测/合并（等价重复回放）、长期窗口（opt-in、整批丢弃、安全性有界） |
 | 计划补丁与 epoch 作废 | `plan.rs`、`model.rs` | 已落地：base_revision、in-flight 保护、epoch bump、同定义替换不 bump epoch、ID 去重、环校验 |
 | 义务 → PlanPatch | `obligation_plan.rs`（`ObligationTaskPolicy` / `plan_patch_for_obligations` / `plan_patch_for_obligations_with_claims` / `ObligationTaskLink`）、`evidence_writeback.rs` | 已落地：八种 kind + Pending 目标 + 原生 `resolves/produces` + link 回写（epoch rebase、`min_assertions` 下限、按 source 幂等）+ 按 kind 资源覆盖 + 认领路径映射（缺路径的 Claim deferred） |
-| 运行时三值策略 | `crates/trit-policy`（AST/FactSet/K3/冲突/证书）、`crates/trit-host/src/runtime_policy.rs`（`PolicyTools`） | P1/P2 已落地；P3 `pre_tool` opt-in 已接 `run --policy`；其余 trigger、证据分级、风险信号见 [RUNTIME-CONTRACT.md](RUNTIME-CONTRACT.md) |
+| 运行时三值策略 | `crates/trit-policy`（AST/FactSet/K3/冲突/证书）、`crates/trit-host/src/runtime_policy.rs`（`PolicyTools`）、`crates/trit-orch/src/risk.rs`（`RiskModel`） | P1/P2 已落地；P3 `pre_tool` opt-in 已接 `run --policy`；P4/P5 证据分级、P6/P7 风险模型与风险义务、P8 合成离线基准在工作区实现；其余 trigger 见 [RUNTIME-CONTRACT.md](RUNTIME-CONTRACT.md) |
 | 义务作为一等对象 | `src/obligation.rs`（`AdmissionObligation`、`ObligationKind`、`obligations_for`） | 已落地：八种义务都有生产点，带 cost / owner / deadline / EDF 排期；统一 Verdict 证书未单独建模 |
 | claim 接入选批 | `claim.rs`（`ClaimSet`）、`plan.rs`（`select_with_claims`）、`selection.rs` | 已落地：未声明/过期/未覆盖 → Unknown + Claim 义务；他人有效认领 → False |
 | 效果门（在途不重发） | `selection.rs`（`effect_gate`）、`plan.rs`（`select_with_effects`） | 已落地：按 `EffectSpec` 逐操作检查；Sending/Sent/Unknown → Reconcile；Confirmed → 拒绝重发 |
@@ -1210,7 +1212,7 @@ Reasonix 适配层 `trit-reasonix` 已落地 usage/完成声明映射。
 | 义务成本 / 归属 / 截止期 / 排期 | `obligation.rs`（`ObligationCost`、`ObligationPolicy`、`schedule_obligations`）、CLI `obligations` | 已落地：成本 / owner / deadline / EDF 排期；评分版见下一行 |
 | 轨迹与时序 | `shadow.rs` / `trace.rs` / `trace_store.rs` / `trace_merge.rs` / `trace_invariants.rs` | T1–T5 已完成：事件流、双时间、因果、回放、指标、脱敏、HLC 归并、不变量；详见 [TRACE-AND-TIME.md](TRACE-AND-TIME.md) |
 | 编排指标 | `orch_metrics.rs`（`OrchestrationMetrics`） | 已落地：并发、token、缓存命中、选批压力、阻塞原因、引导 / 义务计数；Prometheus gauge 导出；墙钟耗时由宿主测量 |
-| Reasonix 适配 | `crates/trit-reasonix`（`HostUsage` / `CompletionClaim` / `claim_rails` / `judge_completion` / `TurnSpec`） | 已落地：host usage（含 estimated）、完成声明 → 双轨证据 → 三值/Belnap 判定 + 遵循度；宿主事件循环与 PlanPatch 接线待补 |
+| Reasonix 适配 | `crates/trit-reasonix`（`HostUsage` / `CompletionClaim` / `claim_rails` / `judge_completion` / `TurnSpec`） | 已落地：host usage（含 estimated）、完成声明 → 硬/软证据分类 → 双轨证据 → 三值/Belnap 判定 + 逐 claim 硬证据闸门 + 遵循度；宿主事件循环与 PlanPatch 接线待补 |
 | Rust 宿主骨架 | `crates/trit-host`（`Model` / `ToolExecutor` / `AgentHost` / `LocalTools` / `Provider` / `OpenAiProvider` / `SessionLog` / CLI） | 已落地：无头 turn 循环、workspace 边界、cap-std 目录能力 + no-follow、句柄级硬链接计数、shell 外部沙箱策略、多轮 session 恢复、context 压缩、checkpoint/rewind、PlanPatch 效果声明、效果台账、宿主背书、完成裁决、HTTP provider、prefix→Rebasis、session JSONL；内置 OS 沙箱 / 多轮恢复 / 压缩待补 |
 | 多智能体总线仲裁 | `src/lanes.rs`（`resolve_lanes`、`LaneState`、`LaneDispute`） | P3 已完成：HighZ 弃权、同值一致、冲突列出全部 active 驱动方 |
 | 三种预算 | `budget_book.rs`（`BudgetBook` / `BudgetSplit` / `BudgetReport`、`schedule_obligations_with_budget`、`dispatch_with_execution_budget`） | 已落地：三池 + 人的预算；执行预留/结算/释放 + 义务扣费；评分版调度已接入 |

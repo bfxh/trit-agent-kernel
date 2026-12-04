@@ -1,4 +1,4 @@
-use trit_orch::{CheckReport, CheckResult, EvidenceSpec, Exit, Receipt, Ternary};
+use trit_orch::{CheckReport, CheckResult, EvidenceClass, EvidenceSpec, Exit, Receipt, Ternary};
 
 fn receipt(exit: Exit, passed: u32, failed: u32) -> Receipt {
     Receipt {
@@ -10,7 +10,10 @@ fn receipt(exit: Exit, passed: u32, failed: u32) -> Receipt {
 }
 
 fn spec() -> EvidenceSpec {
-    EvidenceSpec { min_assertions: 2 }
+    EvidenceSpec {
+        min_assertions: 2,
+        ..EvidenceSpec::default()
+    }
 }
 
 fn verdict(exit: Exit, passed: u32, failed: u32) -> Ternary {
@@ -96,4 +99,28 @@ fn assertion_count_saturates_instead_of_wrapping() {
     let report = receipt(Exit::Completed { code: 0 }, u32::MAX, 1).report(&spec());
     assert_eq!(report.checks, u32::MAX);
     assert_eq!(report.result, CheckResult::Refuted);
+}
+
+#[test]
+fn required_class_defaults_to_hard_and_keeps_legacy_json() {
+    let spec = EvidenceSpec {
+        min_assertions: 2,
+        ..EvidenceSpec::default()
+    };
+    assert_eq!(spec.required_class, EvidenceClass::Hard);
+    assert_eq!(
+        serde_json::to_string(&spec).unwrap(),
+        r#"{"min_assertions":2}"#
+    );
+    let legacy: EvidenceSpec = serde_json::from_str(r#"{"min_assertions":2}"#).unwrap();
+    assert_eq!(legacy.required_class, EvidenceClass::Hard);
+
+    let soft = EvidenceSpec {
+        required_class: EvidenceClass::Soft,
+        min_assertions: 1,
+    };
+    assert_eq!(
+        serde_json::to_string(&soft).unwrap(),
+        r#"{"min_assertions":1,"required_class":"soft"}"#
+    );
 }

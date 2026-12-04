@@ -36,6 +36,7 @@ mod progress;
 mod receipt;
 mod remote;
 pub mod repo;
+mod risk;
 mod selection;
 mod shadow;
 mod shadow_learn;
@@ -76,7 +77,7 @@ pub use effects::{
     effect_operations, prepare_effects,
 };
 pub use error::Error;
-pub use evidence::{EvidenceSpec, Exit, Receipt};
+pub use evidence::{EvidenceClass, EvidenceSpec, Exit, Receipt};
 pub use evidence_rails::{EvidenceItem, EvidenceRails};
 pub use evidence_writeback::{
     DeferredWriteback, EvidenceWritebackDeferReason, EvidenceWritebackReport,
@@ -125,6 +126,7 @@ pub use receipt::{
 };
 pub use remote::{NodeLease, NodeOutcome, NodeSnapshot, NodeTable, RemoteNode};
 pub use repo::{RepoIdentity, RepoRole, ScopeDecision, gate as repo_gate};
+pub use risk::{DEFAULT_RISK_MIN_SAMPLES, RiskKey, RiskModel, RiskPrior, RiskSignal};
 pub use shadow::{ShadowReport, TraceStep, TraceStore, replay, replay_with_flags};
 pub use shadow_learn::{
     CreditScore, PolicyEvaluation, PolicyLearnDeferReason, PolicyLearnDeferral, PolicyLearning,

@@ -214,7 +214,10 @@ fn defers_when_link_endpoints_are_missing() {
 #[test]
 fn writeback_enforces_the_declared_minimum_assertions() {
     let policy = ObligationTaskPolicy {
-        produces: trit_orch::EvidenceSpec { min_assertions: 2 },
+        produces: trit_orch::EvidenceSpec {
+            min_assertions: 2,
+            ..Default::default()
+        },
         ..ObligationTaskPolicy::default()
     };
     let (plan, mut snapshot, target, generated, links) = patched_with(&policy);

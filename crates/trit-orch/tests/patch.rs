@@ -340,7 +340,10 @@ fn inflight_protection_covers_native_bindings() {
             ..task("a", vec![])
         },
         TaskSpec {
-            produces: EvidenceSpec { min_assertions: 2 },
+            produces: EvidenceSpec {
+                min_assertions: 2,
+                ..EvidenceSpec::default()
+            },
             ..task("a", vec![])
         },
         TaskSpec {
