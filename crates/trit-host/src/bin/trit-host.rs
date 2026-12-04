@@ -681,15 +681,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         } else if alignment_no_git_changed {
             None
         } else {
-            match git_changed(&workspace_root) {
-                Ok(paths) => paths,
-                Err(reason) => {
-                    return Err(fail(format!(
-                        "对齐门读取 git 变更集失败：{reason}；\
-                         若确实要在无法读取变更集的环境运行，请显式加 --alignment-no-git-changed"
-                    )));
-                }
-            }
+            // 变更集读不出来（非 UTF-8 路径、git 报错等）时放弃自动取值，而不是
+            // 让整条门链失败；原因由 degrade_alignment_changed 打到 stderr。
+            degrade_alignment_changed(git_changed(&workspace_root))
         };
         let manifest = manifest_path.clone();
         let report = gate_chain_mod::run(&GateChainOptions {
@@ -1428,14 +1422,39 @@ fn parse_git_status(prefix: &str, stdout: &[u8]) -> Result<Vec<String>, String> 
     Ok(paths)
 }
 
+/// 自动 changed 取值读不出来时降级为 `None`，并保留一行原因提示。
+///
+/// 派发前的 changed 是“子集”语义：门链只检查已给出的变更有没有对齐，不要求
+/// 声明的 changes 全部兑现。`git_changed` 返回 `Err` 只说明变更集不可读
+/// （非 UTF-8 路径、git 报错），不代表变更未对齐，因此这里放弃自动取值，而不是
+/// 让整条门链失败。需要显式控制时用 `--alignment-no-git-changed` 或
+/// `--alignment-changed`。
+///
+/// 注意：这只用于派发前的自动取值。`verify_post_alignment` 的那次调用保持
+/// fail-closed，不经过本函数。
+fn degrade_alignment_changed(changed: Result<Option<Vec<String>>, String>) -> Option<Vec<String>> {
+    match changed {
+        Ok(paths) => paths,
+        Err(reason) => {
+            eprintln!(
+                "trit-host: 放弃自动 changed 取值（{reason}）；\
+                 如需显式控制请加 --alignment-no-git-changed"
+            );
+            None
+        }
+    }
+}
+
 /// 取 workspace 当前 git 变更路径（相对 workspace，含未跟踪文件）。
 ///
 /// 三态返回，调用方必须区分：
 /// - `Ok(Some(paths))`：拿到了变更集；
 /// - `Ok(None)`：workspace 根本不是 git 仓，本来就没有变更集可查（既定语义）；
 /// - `Err(reason)`：是 git 仓却取不到——git 缺失、命令失败、路径非 UTF-8、
-///   变更路径超上限。必须 fail-closed：把「查不到」当成「不用查」会让对齐门
-///   整段跳过变更校验，agent 造 10001 个未跟踪文件就能关掉这道门。
+///   变更路径超上限。怎么处置由调用方决定：`verify_post_alignment` 必须
+///   fail-closed（把「查不到」当成「不用查」会让对齐门整段跳过变更校验，agent
+///   造 10001 个未跟踪文件就能关掉这道门）；派发前的自动取值走
+///   [`degrade_alignment_changed`] 降级，理由见该函数的文档。
 fn git_changed(root: &Path) -> Result<Option<Vec<String>>, String> {
     // `git status` 没有 `--relative`，用 `--show-prefix` 拿到当前目录相对 repo 根
     // 的前缀，再把 status 的 repo-relative 路径裁成 workspace-relative。
@@ -6729,6 +6748,21 @@ mod tests {
         // 排序去重。
         let dup = b"?? b.py\0?? a.py\0?? a.py\0";
         assert_eq!(parse_git_status("", dup).unwrap(), ["a.py", "b.py"]);
+    }
+
+    #[test]
+    fn degrades_alignment_changed_when_git_changed_errors() {
+        // 变更集读不出来时放弃自动取值，而不是让门链失败。
+        assert_eq!(
+            degrade_alignment_changed(Err("git status 返回了非 UTF-8 路径".to_owned())),
+            None
+        );
+        // 不是 git 仓（Ok(None)）与正常读到（Ok(Some)）原样透传。
+        assert_eq!(degrade_alignment_changed(Ok(None)), None);
+        assert_eq!(
+            degrade_alignment_changed(Ok(Some(vec!["a.py".to_owned()]))),
+            Some(vec!["a.py".to_owned()])
+        );
     }
 
     #[test]
