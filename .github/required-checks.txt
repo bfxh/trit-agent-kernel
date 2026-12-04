@@ -1,0 +1,24 @@
+# 必需检查台账：与 GitHub 分支规则（ruleset "101" → required_status_checks）逐条对齐。
+# 改这里必须同步改远端，否则 ci_integrity / gitflow branch protect 会点名下不一致。
+# 上下文名字要逐字节相同（含大小写与空格），拼错 = PR 永久卡死。
+
+# ci.yml → jobs.test（matrix: os × rust，上下文由 GitHub 按 matrix 轴拼出）
+test (ubuntu-latest, stable)
+test (windows-latest, stable)
+test (macos-latest, stable)
+
+# ci.yml → jobs.cross-check（name: cross-check (${{ matrix.target }})）
+cross-check (aarch64-unknown-linux-gnu)
+cross-check (loongarch64-unknown-linux-gnu)
+
+# ci.yml → jobs.stress（name: runtime + chaos invariants (repeat)）
+runtime + chaos invariants (repeat)
+
+# ci.yml → jobs.bench-compile（name: bench compile gate）
+bench compile gate
+
+# verified-core.yml → jobs.verify（name: embedded trit-core K3 specs）
+embedded trit-core K3 specs
+
+# 故意不进台账：bench-nightly.yml → jobs.run（"run all benches"）只在 schedule /
+# workflow_dispatch 上触发，PR 上永远不会上报。写进必需检查会让每个 PR 卡死。
