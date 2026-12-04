@@ -11,9 +11,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use trit_core::value::Ternary;
 
 use crate::{
-    CancelToken, DeferredTask, MAX_TASKS, Progress, Resources, ResumableError, ResumableReport,
-    ResumableSpec, ResumableTask, RuntimeConfig, RuntimeMetrics, ScheduleError, StepContext,
-    propagate_unknown_deferrals,
+    CancelToken, DeferredTask, MAX_TASKS, MAX_WORKERS, Progress, Resources, ResumableError,
+    ResumableReport, ResumableSpec, ResumableTask, RuntimeConfig, RuntimeMetrics, ScheduleError,
+    StepContext, propagate_unknown_deferrals,
 };
 
 struct Shared {
@@ -139,8 +139,14 @@ pub fn run_resumable_threaded(
         }
     }
     if topological.len() != active_count {
+        // 用访问标记代替 `Vec::contains`：环检测的错误分支在 MAX_TASKS 量级下
+        // 会退化成 O(n²)，可被外部 JSON 直接打成 CPU DoS。
+        let mut visited = vec![false; n];
+        for &position in &topological {
+            visited[position] = true;
+        }
         let mut remaining: Vec<&str> = (0..n)
-            .filter(|&position| deferred[position].is_none() && !topological.contains(&position))
+            .filter(|&position| deferred[position].is_none() && !visited[position])
             .map(|position| specs[position].id.as_str())
             .collect();
         remaining.sort_unstable();
@@ -225,7 +231,7 @@ pub fn run_resumable_threaded(
         }),
         Condvar::new(),
     ));
-    let effective_workers = workers.min(active_count);
+    let effective_workers = workers.min(active_count).min(MAX_WORKERS);
     std::thread::scope(|scope| {
         for _ in 0..effective_workers {
             let shared = Arc::clone(&shared);
@@ -237,11 +243,14 @@ pub fn run_resumable_threaded(
         .0
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let deferred_ids: BTreeSet<String> =
+        state.deferred.iter().map(|task| task.id.clone()).collect();
     let leftover: Vec<String> = state
         .tasks
         .iter()
         .enumerate()
         .filter_map(|(position, task)| task.as_ref().map(|_| state.ids[position].clone()))
+        .filter(|id| !deferred_ids.contains(id))
         .collect();
     for id in leftover {
         state.cancelled.insert(id);
@@ -272,6 +281,12 @@ pub fn run_resumable_threaded(
 }
 
 fn acquire(state: &mut Shared) -> Option<Acquired> {
+    // 已经 stop（失败或取消）就绝不能再取任务：否则失败传播失效——A 失败后
+    // cancel_pending 把 C 记成 cancelled，B 完成又释放 C 入 ready，本 worker 回来
+    // 照样把 C 取走执行，C 会同时出现在 cancelled 与 completed 里。
+    if state.stop {
+        return None;
+    }
     let &(priority, _, position) = state.ready.peek()?;
     if state.running >= state.workers {
         return None;
@@ -284,15 +299,20 @@ fn acquire(state: &mut Shared) -> Option<Acquired> {
     }
     let (_, id, position) = state.ready.pop()?;
     let task = state.tasks[position].take()?;
+    // `capacity = None` 时不做单任务预检，两个 u32::MAX 需求并发累计仍会溢出——
+    // 不能用 `expect`（worker panic 毒化锁后其余 worker 无法可靠收尾）。
+    let Some(new_used) = state.used.checked_add(state.requirements[position]) else {
+        state.failed = Some((id, "资源累计溢出".to_string()));
+        state.stop = true;
+        cancel_pending(state);
+        return None;
+    };
     state.running += 1;
     if state.started_tasks.insert(position) {
         state.started += 1;
     }
     state.idle = state.idle.saturating_sub(1);
-    state.used = state
-        .used
-        .checked_add(state.requirements[position])
-        .expect("预检保证资源相加不溢出");
+    state.used = new_used;
     state.peak = state.peak.max(state.used);
     Some(Acquired {
         position,
@@ -309,12 +329,17 @@ fn might_fit(state: &Shared, position: usize) -> bool {
 }
 
 fn cancel_pending(state: &mut Shared) {
+    // deferred 任务从未被 take、也永远不会进 ready：把它算进 cancelled 会让
+    // report.cancelled 与 report.deferred 交集非空、metrics.cancelled 虚高。
+    let deferred_ids: BTreeSet<String> =
+        state.deferred.iter().map(|task| task.id.clone()).collect();
     while let Some((_, id, _)) = state.ready.pop() {
         state.cancelled.insert(id);
     }
     for (position, task) in state.tasks.iter().enumerate() {
-        if task.is_some() && !state.completed.contains(&state.ids[position]) {
-            state.cancelled.insert(state.ids[position].clone());
+        let id = &state.ids[position];
+        if task.is_some() && !state.completed.contains(id) && !deferred_ids.contains(id) {
+            state.cancelled.insert(id.clone());
         }
     }
 }
@@ -390,13 +415,16 @@ fn worker(shared: Arc<(Mutex<Shared>, Condvar)>, cancel: CancelToken) {
                     state.running = state.running.saturating_sub(1);
                     state.used = state.used.release(state.requirements[position]);
                     state.completed.insert(id);
-                    let nexts = state.dependents[position].clone();
-                    for next in nexts {
-                        state.indegree[next] -= 1;
-                        if state.indegree[next] == 0 {
-                            let next_priority = state.priorities[next];
-                            let next_id = state.ids[next].clone();
-                            state.ready.push((next_priority, next_id, next));
+                    // stop 之后不再释放下游：它们已经在 cancel_pending 里被记成取消。
+                    if !state.stop {
+                        let nexts = state.dependents[position].clone();
+                        for next in nexts {
+                            state.indegree[next] -= 1;
+                            if state.indegree[next] == 0 {
+                                let next_priority = state.priorities[next];
+                                let next_id = state.ids[next].clone();
+                                state.ready.push((next_priority, next_id, next));
+                            }
                         }
                     }
                     state.idle += 1;

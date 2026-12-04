@@ -191,8 +191,11 @@ trit-host run --task "..." --workspace . \
 | `--gate-chain-post-report <path>` | 把 post 报告写到该路径；失败时也会写 |
 
 - changed 默认取 workspace 的 `git status`（含未跟踪文件，路径相对 workspace）作为
-  **子集**：只检查已给出的变更有没有对齐，不要求声明的 `changes` 全部兑现。不是
-  git 仓、命令失败或给了 `--alignment-no-git-changed` 时不传 changed。
+  **子集**：只检查已给出的变更有没有对齐，不要求声明的 `changes` 全部兑现。给了
+  `--alignment-no-git-changed` 或 workspace 不是 git 仓时不传 changed。
+- 读取变更集**失败**（git 缺失、`git status` 报错、路径非 UTF-8、变更路径超过
+  10000 条）与「不传 changed」是两回事：前者直接让门链报错退出，必须显式加
+  `--alignment-no-git-changed` 才能放弃这道检查。
 - `--alignment-changed-set` 只在 changed 存在时生效：完整集下每条声明的 `changes`
   必须被实际变更兑现；空集也算已知，不是免检通行证。
 - 门链在 `--script` 解析与任何工具调用之前执行；拒绝时退出码 `2`，stderr 形如

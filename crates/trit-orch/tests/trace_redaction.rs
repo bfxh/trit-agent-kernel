@@ -49,17 +49,17 @@ fn redacted_event_keeps_identity_and_commits_payload_hash() {
         .with_id("e2")
         .with_causation_id("e1");
 
-    let redacted = first.redacted();
+    let redacted = first.redacted().unwrap();
     assert_eq!(redacted.id, "e1");
     assert_eq!(redacted.seq, 1);
     assert!(redacted.payload.is_none());
     assert!(
-        redacted.payload_hash.starts_with("fnv1a64:"),
+        redacted.payload_hash.starts_with("sha256:"),
         "脱敏后仍要保留原 payload 的承诺"
     );
     assert_eq!(
         redacted.payload_hash,
-        first.redacted().payload_hash,
+        first.redacted().unwrap().payload_hash,
         "同一 payload 的哈希必须确定"
     );
 
@@ -68,7 +68,7 @@ fn redacted_event_keeps_identity_and_commits_payload_hash() {
         .with_payload(handoff_payload("different goal"));
     assert_ne!(
         redacted.payload_hash,
-        other.redacted().payload_hash,
+        other.redacted().unwrap().payload_hash,
         "内容不同，哈希必须不同"
     );
 
@@ -92,13 +92,13 @@ fn redaction_policy_scrubs_secrets_without_dropping_payload_shape() {
     let event = TraceEvent::new("t1", 1, TraceEventKind::HandoffGated, "h1", 100)
         .with_payload(handoff_payload("use Bearer sk-abc123 to finish"));
 
-    let redacted = event.redacted_with(&RedactionPolicy::default());
+    let redacted = event.redacted_with(&RedactionPolicy::default()).unwrap();
     let Some(TracePayload::Handoff { record }) = redacted.payload else {
         panic!("结构没变时应该保留 payload");
     };
     assert_eq!(record.packet.goal, "[REDACTED]");
     assert_eq!(record.packet.id, "h1", "非敏感字段必须保留");
-    assert!(redacted.payload_hash.starts_with("fnv1a64:"));
+    assert!(redacted.payload_hash.starts_with("sha256:"));
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn store_redacts_then_compacts_old_payloads_without_dropping_events() {
     let loaded = store.load().unwrap();
     assert_eq!(loaded.len(), 2, "压缩只删载荷，不删事件");
     assert!(loaded[0].payload.is_none());
-    assert!(loaded[0].payload_hash.starts_with("fnv1a64:"));
+    assert!(loaded[0].payload_hash.starts_with("sha256:"));
     assert!(loaded[1].payload.is_some());
 
     let log = store.load_log("t1").unwrap();
@@ -152,7 +152,7 @@ fn redaction_keeps_numeric_token_fields() {
             tasks: vec![spec],
         },
     );
-    let redacted = event.redacted_with(&RedactionPolicy::default());
+    let redacted = event.redacted_with(&RedactionPolicy::default()).unwrap();
     let Some(TracePayload::Plan { tasks, .. }) = redacted.payload else {
         panic!("plan payload must survive redaction");
     };

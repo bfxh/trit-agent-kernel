@@ -192,8 +192,13 @@ impl Ledger {
     }
 
     /// 已发送但没拿到可靠结果：进入 `Unknown`，此后必须先对账。
-    pub fn mark_unknown(&mut self, attempt: &Attempt) -> Result<(), Error> {
+    ///
+    /// `fence` 必须是调用方**当前**持有的 fence：终态入口同样受 fence 约束，
+    /// 否则旧执行器可以凭手里的旧 `Attempt` 把在途记录改成 Refuted，让新执行器
+    /// 以为副作用没发生而重发。
+    pub fn mark_unknown(&mut self, attempt: &Attempt, fence: u64) -> Result<(), Error> {
         let record = self.checked(attempt)?;
+        fence_guard(&attempt.operation, record, fence)?;
         match record.state {
             Effect::Prepared | Effect::Sending | Effect::Sent => {
                 record.state = Effect::Unknown;
@@ -207,14 +212,20 @@ impl Ledger {
         }
     }
 
-    /// 拿到确定结果：Sent → Confirmed/Refuted。
-    pub fn record_result(&mut self, attempt: &Attempt, happened: bool) -> Result<(), Error> {
+    /// 拿到确定结果：Sent → Confirmed/Refuted。`fence` 语义同 [`Ledger::mark_unknown`]。
+    pub fn record_result(
+        &mut self,
+        attempt: &Attempt,
+        fence: u64,
+        happened: bool,
+    ) -> Result<(), Error> {
         let target = if happened {
             Effect::Confirmed
         } else {
             Effect::Refuted
         };
         let record = self.checked(attempt)?;
+        fence_guard(&attempt.operation, record, fence)?;
         if !matches!(record.state, Effect::Sending | Effect::Sent) {
             return Err(Error::InvalidTransition {
                 operation: attempt.operation.clone(),
@@ -227,8 +238,16 @@ impl Ledger {
     }
 
     /// 对账：只有 `Sent/Unknown` 需要对账。`Present` 说明效果已发生，`Absent` 说明没发生。
-    pub fn reconcile(&mut self, attempt: &Attempt, observed: Reconcile) -> Result<Effect, Error> {
+    ///
+    /// `fence` 语义同 [`Ledger::mark_unknown`]。
+    pub fn reconcile(
+        &mut self,
+        attempt: &Attempt,
+        fence: u64,
+        observed: Reconcile,
+    ) -> Result<Effect, Error> {
         let record = self.checked(attempt)?;
+        fence_guard(&attempt.operation, record, fence)?;
         match (record.state, observed) {
             (Effect::Sending | Effect::Sent | Effect::Unknown, Reconcile::Present) => {
                 record.state = Effect::Confirmed;
@@ -360,13 +379,27 @@ impl LedgerStore {
         drop(file);
         match std::fs::rename(&temporary, &self.path) {
             Ok(()) => Ok(()),
-            // Windows 不允许 rename 覆盖已存在文件；先删再改名，窗口期由 tmp 文件兜底。
+            // Windows 不允许 rename 覆盖已存在文件。旧写法先删目标再改名：第二次
+            // rename 失败时台账和 tmp 一起没了，下次 `load()` 走 NotFound → 空台账，
+            // 所有在途副作用都被当成「从未发起」而重发。改成先备份、失败回滚，
+            // 任何一步失败都保证原台账还在。
             Err(_) => {
-                let _ = std::fs::remove_file(&self.path);
-                std::fs::rename(&temporary, &self.path).map_err(|error| {
+                let backup = self.temporary_path();
+                if let Err(error) = std::fs::rename(&self.path, &backup) {
                     let _ = std::fs::remove_file(&temporary);
-                    self.io(error)
-                })
+                    return Err(self.io(error));
+                }
+                match std::fs::rename(&temporary, &self.path) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&backup);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        let _ = std::fs::rename(&backup, &self.path);
+                        let _ = std::fs::remove_file(&temporary);
+                        Err(self.io(error))
+                    }
+                }
             }
         }
     }
@@ -527,6 +560,14 @@ pub fn dispatch_ready(
                     operation: operation.to_owned(),
                     prepared: attempt.epoch,
                     expected: spec.epoch,
+                });
+            }
+            // 两个任务声明同一个 operation 且同 epoch 时，只比 epoch 会让后者复用
+            // 前者的意图；意图必须绑到声明它的那个任务上。
+            if attempt.task != spec.task.id {
+                return Err(Error::NotPrepared {
+                    operation: operation.to_owned(),
+                    reason: format!("意图属于任务 {}，不是 {}", attempt.task, spec.task.id),
                 });
             }
             ready.push(attempt.clone());

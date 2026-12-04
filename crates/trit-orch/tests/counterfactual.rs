@@ -58,15 +58,19 @@ fn limits() -> Limits {
 fn confirm(ledger: &mut Ledger, operation: &str) {
     let attempt = ledger.prepare("t", 0, operation, 1).unwrap();
     ledger.mark_sending(&attempt, 1).unwrap();
-    ledger.mark_unknown(&attempt).unwrap();
-    ledger.reconcile(&attempt, Reconcile::Present).unwrap();
+    ledger.mark_unknown(&attempt, attempt.fence).unwrap();
+    ledger
+        .reconcile(&attempt, attempt.fence, Reconcile::Present)
+        .unwrap();
 }
 
 fn refute(ledger: &mut Ledger, operation: &str) {
     let attempt = ledger.prepare("t", 0, operation, 1).unwrap();
     ledger.mark_sending(&attempt, 1).unwrap();
-    ledger.mark_unknown(&attempt).unwrap();
-    ledger.reconcile(&attempt, Reconcile::Absent).unwrap();
+    ledger.mark_unknown(&attempt, attempt.fence).unwrap();
+    ledger
+        .reconcile(&attempt, attempt.fence, Reconcile::Absent)
+        .unwrap();
 }
 
 /// 一段语料：同一 revision 的两步，第二步台账里给出解算 / 失败条数。

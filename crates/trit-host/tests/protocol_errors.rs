@@ -58,6 +58,12 @@ fn request() -> ProviderRequest {
                 read_only: true,
                 input_schema: None,
             },
+            ToolSpec {
+                name: "context_read".into(),
+                description: "读上下文片段".into(),
+                read_only: true,
+                input_schema: None,
+            },
         ],
         receipts: Vec::new(),
         step: 0,
@@ -349,19 +355,13 @@ fn empty_streams_fail_closed() {
         .stream_decoder()
         .finish(&[])
         .expect_err("Anthropic 空流必须报错");
-    assert!(
-        error.to_string().contains("ended without any content"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("流缺少终止事件"), "{error}");
 
     let error = Protocol::GeminiGenerateContent
         .stream_decoder()
         .finish(&[])
         .expect_err("Gemini 空流必须报错");
-    assert!(
-        error.to_string().contains("ended without any content"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("流缺少终止事件"), "{error}");
 }
 
 #[test]

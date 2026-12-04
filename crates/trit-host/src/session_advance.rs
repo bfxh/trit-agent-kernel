@@ -295,6 +295,7 @@ fn fleet_from_dispatch(
             .map(|link| task_id(&link.from))
             .collect();
         tasks.push(FleetTask {
+            path: String::new(),
             id,
             task: item.task.clone(),
             deps,

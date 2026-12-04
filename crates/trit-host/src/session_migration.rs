@@ -203,16 +203,45 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<(), crate::AgentErr
     }
     let text = serde_json::to_string_pretty(value)
         .map_err(|error| crate::AgentError::Io(format!("serialize migration: {error}")))?;
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, text).map_err(|error| {
-        crate::AgentError::Io(format!("write migration {}: {error}", temp.display()))
-    })?;
-    std::fs::rename(&temp, path).map_err(|error| {
-        crate::AgentError::Io(format!("replace migration {}: {error}", path.display()))
-    })
+    // 临时名必须唯一：`a.b` 与 `a.b.json` 走 with_extension 会撞到同一个临时文件，
+    // 并发写互相截断后还会把混合内容 rename 成正式文件。
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let stem = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("migration");
+    let temp = path.with_file_name(format!(".{stem}.{}.{unique}.tmp", std::process::id()));
+    {
+        let mut file = std::fs::File::create(&temp).map_err(|error| {
+            crate::AgentError::Io(format!("写迁移文件 {}：{error}", temp.display()))
+        })?;
+        std::io::Write::write_all(&mut file, text.as_bytes()).map_err(|error| {
+            crate::AgentError::Io(format!("写迁移文件 {}：{error}", temp.display()))
+        })?;
+        // rename 之前必须落盘：否则崩溃会留下零长/半截的正式文件。
+        file.sync_all().map_err(|error| {
+            crate::AgentError::Io(format!("写迁移文件 {}：{error}", temp.display()))
+        })?;
+    }
+    std::fs::rename(&temp, path)
+        .map_err(|error| crate::AgentError::Io(format!("替换迁移文件 {}：{error}", path.display())))
 }
 
+/// 迁移 bundle 读取上限；超过直接拒绝，避免巨型文件整份读进内存。
+const MAX_MIGRATION_BYTES: u64 = 64 * 1024 * 1024;
+
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, crate::AgentError> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| crate::AgentError::Io(format!("read {}: {error}", path.display())))?;
+    if metadata.len() > MAX_MIGRATION_BYTES {
+        return Err(crate::AgentError::Tool(format!(
+            "migration {} 超过 {MAX_MIGRATION_BYTES} 字节上限",
+            path.display()
+        )));
+    }
     let text = std::fs::read_to_string(path)
         .map_err(|error| crate::AgentError::Io(format!("read {}: {error}", path.display())))?;
     serde_json::from_str(&text)

@@ -54,16 +54,25 @@ impl SubagentIdentity {
                 message: format!("agent_id 必须是 16 位十六进制：{}", self.agent_id),
             });
         }
-        if let Some(parent) = self.parent_id.as_deref()
-            && !is_hex_id(parent)
-        {
-            return Err(Error::SubagentProtocol {
-                message: format!("parent_id 必须是 16 位十六进制：{parent}"),
-            });
+        if let Some(parent) = self.parent_id.as_deref() {
+            if !is_hex_id(parent) {
+                return Err(Error::SubagentProtocol {
+                    message: format!("parent_id 必须是 16 位十六进制：{parent}"),
+                });
+            }
+            // 自指父节点会让任何“沿 parent 向上走”的逻辑变成死循环，也让远端树
+            // 把自己登记成自己的祖先。
+            if parent == self.agent_id {
+                return Err(Error::SubagentProtocol {
+                    message: format!("parent_id 不能等于 agent_id：{parent}"),
+                });
+            }
         }
-        if self.depth > 64 {
+        // 深度从 1 起算（`RemoteAgentTree::register` 对 0 直接判 ZeroDepth）；契约层
+        // 放行 0 会让远端 serve 先收下这一帧、树再拒绝，两边状态对不上。
+        if self.depth == 0 || self.depth > 64 {
             return Err(Error::SubagentProtocol {
-                message: format!("agent 深度 {} 超过 64", self.depth),
+                message: format!("agent 深度 {} 必须在 1..=64 之间", self.depth),
             });
         }
         if !matches!(
@@ -276,10 +285,17 @@ pub fn decode_frame<T: DeserializeOwned>(buffer: &mut Vec<u8>) -> Result<Option<
     if buffer.len() < 4 + len {
         return Ok(None);
     }
-    let value =
-        serde_json::from_slice(&buffer[4..4 + len]).map_err(|error| Error::SubagentProtocol {
-            message: error.to_string(),
-        })?;
+    let value = match serde_json::from_slice(&buffer[4..4 + len]) {
+        Ok(value) => value,
+        Err(error) => {
+            // 帧边界已知，坏帧必须消费掉：调用方按文档“持续 read 进同一个缓冲区再
+            // 反复调用”，不消费就会永远重解同一帧，缓冲区只涨不退。
+            buffer.drain(..4 + len);
+            return Err(Error::SubagentProtocol {
+                message: error.to_string(),
+            });
+        }
+    };
     buffer.drain(..4 + len);
     Ok(Some(value))
 }

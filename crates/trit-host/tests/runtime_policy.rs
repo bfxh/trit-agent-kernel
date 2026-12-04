@@ -405,7 +405,7 @@ fn risk_merges_with_existing_defer_and_deduplicates() {
     let same_obligation = PolicyObligation::new(
         ObligationKind::Defer,
         ObligationSubject::Task,
-        "risk samples 2 below floor 8; defer until more observations",
+        "风险样本 2 低于下限 8；观测更多后再判",
     );
     let policy = Policy::new(vec![PolicyRule {
         id: "always-defer".into(),

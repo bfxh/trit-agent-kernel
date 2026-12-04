@@ -70,7 +70,7 @@ fn ledger_roundtrips_through_disk() {
     let mut ledger = Ledger::new();
     let attempt = ledger.prepare("task-a", 3, "task-a", 7).unwrap();
     ledger.mark_sending(&attempt, 7).unwrap();
-    ledger.mark_unknown(&attempt).unwrap();
+    ledger.mark_unknown(&attempt, attempt.fence).unwrap();
     store.save(&ledger).unwrap();
 
     let loaded = store.load().unwrap();
@@ -280,7 +280,8 @@ fn sent_or_confirmed_intents_are_not_dispatchable_again() {
     let mut done = Ledger::new();
     let attempt = done.prepare("a", 0, "a", 1).unwrap();
     done.mark_sending(&attempt, 1).unwrap();
-    done.reconcile(&attempt, Reconcile::Present).unwrap();
+    done.reconcile(&attempt, attempt.fence, Reconcile::Present)
+        .unwrap();
     assert!(matches!(
         dispatch_ready(&selection, &tasks, &done),
         Err(Error::NotPrepared { .. })
@@ -295,7 +296,7 @@ fn replayed_ledger_still_blocks_blind_retry() {
     let attempt = ledger.prepare("task-a", 0, "task-a", 1).unwrap();
     ledger.mark_sending(&attempt, 1).unwrap();
     ledger.mark_sent(&attempt, 1).unwrap();
-    ledger.mark_unknown(&attempt).unwrap();
+    ledger.mark_unknown(&attempt, attempt.fence).unwrap();
     store.save(&ledger).unwrap();
 
     let mut replayed = store.load().unwrap();
@@ -308,7 +309,9 @@ fn replayed_ledger_still_blocks_blind_retry() {
         "ORCH_REPLAY_NO_BLIND_RETRY"
     );
     let stored = replayed.attempt("task-a").unwrap().clone();
-    replayed.reconcile(&stored, Reconcile::Absent).unwrap();
+    replayed
+        .reconcile(&stored, stored.fence, Reconcile::Absent)
+        .unwrap();
     assert!(replayed.may_retry("task-a"));
     let _ = std::fs::remove_file(&path);
 }

@@ -295,10 +295,24 @@ fn retry_allowed(outcome: &FleetRunOutcome) -> bool {
 ///
 /// 只读检查文件，不创建或追加任何 session；读不到/解析失败一律视为未完成。
 pub fn skip_completed_tasks(report: &SessionFleetReport, session_dir: &Path) -> SessionFleetReport {
+    // 两个任务解析到同一个 session 文件时，谁都不能按「已完成」跳过：跳过就等于
+    // 静默漏跑。撞名的任务全部留给执行层，由 resolve_session_paths fail closed。
+    let mut owners: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    for task in &report.tasks {
+        if let Ok(path) = task_session_path(session_dir, task) {
+            *owners.entry(path).or_default() += 1;
+        }
+    }
     let tasks: Vec<crate::session_fleet::FleetTask> = report
         .tasks
         .iter()
-        .filter(|task| !task_completed(session_dir, &task.id))
+        .filter(|task| {
+            let shared = task_session_path(session_dir, task)
+                .ok()
+                .and_then(|path| owners.get(&path).copied())
+                .is_some_and(|count| count > 1);
+            !shared && !task_completed(session_dir, task)
+        })
         .cloned()
         .collect();
     let (layers, cyclic) = crate::session_fleet::topological_layers(&tasks);
@@ -312,8 +326,11 @@ pub fn skip_completed_tasks(report: &SessionFleetReport, session_dir: &Path) -> 
     }
 }
 
-fn task_completed(dir: &Path, id: &str) -> bool {
-    let path = safe_task_path(dir, id);
+fn task_completed(dir: &Path, task: &crate::session_fleet::FleetTask) -> bool {
+    // 路径解析失败按未完成处理：任务留给执行层，由它 fail closed。
+    let Ok(path) = task_session_path(dir, task) else {
+        return false;
+    };
     let Ok(text) = std::fs::read_to_string(&path) else {
         return false;
     };
@@ -327,10 +344,11 @@ fn task_completed(dir: &Path, id: &str) -> bool {
         .unwrap_or(false)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SessionAction {
     Missing,
-    Resume,
+    /// 可续跑；附带日志里那条未收尾 turn 的任务名。
+    Resume(String),
     Corrupt,
     TaskMismatch,
     NoOpenTurn,
@@ -340,21 +358,94 @@ enum SessionAction {
 ///
 /// 损坏日志、任务不匹配或已收尾都返回明确的非 `Resume` 状态，调用方必须
 /// fail closed；静默归档后重跑会重复已发生的副作用。
-fn classify_session(dir: &Path, id: &str) -> SessionAction {
-    let path = safe_task_path(dir, id);
+///
+/// `expected` 是这条日志允许承载的任务名：fleet 自己写的执行日志用任务 id，
+/// 被扫描的源会话用它自己的 turn 任务文本。
+fn classify_session(path: &Path, expected: &[&str]) -> SessionAction {
     if !path.is_file() {
         return SessionAction::Missing;
     }
-    let records = match SessionLog::open(&path).and_then(|log| log.load()) {
+    let records = match SessionLog::open(path).and_then(|log| log.load()) {
         Ok(records) => records,
         Err(_) => return SessionAction::Corrupt,
     };
     match crate::session::resume_turn(&records) {
-        Ok(Some(resume)) if resume.task == id => SessionAction::Resume,
+        Ok(Some(resume)) if expected.contains(&resume.task.as_str()) => {
+            SessionAction::Resume(resume.task)
+        }
         Ok(Some(_)) => SessionAction::TaskMismatch,
         Ok(None) => SessionAction::NoOpenTurn,
         Err(_) => SessionAction::Corrupt,
     }
+}
+
+/// 任务对应的 session 文件：优先用扫描到的真实路径，缺失时回退到按 id 推导。
+///
+/// 报告里的 `path` 是不可信输入（可能来自磁盘上的 JSON）：拒绝 `..`，并要求
+/// canonicalize 之后的父目录仍在 `dir` 之内，symlink 逃逸同样会被拒。
+fn task_session_path(
+    dir: &Path,
+    task: &crate::session_fleet::FleetTask,
+) -> Result<PathBuf, String> {
+    let raw = task.path.trim();
+    if raw.is_empty() {
+        return Ok(safe_task_path(dir, &task.id));
+    }
+    let candidate = Path::new(raw);
+    if candidate
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(format!("任务 {} 的 path 含 ..：{raw}", task.id));
+    }
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        dir.join(candidate)
+    };
+    let file_name = joined
+        .file_name()
+        .ok_or_else(|| format!("任务 {} 的 path 没有文件名：{raw}", task.id))?
+        .to_os_string();
+    let parent = joined
+        .parent()
+        .ok_or_else(|| format!("任务 {} 的 path 没有父目录：{raw}", task.id))?;
+    let root = std::fs::canonicalize(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let parent = std::fs::canonicalize(parent)
+        .map_err(|error| format!("任务 {} 的 path {}：{error}", task.id, parent.display()))?;
+    if !parent.starts_with(&root) {
+        return Err(format!(
+            "任务 {} 的 path {} 不在 session 目录 {} 之内",
+            task.id,
+            parent.display(),
+            root.display()
+        ));
+    }
+    Ok(parent.join(file_name))
+}
+
+/// 解析每个任务的 session 文件；两个任务撞到同一个文件时 fail closed。
+///
+/// 按 id 清洗后仍可能撞名（`a/b` 与 `a_b`），共用一个日志会让已完成的任务被
+/// 误判成未完成、或让两个任务互相认领对方的收尾记录。
+fn resolve_session_paths(
+    report: &SessionFleetReport,
+    dir: &Path,
+) -> Result<BTreeMap<String, PathBuf>, AgentError> {
+    let mut paths = BTreeMap::new();
+    let mut owners: BTreeMap<PathBuf, String> = BTreeMap::new();
+    for task in &report.tasks {
+        let path = task_session_path(dir, task).map_err(AgentError::SessionState)?;
+        if let Some(other) = owners.insert(path.clone(), task.id.clone()) {
+            return Err(AgentError::SessionState(format!(
+                "任务 {other} 与 {} 指向同一个 session 文件 {}",
+                task.id,
+                path.display()
+            )));
+        }
+        paths.insert(task.id.clone(), path);
+    }
+    Ok(paths)
 }
 
 /// 任务 id 只允许 `[A-Za-z0-9._-]`，避免 meta 里的 `../` 把 session 写出目录。
@@ -452,6 +543,7 @@ fn execute_once(
     cancel: CancelToken,
 ) -> Result<FleetRunOutcome, AgentError> {
     reject_symlink(session_dir).map_err(AgentError::SessionState)?;
+    let session_paths = Arc::new(resolve_session_paths(report, session_dir)?);
     let plan = build_plan(report)?;
     let task_ids: Vec<String> = report.tasks.iter().map(|task| task.id.clone()).collect();
     // 先为每个任务解析出最终 provider 配置：provider 缺凭据会在启动任何任务前失败，
@@ -468,8 +560,7 @@ fn execute_once(
                 .map(|parent| (task.id.clone(), parent.clone()))
         })
         .collect();
-    let session_dir = session_dir.to_path_buf();
-    let session_dir_for_credit = session_dir.clone();
+    let session_paths_for_runner = Arc::clone(&session_paths);
     let max_steps = options.max_steps;
     let skills = options.skills.clone();
     let skill_names = options.skill_names.clone();
@@ -492,13 +583,27 @@ fn execute_once(
             .get(&task.task.id)
             .cloned()
             .unwrap_or_else(|| fallback_workspace.clone());
-        let session = safe_task_path(&session_dir, &task.task.id);
+        let session = session_paths_for_runner
+            .get(&task.task.id)
+            .cloned()
+            .ok_or_else(|| {
+                FleetJobError::policy(format!("任务 {} 没有解析出 session 路径", task.task.id))
+            })?;
         reject_symlink(&session).map_err(FleetJobError::policy)?;
+        let mut turn = turn_spec_from_task_with_input(task, input);
         // 只有文件不存在才允许新起；中断 turn 可恢复；损坏、任务不匹配或已收尾
         // 一律 fail closed，不能静默归档后重放副作用。
-        let action = classify_session(&session_dir, &task.task.id);
-        match action {
-            SessionAction::Missing | SessionAction::Resume => {}
+        let resume = match classify_session(
+            &session,
+            &[task.task.id.as_str(), task.guidance.objective.as_str()],
+        ) {
+            SessionAction::Missing => false,
+            SessionAction::Resume(name) => {
+                // 命中的可能是被扫描会话自己的 turn：把 turn 的任务名对齐过去，
+                // 否则 run_headless 的 `resume.task == turn.task` 校验会静默另起一轮。
+                turn.task = name;
+                true
+            }
             SessionAction::Corrupt => {
                 return Err(FleetJobError::policy(
                     "session log is corrupt; refusing to archive or rerun",
@@ -514,7 +619,7 @@ fn execute_once(
                     "session has no open turn; refusing to archive or rerun",
                 ));
             }
-        }
+        };
         if let Some(parent) = parents.get(&task.task.id) {
             let mut meta_path = session.as_os_str().to_os_string();
             meta_path.push(".meta");
@@ -530,7 +635,7 @@ fn execute_once(
             session: Some(session),
             context: ContextPolicy::default(),
             write_guard: None,
-            resume: matches!(action, SessionAction::Resume),
+            resume,
             // 运行中的任务也要响应 Ctrl-C：主循环在步骤与工具边界检查。
             cancel: Some(cancel.clone()),
             evidence_root: Some(workspace.clone()),
@@ -539,7 +644,6 @@ fn execute_once(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .claim(&task.task.id);
-        let mut turn = turn_spec_from_task_with_input(task, input);
         turn.max_tokens = claimed;
         let policy = if let Some(scan) = skills.as_ref() {
             let plan =
@@ -617,7 +721,7 @@ fn execute_once(
         .map(|(task, result)| (task.clone(), result.tokens))
         .collect();
     let task_ids: Vec<&str> = report.results.keys().map(String::as_str).collect();
-    let credit = credit_summary_from_sessions(&session_dir_for_credit, &task_ids);
+    let credit = credit_summary_from_sessions(&session_paths, &task_ids);
     Ok(FleetRunOutcome {
         schema: SESSION_FLEET_RUN_SCHEMA,
         attempts: 1,
@@ -640,13 +744,15 @@ fn execute_once(
 ///
 /// 只读已落盘摘要，不依赖活体学习器，因此重试与恢复都能复用同一口径。
 fn credit_summary_from_sessions(
-    dir: &Path,
+    paths: &BTreeMap<String, PathBuf>,
     tasks: &[&str],
 ) -> Option<crate::credit_feed::CreditSummary> {
     let mut records = Vec::new();
     for task in tasks {
-        let path = safe_task_path(dir, task);
-        let Ok(log) = SessionLog::open(&path) else {
+        let Some(path) = paths.get(*task) else {
+            continue;
+        };
+        let Ok(log) = SessionLog::open(path) else {
             continue;
         };
         let Ok(session_records) = log.load() else {
@@ -727,6 +833,7 @@ mod tests {
             schema: SESSION_FLEET_SCHEMA,
             workers: 1,
             tasks: vec![FleetTask {
+                path: String::new(),
                 id: id.into(),
                 task: "run".into(),
                 deps: Vec::new(),
@@ -823,6 +930,7 @@ mod tests {
             workers: 2,
             tasks: vec![
                 FleetTask {
+                    path: String::new(),
                     id: "parent".into(),
                     task: "do parent".into(),
                     deps: Vec::new(),
@@ -831,6 +939,7 @@ mod tests {
                     max_tokens: 0,
                 },
                 FleetTask {
+                    path: String::new(),
                     id: "child".into(),
                     task: "do child".into(),
                     deps: vec!["parent".into()],
@@ -886,6 +995,7 @@ mod tests {
             workers: 2,
             tasks: vec![
                 FleetTask {
+                    path: String::new(),
                     id: "a".into(),
                     task: "a".into(),
                     deps: Vec::new(),
@@ -894,6 +1004,7 @@ mod tests {
                     max_tokens: 0,
                 },
                 FleetTask {
+                    path: String::new(),
                     id: "b".into(),
                     task: "b".into(),
                     deps: Vec::new(),
@@ -918,6 +1029,7 @@ mod tests {
             workers: 1,
             tasks: vec![
                 FleetTask {
+                    path: String::new(),
                     id: "a".into(),
                     task: "a".into(),
                     deps: vec!["b".into()],
@@ -926,6 +1038,7 @@ mod tests {
                     max_tokens: 0,
                 },
                 FleetTask {
+                    path: String::new(),
                     id: "b".into(),
                     task: "b".into(),
                     deps: vec!["a".into()],
@@ -948,6 +1061,7 @@ mod tests {
             workers: 2,
             tasks: vec![
                 FleetTask {
+                    path: String::new(),
                     id: "a".into(),
                     task: "a".into(),
                     deps: Vec::new(),
@@ -956,6 +1070,7 @@ mod tests {
                     max_tokens: 0,
                 },
                 FleetTask {
+                    path: String::new(),
                     id: "b".into(),
                     task: "b".into(),
                     deps: vec!["a".into()],
@@ -964,6 +1079,7 @@ mod tests {
                     max_tokens: 0,
                 },
                 FleetTask {
+                    path: String::new(),
                     id: "c".into(),
                     task: "c".into(),
                     deps: vec!["b".into()],
@@ -1060,7 +1176,11 @@ mod tests {
         })
         .unwrap();
 
-        let summary = credit_summary_from_sessions(&dir, &["a", "missing"]).unwrap();
+        let summary = credit_summary_from_sessions(
+            &BTreeMap::from([("a".to_string(), path.clone())]),
+            &["a", "missing"],
+        )
+        .unwrap();
         assert_eq!(summary.turns, 2);
         assert_eq!(summary.true_turns, 1);
         assert_eq!(summary.unknown_turns, 1);
@@ -1130,6 +1250,7 @@ mod tests {
             workers: 1,
             tasks: vec![
                 FleetTask {
+                    path: String::new(),
                     id: "done.run".into(),
                     task: "done".into(),
                     deps: Vec::new(),
@@ -1138,6 +1259,7 @@ mod tests {
                     max_tokens: 0,
                 },
                 FleetTask {
+                    path: String::new(),
                     id: "pending.run".into(),
                     task: "pending".into(),
                     deps: Vec::new(),
@@ -1191,26 +1313,26 @@ mod tests {
         drop(log);
 
         assert_eq!(
-            classify_session(&dir, "old.run"),
-            SessionAction::Resume,
+            classify_session(&dir.join("old.run.jsonl"), &["old.run"]),
+            SessionAction::Resume("old.run".into()),
             "同任务的中断 turn 应可恢复"
         );
         // 任务改名后日志文件里仍是旧 task，断点属于别人。
         std::fs::copy(dir.join("old.run.jsonl"), dir.join("renamed.jsonl")).unwrap();
         assert_eq!(
-            classify_session(&dir, "renamed"),
+            classify_session(&dir.join("renamed.jsonl"), &["renamed"]),
             SessionAction::TaskMismatch,
             "任务改名后断点属于别人，必须 fail closed"
         );
         assert_eq!(
-            classify_session(&dir, "missing.run"),
+            classify_session(&dir.join("missing.run.jsonl"), &["missing.run"]),
             SessionAction::Missing,
             "没有日志时允许新起"
         );
 
         std::fs::write(dir.join("broken.run.jsonl"), "not-json\n").unwrap();
         assert_eq!(
-            classify_session(&dir, "broken.run"),
+            classify_session(&dir.join("broken.run.jsonl"), &["broken.run"]),
             SessionAction::Corrupt,
             "损坏日志必须 fail closed"
         );
@@ -1230,7 +1352,7 @@ mod tests {
         .unwrap();
         drop(log);
         assert_eq!(
-            classify_session(&dir, "done.run"),
+            classify_session(&dir.join("done.run.jsonl"), &["done.run"]),
             SessionAction::NoOpenTurn,
             "已收尾 turn 不可恢复"
         );

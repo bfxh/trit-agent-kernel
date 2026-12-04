@@ -27,7 +27,7 @@ use crate::session_library::{
     AttendStatus, ChatMessage, LibraryEvent, LibraryRef, MessageLabel, MessageRole,
     SessionLibraryHub,
 };
-use crate::session_library_store::{StoreError, load_hub, save_hub};
+use crate::session_library_store::{StoreError, load_hub, save_session, session_file_name};
 use crate::session_stream::{encode_event, heartbeat, reconnect_hint};
 
 const MAX_BODY_BYTES: usize = 256 * 1024;
@@ -45,6 +45,16 @@ const DEFAULT_CHAT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_CHAT_CONTENT_CHARS: usize = 8000;
 /// 创建会话时的 session_id 上限；落盘文件名会替换不安全字符并加哈希。
 const MAX_SESSION_ID_CHARS: usize = 128;
+/// 限流表与闸表最多跟踪的会话数。
+///
+/// 两张表都只增不删的话，对端换一个 session_id 就能绕开限流，同时把宿主内存吃光。
+const MAX_TRACKED_SESSIONS: usize = 4096;
+/// 会话库最多保留的会话数；超限直接拒绝创建。
+const MAX_SESSIONS: usize = 1024;
+/// 同时允许的 SSE 长连接数；占满后其余请求 503，不让长连接吃光连接池。
+const MAX_SSE_STREAMS: usize = 32;
+/// 单条 SSE 连接的最长存活时间；到点服务端主动断开，客户端按 hint 重连。
+const SSE_MAX_LIFETIME: Duration = Duration::from_secs(10 * 60);
 /// `/api/agents` 默认缓存时间；65k 条记录时逐请求实时拉取会明显拖慢页面。
 const DEFAULT_AGENT_CACHE_TTL: Duration = Duration::from_secs(5);
 
@@ -89,6 +99,13 @@ impl ChatRateLimiter {
             return true;
         }
         let now = Instant::now();
+        if !self.hits.contains_key(session_id) && self.hits.len() >= MAX_TRACKED_SESSIONS {
+            self.evict_expired(now);
+            if self.hits.len() >= MAX_TRACKED_SESSIONS {
+                // 表满说明对端在刷不同的 session_id 绕限流：拒绝，不无界增长。
+                return false;
+            }
+        }
         let queue = self.hits.entry(session_id.to_string()).or_default();
         while let Some(front) = queue.front() {
             if now.saturating_duration_since(*front) >= self.window {
@@ -102,6 +119,21 @@ impl ChatRateLimiter {
         }
         queue.push_back(now);
         true
+    }
+
+    /// 丢掉窗口已过、队列已空的会话；只在表满时调用。
+    fn evict_expired(&mut self, now: Instant) {
+        let window = self.window;
+        self.hits.retain(|_, queue| {
+            while let Some(front) = queue.front() {
+                if now.saturating_duration_since(*front) >= window {
+                    queue.pop_front();
+                } else {
+                    break;
+                }
+            }
+            !queue.is_empty()
+        });
     }
 }
 
@@ -506,11 +538,13 @@ fn dispatch(
                                 snapshot
                             }
                             Err(error) => {
+                                // 远端主机与传输层细节只留服务端日志。
+                                eprintln!("聚合机器清单失败：{error}");
                                 return respond_error(
                                     stream,
                                     500,
                                     "agent_sync_failed",
-                                    &error.to_string(),
+                                    "机器清单聚合失败",
                                     origin,
                                 );
                             }
@@ -519,9 +553,13 @@ fn dispatch(
                 }
             };
             match serde_json::to_value(snapshot.as_ref()) {
-                Ok(value) => respond_json(stream, 200, "OK", &value, origin),
+                Ok(mut value) => {
+                    redact_machine_errors(&mut value);
+                    respond_json(stream, 200, "OK", &value, origin)
+                }
                 Err(error) => {
-                    respond_error(stream, 500, "agent_sync_failed", &error.to_string(), origin)
+                    eprintln!("机器清单序列化失败：{error}");
+                    respond_error(stream, 500, "agent_sync_failed", "机器清单聚合失败", origin)
                 }
             }
         }
@@ -618,12 +656,16 @@ fn dispatch(
                     origin,
                 );
             }
+            // 会话数必须有上限：循环 POST 就能让 hub 与磁盘文件数无界增长。
+            if state.sessions().count() >= MAX_SESSIONS {
+                return respond_error(stream, 429, "too_many_sessions", "会话数量已达上限", origin);
+            }
             state.ensure_session(session_id, library, now_millis());
             state.publish([LibraryEvent::StateUpdate {
                 session_id: session_id.to_string(),
                 tasks: Vec::new(),
             }]);
-            persist(store, &state);
+            persist(store, &state, session_id);
             let value = session_json(&state, session_id).unwrap_or(Value::Null);
             respond_json(stream, 201, "Created", &value, origin)
         }
@@ -693,7 +735,7 @@ fn dispatch(
                 Some(library_state) => match library_state.switch_library(target, now_millis()) {
                     Ok(events) => {
                         state.publish(events);
-                        persist(store, &state);
+                        persist(store, &state, &session_id);
                         let value = session_json(&state, &session_id).unwrap_or(Value::Null);
                         respond_json(stream, 200, "OK", &value, origin)
                     }
@@ -729,7 +771,7 @@ fn dispatch(
                 Some(library_state) => {
                     let event = library_state.set_review_enabled(enabled, now_millis());
                     state.publish(vec![event]);
-                    persist(store, &state);
+                    persist(store, &state, &session_id);
                     let value = session_json(&state, &session_id).unwrap_or(Value::Null);
                     respond_json(stream, 200, "OK", &value, origin)
                 }
@@ -754,12 +796,12 @@ fn dispatch(
                 .get("content")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            if session_id.is_empty() || content.trim().is_empty() {
+            if !valid_session_id(session_id) || content.trim().is_empty() {
                 return respond_error(
                     stream,
                     400,
                     "invalid_request",
-                    "session_id 与 content 必填",
+                    "session_id（1..=128 个字符，不含控制字符）与 content 必填",
                     origin,
                 );
             }
@@ -804,7 +846,7 @@ fn dispatch(
                             now_millis(),
                         );
                         state.publish(vec![event]);
-                        persist(store, &state);
+                        persist(store, &state, session_id);
                         respond_json(
                             stream,
                             202,
@@ -871,13 +913,15 @@ fn dispatch(
                     now_millis(),
                 );
                 state.publish(vec![event]);
-                persist(store, &state);
+                persist(store, &state, session_id);
             }
 
             let reply = match driver.respond(turn) {
                 Ok(reply) => reply,
                 Err(error) => {
-                    return respond_error(stream, 502, "chat_failed", &error.to_string(), origin);
+                    // 细节只留服务端日志：上游主机/URL 与传输层报错不该回给调用方。
+                    eprintln!("对话驱动失败：{error}");
+                    return respond_error(stream, 502, "chat_failed", "模型调用失败", origin);
                 }
             };
 
@@ -951,7 +995,7 @@ fn dispatch(
                 (model_msg_id, events)
             };
             state.publish(events);
-            persist(store, &state);
+            persist(store, &state, session_id);
             respond_json(
                 stream,
                 202,
@@ -960,7 +1004,13 @@ fn dispatch(
                 origin,
             )
         }
-        Route::ApiStream(session_id) => stream_sse(stream, &session_id, hub, origin),
+        Route::ApiStream(session_id) => {
+            // 不存在的会话不占长连接名额：任意 id 都能开流的话，128 条空流就能占满连接池。
+            if lock_hub(hub).state(&session_id).is_none() {
+                return respond_error(stream, 404, "session_not_found", "会话不存在", origin);
+            }
+            stream_sse(stream, &session_id, hub, origin)
+        }
         Route::Events => stream_sse_all(stream, hub, origin),
     }
 }
@@ -981,6 +1031,24 @@ fn valid_session_id(session_id: &str) -> bool {
         && !session_id.chars().any(char::is_control)
 }
 
+/// 机器清单里的失败原因含远端主机、URL 与传输层细节，对外只回中文简述，明细留服务端日志。
+fn redact_machine_errors(value: &mut Value) {
+    let Some(machines) = value.get_mut("machines").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for machine in machines {
+        let Some(slot) = machine.get_mut("error") else {
+            continue;
+        };
+        if let Some(detail) = slot.as_str() {
+            eprintln!("机器清单聚合失败明细：{detail}");
+        }
+        if !slot.is_null() {
+            *slot = Value::String("远端同步失败".to_owned());
+        }
+    }
+}
+
 fn valid_library(library: &LibraryRef) -> bool {
     !library.id.trim().is_empty()
         && !library.name.trim().is_empty()
@@ -996,6 +1064,10 @@ fn chat_gate(gates: &ChatGates, session_id: &str) -> Arc<Mutex<()>> {
     let mut table = gates
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !table.contains_key(session_id) && table.len() >= MAX_TRACKED_SESSIONS {
+        // 只淘汰没人持有的闸（strong_count == 1 即只有这张表拿着）。
+        table.retain(|_, gate| Arc::strong_count(gate) > 1);
+    }
     Arc::clone(
         table
             .entry(session_id.to_string())
@@ -1057,11 +1129,16 @@ fn lock_hub(hub: &Arc<Mutex<SessionLibraryHub>>) -> std::sync::MutexGuard<'_, Se
 }
 
 /// 状态变更后落盘；写盘失败只记录，不影响已完成的请求。
-fn persist(store: &Option<PathBuf>, hub: &SessionLibraryHub) {
+fn persist(store: &Option<PathBuf>, hub: &SessionLibraryHub, session_id: &str) {
     let Some(dir) = store else {
         return;
     };
-    if let Err(error) = save_hub(hub, dir, now_millis()) {
+    // 只写变化的会话：每次状态变更都重写全部会话是 O(N²) 写盘。
+    let Some(state) = hub.state(session_id) else {
+        return;
+    };
+    let path = dir.join(session_file_name(session_id));
+    if let Err(error) = save_session(state, &path, now_millis()) {
         eprintln!("会话库持久化失败：{error}");
     }
 }
@@ -1152,12 +1229,36 @@ fn reason_for(status: u16) -> &'static str {
     }
 }
 
+/// 当前活跃的 SSE 长连接数；占满 [`MAX_SSE_STREAMS`] 后新流直接 503。
+static ACTIVE_SSE: AtomicUsize = AtomicUsize::new(0);
+
+/// 归还 SSE 名额；连接正常结束、客户端断开或线程 panic 都会走到这里。
+struct SseSlot;
+
+impl Drop for SseSlot {
+    fn drop(&mut self) {
+        ACTIVE_SSE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// 占一个 SSE 名额；名额用尽返回 `None`。
+fn acquire_sse_slot() -> Option<SseSlot> {
+    if ACTIVE_SSE.fetch_add(1, Ordering::SeqCst) + 1 > MAX_SSE_STREAMS {
+        ACTIVE_SSE.fetch_sub(1, Ordering::SeqCst);
+        return None;
+    }
+    Some(SseSlot)
+}
+
 fn stream_sse(
     stream: &mut TcpStream,
     session_id: &str,
     hub: &Arc<Mutex<SessionLibraryHub>>,
     origin: Option<&str>,
 ) -> io::Result<()> {
+    let Some(_slot) = acquire_sse_slot() else {
+        return respond_error(stream, 503, "server_busy", "SSE 连接数过多", origin);
+    };
     let receiver = {
         let mut hub = lock_hub(hub);
         hub.subscribe()
@@ -1165,9 +1266,19 @@ fn stream_sse(
     start_sse(stream, origin)?;
 
     let status_full_path = format!("/api/session/{session_id}/status-full");
+    let deadline = Instant::now() + SSE_MAX_LIFETIME;
     let mut sequence = 0u64;
     loop {
-        match receiver.recv_timeout(SSE_HEARTBEAT) {
+        let now = Instant::now();
+        if now >= deadline {
+            // 到点主动断开并给重连 hint：长连接不能无限期占着名额。
+            let hint = reconnect_hint(&status_full_path);
+            let _ = stream.write_all(hint.as_bytes());
+            let _ = stream.flush();
+            return Ok(());
+        }
+        let wait = SSE_HEARTBEAT.min(deadline.saturating_duration_since(now));
+        match receiver.recv_timeout(wait) {
             Ok(event) => {
                 if event_session_id(&event) != session_id {
                     continue;
@@ -1203,15 +1314,26 @@ fn stream_sse_all(
     hub: &Arc<Mutex<SessionLibraryHub>>,
     origin: Option<&str>,
 ) -> io::Result<()> {
+    let Some(_slot) = acquire_sse_slot() else {
+        return respond_error(stream, 503, "server_busy", "SSE 连接数过多", origin);
+    };
     let receiver = {
         let mut hub = lock_hub(hub);
         hub.subscribe()
     };
     start_sse(stream, origin)?;
 
+    let deadline = Instant::now() + SSE_MAX_LIFETIME;
     let mut sequence = 0u64;
     loop {
-        match receiver.recv_timeout(SSE_HEARTBEAT) {
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = stream.write_all(reconnect_hint("/v1/session/status").as_bytes());
+            let _ = stream.flush();
+            return Ok(());
+        }
+        let wait = SSE_HEARTBEAT.min(deadline.saturating_duration_since(now));
+        match receiver.recv_timeout(wait) {
             Ok(event) => {
                 sequence += 1;
                 let frame = encode_event(&event, sequence).map_err(|error| {

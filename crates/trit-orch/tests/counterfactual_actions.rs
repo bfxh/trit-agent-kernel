@@ -60,15 +60,19 @@ fn limits(workers: u32) -> Limits {
 fn confirm(ledger: &mut Ledger, operation: &str) {
     let attempt = ledger.prepare("t", 0, operation, 1).unwrap();
     ledger.mark_sending(&attempt, 1).unwrap();
-    ledger.mark_unknown(&attempt).unwrap();
-    ledger.reconcile(&attempt, Reconcile::Present).unwrap();
+    ledger.mark_unknown(&attempt, attempt.fence).unwrap();
+    ledger
+        .reconcile(&attempt, attempt.fence, Reconcile::Present)
+        .unwrap();
 }
 
 fn refute(ledger: &mut Ledger, operation: &str) {
     let attempt = ledger.prepare("t", 0, operation, 1).unwrap();
     ledger.mark_sending(&attempt, 1).unwrap();
-    ledger.mark_unknown(&attempt).unwrap();
-    ledger.reconcile(&attempt, Reconcile::Absent).unwrap();
+    ledger.mark_unknown(&attempt, attempt.fence).unwrap();
+    ledger
+        .reconcile(&attempt, attempt.fence, Reconcile::Absent)
+        .unwrap();
 }
 
 /// 两步语料：第一步两个任务都被选中，第二步给出结局。

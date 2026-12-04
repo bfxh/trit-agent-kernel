@@ -219,6 +219,7 @@ mod tests {
             schema: SESSION_FLEET_SCHEMA,
             workers: 2,
             tasks: vec![FleetTask {
+                path: String::new(),
                 id: "task-1".into(),
                 task: "do work".into(),
                 deps: Vec::new(),

@@ -5,11 +5,11 @@
 //! 1. spawn 子进程（stdin/stdout 管道，stderr 丢弃）；
 //! 2. 写入请求帧并关闭 stdin（子进程看到 EOF）；
 //! 3. 读线程有界收集 stdout，主线程 `recv_timeout` 等待；
-//! 4. 超时 → `kill` + `wait`，返回 [`DelegationStatus::Aborted`]；
+//! 4. 超时 → 杀整棵进程树，返回 [`DelegationStatus::Aborted`]；
 //! 5. 收到响应 → 强制校验 `task + epoch`，不匹配按协议错误拒绝；
 //! 6. 无响应 → 用 [`trit_orch::exit_status`] 映射进程结局，绝不产生 `Completed`；
-//! 7. 取消令牌置位 → kill 直接子进程并回 `Aborted`，不等到超时；
-//! 8. stdout 超过 [`MAX_FRAME_BYTES`] + 4 → kill 子进程并返回 I/O 错误，不无限读。
+//! 7. 取消令牌置位 → 杀整棵进程树并回 `Aborted`，不等到超时；
+//! 8. stdout 超过 [`MAX_FRAME_BYTES`] + 4 → 杀整棵进程树并返回 I/O 错误，不无限读。
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -111,7 +111,7 @@ pub fn run_subagent_reply(
 
 /// 同 [`run_subagent_reply`]，但取消令牌置位时 kill 子进程并返回 `Aborted`。
 ///
-/// 只 kill 直接子进程；如果子进程自己又起了外部进程，那些进程不在本层管理。
+/// kill 覆盖整棵进程树：子 agent 自己再起的外部进程不能留在后台继续跑。
 pub fn run_subagent_reply_cancellable(
     config: &SubagentProcessConfig,
     request: &SubagentRequest,
@@ -125,17 +125,20 @@ fn run_subagent_reply_with_cancel(
     request: &SubagentRequest,
     cancel: Option<&CancelToken>,
 ) -> Result<SubagentReply, AgentError> {
+    // 先编码再 spawn：帧超限时报错发生在 spawn 之前，不会留下一个没人管的子进程。
+    let frame = encode_frame(request)?;
+
     let mut command = Command::new(&config.program);
     crate::child_env::sanitize_with(&mut command, config.env.iter().cloned());
-    let mut child = command
-        .args(&config.args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| AgentError::Io(error.to_string()))?;
-
-    let frame = encode_frame(request)?;
+    let mut tree = crate::tools::ProcessTree::spawn(
+        command
+            .args(&config.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .map_err(|error| AgentError::Io(error.to_string()))?;
+    let child = tree.child_mut();
     // stdin 写入放独立线程：子进程不读 stdin 时，同步 `write_all` 会永久阻塞，
     // 下面的 deadline / 取消检查就根本轮不到执行。
     let (write_sender, write_receiver) = mpsc::channel::<Result<(), String>>();
@@ -211,8 +214,7 @@ fn run_subagent_reply_with_cancel(
             match write_receiver.try_recv() {
                 Ok(Ok(())) => write_settled = true,
                 Ok(Err(message)) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    tree.kill_tree();
                     return Err(AgentError::Io(format!("subagent stdin 失败：{message}")));
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -223,14 +225,12 @@ fn run_subagent_reply_with_cancel(
             Ok(stdout) => break stdout,
             Err(RecvTimeoutError::Timeout) => {
                 if cancel.is_some_and(CancelToken::is_cancelled) || Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    tree.kill_tree();
                     return Ok(aborted_reply(request, take_stderr(&stderr_receiver)));
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                tree.kill_tree();
                 return Ok(aborted_reply(request, take_stderr(&stderr_receiver)));
             }
         }
@@ -238,14 +238,13 @@ fn run_subagent_reply_with_cancel(
     let buffer = match stdout {
         StdoutRead::Frame(buffer) => buffer,
         StdoutRead::TooLarge => {
-            let _ = child.kill();
-            let _ = child.wait();
+            tree.kill_tree();
             return Err(AgentError::Io(format!(
                 "subagent stdout exceeds {MAX_SUBAGENT_STDOUT_BYTES} bytes"
             )));
         }
     };
-    let exit = wait_with_deadline(&mut child, deadline, cancel);
+    let exit = wait_with_deadline(&mut tree, deadline, cancel);
     let stderr = take_stderr(&stderr_receiver);
 
     let mut buffer = buffer;
@@ -285,19 +284,18 @@ fn run_subagent_reply_with_cancel(
 ///
 /// stdout 关闭但进程继续运行时，同步 `wait` 会永久阻塞；超时后必须 kill 再回收。
 fn wait_with_deadline(
-    child: &mut std::process::Child,
+    tree: &mut crate::tools::ProcessTree,
     deadline: Instant,
     cancel: Option<&CancelToken>,
 ) -> Option<i32> {
     loop {
-        match child.try_wait() {
+        match tree.child_mut().try_wait() {
             Ok(Some(status)) => return status.code(),
             Ok(None) => {}
             Err(_) => return None,
         }
         if cancel.is_some_and(CancelToken::is_cancelled) || Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            tree.kill_tree();
             return None;
         }
         std::thread::sleep(CANCEL_POLL);

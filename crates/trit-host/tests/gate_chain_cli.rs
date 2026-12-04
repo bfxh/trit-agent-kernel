@@ -492,7 +492,7 @@ fn host_post_requires_git_workspace() {
         ],
     );
     assert_eq!(code, Some(2), "{text}");
-    assert!(text.contains("not a git repository"), "{text}");
+    assert!(text.contains("不是 git 仓"), "{text}");
     let _ = fs::remove_dir_all(root);
     let _ = fs::remove_file(script_path);
 }

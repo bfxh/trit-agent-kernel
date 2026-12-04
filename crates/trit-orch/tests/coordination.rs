@@ -297,7 +297,7 @@ fn claim_from_claims_reports_contested() {
         acquired_at: 0,
         expires_at: 100,
     };
-    let store = ClaimStore::from_claims(vec![alice, bob]).unwrap();
+    let store = ClaimStore::from_claims(vec![alice, bob], 2).unwrap();
     assert_eq!(
         store.state_of_paths(&paths(&["src/a.rs"]), 50).unwrap(),
         ClaimState::Contested,

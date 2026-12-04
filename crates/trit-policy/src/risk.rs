@@ -15,12 +15,25 @@ pub const DEFAULT_RISK_THRESHOLD_BP: u32 = 9_000;
 /// 把风险信号折算成策略义务；没有义务时返回空列表。
 pub fn risk_obligations(signal: &RiskSignal, threshold_bp: u32) -> Vec<PolicyObligation> {
     let threshold_bp = threshold_bp.min(10_000);
+    // 样本下限优先于 `p_safe_bp`：`RiskSignal` 是全公开字段 + 可反序列化的结构体，
+    // 任何非 `RiskModel` 来源都能给出 `{samples:0, min_samples:100, p_safe_bp:9500}`，
+    // 只判 `p_safe_bp` 会让零观测原样通过闸门。
+    if signal.samples < signal.min_samples {
+        return vec![PolicyObligation::new(
+            ObligationKind::Defer,
+            ObligationSubject::Task,
+            format!(
+                "风险样本 {} 低于下限 {}；观测更多后再判",
+                signal.samples, signal.min_samples
+            ),
+        )];
+    }
     match signal.p_safe_bp {
         None => vec![PolicyObligation::new(
             ObligationKind::Defer,
             ObligationSubject::Task,
             format!(
-                "risk samples {} below floor {}; defer until more observations",
+                "风险样本 {} 低于下限 {}；观测更多后再判",
                 signal.samples, signal.min_samples
             ),
         )],

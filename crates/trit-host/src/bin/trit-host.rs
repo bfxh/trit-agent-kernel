@@ -681,7 +681,15 @@ fn run() -> Result<(), Box<dyn Error>> {
         } else if alignment_no_git_changed {
             None
         } else {
-            git_changed(&workspace_root)
+            match git_changed(&workspace_root) {
+                Ok(paths) => paths,
+                Err(reason) => {
+                    return Err(fail(format!(
+                        "对齐门读取 git 变更集失败：{reason}；\
+                         若确实要在无法读取变更集的环境运行，请显式加 --alignment-no-git-changed"
+                    )));
+                }
+            }
         };
         let manifest = manifest_path.clone();
         let report = gate_chain_mod::run(&GateChainOptions {
@@ -1393,7 +1401,7 @@ fn parse_git_status(prefix: &str, stdout: &[u8]) -> Result<Vec<String>, String> 
         }
         let status = &entry[..2];
         let path = std::str::from_utf8(&entry[3..])
-            .map_err(|_| "git status returned a non-UTF-8 path".to_owned())?;
+            .map_err(|_| "git status 返回了非 UTF-8 路径".to_owned())?;
         let path = path.trim();
         if path.is_empty() {
             continue;
@@ -1411,7 +1419,7 @@ fn parse_git_status(prefix: &str, stdout: &[u8]) -> Result<Vec<String>, String> 
         paths.push(rest.replace('\\', "/"));
         if paths.len() > MAX_CHANGED_PATHS {
             return Err(format!(
-                "git status returned more than {MAX_CHANGED_PATHS} paths"
+                "git status 返回的变更路径超过 {MAX_CHANGED_PATHS} 条"
             ));
         }
     }
@@ -1422,43 +1430,47 @@ fn parse_git_status(prefix: &str, stdout: &[u8]) -> Result<Vec<String>, String> 
 
 /// 取 workspace 当前 git 变更路径（相对 workspace，含未跟踪文件）。
 ///
-/// 不是 git 仓、命令失败、路径不是 UTF-8 或输出读不出时返回 `None`：调用方据此
-/// 保持“未给 changed”的语义，而不是把空集当成“没有变更”。
-fn git_changed(root: &Path) -> Option<Vec<String>> {
+/// 三态返回，调用方必须区分：
+/// - `Ok(Some(paths))`：拿到了变更集；
+/// - `Ok(None)`：workspace 根本不是 git 仓，本来就没有变更集可查（既定语义）；
+/// - `Err(reason)`：是 git 仓却取不到——git 缺失、命令失败、路径非 UTF-8、
+///   变更路径超上限。必须 fail-closed：把「查不到」当成「不用查」会让对齐门
+///   整段跳过变更校验，agent 造 10001 个未跟踪文件就能关掉这道门。
+fn git_changed(root: &Path) -> Result<Option<Vec<String>>, String> {
     // `git status` 没有 `--relative`，用 `--show-prefix` 拿到当前目录相对 repo 根
     // 的前缀，再把 status 的 repo-relative 路径裁成 workspace-relative。
     let prefix = {
         let output = git_base_command(root, &["rev-parse", "--show-prefix"])
             .output()
-            .ok()?;
+            .map_err(|error| format!("无法执行 git rev-parse：{error}"))?;
         if !output.status.success() {
-            return None;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("not a git repository") {
+                return Ok(None);
+            }
+            return Err(format!(
+                "git rev-parse --show-prefix 失败：{}",
+                stderr.trim()
+            ));
         }
-        let Ok(text) = std::str::from_utf8(&output.stdout) else {
-            eprintln!(
-                "trit-host: git rev-parse returned a non-UTF-8 prefix; \
-                 skipping automatic changed set"
-            );
-            return None;
-        };
-        text.trim_end_matches(['\r', '\n']).to_owned()
+        std::str::from_utf8(&output.stdout)
+            .map_err(|_| "git rev-parse 返回了非 UTF-8 前缀".to_owned())?
+            .trim_end_matches(['\r', '\n'])
+            .to_owned()
     };
     let output = git_base_command(
         root,
         &["status", "--porcelain", "--untracked-files=all", "-z"],
     )
     .output()
-    .ok()?;
+    .map_err(|error| format!("无法执行 git status：{error}"))?;
     if !output.status.success() {
-        return None;
+        return Err(format!(
+            "git status 失败：{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
-    match parse_git_status(&prefix, &output.stdout) {
-        Ok(paths) => Some(paths),
-        Err(reason) => {
-            eprintln!("trit-host: {reason}; skipping automatic changed set");
-            None
-        }
-    }
+    parse_git_status(&prefix, &output.stdout).map(Some)
 }
 
 /// 把 `--alignment-changed` 的输入折成 workspace 相对的 `/` 路径。
@@ -1516,11 +1528,18 @@ fn verify_post_alignment(
     exclude: &[&Path],
     session: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
-    let Some(mut changed) = git_changed(root) else {
-        return Err(fail(
-            "gate chain post: cannot read actual git changes (not a git repository, \
-             or more than 10000 changed paths)",
-        ));
+    let mut changed = match git_changed(root) {
+        Ok(Some(paths)) => paths,
+        Ok(None) => {
+            return Err(fail(
+                "gate chain post：workspace 不是 git 仓，读不到实际落盘变更",
+            ));
+        }
+        Err(reason) => {
+            return Err(fail(format!(
+                "gate chain post：读取实际 git 变更失败：{reason}"
+            )));
+        }
     };
     for path in exclude {
         if let Some(relative) = relative_to_root(root, path) {
@@ -2144,6 +2163,7 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
                 if !budget_usd.is_finite() || budget_usd < 0.0 {
                     return Err(fail("--budget-usd must be a non-negative number"));
                 }
+                budget_given = true;
             }
             "--budget-cny" => {
                 let cny: f64 = next(&mut args, "--budget-cny")?
@@ -2486,13 +2506,22 @@ fn run_session_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
         return Ok(());
     }
     let exe = std::env::current_exe().map_err(|error| fail(error.to_string()))?;
-    let status = std::process::Command::new(exe)
+    // 子进程的 stdout 不能混进上面那份 JSON 报告：解析方拿到的必须是单一文档，
+    // 所以这里捕获后改走 stderr。
+    let output = std::process::Command::new(exe)
         .args(&command)
         .args(&extra)
-        .status()
+        .stdin(std::process::Stdio::inherit())
+        .output()
         .map_err(|error| fail(error.to_string()))?;
-    if !status.success() {
-        return Err(fail(format!("run 以 {status} 退出")));
+    if !output.stdout.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&output.stdout));
+    }
+    if !output.stderr.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    }
+    if !output.status.success() {
+        return Err(fail(format!("run 以 {} 退出", output.status)));
     }
     Ok(())
 }
@@ -2566,6 +2595,7 @@ fn run_session_advance(mut args: impl Iterator<Item = String>) -> Result<(), Box
                 if !budget_usd.is_finite() || budget_usd < 0.0 {
                     return Err(fail("--budget-usd must be a non-negative number"));
                 }
+                budget_given = true;
             }
             "--budget-cny" => {
                 let cny: f64 = next(&mut args, "--budget-cny")?
@@ -3876,20 +3906,30 @@ fn run_memory(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
         "list" | "ls" => {
             let file =
                 trit_host::MemoryFile::load(&path).map_err(|error| fail(error.to_string()))?;
+            // secret 条目默认不给正文：list 的输出会进 CI 日志与远程回包，
+            // 与 search 侧同一口径，必须显式 --allow-secret 才显示全文。
+            let entries: Vec<&trit_host::MemoryEntry> = file
+                .iter()
+                .filter(|entry| allow_secret || entry.sensitivity != Sensitivity::Secret)
+                .collect();
+            let hidden = file.len() - entries.len();
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "path": path,
                         "revision": file.revision(),
-                        "entries": file.iter().collect::<Vec<_>>(),
+                        "allow_secret": allow_secret,
+                        "hidden_secret": hidden,
+                        "entries": entries,
                     }))
                     .map_err(|error| fail(error.to_string()))?
                 );
-            } else if file.is_empty() {
-                println!("memory is empty ({})", path.display());
             } else {
-                for entry in file.iter() {
+                if file.is_empty() {
+                    println!("memory is empty ({})", path.display());
+                }
+                for entry in entries {
                     let tags = if entry.tags.is_empty() {
                         String::new()
                     } else {
@@ -3899,6 +3939,9 @@ fn run_memory(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
                         "{}\t{:?}\t{}{tags}",
                         entry.id, entry.sensitivity, entry.text
                     );
+                }
+                if hidden > 0 {
+                    println!("已隐藏 {hidden} 条 secret 条目；加 --allow-secret 显示正文");
                 }
             }
             Ok(())
@@ -5382,11 +5425,20 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
                 None => specs[index % specs.len()],
             };
             let (program, argv, stdin) = spec.command(prompt);
+            // dry-run 的输出会进日志与远程回包：prompt 正文不外泄，只留长度。
+            let mut shown = argv.clone();
+            if stdin.is_none()
+                && shown.last().map(String::as_str) == Some(prompt.as_str())
+                && !shown.is_empty()
+            {
+                let last = shown.len() - 1;
+                shown[last] = format!("<prompt 正文已隐藏，{} 字节>", prompt.len());
+            }
             plan.push(serde_json::json!({
                 "id": id,
                 "agent": spec.id,
                 "program": program,
-                "args": argv,
+                "args": shown,
                 "stdin": stdin.is_some(),
                 "depth": depth,
                 "child_depth": depth.saturating_sub(1),
@@ -6002,8 +6054,8 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             })?;
             if !quota.can_admit(plan.count) {
                 return Err(fail(format!(
-                    "agent-run quota machine m{:04}: planned {} exceeds remote quota \
-                     (active {}/{}, records {}/{})",
+                    "agent-run 配额机器 m{:04}：计划 {} 超出远端配额 \
+                     （活动 {}/{}，记录 {}/{}）",
                     plan.machine_id,
                     plan.count,
                     quota.active,

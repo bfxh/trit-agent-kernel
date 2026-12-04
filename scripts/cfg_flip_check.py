@@ -14,7 +14,9 @@ API，翻过来必然假红。
 2. 双编译：对每个合成平台（`foreign` = 既非 unix 也非 windows；`wasm32`），
    把仓拷到临时目录，按该平台重写 cfg 谓词，再跑 `cargo check --workspace --all-targets`。
    编不过 ⇒ 判红，除非在 `docs/cfg-flip-ledger.json` 的 `known_failures` 里登记了
-   理由 / owner / 到期日。
+   理由 / owner / 到期日（到期日会跟今天比，过期即失效，不允许永久豁免）。
+3. 台账自洽：`ci_platforms` 的 `evidence` 必须在 ci.yml 里真的绑到一个编译目标
+   （`os:` / `runs-on:` / `target:`），且 `attrs` 必须等于由 `triple` 推导出来的值。
 
 判定用三值逻辑：平台原子给真/假，`test` / `feature` 这类与平台无关的原子给"未知"，
 整体结果是"未知"也算"可能被满足"（`#[cfg(test)]` 在任何平台都可能成立）。
@@ -35,10 +37,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import date
 from pathlib import Path
 
 LEDGER_REL = "docs/cfg-flip-ledger.json"
-CFG = re.compile(r"#\[cfg\((?P<body>[^\]]*)\)\]")
+# 整段文本匹配：允许 `#[cfg (` 带空格、谓词跨多行；body 用非贪婪到 `)]` 收口，
+# 避免 `#[cfg(all(unix, not(windows)))]` 在第一个 `)` 处截断。
+CFG = re.compile(r"#\[\s*cfg\s*\((?P<body>.*?)\)\s*\]", re.DOTALL)
 TOKEN = re.compile(r'\s*(?:(?P<ident>[A-Za-z_][A-Za-z0-9_]*)|(?P<str>"[^"]*")|(?P<punct>[(),=]))')
 
 PLATFORM_ATOMS = {
@@ -50,6 +55,46 @@ PLATFORM_ATOMS = {
     "target_env": "env",
     "target_vendor": "vendor",
     "target_pointer_width": "pointer_width",
+}
+
+# GitHub 托管 runner 标签 → 宿主三元组。台账不能自说自话：标签对应的目标由这里钉死，
+# 台账写错就判红。
+RUNNER_TRIPLES = {
+    "ubuntu-latest": "x86_64-unknown-linux-gnu",
+    "ubuntu-24.04": "x86_64-unknown-linux-gnu",
+    "ubuntu-22.04": "x86_64-unknown-linux-gnu",
+    "windows-latest": "x86_64-pc-windows-msvc",
+    "windows-2022": "x86_64-pc-windows-msvc",
+    "macos-latest": "aarch64-apple-darwin",
+    "macos-14": "aarch64-apple-darwin",
+    "macos-13": "x86_64-apple-darwin",
+}
+
+ARCH_POINTER_WIDTH = {
+    "x86_64": "64",
+    "aarch64": "64",
+    "loongarch64": "64",
+    "riscv64": "64",
+    "powerpc64": "64",
+    "s390x": "64",
+    "mips64": "64",
+    "sparc64": "64",
+    "i686": "32",
+    "i586": "32",
+    "arm": "32",
+    "wasm32": "32",
+    "riscv32": "32",
+    "mips": "32",
+    "mipsel": "32",
+}
+
+# 三元组里的 os → (cfg target_os, cfg target_family)
+OS_ATTRS = {
+    "linux": ("linux", "unix"),
+    "windows": ("windows", "windows"),
+    "darwin": ("macos", "unix"),
+    "none": ("none", "none"),
+    "unknown": ("unknown", "unknown"),
 }
 
 # 合成平台：CI 从不编译的两类"第三平台"。
@@ -192,20 +237,91 @@ def render(node, platform: dict) -> str:
     return f"{kind}({inner})"
 
 
+def triple_attrs(triple: str) -> dict:
+    """由三元组推导 cfg 属性；台账里的 attrs 必须与推导一致，不许自己编。"""
+    parts = triple.split("-")
+    if len(parts) == 4:
+        arch, vendor, os_name, env = parts
+    elif len(parts) == 3:
+        arch, vendor, os_name = parts
+        env = ""
+    else:
+        raise SystemExit(f"台账里的三元组 {triple} 认不出来（应形如 arch-vendor-os-env）")
+    if os_name not in OS_ATTRS:
+        raise SystemExit(f"三元组 {triple} 的 os={os_name} 不在已知集合 {sorted(OS_ATTRS)} 里")
+    if arch not in ARCH_POINTER_WIDTH:
+        raise SystemExit(f"三元组 {triple} 的 arch={arch} 不在已知集合 {sorted(ARCH_POINTER_WIDTH)} 里")
+    target_os, family = OS_ATTRS[os_name]
+    return {
+        "os": target_os,
+        "family": family,
+        "arch": arch,
+        "env": env,
+        "vendor": vendor,
+        "pointer_width": ARCH_POINTER_WIDTH[arch],
+    }
+
+
+def platform_dependent(node) -> bool:
+    """谓词里有没有平台原子；`test` / `feature` 这类与平台无关的不用翻。"""
+    if node[0] == "atom":
+        return PLATFORM_ATOMS.get(node[1]) is not None
+    return any(platform_dependent(child) for child in node[1])
+
+
+def evidence_lines(workflow: str, evidence: str) -> list[str]:
+    """workflow 里真把 evidence 绑到编译目标的行；空列表 = 只是碰巧出现过。"""
+    escaped = re.escape(evidence)
+    patterns = (
+        rf"^\s*-\s*os:\s*{escaped}\s*$",  # matrix 里的宿主 runner
+        rf"^\s*runs-on:\s*{escaped}\s*$",  # 直接指定 runner
+        rf"^\s*-\s*target:\s*{escaped}\s*$",  # cross-check 的交叉目标
+        rf"^\s*target:\s*{escaped}\s*$",
+    )
+    return [
+        line
+        for line in workflow.splitlines()
+        if any(re.match(pattern, line) for pattern in patterns)
+    ]
+
+
+def known_failure_problems(ledger: dict, today: date) -> list[str]:
+    """豁免条目必须字段齐全且未到期；过期豁免等于永久放行，必须判红。"""
+    problems: list[str] = []
+    for entry in ledger.get("known_failures", []):
+        name = str(entry.get("pass", "")).strip() or "<缺 pass>"
+        for field in ("pass", "reason", "owner", "expires"):
+            if not str(entry.get(field, "")).strip():
+                problems.append(f"known_failures[{name}] 缺 {field}")
+        raw = str(entry.get("expires", "")).strip()
+        if not raw:
+            continue
+        try:
+            expires = date.fromisoformat(raw)
+        except ValueError:
+            problems.append(f"known_failures[{name}] 的 expires 不是 ISO 日期：{raw!r}")
+            continue
+        if expires < today:
+            problems.append(
+                f"known_failures[{name}] 已于 {expires} 到期（今天 {today}），豁免失效"
+            )
+    return problems
+
+
 def scan_predicates(root: Path) -> list[tuple[str, int, str, tuple]]:
     found = []
     for path in sorted(root.glob("crates/**/*.rs")):
         if "target" in path.parts:
             continue
         text = path.read_text(encoding="utf-8")
-        for number, line in enumerate(text.splitlines(), 1):
-            for match in CFG.finditer(line):
-                body = match.group("body")
-                try:
-                    node = Parser(tokenize(body)).parse()
-                except ValueError as error:
-                    raise SystemExit(f"{path}:{number} cfg 解析失败：{error}") from error
-                found.append((path.relative_to(root).as_posix(), number, body, node))
+        for match in CFG.finditer(text):
+            body = match.group("body")
+            number = text.count("\n", 0, match.start()) + 1
+            try:
+                node = Parser(tokenize(body)).parse()
+            except ValueError as error:
+                raise SystemExit(f"{path}:{number} cfg 解析失败：{error}") from error
+            found.append((path.relative_to(root).as_posix(), number, " ".join(body.split()), node))
     return found
 
 
@@ -217,13 +333,33 @@ def load_ledger(root: Path) -> dict:
 
 
 def ci_platforms(root: Path, ledger: dict) -> dict:
-    workflow = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    workflow_path = root / ".github/workflows/ci.yml"
+    if not workflow_path.is_file():
+        raise SystemExit(f"缺 {workflow_path}：查不到不等于没问题")
+    workflow = workflow_path.read_text(encoding="utf-8")
     platforms = {}
     for entry in ledger["ci_platforms"]:
-        evidence = entry["evidence"]
-        if evidence not in workflow:
-            raise SystemExit(f"ci.yml 里找不到 {evidence}：台账与 workflow 漂移了")
-        platforms[entry["triple"]] = entry["attrs"]
+        triple = str(entry.get("triple", "")).strip()
+        evidence = str(entry.get("evidence", "")).strip()
+        if not triple or not evidence:
+            raise SystemExit(f"ci_platforms 条目缺 triple 或 evidence：{entry}")
+        if not evidence_lines(workflow, evidence):
+            raise SystemExit(
+                f"ci.yml 里找不到把 {evidence} 绑到编译目标的行（os / runs-on / target）："
+                "台账与 workflow 漂移了"
+            )
+        expected = RUNNER_TRIPLES.get(evidence)
+        if expected is not None and expected != triple:
+            raise SystemExit(f"{evidence} 的宿主三元组是 {expected}，台账写的是 {triple}")
+        if expected is None and evidence != triple:
+            raise SystemExit(f"交叉目标 {evidence} 与台账三元组 {triple} 不一致")
+        derived = triple_attrs(triple)
+        declared = entry.get("attrs")
+        if declared != derived:
+            raise SystemExit(
+                f"台账 {triple} 的 attrs 与三元组推导不一致：\n  声明 {declared}\n  推导 {derived}"
+            )
+        platforms[triple] = derived
     if not platforms:
         raise SystemExit("台账里一个 CI 平台都没有")
     return platforms
@@ -257,24 +393,22 @@ def flip_pass(root: Path, name: str, attrs: dict, target_dir: str | None) -> tup
         enabled = 0
         for path in sorted(repo.glob("crates/**/*.rs")):
             text = path.read_text(encoding="utf-8")
-            lines = text.splitlines(keepends=True)
-            for index, line in enumerate(lines):
-                replacements = []
-                for match in CFG.finditer(line):
-                    node = Parser(tokenize(match.group("body"))).parse()
-                    replacement = render(node, attrs)
-                    if replacement == match.group("body"):
-                        continue  # 与平台无关的谓词（test / feature）原样保留
-                    rewritten += 1
-                    if evaluate(node, attrs) == "T":
-                        enabled += 1
-                    replacements.append(
-                        (match.start("body"), match.end("body"), replacement)
-                    )
-                for start, end, replacement in reversed(replacements):
-                    line = line[:start] + replacement + line[end:]
-                lines[index] = line
-            path.write_text("".join(lines), encoding="utf-8")
+            replacements = []
+            for match in CFG.finditer(text):
+                node = Parser(tokenize(match.group("body"))).parse()
+                if not platform_dependent(node):
+                    continue  # 与平台无关的谓词（test / feature）原样保留
+                rewritten += 1
+                if evaluate(node, attrs) == "T":
+                    enabled += 1
+                replacements.append(
+                    (match.start("body"), match.end("body"), render(node, attrs))
+                )
+            if not replacements:
+                continue
+            for start, end, replacement in reversed(replacements):
+                text = text[:start] + replacement + text[end:]
+            path.write_text(text, encoding="utf-8")
         if rewritten == 0 or enabled == 0:
             return False, f"合成平台 {name} 一条分支都没翻出来：口径坏了，不能当绿"
         env = dict(os.environ)
@@ -339,13 +473,20 @@ def main(argv: list[str]) -> int:
     problems: list[str] = []
     if uncovered:
         problems.append(f"{len(uncovered)} 条 cfg 分支没有任何平台会编到")
-    known = {entry["pass"]: entry for entry in ledger.get("known_failures", [])}
+    today = date.today()
+    for problem in known_failure_problems(ledger, today):
+        problems.append(problem)
+    known = {
+        entry.get("pass", ""): entry
+        for entry in ledger.get("known_failures", [])
+        if entry.get("pass")
+    }
     for name, attrs in SYNTHETIC.items():
         ok, detail = flip_pass(root, name, attrs, args.target_dir)
         say(detail)
         if not ok:
             entry = known.get(name)
-            if entry and entry.get("reason") and entry.get("owner") and entry.get("expires"):
+            if entry and not known_failure_problems({"known_failures": [entry]}, today):
                 say(f"  已登记豁免（owner={entry['owner']}，到期 {entry['expires']}）")
                 continue
             problems.append(f"合成平台 {name} 编不过")

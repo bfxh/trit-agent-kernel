@@ -35,10 +35,18 @@ pub fn evaluate(
         });
     }
 
-    let warnings: Vec<String> = evaluations
+    let mut warnings: Vec<String> = evaluations
         .iter()
         .flat_map(|evaluation| evaluation.effect.warnings().iter().cloned())
         .collect();
+    // 空策略 / 触发点无规则时仍然 Allow（这是既定语义，不能改成 fail-closed），
+    // 但必须留痕：否则「传了个空 --policy」和「策略真的放行」在证书里长得一样。
+    if evaluations.is_empty() {
+        warnings.push(format!(
+            "策略里没有 trigger={} 的规则：本次判定按 Allow 放行，等于没有策略生效",
+            trigger.as_str()
+        ));
+    }
     let (decision, short_circuited_by) = resolve(&evaluations);
 
     Ok(Certificate::new(
@@ -72,13 +80,13 @@ pub fn evaluate_predicate(predicate: &Predicate, facts: &FactSet) -> Result<Tern
             }
             Ok(value)
         }
-        Predicate::Eq { fact, value } => Ok(match facts.text(*fact)? {
+        Predicate::Eq { fact, value } => Ok(match facts.text_candidates(*fact)? {
             None => Ternary::Unknown,
-            Some(actual) => Ternary::from(actual == value),
+            Some(items) => Ternary::from(items.iter().any(|actual| *actual == value)),
         }),
-        Predicate::Contains { fact, needle } => Ok(match facts.text(*fact)? {
+        Predicate::Contains { fact, needle } => Ok(match facts.text_candidates(*fact)? {
             None => Ternary::Unknown,
-            Some(actual) => Ternary::from(actual.contains(needle)),
+            Some(items) => Ternary::from(items.iter().any(|actual| actual.contains(needle))),
         }),
     }
 }

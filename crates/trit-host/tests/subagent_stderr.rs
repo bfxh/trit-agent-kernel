@@ -95,7 +95,7 @@ fn captures_child_stderr_prefix() {
     let scripts = temp_dir("script");
     let bin = env!("CARGO_BIN_EXE_trit-host");
     let command = format!(
-        "printf 'warning from child\\n' >&2; exec '{}' subagent-run --workspace '{}' --script '{}'",
+        "printf '子进程告警\\n' >&2; exec '{}' subagent-run --workspace '{}' --script '{}'",
         bin,
         workspace.display(),
         script(&scripts).display()
@@ -105,7 +105,7 @@ fn captures_child_stderr_prefix() {
         .with_timeout(std::time::Duration::from_secs(30));
 
     let reply = run_subagent_reply(&config, &request()).expect("reply");
-    assert_eq!(reply.stderr.as_deref(), Some("warning from child\n"));
+    assert_eq!(reply.stderr.as_deref(), Some("子进程告警\n"));
     assert_eq!(
         std::fs::read_to_string(workspace.join("a.txt")).unwrap(),
         "stderr-test"

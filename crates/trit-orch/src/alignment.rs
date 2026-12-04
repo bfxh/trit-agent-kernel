@@ -158,6 +158,25 @@ impl AlignmentReport {
     }
 
     fn settle(&mut self) {
+        // 只看 failures 会让「一条 must 都没声明」的清单直接 aligned：把 requirement
+        // 全写成 may/should 就没有任何 failure，写清单的一方自己就能决定对齐门不生效。
+        // must 覆盖必须存在且满格才算对齐。
+        if self.counts.must == 0 {
+            self.fail(
+                "must-missing",
+                "清单里没有任何 priority=must 的 requirement：对齐门无从判定",
+                None,
+            );
+        } else if self.must_score < 1.0 {
+            self.fail(
+                "must-incomplete",
+                format!(
+                    "must 覆盖率 {} 未满（{}/{}）",
+                    self.must_score, self.coverage.must_full, self.counts.must
+                ),
+                None,
+            );
+        }
         if self.failures.is_empty() {
             self.status = "aligned".to_owned();
             self.exit = 0;
@@ -808,19 +827,28 @@ fn validate(
                         continue;
                     }
                     evidence_prov.insert(evidence.id.clone());
-                    if let Some(executed) = &executed_norm {
-                        if executed.contains(&norm_command(command)) {
+                    // 没有任何执行记录时必须 fail closed：否则清单自报「跑过这条
+                    // 命令」就能满足 must 的 provenance 要求，而没有任何佐证。
+                    match &executed_norm {
+                        Some(executed) if executed.contains(&norm_command(command)) => {
                             evidence_verified.insert(evidence.id.clone());
-                        } else {
-                            report.fail(
-                                "evidence-not-executed",
-                                format!(
-                                    "{} 声明的 command 没有出现在本次成功 run 记录里：{command:?}",
-                                    evidence.id
-                                ),
-                                Some(&evidence.id),
-                            );
                         }
+                        Some(_) => report.fail(
+                            "evidence-not-executed",
+                            format!(
+                                "{} 声明的 command 没有出现在本次成功 run 记录里：{command:?}",
+                                evidence.id
+                            ),
+                            Some(&evidence.id),
+                        ),
+                        None => report.fail(
+                            "evidence-not-executed",
+                            format!(
+                                "{} 声明了 run command，但本次没有提供任何执行记录：无法佐证",
+                                evidence.id
+                            ),
+                            Some(&evidence.id),
+                        ),
                     }
                 }
             }
@@ -1936,8 +1964,15 @@ mod tests {
         assert_eq!(report.counts.provenance_verified, 1);
 
         let report = check(&root, &path, &AlignmentOptions::default());
-        assert_eq!(report.status, "aligned");
+        assert_ne!(report.status, "aligned", "没有执行记录时必须 fail closed");
         assert_eq!(report.counts.provenance_verified, 0);
+        assert!(
+            report
+                .failures
+                .iter()
+                .any(|failure| failure.code == "evidence-not-executed"),
+            "{report:?}"
+        );
     }
 
     #[test]

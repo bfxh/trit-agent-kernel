@@ -104,10 +104,10 @@ fn reconciled_effect_is_still_unsafe_to_resend() {
     let mut trace = step(&["a"], &[]);
     let attempt = trace.ledger.prepare("t", 0, "a", 1).unwrap();
     trace.ledger.mark_sending(&attempt, 1).unwrap();
-    trace.ledger.mark_unknown(&attempt).unwrap();
+    trace.ledger.mark_unknown(&attempt, attempt.fence).unwrap();
     trace
         .ledger
-        .reconcile(&attempt, Reconcile::Present)
+        .reconcile(&attempt, attempt.fence, Reconcile::Present)
         .unwrap();
     assert_eq!(trace.ledger.state("a"), Some(Effect::Confirmed));
     trace.snapshot.observations.get_mut("a").unwrap().phase = Phase::Settled;

@@ -95,6 +95,11 @@ impl Predicate {
             Self::Const { .. } | Self::Fact { .. } => Ok(()),
             Self::Not { inner } => inner.validate_inner(depth + 1, nodes),
             Self::All { items } | Self::Any { items } => {
+                // 空 items 会让谓词退化成常量：Any{[]} 恒 False（deny 规则静默失效），
+                // All{[]} 恒 True。解析期拒掉，别让误配的规则悄悄放行。
+                if items.is_empty() {
+                    return Err(PolicyError::Invalid("谓词 all/any 至少要有一个子项".into()));
+                }
                 for item in items {
                     item.validate_inner(depth + 1, nodes)?;
                 }

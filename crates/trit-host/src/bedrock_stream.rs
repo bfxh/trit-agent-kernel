@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use trit_reasonix::HostUsage;
 
 use crate::AgentError;
-use crate::openai::{non_empty, parse_message};
+use crate::openai::{accumulate_bounded, non_empty, parse_message};
 use crate::provider_stream::ProviderStreamEvent;
 
 /// 单帧上限；流式事件不该接近这个量级。
@@ -359,16 +359,16 @@ impl BedrockStreamAssembler {
             "contentBlockDelta" => {
                 let index = block_index(&payload);
                 if let Some(text) = payload.pointer("/delta/text").and_then(Value::as_str) {
-                    self.text.push_str(text);
+                    accumulate_bounded(&mut self.text, text, "文本")?;
                     events.push(ProviderStreamEvent::TextDelta(text.to_owned()));
                 }
                 if let Some(text) = reasoning_text(&payload) {
-                    self.reasoning.push_str(text);
+                    accumulate_bounded(&mut self.reasoning, text, "推理")?;
                     events.push(ProviderStreamEvent::ReasoningDelta(text.to_owned()));
                 }
                 if let Some(input) = tool_input(&payload) {
                     let pending = self.tool_calls.entry(index).or_default();
-                    pending.arguments.push_str(&input);
+                    accumulate_bounded(&mut pending.arguments, &input, "工具参数")?;
                     events.push(ProviderStreamEvent::ToolCallDelta {
                         index,
                         id: None,
@@ -414,11 +414,6 @@ impl BedrockStreamAssembler {
                     "bedrock stream tool call {index} missing name"
                 )));
             }
-            let id = if pending.id.is_empty() {
-                format!("call-{index}")
-            } else {
-                pending.id
-            };
             let arguments = if pending.arguments.trim().is_empty() {
                 Value::Null
             } else {
@@ -427,7 +422,8 @@ impl BedrockStreamAssembler {
                 })?
             };
             calls.push(json!({
-                "id": id,
+                // 缺省 id 留空，交给 parse_message 统一分配：自己编的 `call-N` 会和模型显式 id 撞名。
+                "id": pending.id,
                 "function": {"name": pending.name, "arguments": arguments}
             }));
         }
@@ -597,7 +593,7 @@ mod tests {
             &events[4],
             ProviderStreamEvent::Finish { reason: Some(reason) } if reason == "tool_use"
         ));
-        let response = assembler.finish(&[]).unwrap();
+        let response = assembler.finish(&crate::default_tools()).unwrap();
         assert_eq!(response.text.as_deref(), Some("hello"));
         assert_eq!(response.tool_calls.len(), 1);
         assert_eq!(response.tool_calls[0].tool, "read_file");

@@ -95,10 +95,18 @@ fn metrics_compute_handoff_latency_from_receipt_events() {
 
     let mut recorder = TraceRecorder::new("t1", 1);
     let mut log = TraceLog::new("t1");
-    log.append(recorder.receipt(ReceiptAction::Recorded, sent, 100))
-        .unwrap();
-    log.append(recorder.receipt(ReceiptAction::Advanced, acted, 160))
-        .unwrap();
+    log.append(
+        recorder
+            .receipt(ReceiptAction::Recorded, sent, 100)
+            .unwrap(),
+    )
+    .unwrap();
+    log.append(
+        recorder
+            .receipt(ReceiptAction::Advanced, acted, 160)
+            .unwrap(),
+    )
+    .unwrap();
 
     let metrics = log.metrics(200);
     assert_eq!(

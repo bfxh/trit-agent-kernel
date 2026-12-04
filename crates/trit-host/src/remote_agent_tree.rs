@@ -391,6 +391,32 @@ impl RemoteAgentTree {
             tree.nodes.insert(record.agent_id.clone(), record);
         }
         tree.next_finish_seq = next_seq.saturating_add(1);
+        // 父子关系必须自洽：本地父节点要在快照里，且深度正好大 1。深度严格递增
+        // 同时排除了成环——成环的终态记录互为父子，永远进不了可淘汰集合，注册表
+        // 会被写满且重启也恢复不了。
+        for record in tree.nodes.values() {
+            let Some(parent_id) = record.parent_id.as_deref() else {
+                continue;
+            };
+            match tree.nodes.get(parent_id) {
+                Some(parent) => {
+                    if record.depth != parent.depth.saturating_add(1) {
+                        return Err(invalid_data(format!(
+                            "恢复的 agent {} 深度 {} 与父节点 {} 的深度 {} 不匹配",
+                            record.agent_id, record.depth, parent_id, parent.depth
+                        )));
+                    }
+                }
+                // 父子同属一台机器时父节点必须也在快照里；跨机器才允许外部父节点。
+                None if same_machine(&record.agent_id, parent_id) => {
+                    return Err(invalid_data(format!(
+                        "恢复的 agent {} 的本地父节点 {} 不在快照里",
+                        record.agent_id, parent_id
+                    )));
+                }
+                None => {}
+            }
+        }
         tree.rebuild_child_index();
         // 加载器负责在重放完日志后降级；这里只保证初始活跃计数不从旧进程继承。
         tree.active = 0;
@@ -983,6 +1009,33 @@ fn empty_agent_tree(
         .with_terminal_limit(terminal_limit)
 }
 
+/// agent 状态文件读取上限；65536 条记录按每条 2 KiB 估算，留足余量。
+const MAX_AGENT_STATE_BYTES: u64 = 128 * 1024 * 1024;
+/// 追加日志读取上限；启动与运行期都会在 4 MiB 处压缩，留 16 倍余量。
+const MAX_AGENT_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 读取前先按 metadata 限长，避免损坏或伪造的巨型文件整份读进内存；
+/// `Ok(None)` 表示文件不存在。
+fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    // 设备/FIFO 的 len() 是 0，会绕过上限后让 fs::read 阻塞或无界读进内存。
+    if !metadata.is_file() {
+        return Err(invalid_data(format!("{} 不是普通文件", path.display())));
+    }
+    if metadata.len() > limit {
+        return Err(invalid_data(format!(
+            "{} 有 {} 字节，超过 {limit} 字节上限",
+            path.display(),
+            metadata.len()
+        )));
+    }
+    std::fs::read(path).map(Some)
+}
+
 fn read_agent_state_file(
     path: &Path,
     max_records: usize,
@@ -1002,7 +1055,9 @@ fn read_agent_state_file(
         }
         Err(error) => return Err(error),
     }
-    let bytes = std::fs::read(path)?;
+    let Some(bytes) = read_bounded(path, MAX_AGENT_STATE_BYTES)? else {
+        return Ok((empty_agent_tree(max_records, max_active, terminal_limit), 0));
+    };
     if bytes.is_empty() {
         return Ok((empty_agent_tree(max_records, max_active, terminal_limit), 0));
     }
@@ -1031,12 +1086,8 @@ fn read_agent_state_file(
 fn read_agent_journal(path: &Path) -> std::io::Result<Vec<AgentJournalEntry>> {
     let journal_path = agent_journal_path(path);
     reject_symlink(&journal_path)?;
-    let bytes = match std::fs::read(&journal_path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Vec::new());
-        }
-        Err(error) => return Err(error),
+    let Some(bytes) = read_bounded(&journal_path, MAX_AGENT_JOURNAL_BYTES)? else {
+        return Ok(Vec::new());
     };
     if bytes.is_empty() {
         return Ok(Vec::new());
@@ -1071,10 +1122,8 @@ fn read_agent_journal(path: &Path) -> std::io::Result<Vec<AgentJournalEntry>> {
 pub(crate) fn repair_agent_journal(path: &Path) -> std::io::Result<()> {
     let journal_path = agent_journal_path(path);
     reject_symlink(&journal_path)?;
-    let bytes = match std::fs::read(&journal_path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
+    let Some(bytes) = read_bounded(&journal_path, MAX_AGENT_JOURNAL_BYTES)? else {
+        return Ok(());
     };
     if bytes.is_empty() || bytes.last() == Some(&b'\n') {
         return Ok(());
@@ -1244,7 +1293,13 @@ pub(crate) fn load_remote_agent_tree(
         }
     }
     tree.abort_running_on_load();
-    let next_seq = checkpoint_seq.max(last_seq) + 1;
+    // 序号逼近 u64 上限时追加端自增会回绕到 0，下次加载就会判「不是严格递增」
+    // 而永久起不来；这里直接拒绝，不给回绕留余地。
+    let highest = checkpoint_seq.max(last_seq);
+    let next_seq = highest
+        .checked_add(1)
+        .filter(|seq| *seq <= u64::MAX / 2)
+        .ok_or_else(|| invalid_data(format!("agent 日志序号 {highest} 超出可用范围")))?;
     Ok(LoadedAgentTree {
         tree,
         next_seq,

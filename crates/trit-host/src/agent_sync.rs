@@ -705,6 +705,21 @@ fn download_artifact_file(
         )));
     }
     if expected == 0 {
+        // size 完全由对端声明：声明 0 就直接清零，会把共享目录里别的节点先前下载的
+        // 文件抹掉。必须先向远端确认真的空：200 空体，或 416 且总长声明为 0。
+        let chunk = fetch_remote_agent_artifact_from(endpoint, agent_id, &item.file.path, 0)?;
+        let confirmed_empty = chunk.bytes.is_empty()
+            && matches!(
+                (chunk.unsatisfiable, chunk.total),
+                (false, None | Some(0)) | (true, Some(0))
+            );
+        if !confirmed_empty {
+            return Err(AgentError::Provider(format!(
+                "产物 {:?} 声明为 0 字节，但远端返回了 {} 字节",
+                item.file.path,
+                chunk.bytes.len()
+            )));
+        }
         std::fs::write(&item.part, b"").map_err(|error| {
             AgentError::Provider(format!("创建空产物分片 {}：{error}", item.part.display()))
         })?;

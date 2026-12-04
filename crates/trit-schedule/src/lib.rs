@@ -39,6 +39,9 @@ use trit_core::value::Ternary;
 /// 单次输入的任务数上限，防止无界 JSON 直接吃光内存。
 pub const MAX_TASKS: usize = 1_000_000;
 
+/// 单次调度的 worker 线程上限：`--workers` 来自命令行，必须有界。
+pub const MAX_WORKERS: usize = 64;
+
 fn default_true() -> Ternary {
     Ternary::True
 }
@@ -278,8 +281,12 @@ pub fn schedule(tasks: &[Task], workers: usize) -> Result<Schedule, ScheduleErro
         }
     }
     if topological.len() != active_count {
+        let mut visited = vec![false; n];
+        for &position in &topological {
+            visited[position] = true;
+        }
         let mut remaining: Vec<&str> = (0..n)
-            .filter(|&position| deferred[position].is_none() && !topological.contains(&position))
+            .filter(|&position| deferred[position].is_none() && !visited[position])
             .map(|position| tasks[position].id.as_str())
             .collect();
         remaining.sort_unstable();

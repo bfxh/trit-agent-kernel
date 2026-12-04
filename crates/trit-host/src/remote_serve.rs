@@ -2092,6 +2092,7 @@ fn handle(
     };
     let mut ledger_owned = false;
     let mut ledger_lease: Option<String> = None;
+    let mut ledger_pending_ttl: Option<Duration> = None;
     if dedupe {
         if let Some(endpoint) = config.ledger.as_ref() {
             // 账本是跨机权威：先 claim，再执行；等待期内轮询完成响应与取消。
@@ -2106,14 +2107,15 @@ fn handle(
                         respond_aborted(&mut stream, &request)
                     };
                 }
-                match remote_ledger::claim(endpoint, &key) {
-                    Ok(Claim::New { lease }) => {
+                match remote_ledger::claim_with_ttl(endpoint, &key) {
+                    Ok((Claim::New { lease }, ttl)) => {
                         ledger_owned = true;
                         ledger_lease = Some(lease);
+                        ledger_pending_ttl = ttl;
                         break;
                     }
-                    Ok(Claim::Done(frame)) => return respond(&mut stream, 200, "OK", &frame),
-                    Ok(Claim::Pending) => {
+                    Ok((Claim::Done(frame), _)) => return respond(&mut stream, 200, "OK", &frame),
+                    Ok((Claim::Pending, _)) => {
                         if std::time::Instant::now() >= deadline {
                             return respond(&mut stream, 409, "Conflict", b"");
                         }
@@ -2135,14 +2137,26 @@ fn handle(
     let lease_lost = Arc::new(AtomicBool::new(false));
     let _heartbeat = if ledger_owned {
         match (config.ledger.as_ref(), ledger_lease.as_deref()) {
-            (Some(endpoint), Some(lease)) => start_ledger_heartbeat(
-                endpoint.clone(),
-                key.clone(),
-                lease.to_string(),
-                config.ledger_renew_interval,
-                token.clone(),
-                Arc::clone(&lease_lost),
-            ),
+            (Some(endpoint), Some(lease)) => {
+                // 续租间隔必须明显小于占位 TTL，否则占位过期被别的节点接管后本机要等
+                // 下一个心跳才发现。CLI 上的两个值分属不同进程，本地无从校验，只能
+                // 按账本在 /claim 回传的 TTL 自校正。
+                let renew_interval = match ledger_pending_ttl {
+                    Some(ttl) => config
+                        .ledger_renew_interval
+                        .min(ttl / 2)
+                        .max(Duration::from_millis(50)),
+                    None => config.ledger_renew_interval,
+                };
+                start_ledger_heartbeat(
+                    endpoint.clone(),
+                    key.clone(),
+                    lease.to_string(),
+                    renew_interval,
+                    token.clone(),
+                    Arc::clone(&lease_lost),
+                )
+            }
             _ => None,
         }
     } else {
@@ -2162,7 +2176,7 @@ fn handle(
         match config.mode {
             RemoteMode::Echo => (
                 DelegationStatus::Completed,
-                format!("remote echo {}@{}", request.task, request.epoch).into_bytes(),
+                format!("远端回显 {}@{}", request.task, request.epoch).into_bytes(),
                 0,
                 None,
                 None,
@@ -2170,9 +2184,9 @@ fn handle(
             ),
             RemoteMode::Fail => (
                 DelegationStatus::Failed {
-                    message: "remote echo configured to fail".into(),
+                    message: "远端回显被配置为失败".into(),
                 },
-                format!("remote echo {}@{}", request.task, request.epoch).into_bytes(),
+                format!("远端回显 {}@{}", request.task, request.epoch).into_bytes(),
                 0,
                 None,
                 None,

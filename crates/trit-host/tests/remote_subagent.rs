@@ -699,7 +699,7 @@ fn cache_byte_budget_evicts_the_oldest_response() {
         task: first.task.clone(),
         epoch: first.epoch,
         status: DelegationStatus::Completed,
-        content: format!("remote echo {}@{}", first.task, first.epoch).into_bytes(),
+        content: format!("远端回显 {}@{}", first.task, first.epoch).into_bytes(),
         tokens: 0,
         model: None,
         usage: None,

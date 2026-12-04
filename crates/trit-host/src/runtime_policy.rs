@@ -8,7 +8,7 @@ use std::sync::Arc;
 use trit_orch::{ObligationKind, RiskSignal};
 use trit_policy::{
     Certificate, DEFAULT_RISK_THRESHOLD_BP, FactKey, FactSet, ObligationSubject, Policy,
-    PolicyEffect, PolicyObligation, Trigger, evaluate, risk_obligations,
+    PolicyEffect, PolicyObligation, Trigger, all_defer_obligations, evaluate, risk_obligations,
 };
 
 use crate::permissions::{PermissionApprover, WriteClaim};
@@ -179,6 +179,19 @@ impl<T: ToolExecutor> ToolExecutor for PolicyTools<T> {
                 self.inner.execute(request)
             }
             PolicyEffect::Ask { reason } => {
+                // Ask（人工）与 Defer（程序义务）是正交维度：批准只解除人工闸，
+                // 不能免掉被 Ask 遮住的 defer 义务，否则点一次「批准」就绕过全部
+                // defer 义务，`drain_policy_obligations` 永远拿不到。
+                let shadowed = all_defer_obligations(&certificate.rules);
+                if !shadowed.is_empty() {
+                    for obligation in expand_path_obligations(&shadowed, &request.paths) {
+                        if !self.pending_obligations.contains(&obligation) {
+                            self.pending_obligations.push(obligation);
+                        }
+                    }
+                    self.record(certificate);
+                    return Ok(self.blocked(request, &format!("策略要求延后义务：{reason}")));
+                }
                 self.record(certificate);
                 let approved = match self.approver.as_mut() {
                     Some(approver) => approver.approve(request)?,

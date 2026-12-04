@@ -21,7 +21,12 @@ pub struct RuleEvaluation {
 ///
 /// `certificate_id` 是规范化 JSON 的 SHA-256；同一策略 + 同一事实 + 同一规则集
 /// 必须得到同一份字节。证书不记录时间，时间由 session 的 `seq` 提供。
+///
+/// 反序列化走 [`CertificateWire`]：载入后重算 id 并比对，不一致直接拒绝。
+/// 这挡不住「改了字段又重算 id」的篡改（没有签名），但能挡住「字段被改而 id
+/// 没重算」的不一致，例如从落盘证书里抹掉 `risk`。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "CertificateWire")]
 pub struct Certificate {
     pub schema: String,
     pub certificate_id: String,
@@ -106,6 +111,48 @@ impl Certificate {
                 obligations.iter().any(|obligation| obligation.kind == kind)
             }
             _ => false,
+        }
+    }
+}
+
+/// 反序列化镜像：字段与 [`Certificate`] 一一对应，载入后强制校验 `certificate_id`。
+#[derive(Debug, Clone, Deserialize)]
+struct CertificateWire {
+    schema: String,
+    certificate_id: String,
+    policy_hash: String,
+    trigger: Trigger,
+    facts: FactSet,
+    rules: Vec<RuleEvaluation>,
+    decision: PolicyEffect,
+    #[serde(default)]
+    warnings: Vec<String>,
+    #[serde(default)]
+    short_circuited_by: Option<String>,
+    #[serde(default)]
+    risk: Option<RiskSignal>,
+}
+
+impl TryFrom<CertificateWire> for Certificate {
+    type Error = String;
+
+    fn try_from(wire: CertificateWire) -> Result<Self, Self::Error> {
+        let certificate = Self {
+            schema: wire.schema,
+            certificate_id: wire.certificate_id,
+            policy_hash: wire.policy_hash,
+            trigger: wire.trigger,
+            facts: wire.facts,
+            rules: wire.rules,
+            decision: wire.decision,
+            warnings: wire.warnings,
+            short_circuited_by: wire.short_circuited_by,
+            risk: wire.risk,
+        };
+        if certificate.verify_id() {
+            Ok(certificate)
+        } else {
+            Err("certificate_id 与证书内容不一致：证书被改动过".to_owned())
         }
     }
 }

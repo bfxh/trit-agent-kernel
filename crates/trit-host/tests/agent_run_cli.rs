@@ -406,7 +406,7 @@ fn apply_rejects_batch_before_dispatch_when_remote_quota_is_smaller() {
     assert!(!output.status.success(), "配额不一致必须失败关闭");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("exceeds remote quota"),
+        stderr.contains("超出远端配额"),
         "应报配额错误，实际：{stderr}"
     );
     assert!(output.stdout.is_empty(), "配额失败时不得打印半份报告");
@@ -821,12 +821,12 @@ fn apply_results_dir_writes_result_and_content() {
     let agent_id = report["results"][0]["agent_id"].as_str().unwrap();
     let agent_dir = results.join(agent_id);
     let content = std::fs::read(agent_dir.join("content.bin")).unwrap();
-    assert_eq!(content, b"remote echo persisted-0001@5");
+    assert_eq!(content, "远端回显 persisted-0001@5".as_bytes());
     let result: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(agent_dir.join("result.json")).unwrap())
             .unwrap();
     assert_eq!(result["schema"], "trit.agent-result.v1");
     assert_eq!(result["task"], "persisted-0001");
     assert_eq!(result["agent_id"], agent_id);
-    assert_eq!(result["content_bytes"], 28);
+    assert_eq!(result["content_bytes"], content.len());
 }

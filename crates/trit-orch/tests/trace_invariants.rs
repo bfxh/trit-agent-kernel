@@ -61,28 +61,44 @@ fn clean_events() -> Vec<TraceEvent> {
     };
 
     vec![
-        recorder.claim(ClaimAction::Acquired, claim(), 100),
-        recorder.effect(attempt.clone(), Effect::Prepared, 100),
-        recorder.effect(attempt.clone(), Effect::Sending, 100),
-        recorder.effect(attempt.clone(), Effect::Sent, 100),
-        recorder.effect(attempt, Effect::Confirmed, 100),
-        recorder.receipt(ReceiptAction::Recorded, sent, 100),
-        recorder.receipt(ReceiptAction::Advanced, delivered, 100),
-        recorder.receipt(ReceiptAction::Advanced, read, 100),
-        recorder.receipt(ReceiptAction::Advanced, acted, 100),
-        recorder.handoff(handoff, 100),
-        recorder.judgment("j1", EvidenceVerdict::Proved, Vec::new(), 100),
-        recorder.finish(
-            true,
-            FinishCounts {
-                confirmed: 1,
-                refuted: 0,
-                undetermined: 0,
-                conflicts: 0,
-                in_doubt: 0,
-            },
-            100,
-        ),
+        recorder.claim(ClaimAction::Acquired, claim(), 100).unwrap(),
+        recorder
+            .effect(attempt.clone(), Effect::Prepared, 100)
+            .unwrap(),
+        recorder
+            .effect(attempt.clone(), Effect::Sending, 100)
+            .unwrap(),
+        recorder.effect(attempt.clone(), Effect::Sent, 100).unwrap(),
+        recorder.effect(attempt, Effect::Confirmed, 100).unwrap(),
+        recorder
+            .receipt(ReceiptAction::Recorded, sent, 100)
+            .unwrap(),
+        recorder
+            .receipt(ReceiptAction::Advanced, delivered, 100)
+            .unwrap(),
+        recorder
+            .receipt(ReceiptAction::Advanced, read, 100)
+            .unwrap(),
+        recorder
+            .receipt(ReceiptAction::Advanced, acted, 100)
+            .unwrap(),
+        recorder.handoff(handoff, 100).unwrap(),
+        recorder
+            .judgment("j1", EvidenceVerdict::Proved, Vec::new(), 100)
+            .unwrap(),
+        recorder
+            .finish(
+                true,
+                FinishCounts {
+                    confirmed: 1,
+                    refuted: 0,
+                    undetermined: 0,
+                    conflicts: 0,
+                    in_doubt: 0,
+                },
+                100,
+            )
+            .unwrap(),
     ]
 }
 
@@ -96,9 +112,15 @@ fn log_from(events: Vec<TraceEvent>) -> TraceLog {
 
 fn unknown_effects(recorder: &mut TraceRecorder, attempt: &Attempt) -> Vec<TraceEvent> {
     vec![
-        recorder.effect(attempt.clone(), Effect::Prepared, 100),
-        recorder.effect(attempt.clone(), Effect::Sending, 100),
-        recorder.effect(attempt.clone(), Effect::Unknown, 100),
+        recorder
+            .effect(attempt.clone(), Effect::Prepared, 100)
+            .unwrap(),
+        recorder
+            .effect(attempt.clone(), Effect::Sending, 100)
+            .unwrap(),
+        recorder
+            .effect(attempt.clone(), Effect::Unknown, 100)
+            .unwrap(),
     ]
 }
 
@@ -192,8 +214,12 @@ fn acted_without_read_is_caught() {
     acted.advance(ReceiptState::Read).unwrap();
     acted.advance(ReceiptState::Acted).unwrap();
     let log = log_from(vec![
-        recorder.receipt(ReceiptAction::Recorded, sent, 100),
-        recorder.receipt(ReceiptAction::Advanced, acted, 100),
+        recorder
+            .receipt(ReceiptAction::Recorded, sent, 100)
+            .unwrap(),
+        recorder
+            .receipt(ReceiptAction::Advanced, acted, 100)
+            .unwrap(),
     ]);
 
     let report = log.check_invariants();
@@ -207,15 +233,17 @@ fn acted_without_read_is_caught() {
 
 #[test]
 fn handoff_without_obligation_is_caught() {
-    let event = TraceRecorder::new("t1", 1).handoff(
-        HandoffRecord {
-            packet: packet(),
-            receiver_state_hash: "sha256:other".into(),
-            gate: Ternary::Unknown,
-            obligation: None,
-        },
-        100,
-    );
+    let event = TraceRecorder::new("t1", 1)
+        .handoff(
+            HandoffRecord {
+                packet: packet(),
+                receiver_state_hash: "sha256:other".into(),
+                gate: Ternary::Unknown,
+                obligation: None,
+            },
+            100,
+        )
+        .unwrap();
 
     let report = log_from(vec![event]).check_invariants();
     assert!(report.violations.iter().any(|violation| matches!(
@@ -241,7 +269,9 @@ fn missing_causation_is_caught() {
 #[test]
 fn unknown_judgment_without_obligation_is_caught() {
     let mut recorder = TraceRecorder::new("t1", 1);
-    let bad = recorder.judgment("j1", EvidenceVerdict::Neither, Vec::new(), 100);
+    let bad = recorder
+        .judgment("j1", EvidenceVerdict::Neither, Vec::new(), 100)
+        .unwrap();
     let report = log_from(vec![bad]).check_invariants();
     assert!(report.violations.iter().any(|violation| matches!(
         violation,
@@ -250,7 +280,9 @@ fn unknown_judgment_without_obligation_is_caught() {
 
     let measure = AdmissionObligation::new(ObligationKind::Measure, "j1", "dep", "补证");
     let mut recorder = TraceRecorder::new("t1", 1);
-    let good = recorder.judgment("j1", EvidenceVerdict::Neither, vec![measure], 100);
+    let good = recorder
+        .judgment("j1", EvidenceVerdict::Neither, vec![measure], 100)
+        .unwrap();
     assert!(log_from(vec![good]).check_invariants().is_clean());
 }
 
@@ -260,7 +292,9 @@ fn conflicted_judgment_without_adjudication_is_caught() {
     let adjudicate = AdmissionObligation::new(ObligationKind::Adjudicate, "j1", "dep", "裁决");
 
     let mut recorder = TraceRecorder::new("t1", 1);
-    let bad = recorder.judgment("j1", EvidenceVerdict::Conflicted, vec![measure], 100);
+    let bad = recorder
+        .judgment("j1", EvidenceVerdict::Conflicted, vec![measure], 100)
+        .unwrap();
     let report = log_from(vec![bad]).check_invariants();
     assert!(report.violations.iter().any(|violation| matches!(
         violation,
@@ -268,24 +302,28 @@ fn conflicted_judgment_without_adjudication_is_caught() {
     )));
 
     let mut recorder = TraceRecorder::new("t1", 1);
-    let good = recorder.judgment("j1", EvidenceVerdict::Conflicted, vec![adjudicate], 100);
+    let good = recorder
+        .judgment("j1", EvidenceVerdict::Conflicted, vec![adjudicate], 100)
+        .unwrap();
     assert!(log_from(vec![good]).check_invariants().is_clean());
 }
 
 #[test]
 fn confirmed_finish_with_undetermined_is_caught() {
     let mut recorder = TraceRecorder::new("t1", 1);
-    let bad = recorder.finish(
-        true,
-        FinishCounts {
-            confirmed: 1,
-            refuted: 0,
-            undetermined: 1,
-            conflicts: 0,
-            in_doubt: 0,
-        },
-        100,
-    );
+    let bad = recorder
+        .finish(
+            true,
+            FinishCounts {
+                confirmed: 1,
+                refuted: 0,
+                undetermined: 1,
+                conflicts: 0,
+                in_doubt: 0,
+            },
+            100,
+        )
+        .unwrap();
     let report = log_from(vec![bad]).check_invariants();
     assert!(report.violations.iter().any(|violation| matches!(
         violation,
@@ -293,31 +331,35 @@ fn confirmed_finish_with_undetermined_is_caught() {
     )));
 
     let mut recorder = TraceRecorder::new("t1", 1);
-    let good = recorder.finish(
-        true,
-        FinishCounts {
-            confirmed: 1,
-            refuted: 0,
-            undetermined: 0,
-            conflicts: 0,
-            in_doubt: 0,
-        },
-        100,
-    );
+    let good = recorder
+        .finish(
+            true,
+            FinishCounts {
+                confirmed: 1,
+                refuted: 0,
+                undetermined: 0,
+                conflicts: 0,
+                in_doubt: 0,
+            },
+            100,
+        )
+        .unwrap();
     assert!(log_from(vec![good]).check_invariants().is_clean());
 
     let mut recorder = TraceRecorder::new("t1", 1);
-    let refused = recorder.finish(
-        false,
-        FinishCounts {
-            confirmed: 0,
-            refuted: 0,
-            undetermined: 1,
-            conflicts: 0,
-            in_doubt: 0,
-        },
-        100,
-    );
+    let refused = recorder
+        .finish(
+            false,
+            FinishCounts {
+                confirmed: 0,
+                refuted: 0,
+                undetermined: 1,
+                conflicts: 0,
+                in_doubt: 0,
+            },
+            100,
+        )
+        .unwrap();
     assert!(
         log_from(vec![refused]).check_invariants().is_clean(),
         "拒绝报完成是诚实的"
@@ -338,13 +380,15 @@ fn confirmed_finish_without_payload_is_caught() {
 fn reconcile_payload_preserves_observed_from_and_to() {
     let attempt = attempt();
     let mut recorder = TraceRecorder::new("t1", 1);
-    let event = recorder.effect_reconciled(
-        attempt.clone(),
-        Reconcile::Present,
-        Effect::Unknown,
-        Effect::Confirmed,
-        100,
-    );
+    let event = recorder
+        .effect_reconciled(
+            attempt.clone(),
+            Reconcile::Present,
+            Effect::Unknown,
+            Effect::Confirmed,
+            100,
+        )
+        .unwrap();
     assert_eq!(event.kind, TraceEventKind::EffectReconciled);
     assert_eq!(event.correlation_id, "pay");
     let Some(TracePayload::EffectReconciled {
@@ -367,7 +411,11 @@ fn confirmed_after_unknown_requires_present_reconcile() {
     let attempt = attempt();
     let mut recorder = TraceRecorder::new("t1", 1);
     let mut missing = unknown_effects(&mut recorder, &attempt);
-    missing.push(recorder.effect(attempt.clone(), Effect::Confirmed, 100));
+    missing.push(
+        recorder
+            .effect(attempt.clone(), Effect::Confirmed, 100)
+            .unwrap(),
+    );
     let report = log_from(missing).check_invariants();
     assert!(
         report
@@ -378,14 +426,22 @@ fn confirmed_after_unknown_requires_present_reconcile() {
 
     let mut recorder = TraceRecorder::new("t1", 1);
     let mut reconciled = unknown_effects(&mut recorder, &attempt);
-    reconciled.push(recorder.effect_reconciled(
-        attempt.clone(),
-        Reconcile::Present,
-        Effect::Unknown,
-        Effect::Confirmed,
-        100,
-    ));
-    reconciled.push(recorder.effect(attempt.clone(), Effect::Confirmed, 100));
+    reconciled.push(
+        recorder
+            .effect_reconciled(
+                attempt.clone(),
+                Reconcile::Present,
+                Effect::Unknown,
+                Effect::Confirmed,
+                100,
+            )
+            .unwrap(),
+    );
+    reconciled.push(
+        recorder
+            .effect(attempt.clone(), Effect::Confirmed, 100)
+            .unwrap(),
+    );
     assert!(log_from(reconciled).check_invariants().is_clean());
 }
 
@@ -394,7 +450,11 @@ fn refuted_after_unknown_requires_absent_reconcile() {
     let attempt = attempt();
     let mut recorder = TraceRecorder::new("t1", 1);
     let mut missing = unknown_effects(&mut recorder, &attempt);
-    missing.push(recorder.effect(attempt.clone(), Effect::Refuted, 100));
+    missing.push(
+        recorder
+            .effect(attempt.clone(), Effect::Refuted, 100)
+            .unwrap(),
+    );
     let report = log_from(missing).check_invariants();
     assert!(
         report
@@ -405,14 +465,22 @@ fn refuted_after_unknown_requires_absent_reconcile() {
 
     let mut recorder = TraceRecorder::new("t1", 1);
     let mut reconciled = unknown_effects(&mut recorder, &attempt);
-    reconciled.push(recorder.effect_reconciled(
-        attempt.clone(),
-        Reconcile::Absent,
-        Effect::Unknown,
-        Effect::Refuted,
-        100,
-    ));
-    reconciled.push(recorder.effect(attempt.clone(), Effect::Refuted, 100));
+    reconciled.push(
+        recorder
+            .effect_reconciled(
+                attempt.clone(),
+                Reconcile::Absent,
+                Effect::Unknown,
+                Effect::Refuted,
+                100,
+            )
+            .unwrap(),
+    );
+    reconciled.push(
+        recorder
+            .effect(attempt.clone(), Effect::Refuted, 100)
+            .unwrap(),
+    );
     assert!(log_from(reconciled).check_invariants().is_clean());
 }
 
@@ -421,14 +489,22 @@ fn reconcile_record_must_match_from_and_observed() {
     let attempt = attempt();
     let mut recorder = TraceRecorder::new("t1", 1);
     let mut events = unknown_effects(&mut recorder, &attempt);
-    events.push(recorder.effect_reconciled(
-        attempt.clone(),
-        Reconcile::Present,
-        Effect::Sent,
-        Effect::Confirmed,
-        100,
-    ));
-    events.push(recorder.effect(attempt.clone(), Effect::Confirmed, 100));
+    events.push(
+        recorder
+            .effect_reconciled(
+                attempt.clone(),
+                Reconcile::Present,
+                Effect::Sent,
+                Effect::Confirmed,
+                100,
+            )
+            .unwrap(),
+    );
+    events.push(
+        recorder
+            .effect(attempt.clone(), Effect::Confirmed, 100)
+            .unwrap(),
+    );
 
     let report = log_from(events).check_invariants();
     assert!(

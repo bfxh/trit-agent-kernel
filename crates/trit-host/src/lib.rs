@@ -1064,9 +1064,9 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                     ledger.mark_sending(&attempt, 1)?;
                     match resume.outcomes.get(&request.call_id) {
                         Some(outcome) if !outcome.in_doubt => {
-                            ledger.record_result(&attempt, outcome.passed)?;
+                            ledger.record_result(&attempt, attempt.fence, outcome.passed)?;
                         }
-                        _ => ledger.mark_unknown(&attempt)?,
+                        _ => ledger.mark_unknown(&attempt, attempt.fence)?,
                     }
                 }
             }
@@ -1417,7 +1417,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                         )?;
                         self.context_projection.append(step, &outcome);
                         if let Some(Some(attempt)) = prepared_attempts.get(index) {
-                            ledger.mark_unknown(attempt)?;
+                            ledger.mark_unknown(attempt, attempt.fence)?;
                         }
                     }
                 }
@@ -1514,9 +1514,9 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                 }
                 if let Some(attempt) = attempt {
                     if outcome.in_doubt {
-                        ledger.mark_unknown(&attempt)?;
+                        ledger.mark_unknown(&attempt, attempt.fence)?;
                     } else {
-                        ledger.record_result(&attempt, outcome.passed)?;
+                        ledger.record_result(&attempt, attempt.fence, outcome.passed)?;
                     }
                 }
                 self.log(

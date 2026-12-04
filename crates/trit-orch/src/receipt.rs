@@ -53,6 +53,15 @@ pub enum ReceiptFailure {
     Expired,
 }
 
+impl ReceiptFailure {
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Rejected => "rejected",
+            Self::Expired => "expired",
+        }
+    }
+}
+
 /// 一条回执。`failure` 与四态互斥：失败后 `state` 保留最后到达的位置，便于审计。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryReceipt {
@@ -152,12 +161,90 @@ impl DeliveryReceipt {
     pub fn is_failed(&self) -> bool {
         self.failure.is_some()
     }
+
+    /// 复核 `state`/`failure`/`reason` 组合是否是 `advance`/`reject`/`expire`
+    /// 真能走出来的形态。反序列化路径必须过这一关，否则一份伪造的回执表可以
+    /// 直接声明 `Acted`，让「交接已完成」凭空成立。
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.id.trim().is_empty() {
+            return Err(Error::ReceiptIdBlank);
+        }
+        if self.idempotency_key.trim().is_empty() {
+            return Err(Error::ReceiptKeyBlank);
+        }
+        let key = self.idempotency_key.clone();
+        match (self.state, self.failure) {
+            // `advance` 在有 failure 时拒绝推进，`reject`/`expire` 在 Acted 时拒绝：
+            // 「已执行且失败」这两条路径都走不出来。
+            (ReceiptState::Acted, Some(failure)) => Err(Error::ReceiptInconsistent {
+                key,
+                message: format!("state=acted 不能同时带 failure={}", failure.kind()),
+            }),
+            (_, Some(ReceiptFailure::Rejected)) => {
+                if self.reason.as_deref().unwrap_or("").trim().is_empty() {
+                    return Err(Error::ReceiptReasonBlank);
+                }
+                Ok(())
+            }
+            (_, Some(ReceiptFailure::Expired)) => {
+                if self.reason.is_some() {
+                    return Err(Error::ReceiptInconsistent {
+                        key,
+                        message: "failure=expired 不能带 reason".to_owned(),
+                    });
+                }
+                Ok(())
+            }
+            (_, None) => {
+                if self.reason.is_some() {
+                    return Err(Error::ReceiptInconsistent {
+                        key,
+                        message: "没有 failure 的回执不能带 reason".to_owned(),
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// 按 idempotency key 去重的回执表。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "ReceiptLedgerWire")]
 pub struct ReceiptLedger {
     receipts: BTreeMap<String, DeliveryReceipt>,
+}
+
+/// 反序列化用的镜像：先按原结构收下，再逐条复核组合是否合法。
+#[derive(Debug, Deserialize)]
+struct ReceiptLedgerWire {
+    #[serde(default)]
+    receipts: BTreeMap<String, DeliveryReceipt>,
+}
+
+impl TryFrom<ReceiptLedgerWire> for ReceiptLedger {
+    type Error = Error;
+
+    fn try_from(wire: ReceiptLedgerWire) -> Result<Self, Error> {
+        if wire.receipts.len() > MAX_RECEIPTS {
+            return Err(Error::ReceiptLimit { max: MAX_RECEIPTS });
+        }
+        for (key, receipt) in &wire.receipts {
+            receipt.validate()?;
+            if key != &receipt.idempotency_key {
+                return Err(Error::ReceiptInconsistent {
+                    key: key.clone(),
+                    message: format!(
+                        "表键与回执的 idempotency_key 不一致：{}",
+                        receipt.idempotency_key
+                    ),
+                });
+            }
+        }
+        Ok(Self {
+            receipts: wire.receipts,
+        })
+    }
 }
 
 impl ReceiptLedger {

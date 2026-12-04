@@ -288,3 +288,117 @@ fn language_policy_machine_gate_flags_english_only_documents() {
         serde_json::from_slice(&green.stdout).expect("绿也必须输出 JSON");
     assert_eq!(report["ok"], true, "补中文后应转绿：{report}");
 }
+
+/// 扫描必须是 token 级：尾随注释与跨行字符串以前整条看不见。
+#[test]
+fn language_policy_scanner_sees_trailing_comments_and_multiline_strings() {
+    let root = trit_test_support::TempDir::new("token-scan").unwrap();
+    std::fs::create_dir_all(root.join("crates")).unwrap();
+    std::fs::write(root.join("README.md"), "这份说明是中文的。\n").unwrap();
+    std::fs::write(
+        root.join("crates/x.rs"),
+        "fn main() {\n    let a = 1; // 尾随注释要算进来\n    let b = \"跨行字符串\nsecond line of the literal\";\n}\n",
+    )
+    .unwrap();
+    let baseline = run_language_gate(root.path(), &["--update"]);
+    assert!(
+        baseline.status.success(),
+        "夹具应能建基线：{}",
+        String::from_utf8_lossy(&baseline.stdout)
+    );
+
+    let checked = run_language_gate(root.path(), &["--check", "--json"]);
+    let report: serde_json::Value =
+        serde_json::from_slice(&checked.stdout).expect("门必须输出 JSON");
+    assert_eq!(report["ok"], true, "夹具本身必须绿：{report}");
+    assert_eq!(
+        report["counts"]["code_comments"]["zh"], 1,
+        "尾随注释没被扫到：{report}"
+    );
+    assert_eq!(
+        report["counts"]["code_strings"]["en"], 1,
+        "跨行字符串没被扫到：{report}"
+    );
+}
+
+fn git(root: &std::path::Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap_or_else(|error| panic!("跑不了 git：{error}"));
+    assert!(
+        output.status.success(),
+        "git {args:?} 失败：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// 反证：把基线手工放宽（英文调大、文件数调大）后，跟主干基线一比必须判红；
+/// 还原成紧基线后转绿。基线是同 PR 里的文件，只跟它自己比永远绿。
+#[test]
+fn language_policy_baseline_may_only_tighten() {
+    let root = trit_test_support::TempDir::new("baseline-ratchet").unwrap();
+    std::fs::create_dir_all(root.join("crates")).unwrap();
+    std::fs::write(root.join("README.md"), "这份说明是中文的。\n").unwrap();
+    std::fs::write(root.join("crates/x.rs"), "// 中文注释\nfn main() {}\n").unwrap();
+    let baseline = run_language_gate(root.path(), &["--update"]);
+    assert!(
+        baseline.status.success(),
+        "夹具应能建基线：{}",
+        String::from_utf8_lossy(&baseline.stdout)
+    );
+    let baseline_path = root.join("docs/language-policy-baseline.json");
+    let tight = std::fs::read_to_string(&baseline_path).unwrap();
+
+    git(root.path(), &["init", "--quiet"]);
+    git(root.path(), &["add", "-A"]);
+    git(
+        root.path(),
+        &[
+            "-c",
+            "user.name=语言门夹具",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "夹具",
+        ],
+    );
+    git(
+        root.path(),
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+
+    let mut loosened: serde_json::Value = serde_json::from_str(&tight).unwrap();
+    loosened["counts"]["code_strings"]["en"] = serde_json::json!(5);
+    loosened["files"] = serde_json::json!(999);
+    std::fs::write(&baseline_path, serde_json::to_string(&loosened).unwrap()).unwrap();
+
+    let red = run_language_gate(
+        root.path(),
+        &["--check", "--json", "--compare-ref", "origin/main"],
+    );
+    assert!(!red.status.success(), "手工放宽基线必须判红");
+    let report: serde_json::Value = serde_json::from_slice(&red.stdout).expect("红也必须输出 JSON");
+    let problems = report["problems"].as_array().expect("problems 必须是数组");
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.as_str().unwrap_or("").contains("基线")),
+        "红的原因必须点名是基线被放宽：{report}"
+    );
+
+    std::fs::write(&baseline_path, &tight).unwrap();
+    let green = run_language_gate(
+        root.path(),
+        &["--check", "--json", "--compare-ref", "origin/main"],
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&green.stdout).expect("绿也必须输出 JSON");
+    assert_eq!(report["ok"], true, "还原紧基线后应转绿：{report}");
+}

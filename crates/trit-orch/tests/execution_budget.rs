@@ -210,7 +210,7 @@ fn dispatch_with_budget_releases_reservations_when_dispatch_fails() {
     );
 
     let mut ledger = Ledger::new();
-    ledger.prepare("t", 0, "a", 1).unwrap();
+    ledger.prepare("a", 0, "a", 1).unwrap();
     let (attempts, reservations) =
         dispatch_with_execution_budget(&selection, &tasks, &ledger, &mut book).unwrap();
     assert_eq!(attempts.len(), 1);

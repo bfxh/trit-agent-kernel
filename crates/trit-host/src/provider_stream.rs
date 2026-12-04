@@ -5,11 +5,11 @@
 //! `OpenAiProvider::complete_stream` 也必须显式调用才会走到这里。
 
 use std::collections::BTreeMap;
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 
 use serde_json::{Value, json};
 
-use crate::openai::{non_empty, parse_message};
+use crate::openai::{accumulate_bounded, non_empty, parse_message};
 use crate::{AgentError, PrefixSignal, Provider, ProviderRequest, ProviderResponse, ToolSpec};
 use trit_reasonix::HostUsage;
 
@@ -34,7 +34,9 @@ where
     let mut line = String::new();
     loop {
         line.clear();
-        let read = reader
+        // 先限流再读：read_line 会在判上限之前把整条无换行的超长行全部分配出来。
+        let read = (&mut reader)
+            .take(MAX_SSE_LINE_BYTES as u64 + 1)
             .read_line(&mut line)
             .map_err(|error| AgentError::Provider(format!("read SSE: {error}")))?;
         if read == 0 {
@@ -182,6 +184,10 @@ impl OpenAiStreamAssembler {
         if let Some(error) = value.get("error") {
             return Err(AgentError::Provider(format!("stream error: {error}")));
         }
+        // [DONE] 之后的 chunk 不再累积：否则流尾的残缺增量会被 finish() 当成完整调用执行。
+        if self.saw_done {
+            return Ok(Vec::new());
+        }
         self.chunks = self.chunks.saturating_add(1);
         let mut events = Vec::new();
         let choice = value
@@ -192,7 +198,7 @@ impl OpenAiStreamAssembler {
             if let Some(content) = delta.get("content").and_then(Value::as_str)
                 && !content.is_empty()
             {
-                self.text.push_str(content);
+                accumulate_bounded(&mut self.text, content, "文本")?;
                 events.push(ProviderStreamEvent::TextDelta(content.to_owned()));
             }
             if let Some(reasoning) = delta
@@ -201,7 +207,7 @@ impl OpenAiStreamAssembler {
                 .and_then(Value::as_str)
                 && !reasoning.is_empty()
             {
-                self.reasoning.push_str(reasoning);
+                accumulate_bounded(&mut self.reasoning, reasoning, "推理")?;
                 events.push(ProviderStreamEvent::ReasoningDelta(reasoning.to_owned()));
             }
             if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
@@ -278,7 +284,7 @@ impl OpenAiStreamAssembler {
             }
         }
         if let Some(arguments) = &arguments {
-            pending.arguments.push_str(arguments);
+            accumulate_bounded(&mut pending.arguments, arguments, "工具参数")?;
         }
         Ok(vec![ProviderStreamEvent::ToolCallDelta {
             index,
@@ -304,11 +310,6 @@ impl OpenAiStreamAssembler {
                     "stream tool call {index} missing name"
                 )));
             }
-            let id = if pending.id.is_empty() {
-                format!("call-{index}")
-            } else {
-                pending.id
-            };
             let arguments = if pending.arguments.trim().is_empty() {
                 Value::Null
             } else {
@@ -317,7 +318,8 @@ impl OpenAiStreamAssembler {
                 })?
             };
             calls.push(json!({
-                "id": id,
+                // 缺省 id 留空，交给 parse_message 统一分配：自己编的 `call-N` 会和模型显式 id 撞名。
+                "id": pending.id,
                 "function": {"name": pending.name, "arguments": arguments}
             }));
         }

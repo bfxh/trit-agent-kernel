@@ -561,9 +561,14 @@ fn inject_sampling_context(features: &McpFeatures, params: &mut serde_json::Valu
     }
 
     let mut reads: Vec<(usize, usize, String, Arc<McpClient>)> = Vec::new();
-    for (entry_index, entry) in entries.iter().enumerate() {
+    'collect: for (entry_index, entry) in entries.iter().enumerate() {
         if let Some(client) = entry.client.as_ref() {
             for (resource_index, resource) in entry.snapshot.resources.iter().enumerate() {
+                // 每个预取都可能卡满一个 RPC 超时；资源数不设闸时单次 sampling 请求
+                // 就能把 dispatcher 钉住 (资源数 / 并发) × 超时。
+                if reads.len() >= MAX_CONTEXT_RESOURCE_READS {
+                    break 'collect;
+                }
                 reads.push((
                     entry_index,
                     resource_index,
@@ -767,6 +772,11 @@ pub enum SupervisorError {
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 /// 单条 MCP JSON-RPC 行的字节上限；超过即视为协议违约并断开连接。
 const MAX_MCP_LINE_BYTES: usize = 8 * 1024 * 1024;
+/// 待处理的服务端请求队列上限；dispatcher 是单线程，队列无界时一个慢请求就能让
+/// reader 线程把内存吃光。满了按协议违约断开连接。
+const MAX_PENDING_SERVER_REQUESTS: usize = 64;
+/// 一次 sampling 预取的资源数上限；每个请求都可能卡满一个 RPC 超时。
+const MAX_CONTEXT_RESOURCE_READS: usize = 32;
 const MCP_SUPPORTED_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 
 #[cfg(unix)]
@@ -1146,7 +1156,8 @@ impl McpConnection {
         })?;
         let stdin = StdinWriter::spawn(stdin);
         let client = Arc::new(McpClient::new(spec.name.clone(), stdin.clone()));
-        let (request_sender, requests) = mpsc::channel::<serde_json::Value>();
+        let (request_sender, requests) =
+            mpsc::sync_channel::<serde_json::Value>(MAX_PENDING_SERVER_REQUESTS);
         let reader_notifications = Arc::clone(&notifications);
         let reader_client = Arc::clone(&client);
         std::thread::spawn(move || {
@@ -1178,7 +1189,9 @@ impl McpConnection {
                 };
                 if let Some(method) = value.get("method").and_then(serde_json::Value::as_str) {
                     if value.get("id").is_some() {
-                        if request_sender.send(value).is_err() {
+                        // 有界队列：dispatcher 被单个慢请求钉住时不能无界堆积服务端请求，
+                        // 队列满（或 dispatcher 已退出）即按协议违约断开，让 supervisor 走重连。
+                        if request_sender.try_send(value).is_err() {
                             break;
                         }
                     } else {
@@ -1909,7 +1922,11 @@ pub type GatewaySupervisor = ProcessSupervisor;
 pub struct SupervisorLoop {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    done: Option<Receiver<()>>,
 }
+
+/// `stop()` 等后台线程退出的上限；超过就放弃 join，关闭路径不无限挂死。
+const SUPERVISOR_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl SupervisorLoop {
     pub fn spawn_process(supervisor: Arc<Mutex<ProcessSupervisor>>, interval: Duration) -> Self {
@@ -1950,21 +1967,34 @@ impl SupervisorLoop {
     fn spawn(interval: Duration, mut tick: impl FnMut() + Send + 'static) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let (done_sender, done) = mpsc::channel();
         let handle = std::thread::spawn(move || {
             while !thread_stop.load(Ordering::Relaxed) {
                 tick();
+                if thread_stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 std::thread::sleep(interval);
             }
+            let _ = done_sender.send(());
         });
         Self {
             stop,
             handle: Some(handle),
+            done: Some(done),
         }
     }
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
+        // 不无限等 join：tick 可能正卡在持锁的 RPC / 退避 / 子进程终止里，
+        // 关闭路径必须能按时返回；线程没退出就留给进程退出回收。
+        if let Some(done) = self.done.take() {
+            let _ = done.recv_timeout(SUPERVISOR_STOP_TIMEOUT);
+        }
+        if let Some(handle) = self.handle.take()
+            && handle.is_finished()
+        {
             let _ = handle.join();
         }
     }

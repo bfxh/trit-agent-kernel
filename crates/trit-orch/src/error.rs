@@ -249,6 +249,18 @@ pub enum Error {
     FlipWindowZero,
     #[error("risk model min_samples must be positive")]
     RiskMinSamplesZero,
+    #[error("认领 {id} 的 fencing {fencing} 超过持久化的 next_fencing {next_fencing}")]
+    ClaimFenceAhead {
+        id: String,
+        fencing: u64,
+        next_fencing: u64,
+    },
+    #[error("轨迹序号 {seq} 已到 u64 上限，无法继续录制")]
+    TraceSeqOverflow { seq: u64 },
+    #[error("回执 {key} 的状态组合不合法：{message}")]
+    ReceiptInconsistent { key: String, message: String },
+    #[error("世界模型配置非法：{message}")]
+    WorldModelConfig { message: String },
     #[error("task brief for {task} is incomplete: {reason}")]
     BriefIncomplete { task: String, reason: String },
     #[error("repo scope rejected: {reason}")]
@@ -387,6 +399,10 @@ impl Error {
             Error::LearnWindowMismatch { .. } => "learn_window_mismatch",
             Error::FlipWindowZero => "flip_window_zero",
             Error::RiskMinSamplesZero => "risk_min_samples_zero",
+            Error::ClaimFenceAhead { .. } => "claim_fence_ahead",
+            Error::TraceSeqOverflow { .. } => "trace_seq_overflow",
+            Error::ReceiptInconsistent { .. } => "receipt_inconsistent",
+            Error::WorldModelConfig { .. } => "world_model_config",
             Error::BriefIncomplete { .. } => "brief_incomplete",
             Error::RepoScopeRejected { .. } => "repo_scope_rejected",
             Error::AlignmentScaffold { .. } => "alignment_scaffold_rejected",

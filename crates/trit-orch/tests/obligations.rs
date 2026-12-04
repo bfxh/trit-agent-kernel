@@ -177,15 +177,17 @@ fn ledger_in(state: Effect) -> Ledger {
         }
         Effect::Unknown => {
             ledger.mark_sending(&attempt, 1).unwrap();
-            ledger.mark_unknown(&attempt).unwrap();
+            ledger.mark_unknown(&attempt, attempt.fence).unwrap();
         }
         Effect::Confirmed => {
             ledger.mark_sending(&attempt, 1).unwrap();
-            ledger.record_result(&attempt, true).unwrap();
+            ledger.record_result(&attempt, attempt.fence, true).unwrap();
         }
         Effect::Refuted => {
             ledger.mark_sending(&attempt, 1).unwrap();
-            ledger.record_result(&attempt, false).unwrap();
+            ledger
+                .record_result(&attempt, attempt.fence, false)
+                .unwrap();
         }
     }
     ledger

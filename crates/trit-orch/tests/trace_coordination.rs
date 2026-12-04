@@ -64,9 +64,15 @@ fn recorder_emits_claim_and_receipt_events() {
     read.advance(ReceiptState::Read).unwrap();
 
     let mut recorder = TraceRecorder::new("t1", 1);
-    let claim_event = recorder.claim(ClaimAction::Acquired, claim.clone(), 100);
-    let sent_event = recorder.receipt(ReceiptAction::Recorded, sent.clone(), 101);
-    let read_event = recorder.receipt(ReceiptAction::Advanced, read.clone(), 102);
+    let claim_event = recorder
+        .claim(ClaimAction::Acquired, claim.clone(), 100)
+        .unwrap();
+    let sent_event = recorder
+        .receipt(ReceiptAction::Recorded, sent.clone(), 101)
+        .unwrap();
+    let read_event = recorder
+        .receipt(ReceiptAction::Advanced, read.clone(), 102)
+        .unwrap();
 
     assert_eq!(claim_event.kind, TraceEventKind::ClaimAcquired);
     assert_eq!(claim_event.correlation_id, claim.id);
@@ -121,10 +127,11 @@ fn recorder_emits_handoff_compaction_and_obligation_events() {
     let admission = AdmissionObligation::new(ObligationKind::Measure, "a", "dep", "补证");
 
     let mut recorder = TraceRecorder::new("t1", 1);
-    let handoff_event = recorder.handoff(handoff.clone(), 100);
-    let compaction_event = recorder.compaction(decision.clone(), 101);
-    let obligation_event =
-        recorder.obligation(ObligationOutcome::Scheduled, admission.clone(), 102);
+    let handoff_event = recorder.handoff(handoff.clone(), 100).unwrap();
+    let compaction_event = recorder.compaction(decision.clone(), 101).unwrap();
+    let obligation_event = recorder
+        .obligation(ObligationOutcome::Scheduled, admission.clone(), 102)
+        .unwrap();
 
     assert_eq!(handoff_event.kind, TraceEventKind::HandoffGated);
     assert_eq!(handoff_event.correlation_id, packet.id);
@@ -154,7 +161,9 @@ fn recorder_emits_effect_transitions() {
     ledger.mark_sending(&attempt, 1).unwrap();
 
     let mut recorder = TraceRecorder::new("t1", 1);
-    let event = recorder.effect(attempt.clone(), Effect::Sending, 100);
+    let event = recorder
+        .effect(attempt.clone(), Effect::Sending, 100)
+        .unwrap();
     assert_eq!(event.kind, TraceEventKind::EffectSending);
     assert_eq!(event.correlation_id, "pay");
 
@@ -178,9 +187,11 @@ fn coordination_events_roundtrip_through_event_store() {
     let mut ledger = Ledger::new();
     let attempt = ledger.prepare("pay", 0, "pay", 1).unwrap();
     let mut recorder = TraceRecorder::new("t1", 1);
-    let first = recorder.claim(ClaimAction::Renewed, claim, 100);
-    let second = recorder.obligation(ObligationOutcome::Fulfilled, admission, 101);
-    let third = recorder.effect(attempt, Effect::Prepared, 102);
+    let first = recorder.claim(ClaimAction::Renewed, claim, 100).unwrap();
+    let second = recorder
+        .obligation(ObligationOutcome::Fulfilled, admission, 101)
+        .unwrap();
+    let third = recorder.effect(attempt, Effect::Prepared, 102).unwrap();
     store.append(&first).unwrap();
     store.append(&second).unwrap();
     store.append(&third).unwrap();
