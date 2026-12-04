@@ -79,7 +79,7 @@ RUSTC_WRAPPER= cargo test --workspace --quiet
 
 ## 6. 并发时序 flaky 登记（2026-12-04 实测）
 
-> 口径：这三条**没有**被 `#[ignore]`、也没有进隔离台账 —— 它们照样跑、照样偶发红。
+> 口径：这四条**没有**被 `#[ignore]`、也没有进隔离台账 —— 它们照样跑、照样偶发红。
 > 记在这里是为了"重跑转绿"必须留痕，不是给它们发通行证。
 > owner = 仓库维护者（`bfxh`）；到期日 **2026-12-18**。到期要么定位根因修掉，要么复验后改期并写清为什么还要留。
 
@@ -88,12 +88,15 @@ RUSTC_WRAPPER= cargo test --workspace --quiet
 | `supervisor_loop_restarts_without_explicit_ensure` | `crates/trit-host/src/supervisor.rs:3573` | 断言 `restarts() >= 1` 挂 | `cargo test -p trit-host --lib`（并发）对比 `-- --test-threads=1` | 隔离 5/5 过；单线程全量 469/469 过；并发全量两轮 1 过 1 挂 ⇒ 时序竞争，非逻辑错 |
 | `oversized_response_is_failed` | `crates/trit-host/tests/remote_subagent.rs:352` | 期望 `Failed { message ~ "exceeds" }`，实得 `Aborted` | `cargo test -p trit-host --test remote_subagent` | `main` 的 `test (windows-latest, stable)` 上出现过；同一提交三平台仅 windows 红 |
 | `pending_lease_survives_restart_and_expires` | `crates/trit-host/tests/remote_ledger.rs:734` | lease 过期时序 | `cargo test -p trit-host --test remote_ledger` | PR #125 的 windows 红，重跑（`run_attempt=2`）转绿 |
+| `stale_completion_is_aborted_instead_of_returned` | `crates/trit-host/tests/remote_ledger.rs:1094` | `panic!("unexpected completion before takeover")` | `cargo test -p trit-host --test remote_ledger` | #120 的 `test (macos-latest, stable)` 红、同提交另一轮绿；测试把 TTL 写死 50 ms / 睡眠 300 ms / 接管 200 ms，runner 满载时时钟漂移 |
+
 
 ### 为什么判成 flake 而不是放过
 
 近 15 次红 CI 里 `test (windows-latest, stable)` 失败 14 次，分两类：
 
 - **仅 windows 红**（4 次，含 `main` 上两次）→ 时序 flake，按上表登记；
+- **仅 macOS 红、同提交另一轮绿**（1 次，`stale_completion_is_aborted_instead_of_returned`）→ 同一类；
 - **三平台同红**（10 次）→ 真坏（clippy / 编译），不许按 flake 处理。
 
 复算入口：`python D:/KF/_tooling/scripts/flake_ledger.py --repo bfxh/trit-agent-kernel`
