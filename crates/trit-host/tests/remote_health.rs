@@ -5,6 +5,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -79,17 +80,26 @@ fn node(id: &str, url: String) -> RemoteNode {
 }
 
 /// 只接受一次请求、延迟后回 200 的 `/health` 服务端；用于测并行探测。
-fn delayed_health_server(delay: Duration) -> (String, JoinHandle<()>) {
+/// 假健康节点：收到请求后挂 `delay` 再回 200，并把这段等待计进"在飞"，顺手记下同时在飞的峰值。
+/// 峰值是"并发真的发生了"的服务端证据，比拿墙钟余量去猜可靠得多。
+fn delayed_health_server(
+    delay: Duration,
+    in_flight: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+) -> (String, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let handle = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut request = [0u8; 1024];
         let _ = stream.read(&mut request);
+        let seen = in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+        peak.fetch_max(seen, Ordering::AcqRel);
         std::thread::sleep(delay);
         let _ =
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         let _ = stream.flush();
+        in_flight.fetch_sub(1, Ordering::AcqRel);
     });
     (base, handle)
 }
@@ -297,9 +307,14 @@ fn flusher_does_not_revert_a_newer_external_readmit() {
 fn monitor_probes_isolated_nodes_with_bounded_concurrency() {
     let dir = temp_dir("probe-concurrency");
     let health = dir.join("health.json");
-    let delay = Duration::from_millis(250);
-    let servers: Vec<(String, JoinHandle<()>)> =
-        (0..4).map(|_| delayed_health_server(delay)).collect();
+    // 600ms：串行需要 4×600=2400ms，并发只需一个窗口；峰值要凑满 4，四个探针得落在同一个
+    // 600ms 窗口里——线程启动与建连是亚毫秒级，余量差三个数量级，慢机器也不会误判。
+    let delay = Duration::from_millis(600);
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let servers: Vec<(String, JoinHandle<()>)> = (0..4)
+        .map(|_| delayed_health_server(delay, Arc::clone(&in_flight), Arc::clone(&peak)))
+        .collect();
     let nodes: Vec<RemoteNode> = servers
         .iter()
         .enumerate()
@@ -325,9 +340,23 @@ fn monitor_probes_isolated_nodes_with_bounded_concurrency() {
         ["n0", "n1", "n2", "n3"],
         "并发探测的事件仍按节点 id 升序"
     );
+    assert_eq!(
+        peak.load(Ordering::Acquire),
+        nodes.len(),
+        "并发度给了 {}，服务端实测同时在飞的探测只有 {} 个",
+        nodes.len(),
+        peak.load(Ordering::Acquire)
+    );
+    assert_eq!(
+        in_flight.load(Ordering::Acquire),
+        0,
+        "探测结束后不该留下挂在飞计数"
+    );
     assert!(
-        elapsed < Duration::from_millis(700),
-        "4 个 250ms 探测串行需 1s；并发应明显更快，实际 {elapsed:?}"
+        elapsed < delay * 2,
+        "4 个 {:?} 探测串行需 {:?}；并发应明显更快，实际 {elapsed:?}",
+        delay,
+        delay * 4
     );
     for (_, handle) in servers {
         handle.join().unwrap();
