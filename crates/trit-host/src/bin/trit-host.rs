@@ -4830,7 +4830,9 @@ fn run_remote_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
 }
 
 /// 技能白名单接到工具执行器外层；名单为空表示技能没有收缩工具面。
-/// 顺序与 `ToolPolicy` 保持一致：hook 在外，白名单其次，只读在最内。
+/// 本函数内部的装箱顺序与 `ToolPolicy` 相反：只读在本函数最外、白名单其次、hook 最内，
+/// 所以被白名单挡掉的调用不会进 hook（调用方的写守卫再套在更外层）。planner 侧反过来，
+/// hook 在最外，因为它还要审计被拒的写尝试。
 fn restrict_tools(
     tools: Box<dyn ToolExecutor>,
     names: &[String],
