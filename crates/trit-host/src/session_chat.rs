@@ -697,7 +697,7 @@ mod tests {
 
     #[test]
     fn provider_500_becomes_driver_error() {
-        let (base, handle) = fake_gateway(1, |_body| http_response(500, "gateway down"));
+        let (base, handle) = fake_gateway(3, |_body| http_response(500, "gateway down"));
         let error = driver_against(&base).respond(request(0)).unwrap_err();
         assert!(
             matches!(error, ChatDriverError::Provider(ref detail) if detail.contains("HTTP 500")),

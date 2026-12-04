@@ -5,6 +5,7 @@
 //! 钩子按契约哈希迁移，不兼容的交给宿主重新注册。所有动作都可由 MigrationPolicy 关闭。
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -66,7 +67,7 @@ pub struct SessionMigrationBundle {
     pub projection: Option<crate::context_projection::ContextProjection>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MigrationTarget {
     pub provider: String,
     pub model: String,
@@ -139,7 +140,7 @@ pub struct MigrationReport {
     pub projection_epoch: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MigrationPlan {
     pub contexts: BTreeMap<String, ContextVersion>,
     /// 被替换的旧版本；只保留原有 summary，不调用模型生成新摘要。
@@ -149,6 +150,73 @@ pub struct MigrationPlan {
     pub state: Option<crate::state_layer::StateLayer>,
     pub projection: Option<crate::context_projection::ContextProjection>,
     pub report: MigrationReport,
+}
+
+impl SessionMigrationBundle {
+    /// 把 bundle 写成单文件 JSON；复制该文件即可跨设备迁移。
+    pub fn save_to(&self, path: impl AsRef<Path>) -> Result<(), crate::AgentError> {
+        write_json(path.as_ref(), self)
+    }
+
+    pub fn load_from(path: impl AsRef<Path>) -> Result<Self, crate::AgentError> {
+        let bundle: Self = read_json(path.as_ref())?;
+        if bundle.schema != SESSION_MIGRATION_SCHEMA {
+            return Err(crate::AgentError::Tool(format!(
+                "migration bundle schema {} is not {SESSION_MIGRATION_SCHEMA}",
+                bundle.schema
+            )));
+        }
+        Ok(bundle)
+    }
+}
+
+impl MigrationTarget {
+    pub fn save_to(&self, path: impl AsRef<Path>) -> Result<(), crate::AgentError> {
+        write_json(path.as_ref(), self)
+    }
+
+    pub fn load_from(path: impl AsRef<Path>) -> Result<Self, crate::AgentError> {
+        read_json(path.as_ref())
+    }
+}
+
+impl MigrationPlan {
+    pub fn save_to(&self, path: impl AsRef<Path>) -> Result<(), crate::AgentError> {
+        write_json(path.as_ref(), self)
+    }
+
+    pub fn load_from(path: impl AsRef<Path>) -> Result<Self, crate::AgentError> {
+        read_json(path.as_ref())
+    }
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> Result<(), crate::AgentError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            crate::AgentError::Io(format!(
+                "create migration dir {}: {error}",
+                parent.display()
+            ))
+        })?;
+    }
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|error| crate::AgentError::Io(format!("serialize migration: {error}")))?;
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, text).map_err(|error| {
+        crate::AgentError::Io(format!("write migration {}: {error}", temp.display()))
+    })?;
+    std::fs::rename(&temp, path).map_err(|error| {
+        crate::AgentError::Io(format!("replace migration {}: {error}", path.display()))
+    })
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, crate::AgentError> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| crate::AgentError::Io(format!("read {}: {error}", path.display())))?;
+    serde_json::from_str(&text)
+        .map_err(|error| crate::AgentError::Tool(format!("parse {}: {error}", path.display())))
 }
 
 /// 纯函数迁移计划；宿主负责把结果落到目标 session。
@@ -278,6 +346,58 @@ pub fn plan_migration(
         state,
         projection,
         report,
+    }
+}
+
+/// 多个会话共用同一目标端时的迁移图；每项独立计划，便于按任务回滚。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskGraphMigration {
+    pub schema: u32,
+    pub target: MigrationTarget,
+    pub tasks: Vec<TaskGraphMigrationItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskGraphMigrationItem {
+    pub session_id: String,
+    pub plan: MigrationPlan,
+}
+
+pub const TASK_GRAPH_MIGRATION_SCHEMA: u32 = 1;
+
+impl TaskGraphMigration {
+    pub fn save_to(&self, path: impl AsRef<Path>) -> Result<(), crate::AgentError> {
+        write_json(path.as_ref(), self)
+    }
+
+    pub fn load_from(path: impl AsRef<Path>) -> Result<Self, crate::AgentError> {
+        let graph: Self = read_json(path.as_ref())?;
+        if graph.schema != TASK_GRAPH_MIGRATION_SCHEMA {
+            return Err(crate::AgentError::Tool(format!(
+                "task graph schema {} is not {TASK_GRAPH_MIGRATION_SCHEMA}",
+                graph.schema
+            )));
+        }
+        Ok(graph)
+    }
+}
+
+/// 多任务图迁移：同一目标端上分别规划每个 bundle，输出可逐项审阅/回滚的图。
+pub fn plan_task_graph(
+    bundles: &[SessionMigrationBundle],
+    target: &MigrationTarget,
+    policy: &MigrationPolicy,
+) -> TaskGraphMigration {
+    TaskGraphMigration {
+        schema: TASK_GRAPH_MIGRATION_SCHEMA,
+        target: target.clone(),
+        tasks: bundles
+            .iter()
+            .map(|bundle| TaskGraphMigrationItem {
+                session_id: bundle.session_id.clone(),
+                plan: plan_migration(bundle, target, policy),
+            })
+            .collect(),
     }
 }
 

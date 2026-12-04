@@ -214,3 +214,114 @@ fn plan_exec_json_reports_plan_and_completion() {
     let _ = fs::remove_file(planner);
     let _ = fs::remove_file(executor);
 }
+
+fn skill_dir(root: &Path, dir: &str, frontmatter: &str) -> PathBuf {
+    let skills = root.join("skills").join(dir);
+    fs::create_dir_all(&skills).unwrap();
+    fs::write(
+        skills.join("SKILL.md"),
+        format!("---\n{frontmatter}\n---\n正文。\n"),
+    )
+    .unwrap();
+    root.join("skills")
+}
+
+#[test]
+fn plan_exec_skill_tool_whitelist_blocks_unlisted_write_but_keeps_plan_control() {
+    let root = root("skill-whitelist");
+    let skills = skill_dir(
+        &root,
+        "reader",
+        "name: reader\ntriggers: [reader]\ntools: [read_file]",
+    );
+    let planner = planner_script("skill-whitelist", &["src"]);
+    let executor = executor_script("skill-whitelist", "src/a.txt");
+
+    // 计划阶段照常交付：submit_plan 是协议自身的控制工具，不受技能白名单收缩。
+    let (code, text) = plan_exec(
+        &root,
+        &planner,
+        &executor,
+        &[
+            "--allow-write",
+            "--skill",
+            "reader",
+            "--skills-dir",
+            skills.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        text.contains("plan: plan@1#"),
+        "技能把计划阶段拦死了: {text}"
+    );
+    assert_ne!(code, Some(0), "白名单外的写工具竟被判完成: {text}");
+    assert!(!root.join("src/a.txt").exists(), "技能白名单没接到执行侧");
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_file(planner);
+    let _ = fs::remove_file(executor);
+}
+
+#[test]
+fn plan_exec_skill_read_only_blocks_write_even_with_allow_write() {
+    let root = root("skill-readonly");
+    let skills = skill_dir(
+        &root,
+        "note",
+        "name: note\ntriggers: [note]\ntools: [\"*\"]\nread_only: true",
+    );
+    let planner = planner_script("skill-readonly", &["src"]);
+    let executor = executor_script("skill-readonly", "src/a.txt");
+
+    // 计划授权写、CLI 也给了 --allow-write，技能的 read_only 仍要压过两者。
+    let (code, text) = plan_exec(
+        &root,
+        &planner,
+        &executor,
+        &[
+            "--allow-write",
+            "--skill",
+            "note",
+            "--skills-dir",
+            skills.to_str().unwrap(),
+        ],
+    );
+    assert_ne!(code, Some(0), "只读技能下竟判完成: {text}");
+    assert!(
+        !root.join("src/a.txt").exists(),
+        "技能的 read_only 没接到执行侧"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_file(planner);
+    let _ = fs::remove_file(executor);
+}
+
+#[test]
+fn plan_exec_unknown_skill_fails_before_planner_runs() {
+    let root = root("skill-missing");
+    let skills = skill_dir(&root, "present", "name: present\ntriggers: [present]");
+    let planner = planner_script("skill-missing", &["src"]);
+    let executor = executor_script("skill-missing", "src/a.txt");
+
+    let (code, text) = plan_exec(
+        &root,
+        &planner,
+        &executor,
+        &[
+            "--allow-write",
+            "--skill",
+            "ghost",
+            "--skills-dir",
+            skills.to_str().unwrap(),
+        ],
+    );
+    assert_ne!(code, Some(0), "未知技能应失败: {text}");
+    assert!(text.contains("ghost"), "错误没点名技能: {text}");
+    assert!(!text.contains("plan: plan@1#"), "计划阶段不该启动: {text}");
+    assert!(!root.join("src/a.txt").exists(), "技能解析失败仍执行了写入");
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_file(planner);
+    let _ = fs::remove_file(executor);
+}

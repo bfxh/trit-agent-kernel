@@ -33,6 +33,9 @@ pub struct SkillSpec {
     /// 技能允许调用的工具名（显式白名单）。
     #[serde(default)]
     pub tools: Vec<String>,
+    /// 必须先加载的依赖技能名；解析时递归展开，依赖排在前面。
+    #[serde(default)]
+    pub depends: Vec<String>,
     /// 技能是否只读；只读技能的工具白名单必须全部是只读工具。
     #[serde(default)]
     pub read_only: bool,
@@ -53,6 +56,16 @@ impl SkillSpec {
         {
             return Err(extension(format!(
                 "skill {} has a blank trigger",
+                self.name
+            )));
+        }
+        if self
+            .depends
+            .iter()
+            .any(|dependency| dependency.trim().is_empty())
+        {
+            return Err(extension(format!(
+                "skill {} has a blank dependency",
                 self.name
             )));
         }
@@ -328,6 +341,10 @@ impl HookRegistry {
 
     pub fn len(&self) -> usize {
         self.hooks.len()
+    }
+
+    pub fn invalidated_len(&self) -> usize {
+        self.invalidated.len()
     }
 
     pub fn is_empty(&self) -> bool {

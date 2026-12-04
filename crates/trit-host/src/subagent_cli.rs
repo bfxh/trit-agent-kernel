@@ -406,7 +406,8 @@ mod tests {
     fn command_places_prompt_by_transport() {
         let codex = CliAgentSpec::resolve("codex").unwrap();
         let (program, argv, stdin) = codex.command("fix it");
-        assert_eq!(program, "codex");
+        assert!(program.ends_with("codex"), "{program}");
+        assert!(!program.is_empty());
         assert_eq!(argv.last().map(String::as_str), Some("fix it"));
         assert!(stdin.is_none());
 

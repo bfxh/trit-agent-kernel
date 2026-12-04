@@ -14,6 +14,7 @@ fn skill(name: &str, triggers: &[&str]) -> SkillSpec {
             .map(|trigger| (*trigger).to_owned())
             .collect(),
         tools: Vec::new(),
+        depends: Vec::new(),
         read_only: true,
         prompt: String::new(),
     }

@@ -100,6 +100,55 @@ impl ConnectionHealth {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetryPolicy {
+    /// 总尝试次数（含首次请求）；0/1 表示不重试。
+    pub max_attempts: u32,
+    pub base_delay_ms: u64,
+    pub max_delay_ms: u64,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            base_delay_ms: 200,
+            max_delay_ms: 5_000,
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// 第 `attempt` 次失败后的退避（attempt 从 0 开始，指数退避并封顶）。
+    pub fn delay_after(&self, attempt: u32) -> std::time::Duration {
+        let capped = self.base_delay_ms.saturating_mul(1u64 << attempt.min(10));
+        std::time::Duration::from_millis(capped.min(self.max_delay_ms.max(self.base_delay_ms)))
+    }
+
+    pub fn allows_another(&self, attempts_made: u32) -> bool {
+        attempts_made < self.max_attempts.max(1)
+    }
+}
+
+/// 把 HTTP 状态映射成可重试分类；错误体里的 quota 提示归为配额错误。
+pub fn classify_http_status(code: u16, body: &str) -> ConnectionFailureKind {
+    match code {
+        429 => ConnectionFailureKind::RateLimit,
+        401 | 403 => ConnectionFailureKind::Auth,
+        402 => ConnectionFailureKind::Quota,
+        500..=599 => ConnectionFailureKind::Server,
+        400..=499 => {
+            if body.to_ascii_lowercase().contains("quota") {
+                ConnectionFailureKind::Quota
+            } else {
+                ConnectionFailureKind::Protocol
+            }
+        }
+        _ => ConnectionFailureKind::Unknown,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,6 +196,25 @@ mod tests {
         assert_eq!(health.consecutive_successes, 1);
         assert!(health.last_failure.is_none());
         assert!(health.is_usable());
+    }
+
+    #[test]
+    fn retry_policy_caps_backoff_and_attempts() {
+        let policy = RetryPolicy::default();
+        assert!(policy.allows_another(0));
+        assert!(!policy.allows_another(3));
+        assert_eq!(policy.delay_after(0).as_millis(), 200);
+        assert_eq!(policy.delay_after(3).as_millis(), 1_600);
+        assert_eq!(policy.delay_after(20).as_millis(), 5_000);
+        assert_eq!(
+            classify_http_status(429, ""),
+            ConnectionFailureKind::RateLimit
+        );
+        assert_eq!(classify_http_status(401, ""), ConnectionFailureKind::Auth);
+        assert_eq!(
+            classify_http_status(400, "monthly quota exhausted"),
+            ConnectionFailureKind::Quota
+        );
     }
 
     #[test]

@@ -4,6 +4,8 @@
 //! `canonical[visible_start..]`。压缩不会删除历史，只会移动可见起点、
 //! 创建新的 epoch/generation，并把 freshness 降为 Unknown。
 
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use trit_orch::Ternary;
@@ -309,6 +311,126 @@ pub fn replay(records: &[SessionRecord]) -> Result<ContextProjection, Projection
         }
     }
     Ok(projection)
+}
+
+impl ContextProjection {
+    /// 原子落盘：同目录临时文件写完再 rename，跨设备复制目录即可迁移。
+    pub fn save_to(&self, path: impl AsRef<Path>) -> Result<(), crate::AgentError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                crate::AgentError::Io(format!(
+                    "create projection dir {}: {error}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let envelope = ProjectionFile {
+            schema: CONTEXT_PROJECTION_SCHEMA,
+            projection: self.clone(),
+        };
+        let text = serde_json::to_string_pretty(&envelope)
+            .map_err(|error| crate::AgentError::Io(format!("serialize projection: {error}")))?;
+        let temp = path.with_extension("json.tmp");
+        std::fs::write(&temp, text).map_err(|error| {
+            crate::AgentError::Io(format!("write projection {}: {error}", temp.display()))
+        })?;
+        std::fs::rename(&temp, path).map_err(|error| {
+            crate::AgentError::Io(format!("replace projection {}: {error}", path.display()))
+        })
+    }
+
+    pub fn load_from(path: impl AsRef<Path>) -> Result<Self, crate::AgentError> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            crate::AgentError::Io(format!("read projection {}: {error}", path.display()))
+        })?;
+        let envelope: ProjectionFile = serde_json::from_str(&text).map_err(|error| {
+            crate::AgentError::Tool(format!("parse projection {}: {error}", path.display()))
+        })?;
+        if envelope.schema != CONTEXT_PROJECTION_SCHEMA {
+            return Err(crate::AgentError::Tool(format!(
+                "projection schema {} is not {CONTEXT_PROJECTION_SCHEMA}",
+                envelope.schema
+            )));
+        }
+        Ok(envelope.projection)
+    }
+}
+
+/// 跨设备/跨存储落盘的投影文件格式。
+pub const CONTEXT_PROJECTION_SCHEMA: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProjectionFile {
+    schema: u32,
+    projection: ContextProjection,
+}
+
+/// 以 session id 为文件名的投影目录；复制目录即可跨设备迁移。
+pub struct ContextStore {
+    root: PathBuf,
+}
+
+impl ContextStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn path_for(&self, session_id: &str) -> Result<PathBuf, crate::AgentError> {
+        let valid = !session_id.is_empty()
+            && session_id
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.');
+        if !valid || session_id == "." || session_id == ".." {
+            return Err(crate::AgentError::Tool(format!(
+                "invalid session id for context store: {session_id:?}"
+            )));
+        }
+        Ok(self.root.join(format!("{session_id}.json")))
+    }
+
+    pub fn save(
+        &self,
+        session_id: &str,
+        projection: &ContextProjection,
+    ) -> Result<(), crate::AgentError> {
+        projection.save_to(self.path_for(session_id)?)
+    }
+
+    pub fn load(&self, session_id: &str) -> Result<ContextProjection, crate::AgentError> {
+        ContextProjection::load_from(self.path_for(session_id)?)
+    }
+
+    pub fn list(&self) -> Result<Vec<String>, crate::AgentError> {
+        let entries = std::fs::read_dir(&self.root).map_err(|error| {
+            crate::AgentError::Io(format!(
+                "read context store {}: {error}",
+                self.root.display()
+            ))
+        })?;
+        let mut ids = Vec::new();
+        for entry in entries {
+            let entry = entry
+                .map_err(|error| crate::AgentError::Io(format!("read context store: {error}")))?;
+            if entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "json")
+                && let Some(stem) = entry.path().file_stem().and_then(|stem| stem.to_str())
+            {
+                ids.push(stem.to_owned());
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
 }
 
 #[cfg(test)]

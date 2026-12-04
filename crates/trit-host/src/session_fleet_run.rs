@@ -20,35 +20,40 @@ use trit_orch::{
 
 use crate::cost::{self, BudgetAlert, CostEstimate, PriceTable};
 use crate::fleet_runner::fleet_error_from_agent;
+use crate::model_routes::FleetModelRoutes;
 
 use crate::openai::{OpenAiConfig, OpenAiProvider};
 use crate::provider::{ProviderModel, default_tools};
 use crate::session::{SessionEvent, SessionLog, SessionRecord};
 use crate::session_fleet::SessionFleetReport;
+use crate::skills::plan_skills;
+use crate::tool_policy::ToolPolicy;
 use crate::tools::WorkspaceConfig;
 use crate::{
-    AgentError, ContextPolicy, HeadlessConfig, run_headless, turn_spec_from_task_with_input,
+    AgentError, ContextPolicy, HeadlessConfig, run_headless, run_headless_with_policy,
+    turn_spec_from_task_with_input,
 };
 
 pub const SESSION_FLEET_RUN_SCHEMA: u32 = 1;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default)]
 pub struct FleetRunOptions {
     pub workers: usize,
     pub max_steps: usize,
     /// 失败后重跑未完成任务（deferred + 失败任务）的次数上限。
-    #[serde(default)]
     pub retries: usize,
     /// 美元预算；0 表示不限。达到 80% 时报告告警，不改变执行行为。
-    #[serde(default)]
     pub budget_usd: f64,
     /// 允许作为任务 workspace 根的目录白名单；空表示只允许 `workspace` 回退根。
     ///
     /// 会话 meta 的 `project` / `project_path` 是不可信输入，不能直接当写根。
     /// 每个根都会 canonicalize；任务 workspace 必须等于某个根或位于其子树内，
     /// symlink 逃逸也会在 canonicalize 后被拒。
-    #[serde(default)]
     pub allowed_workspaces: Vec<PathBuf>,
+    /// 启用技能规划时传入扫描结果；`None` 表示不加载技能。
+    pub skills: Option<crate::skills::SkillScan>,
+    /// 显式技能名；空时按每个任务的 objective 自动匹配触发词。
+    pub skill_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -179,6 +184,9 @@ pub fn build_plan(report: &SessionFleetReport) -> Result<Plan, AgentError> {
 }
 
 /// 执行调度计划；每个任务一个独立 session，provider 配置由调用方从环境构造。
+///
+/// 兼容入口：所有子任务共用同一份 provider/model 配置。需要按任务路由时用
+/// [`execute_fleet_with_routes`]。
 pub fn execute_fleet(
     report: &SessionFleetReport,
     workspace: &Path,
@@ -186,6 +194,29 @@ pub fn execute_fleet(
     config: OpenAiConfig,
     options: FleetRunOptions,
 ) -> Result<FleetRunOutcome, AgentError> {
+    execute_fleet_with_routes(
+        report,
+        workspace,
+        session_dir,
+        config,
+        options,
+        FleetModelRoutes::default(),
+    )
+}
+
+/// 执行调度计划，并按 `routes` 给每个子任务选择 provider/model。
+///
+/// 路由表只覆盖模型选择；fleet 的依赖、并发、预算和失败语义不变。
+pub fn execute_fleet_with_routes(
+    report: &SessionFleetReport,
+    workspace: &Path,
+    session_dir: &Path,
+    config: OpenAiConfig,
+    options: FleetRunOptions,
+    routes: FleetModelRoutes,
+) -> Result<FleetRunOutcome, AgentError> {
+    let task_ids: Vec<String> = report.tasks.iter().map(|task| task.id.clone()).collect();
+    routes.validate(&task_ids)?;
     let cancel = CancelToken::new();
     // Ctrl-C 只做协作式取消；安装失败（例如已安装）不阻止执行。
     let _ = crate::cancel_guard::install(cancel.clone());
@@ -196,6 +227,7 @@ pub fn execute_fleet(
         session_dir,
         config.clone(),
         &options,
+        &routes,
         cancel.clone(),
     )?;
     let mut attempts = 1usize;
@@ -220,6 +252,7 @@ pub fn execute_fleet(
             session_dir,
             config.clone(),
             &options,
+            &routes,
             cancel.clone(),
         )?;
         attempts += 1;
@@ -415,11 +448,15 @@ fn execute_once(
     session_dir: &Path,
     config: OpenAiConfig,
     options: &FleetRunOptions,
+    routes: &FleetModelRoutes,
     cancel: CancelToken,
 ) -> Result<FleetRunOutcome, AgentError> {
     reject_symlink(session_dir).map_err(AgentError::SessionState)?;
     let plan = build_plan(report)?;
-    let provider = OpenAiProvider::new(config);
+    let task_ids: Vec<String> = report.tasks.iter().map(|task| task.id.clone()).collect();
+    // 先为每个任务解析出最终 provider 配置：provider 缺凭据会在启动任何任务前失败，
+    // 不会跑一半才发现某条弱模型路由没有 API key。
+    let resolved_models = routes.resolve_for_tasks(&config, &task_ids)?;
     let (fallback_workspace, workspaces) =
         resolve_task_workspaces(report, workspace, &options.allowed_workspaces)?;
     let parents: BTreeMap<String, String> = report
@@ -434,6 +471,8 @@ fn execute_once(
     let session_dir = session_dir.to_path_buf();
     let session_dir_for_credit = session_dir.clone();
     let max_steps = options.max_steps;
+    let skills = options.skills.clone();
+    let skill_names = options.skill_names.clone();
     let usage_acc = Arc::new(Mutex::new(TokenUsage::default()));
     let usage_for_runner = Arc::clone(&usage_acc);
     let budget_acc = Arc::new(Mutex::new(BudgetLedger::new(report)));
@@ -445,8 +484,10 @@ fn execute_once(
         if cancel.is_cancelled() {
             return Err(FleetJobError::unknown("cancelled before start"));
         }
-        let provider = provider.clone();
-        let model = ProviderModel::with_tools(provider, default_tools());
+        let config = resolved_models.get(&task.task.id).cloned().ok_or_else(|| {
+            FleetJobError::unknown(format!("model route missing for task {}", task.task.id))
+        })?;
+        let model = ProviderModel::with_tools(OpenAiProvider::new(config), default_tools());
         let workspace = workspaces
             .get(&task.task.id)
             .cloned()
@@ -500,7 +541,26 @@ fn execute_once(
             .claim(&task.task.id);
         let mut turn = turn_spec_from_task_with_input(task, input);
         turn.max_tokens = claimed;
-        let outcome = run_headless(turn, model, headless).map_err(fleet_error_from_agent)?;
+        let policy = if let Some(scan) = skills.as_ref() {
+            let plan =
+                plan_skills(scan, &skill_names, &task.guidance.objective).map_err(|error| {
+                    FleetJobError::policy(format!("skills for {}: {error}", task.task.id))
+                })?;
+            turn.objective.push_str(&plan.prompt_suffix());
+            ToolPolicy {
+                allowed_tools: plan.tools,
+                read_only: plan.read_only,
+                ..ToolPolicy::default()
+            }
+        } else {
+            ToolPolicy::default()
+        };
+        let outcome = if policy.is_unrestricted() {
+            run_headless(turn, model, headless)
+        } else {
+            run_headless_with_policy(turn, model, headless, policy)
+        }
+        .map_err(fleet_error_from_agent)?;
         let complete = outcome.judgment.is_complete();
         let verdict = outcome.judgment.verdict;
         let ternary = outcome.judgment.ternary;

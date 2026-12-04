@@ -1,6 +1,6 @@
 # 智能体 / 模型 / 插件清单与双表面契约
 
-状态：契约草案。本文与 [`agent-model-manifest.json`](agent-model-manifest.json) 是清单模板，不代表已经接入某个真实 provider、模型或插件；接入时只替换 `id`、`status` 和真实能力，不删除 `owner`、`must_not`、`modalities` 这些约束字段。
+状态：契约草案。本文与 [`agent-model-manifest.json`](agent-model-manifest.json) 中的 `models` 角色条目仍是模板；`provider_models` 与 `models` 里的 `provider.*` 条目已列出内核支持的 9 种真实协议（凭据是否存在由调用时校验），不代表已经绑定某个具体模型或插件。
 
 目标只有一个：**智能体、模型、插件、前端各看自己该看的那一层，不把自己的义务推给别人，也不把别人的义务抢过来。**
 

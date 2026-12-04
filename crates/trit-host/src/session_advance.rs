@@ -220,6 +220,8 @@ pub fn advance(
             retries: options.retries,
             budget_usd: options.budget_usd,
             allowed_workspaces: vec![workspace.to_path_buf()],
+            skills: None,
+            skill_names: Vec::new(),
         },
     )?;
     let rescanned = match cache {

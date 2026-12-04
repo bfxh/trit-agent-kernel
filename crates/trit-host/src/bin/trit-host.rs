@@ -8,15 +8,16 @@ use trit_host::tools::{LocalTools, SandboxCommand, WorkspaceConfig};
 use trit_host::{
     AgentContext, AgentContextPlanner, AgentContextTools, AgentHost, CacheLedger,
     CachePressurePolicy, CacheWindow, CheckpointStore, CheckpointingTools, ClaimingTools,
-    ContextPolicy, ContextRequest, ExecutorSetup, GitCheckpointStore, GitCheckpointingTools,
-    HeadlessConfig, InMemoryContext, LowHitPolicy, McpToolExecutor, Model, ModelProfile,
-    MutationJournal, OpenAiConfig, OpenAiProvider, OpenAiSamplingHandler, OperationLease,
-    PlanExecuteConfig, Proposal, Protocol, ProviderModel, ReasoningEffort, ReasonixWireProvider,
-    RecoveryContext, ResolvedContext, RewindScope, SamplingHandler, ScriptedModel, SearchOrder,
-    SelectionPressure, Sensitivity, Session, SupervisorConfig, SupervisorRuntime, ToolCatalog,
-    ToolExecutor, ToolSpec, WireEvent, WriteClaim, WriteGuard, default_tools, parse_wire_events,
-    planner_catalog_specs, recovery_context_for_session, rewind_session_git_with_policy,
-    rewind_session_with_policy, run_plan_then_execute_with,
+    ContextPolicy, ContextRequest, ExecutorSetup, FleetModelRoutes, GitCheckpointStore,
+    GitCheckpointingTools, HeadlessConfig, InMemoryContext, LowHitPolicy, McpToolExecutor, Model,
+    ModelProfile, MutationJournal, OpenAiConfig, OpenAiProvider, OpenAiSamplingHandler,
+    OperationLease, PlanExecuteConfig, Proposal, Protocol, ProviderModel, ReasoningEffort,
+    ReasonixWireProvider, RecoveryContext, ResolvedContext, RewindScope, SamplingHandler,
+    ScriptedModel, SearchOrder, SelectionPressure, Sensitivity, Session, SupervisorConfig,
+    SupervisorRuntime, TaskModelRoute, ToolCatalog, ToolExecutor, ToolSpec, WireEvent, WriteClaim,
+    WriteGuard, default_tools, parse_wire_events, planner_catalog_specs,
+    recovery_context_for_session, rewind_session_git_with_policy, rewind_session_with_policy,
+    run_plan_then_execute_with,
 };
 use trit_orch::alignment::AlignmentOptions;
 use trit_orch::gate_chain::{
@@ -89,6 +90,15 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     if command == "tools" {
         return run_tools(args);
+    }
+    if command == "models" {
+        return run_models(args);
+    }
+    if command == "context-migrate" {
+        return run_context_migrate(args);
+    }
+    if command == "health" {
+        return run_health(args);
     }
     if command == "settings" {
         return run_settings(args);
@@ -210,11 +220,13 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut mcp_sampling_model: Option<String> = None;
     let mut hooks_path: Option<PathBuf> = None;
     let mut runtime_policy_path: Option<PathBuf> = None;
-    let mut skill_name: Option<String> = None;
+    let mut skill_names: Vec<String> = Vec::new();
     let mut skills_dir = PathBuf::from(".");
     let mut skills_dir_set = false;
     let mut skill_tools: Vec<String> = Vec::new();
     let mut skill_read_only = false;
+    let mut approval = String::from("auto");
+    let mut permission_policy_path: Option<PathBuf> = None;
     // 人类面默认输出 Markdown；需要机器消费时显式 `--output-format json`。
     let mut output_format = String::from("md");
 
@@ -400,7 +412,12 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             "--hooks" => hooks_path = Some(PathBuf::from(next(&mut args, "--hooks")?)),
             "--policy" => runtime_policy_path = Some(PathBuf::from(next(&mut args, "--policy")?)),
-            "--skill" => skill_name = Some(next(&mut args, "--skill")?),
+            "--skill" => skill_names.push(next(&mut args, "--skill")?),
+            "--approval" => approval = next(&mut args, "--approval")?,
+            "--permission-policy" => {
+                permission_policy_path =
+                    Some(PathBuf::from(next(&mut args, "--permission-policy")?));
+            }
             "--skills-dir" => {
                 skills_dir = PathBuf::from(next(&mut args, "--skills-dir")?);
                 skills_dir_set = true;
@@ -413,9 +430,6 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    if skills_dir_set && skill_name.is_none() {
-        return Err(fail("--skills-dir requires --skill"));
-    }
     // hook 配置在装配工具前加载；非法动作/越界 deny 在注册期失败关闭。
     let hook_registry = hooks_path
         .as_ref()
@@ -432,46 +446,58 @@ fn run() -> Result<(), Box<dyn Error>> {
         })
         .transpose()?;
     let mut objective = task.unwrap_or_else(|| "headless task".into());
-    if let Some(name) = skill_name.as_deref() {
+    if !skill_names.is_empty() || skills_dir_set {
         let scan =
             trit_host::discover_skills_with(&skills_dir, &trit_host::SkillScanOptions::default());
-        let source = scan
-            .sources
-            .iter()
-            .find(|source| source.spec.name == name)
-            .ok_or_else(|| {
+        let plan = trit_host::plan_skills(&scan, &skill_names, &objective).map_err(fail)?;
+        skill_tools = plan.tools.clone();
+        skill_read_only = plan.read_only;
+        for skill in &plan.skills {
+            if skill.prompt_truncated {
+                eprintln!(
+                    "skill: {} prompt truncated at {} chars (from {})",
+                    skill.spec.name,
+                    trit_host::DEFAULT_MAX_PROMPT_CHARS,
+                    skill.path.display()
+                );
+            } else {
+                eprintln!(
+                    "skill: {} ({} chars, from {})",
+                    skill.spec.name,
+                    skill.spec.prompt.chars().count(),
+                    skill.path.display()
+                );
+            }
+        }
+        objective.push_str(&plan.prompt_suffix());
+    }
+    let mut permission = match permission_policy_path.as_ref() {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).map_err(|error| {
                 fail(format!(
-                    "skill {name} not found under {} (scanned {}, {} parse error(s))",
-                    skills_dir.display(),
-                    scan.index.len(),
-                    scan.errors.len()
+                    "read permission policy {}: {error}",
+                    path.display()
                 ))
             })?;
-        if source.spec.prompt.trim().is_empty() {
-            return Err(fail(format!("skill {name} has an empty prompt")));
+            serde_json::from_str::<trit_host::PermissionPolicy>(&text)
+                .map_err(|error| fail(format!("parse permission policy: {error}")))?
         }
-        skill_tools = source.spec.tools.clone();
-        skill_read_only = source.spec.read_only;
-        if source.prompt_truncated {
-            eprintln!(
-                "skill: {} prompt truncated at {} chars (from {})",
-                source.spec.name,
-                trit_host::DEFAULT_MAX_PROMPT_CHARS,
-                source.path.display()
-            );
-        } else {
-            eprintln!(
-                "skill: {} ({} chars, from {})",
-                source.spec.name,
-                source.spec.prompt.chars().count(),
-                source.path.display()
-            );
+        None => trit_host::PermissionPolicy::new(trit_host::PermissionMode::Auto),
+    };
+    permission.mode = match approval.as_str() {
+        "ask" => trit_host::PermissionMode::Ask,
+        "auto" => trit_host::PermissionMode::Auto,
+        "yolo" => trit_host::PermissionMode::Yolo,
+        "deny" => {
+            permission.rules.push(trit_host::PermissionRule {
+                tool: "*".into(),
+                subject: None,
+                decision: trit_host::PermissionDecision::Deny,
+            });
+            trit_host::PermissionMode::Auto
         }
-        objective.push_str(&format!(
-            "\n\n--- skill: {} ---\n{}",
-            source.spec.name, source.spec.prompt
-        ));
-    }
+        other => return Err(fail(format!("bad --approval: {other}"))),
+    };
     let turn = TurnSpec {
         task: "headless".into(),
         objective,
@@ -485,6 +511,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         allowed_tools: skill_tools,
         read_only: skill_read_only,
         runtime_policy,
+        permission,
     };
     if allow_shell && sandbox.is_none() && !allow_unsandboxed_shell {
         return Err(fail(
@@ -512,6 +539,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             "deepseek" => Protocol::DeepSeekChat,
             "dashscope" => Protocol::DashScopeChat,
             "azure" => Protocol::AzureOpenAi,
+            "bedrock" | "aws-bedrock" => Protocol::BedrockConverse,
+            "vertex" | "vertex-ai" => Protocol::VertexGenerateContent,
+            "openai-responses" | "responses" => Protocol::OpenAiResponses,
             _ => Protocol::OpenAiChat,
         },
     };
@@ -739,7 +769,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .map_err(|error| fail(format!("parse script: {error}")))?,
             )
         }
-        "openai" | "anthropic" | "gemini" | "deepseek" | "dashscope" | "azure" => {
+        "openai" | "anthropic" | "gemini" | "deepseek" | "dashscope" | "azure" | "bedrock"
+        | "aws-bedrock" | "vertex" | "vertex-ai" | "openai-responses" | "responses" => {
             if script.is_some() {
                 return Err(fail(format!(
                     "--script is not used with --provider {provider}"
@@ -1258,6 +1289,20 @@ fn next(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, B
         .ok_or_else(|| fail(format!("{flag} requires a value")))
 }
 
+/// 解析 `task-id=value`。任务 id 与值都不允许空；值里可以出现 `=`（模型名通常没有，
+/// 但自建网关的别名不排除）。
+fn parse_task_model_arg(raw: String, flag: &str) -> Result<(String, String), Box<dyn Error>> {
+    let (task, value) = raw
+        .split_once('=')
+        .ok_or_else(|| fail(format!("{flag} must be <task-id>=<value>")))?;
+    let task = task.trim();
+    let value = value.trim();
+    if task.is_empty() || value.is_empty() {
+        return Err(fail(format!("{flag} must be <task-id>=<value>")));
+    }
+    Ok((task.to_owned(), value.to_owned()))
+}
+
 fn apply_write_guard(
     tools: Box<dyn ToolExecutor>,
     guard: Option<WriteGuard>,
@@ -1566,7 +1611,7 @@ fn usage() {
          [--alignment-changed <path>] [--alignment-changed-set] \\\n    \
          [--alignment-no-git-changed] [--gate-chain-post] \\\n    \
          [--gate-chain-report <path>] [--gate-chain-post-report <path>]] \\\n    \
-         [--provider scripted|openai|anthropic|gemini|deepseek|dashscope|azure|reasonix-wire] [--protocol <name>] [--script <proposals.json>] [--wire <events.json|jsonl>] \\\n    \
+         [--provider scripted|openai|openai-responses|anthropic|gemini|deepseek|dashscope|azure|bedrock|vertex|reasonix-wire] [--protocol <name>] [--script <proposals.json>] [--wire <events.json|jsonl>] \\\n    \
          [--max-steps N] [--allow-write] [--session <jsonl>] [--resume] \\\n    \
          [--checkpoint-dir <dir> [--checkpoint-backend files|git] [--checkpoint-retain N]] \\\n    \
          [--allow-shell (--sandbox <program> [--sandbox-arg <arg>...] | --allow-unsandboxed-shell)] \\\n    \
@@ -1584,10 +1629,12 @@ fn usage() {
          [--cache-search-order keep|dynamic-first] \\\n    \
          [--cache-task-selection normal|low-cost] [--cache-ledger <json>] \\\n    \
          [--supervisor-config <json>] [--mcp-sampling [--mcp-sampling-model <name>]]] \\\n    \
-         [--hooks <json>] [--policy <json>] [--skill <name> [--skills-dir <dir>]]\n\n\
+         [--hooks <json>] [--policy <json>] [--skill <name> [--skill <name> ...]] [--skills-dir <dir>]\n\
+         [--approval auto|ask|yolo|deny] [--permission-policy <json>]\n\n\
          trit-host plan-exec --task <text> --workspace <dir> \\\n    \
          --planner-script <proposals.json> --script <proposals.json> \\\n    \
          [--allow-write [--write-journal]] [--hooks <json>] \\\n    \
+         [--skill <name> [--skill <name> ...]] [--skills-dir <dir>] \\\n    \
          [--max-plan-steps N] [--max-exec-steps N] [--capsule-budget N] \\\n    \
          [--protocol <name>] [--output-format md|json]\n\n\
          scripted: deterministic replay from a JSON array of Proposal objects.\n\
@@ -1604,6 +1651,13 @@ fn usage() {
          azure:    Azure OpenAI deployments; AZURE_OPENAI_BASE_URL is required\n\
          (https://<resource>.openai.azure.com); set AZURE_OPENAI_API_KEY /\n\
          AZURE_OPENAI_MODEL (deployment name), optionally AZURE_OPENAI_API_VERSION.\n\
+         bedrock: AWS Bedrock Converse; set BEDROCK_REGION and either\n\
+         AWS_BEARER_TOKEN_BEDROCK or AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY\n\
+         (optionally AWS_SESSION_TOKEN), plus BEDROCK_MODEL.\n\
+         vertex:  Google Vertex AI generateContent; VERTEX_PROJECT is required;\n\
+         set VERTEX_ACCESS_TOKEN / GOOGLE_ACCESS_TOKEN, VERTEX_LOCATION and VERTEX_MODEL.\n\
+         openai-responses: OpenAI /v1/responses; set OPENAI_API_KEY / OPENAI_MODEL\n\
+         (optionally OPENAI_BASE_URL); it is not inferred from the host, so select it explicitly.\n\
          reasonix-wire: replay a recorded Reasonix event stream as model proposals;\n\
          requires --wire <json|jsonl>. Recorded tool_result frames only bound steps;\n\
          the host re-executes tool_dispatch frames (writes still need --allow-write).\n\
@@ -1643,8 +1697,18 @@ fn usage() {
          --policy: trit.policy/1 JSON; pre_tool decisions are logged as policy_decided\n\
          certificates. deny/defer block the call (defer also reports pending obligations),\n\
          ask reuses the existing approver, and evaluation errors fail closed.\n\
-         --skill: load SKILL.md under --skills-dir (default .) by name and append its\n\
-         prompt to the objective; tools/read_only are enforced by ToolPolicy.\n\
+         --approval: auto (default) allows host read-only tools and ordinary writes;\n\
+         ask prompts on stdin/stderr for every non-host-read-only call; yolo skips\n\
+         ordinary approval; deny rejects every non-host-read-only call. Explicit\n\
+         allow/ask/deny rules always win. --permission-policy loads a JSON\n\
+         PermissionPolicy; rule tool names accept `*` and `prefix*` (for MCP use\n\
+         `mcp__<server>__*` to map a server to allow/ask/deny).\n\
+         --skill: repeatable; load SKILL.md under --skills-dir (default .) by name and\n\
+         append its prompt to the objective. Multiple skills are loaded in dependency\n\
+         (`depends: [name]`) order; tool allowlists are unioned and the result is\n\
+         read-only only when every selected skill is read-only. Without --skill but with\n\
+         --skills-dir, all skills whose trigger matches the task are selected; no match\n\
+         fails closed. tools/read_only are enforced by ToolPolicy.\n\
          --resume reloads prior turns from --session and appends one new turn.\n\
          checkpoint: files (per-file snapshots) or git (shadow bare repo of the workspace).\n\
          context-catalog: JSON array of {{reference, document}} entries; enables agent-driven\n\
@@ -1715,9 +1779,14 @@ fn usage() {
          session-fleet-run: trit-host session-fleet-run --root <dir> [--workers N]\n\
          [--max-concurrency N] [--workspace <dir>] [--allow-workspace <dir>]...\n\
          [--max-steps N] [--retry N] [--budget-tokens N] [--budget-cny F]\n\
-         [--cache <path>] [--apply] [--compact]\n\
+         [--cache <path>] [--skill <name>]... [--skills-dir <dir>]\n\
+         [--provider <id|protocol|provider>] [--protocol <name>] [--model <name>]\n\
+         [--task-model <task-id=model>]... [--task-provider <task-id=provider>]...\n\
+         [--model-routes <json>] [--apply] [--compact]\n\
          dry-run prints the plan; --apply runs tasks through trit-orch fleet with the\n\
          OpenAI-compatible provider from the environment and stops starting after a failure.\n\
+         Skills are planned per task from its objective; explicit --skill names win and\n\
+         a missing/cyclic dependency fails the task as a policy error.\n\
          Task workspaces from session metadata must stay under --workspace or an explicit\n\
          --allow-workspace root.\n\
          session-fleet-remote: trit-host session-fleet-remote --root <dir> --nodes <node-table.json>\n\
@@ -1727,11 +1796,24 @@ fn usage() {
          tools: trit-host tools [--mcp-config <json>] [--compact]\n\
          lists built-in tools; with --mcp-config starts MCP servers and lists external tools\n\
          (server/tool/description/read_only_hint) without entering the tool loop.\n\
+         models: trit-host models [--json] [--provider <id|protocol|provider>]\n\
+         health: trit-host health [--provider <protocol>] [--json]\n\
+         sends a minimal chat request, records connection health and exits 1 when
+         the probe fails (auth/quota/protocol errors are not retried).\n\
+         context-migrate: trit-host context-migrate --bundle <bundle.json> [--bundle ...]\n\
+         --target <target.json> [--out <plan.json>] [--policy <policy.json>] [--json] [--graph]\n\
+         loads persisted cross-device bundles and a target, plans context/cache/state
+         migration. Multiple bundles (or --graph) produce a task graph with one plan
+         per session; output is written atomically.\n\
+         lists the 9 supported provider/protocol entries, their model env vars and\n\
+         required credentials; --provider accepts aliases such as bedrock / vertex.\n\
          settings: trit-host settings [--root <dir>] [--get KEY] [--set KEY=VALUE] [--compact]\n\
          reads/writes <root>/.agent/settings.json; keys follow docs/FRONTEND-CONTRACT.md §10.\n\
          diagnostics: trit-host diagnostics --workspace <dir> [--session <jsonl>] [--db <path>]\n\
+         [--skills-dir <dir>] [--hooks <json>]\n\
          prints a static, read-only capability report (kernel schema versions, built-in\n\
-         tool catalog, write-journal reconciliation, optional session/projection summary).\n\
+         tool catalog, tool-contract check, write-journal reconciliation, optional\n\
+         skills/hooks catalog and session/projection summary).\n\
          it starts no MCP/gateway/subprocess and creates no files.\n\
          skills: trit-host skills --dir <path> [--max-depth N] [--max-prompt-chars N] [--json]\n\
          [--match <text>] [--strict]\n\
@@ -1954,6 +2036,15 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
     let mut budget_tokens = 0u64;
     let mut budget_usd = 0.0f64;
     let mut cache: Option<PathBuf> = None;
+    let mut skills_dir = PathBuf::from(".");
+    let mut skills_dir_set = false;
+    let mut skill_names: Vec<String> = Vec::new();
+    let mut provider_arg: Option<String> = None;
+    let mut protocol_arg: Option<String> = None;
+    let mut default_model: Option<String> = None;
+    let mut task_model_args: Vec<(String, String)> = Vec::new();
+    let mut task_provider_args: Vec<(String, String)> = Vec::new();
+    let mut model_routes_path: Option<PathBuf> = None;
     let mut apply = false;
     let mut compact = false;
     while let Some(arg) = args.next() {
@@ -2013,6 +2104,29 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
             }
             "--apply" => apply = true,
             "--compact" => compact = true,
+            "--skills-dir" => {
+                skills_dir = PathBuf::from(next(&mut args, "--skills-dir")?);
+                skills_dir_set = true;
+            }
+            "--skill" => skill_names.push(next(&mut args, "--skill")?),
+            "--provider" => provider_arg = Some(next(&mut args, "--provider")?),
+            "--protocol" => protocol_arg = Some(next(&mut args, "--protocol")?),
+            "--model" => default_model = Some(next(&mut args, "--model")?),
+            "--task-model" => {
+                task_model_args.push(parse_task_model_arg(
+                    next(&mut args, "--task-model")?,
+                    "--task-model",
+                )?);
+            }
+            "--task-provider" => {
+                task_provider_args.push(parse_task_model_arg(
+                    next(&mut args, "--task-provider")?,
+                    "--task-provider",
+                )?);
+            }
+            "--model-routes" => {
+                model_routes_path = Some(PathBuf::from(next(&mut args, "--model-routes")?))
+            }
             other => {
                 return Err(fail(format!("unknown session-fleet-run argument: {other}")));
             }
@@ -2045,7 +2159,48 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
     if budget_tokens > 0 {
         trit_host::apply_budget(&mut fleet, budget_tokens).map_err(fail)?;
     }
+    let task_ids: Vec<String> = fleet.tasks.iter().map(|task| task.id.clone()).collect();
+    let mut model_routes = match model_routes_path.as_deref() {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).map_err(|error| {
+                fail(format!("read --model-routes {}: {error}", path.display()))
+            })?;
+            serde_json::from_str::<FleetModelRoutes>(&text).map_err(|error| {
+                fail(format!("parse --model-routes {}: {error}", path.display()))
+            })?
+        }
+        None => FleetModelRoutes::default(),
+    };
+    if let Some(model) = default_model.as_ref() {
+        let default = model_routes
+            .default
+            .get_or_insert_with(TaskModelRoute::default);
+        default.model = Some(model.clone());
+    }
+    for (task_id, model) in task_model_args {
+        let route = model_routes
+            .tasks
+            .entry(task_id)
+            .or_insert_with(TaskModelRoute::default);
+        route.model = Some(model);
+    }
+    for (task_id, provider) in task_provider_args {
+        let route = model_routes
+            .tasks
+            .entry(task_id)
+            .or_insert_with(TaskModelRoute::default);
+        route.provider = Some(provider);
+    }
+    model_routes.validate(&task_ids)?;
     let workspace = workspace.unwrap_or_else(|| roots[0].clone());
+    let skills = if skills_dir_set || !skill_names.is_empty() {
+        Some(trit_host::discover_skills_with(
+            &skills_dir,
+            &trit_host::SkillScanOptions::default(),
+        ))
+    } else {
+        None
+    };
     if !apply {
         let report = serde_json::json!({
             "dry_run": true,
@@ -2055,6 +2210,17 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
             "retry": retries,
             "budget_tokens": budget_tokens,
             "budget_usd": budget_usd,
+            "provider": provider_arg.clone(),
+            "model": default_model.clone(),
+            "model_routes": model_routes.clone(),
+            "skills": skills.as_ref().map(|scan| serde_json::json!({
+                "root": scan.root.display().to_string(),
+                "count": scan.sources.len(),
+                "requested": skill_names,
+                "shadowed": scan.shadowed.len(),
+                "disabled": scan.disabled.len(),
+                "errors": scan.errors.len(),
+            })),
             "tasks": fleet.tasks,
             "layers": fleet.layers,
             "skipped": fleet.skipped,
@@ -2069,8 +2235,44 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
         println!("{text}");
         return Ok(());
     }
-    let config = trit_host::OpenAiConfig::from_env()?;
-    let outcome = trit_host::execute_fleet(
+    let provider_protocol = match provider_arg.as_deref() {
+        Some(provider) => Some(
+            trit_host::model_routes::protocol_for_provider(provider)
+                .map_err(|error| fail(error.to_string()))?,
+        ),
+        None => None,
+    };
+    let explicit_protocol = match protocol_arg.as_deref() {
+        Some(name) => Some(Protocol::parse(name).map_err(|error| fail(error.to_string()))?),
+        None => None,
+    };
+    if let (Some(provider), Some(explicit)) = (provider_protocol, explicit_protocol)
+        && provider != explicit
+    {
+        return Err(fail(format!(
+            "--provider selects protocol {} but --protocol is {}",
+            provider.as_str(),
+            explicit.as_str()
+        )));
+    }
+    let protocol = explicit_protocol.or(provider_protocol);
+    let mut config = match protocol {
+        Some(protocol) => {
+            let mut config =
+                trit_host::OpenAiConfig::from_env_for_model(protocol, default_model.as_deref())?;
+            // `from_env_for` 允许 TRIT_PROTOCOL 覆盖；命令行显式选择的协议优先。
+            config.protocol = protocol;
+            config
+        }
+        None => trit_host::OpenAiConfig::from_env_for_model(
+            Protocol::OpenAiChat,
+            default_model.as_deref(),
+        )?,
+    };
+    if let Some(model) = default_model.as_ref() {
+        config.model = model.clone();
+    }
+    let outcome = trit_host::execute_fleet_with_routes(
         &fleet,
         &workspace,
         &roots[0],
@@ -2081,7 +2283,10 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
             retries,
             budget_usd,
             allowed_workspaces,
+            skills,
+            skill_names,
         },
+        model_routes,
     )?;
     // 执行会话已写 `<task>.jsonl.meta`（parent），扫描后自动回填结果侧车。
     let scanned = scan_for(&roots, cache.as_deref())?;
@@ -2698,6 +2903,163 @@ fn run_session_archive(mut args: impl Iterator<Item = String>) -> Result<(), Box
     Ok(())
 }
 
+/// `models [--json] [--provider <id|protocol|provider>]`：列出 9 种模型/协议。
+fn run_health(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut protocol = trit_host::Protocol::OpenAiChat;
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--provider" | "--protocol" => {
+                protocol = trit_host::Protocol::parse(&next(&mut args, "--provider")?)?;
+            }
+            "--json" => json = true,
+            "--help" | "-h" => {
+                println!("health: trit-host health [--provider <protocol>] [--json]");
+                return Ok(());
+            }
+            other => return Err(fail(format!("unknown health argument: {other}"))),
+        }
+    }
+    let provider = trit_host::OpenAiProvider::new(trit_host::OpenAiConfig::from_env_for(protocol)?);
+    let probe = provider.probe();
+    let health = provider.health();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&health)?);
+    } else {
+        println!("protocol: {}", protocol.as_str());
+        println!("state: {:?}", health.state);
+        println!("consecutive_failures: {}", health.consecutive_failures);
+        println!("last_failure: {:?}", health.last_failure);
+    }
+    if let Err(error) = probe {
+        eprintln!("probe failed: {error}");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn run_context_migrate(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut bundles: Vec<PathBuf> = Vec::new();
+    let mut target: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut policy_path: Option<PathBuf> = None;
+    let mut json = false;
+    let mut graph = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--bundle" => bundles.push(PathBuf::from(next(&mut args, "--bundle")?)),
+            "--target" => target = Some(PathBuf::from(next(&mut args, "--target")?)),
+            "--out" => out = Some(PathBuf::from(next(&mut args, "--out")?)),
+            "--policy" => policy_path = Some(PathBuf::from(next(&mut args, "--policy")?)),
+            "--json" => json = true,
+            "--graph" => graph = true,
+            "--help" | "-h" => {
+                println!(
+                    "context-migrate: trit-host context-migrate --bundle <bundle.json> [--bundle ...] --target <target.json> [--out <plan.json>] [--policy <policy.json>] [--json] [--graph]"
+                );
+                return Ok(());
+            }
+            other => return Err(fail(format!("unknown context-migrate argument: {other}"))),
+        }
+    }
+    let bundle_paths = if bundles.is_empty() {
+        return Err(fail("context-migrate requires --bundle"));
+    } else {
+        bundles
+    };
+    let target_path = target.ok_or_else(|| fail("context-migrate requires --target"))?;
+    let sources: Vec<_> = bundle_paths
+        .iter()
+        .map(trit_host::SessionMigrationBundle::load_from)
+        .collect::<Result<_, _>>()?;
+    let target = trit_host::MigrationTarget::load_from(&target_path)?;
+    let policy = match policy_path.as_ref() {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).map_err(|error| {
+                fail(format!("read migration policy {}: {error}", path.display()))
+            })?;
+            serde_json::from_str::<trit_host::MigrationPolicy>(&text)
+                .map_err(|error| fail(format!("parse migration policy: {error}")))?
+        }
+        None => trit_host::MigrationPolicy::default(),
+    };
+    if graph || sources.len() > 1 {
+        let graph = trit_host::plan_task_graph(&sources, &target, &policy);
+        if let Some(path) = out.as_ref() {
+            graph.save_to(path)?;
+            eprintln!("task graph migration: {}", path.display());
+        }
+        if json {
+            println!("{}", serde_json::to_string_pretty(&graph)?);
+        } else {
+            println!("tasks: {}", graph.tasks.len());
+            for task in &graph.tasks {
+                println!(
+                    "{}: imported={:?} replaced={:?} rejected={:?}",
+                    task.session_id,
+                    task.plan.report.imported,
+                    task.plan.report.replaced,
+                    task.plan.report.rejected
+                );
+            }
+        }
+        return Ok(());
+    }
+    let source = &sources[0];
+    let plan = trit_host::plan_migration(source, &target, &policy);
+    if let Some(path) = out.as_ref() {
+        plan.save_to(path)?;
+        eprintln!("context migration plan: {}", path.display());
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+    } else {
+        println!("session: {}", source.session_id);
+        println!("imported: {:?}", plan.report.imported);
+        println!("replaced: {:?}", plan.report.replaced);
+        println!("kept_target: {:?}", plan.report.kept_target);
+        println!("rejected: {:?}", plan.report.rejected);
+        println!("migrated_hooks: {:?}", plan.report.migrated_hooks);
+        println!("projection_epoch: {:?}", plan.report.projection_epoch);
+    }
+    Ok(())
+}
+
+fn run_models(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut json = false;
+    let mut query: Option<String> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--provider" | "--match" => {
+                query = Some(next(&mut args, "--provider")?);
+            }
+            other => return Err(fail(format!("unknown models argument: {other}"))),
+        }
+    }
+    let specs: Vec<&trit_host::ModelSpec> = match query.as_deref() {
+        Some(query) => vec![trit_host::find_model(query).map_err(|error| fail(error.to_string()))?],
+        None => trit_host::model_catalog().iter().collect(),
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&specs)?);
+        return Ok(());
+    }
+    println!("id\tprovider\tprotocol\tmodel_env\trequires");
+    for spec in specs {
+        let requires = if spec.requires.is_empty() {
+            "-".to_owned()
+        } else {
+            spec.requires.join("+")
+        };
+        println!(
+            "{}\t{}\t{}\t{}\t{}",
+            spec.id, spec.provider, spec.protocol, spec.model_env, requires
+        );
+    }
+    Ok(())
+}
+
 /// `tools [--mcp-config <json>] [--compact]`：
 /// 列出内置工具；给了 MCP 配置时启动服务器并列出外部工具。
 fn run_tools(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
@@ -2800,11 +3162,15 @@ fn run_diagnostics(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
     let mut live_args: Vec<String> = Vec::new();
     let mut live_wait_ms = 1_500u64;
     let mut live_max_stderr = 40usize;
+    let mut skills_dir: Option<PathBuf> = None;
+    let mut hooks_path: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--workspace" => workspace = PathBuf::from(next(&mut args, "--workspace")?),
             "--session" => session = Some(PathBuf::from(next(&mut args, "--session")?)),
             "--db" => db = Some(PathBuf::from(next(&mut args, "--db")?)),
+            "--skills-dir" => skills_dir = Some(PathBuf::from(next(&mut args, "--skills-dir")?)),
+            "--hooks" => hooks_path = Some(PathBuf::from(next(&mut args, "--hooks")?)),
             "--live-mcp" => live_program = Some(next(&mut args, "--live-mcp")?),
             "--live-mcp-arg" => live_args.push(next(&mut args, "--live-mcp-arg")?),
             "--live-wait-ms" => {
@@ -2841,11 +3207,19 @@ fn run_diagnostics(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
         }
         probe
     });
+    let skills = skills_dir
+        .map(|dir| trit_host::discover_skills_with(&dir, &trit_host::SkillScanOptions::default()));
+    let hooks = hooks_path
+        .as_ref()
+        .map(|path| load_hook_registry(path))
+        .transpose()?;
     let report = trit_host::diagnose(&trit_host::DiagnosticsOptions {
         workspace: &workspace,
         session: session.as_deref(),
         projection: db.as_deref(),
         live: live.as_ref(),
+        skills: skills.as_ref(),
+        hooks: hooks.as_ref(),
     })?;
     println!(
         "{}",
@@ -4455,10 +4829,46 @@ fn run_remote_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
     Ok(())
 }
 
-/// `plan-exec --task <t> --workspace <dir> (--planner-script P --script E | --provider openai|anthropic|gemini [--protocol <name>])`：
+/// 技能白名单接到工具执行器外层；名单为空表示技能没有收缩工具面。
+/// 本函数内部的装箱顺序与 `ToolPolicy` 相反：只读在本函数最外、白名单其次、hook 最内，
+/// 所以被白名单挡掉的调用不会进 hook（调用方的写守卫再套在更外层）。planner 侧反过来，
+/// hook 在最外，因为它还要审计被拒的写尝试。
+fn restrict_tools(
+    tools: Box<dyn ToolExecutor>,
+    names: &[String],
+    read_only: bool,
+) -> Box<dyn ToolExecutor> {
+    let tools = if names.is_empty() {
+        tools
+    } else {
+        Box::new(trit_host::ToolWhitelist::new(tools, names.to_vec()))
+    };
+    if read_only {
+        return Box::new(trit_host::ReadOnlyTools::new(tools));
+    }
+    tools
+}
+
+/// 模型看到的工具目录跟着白名单收缩，否则技能限制只停在执行侧，模型仍会调不存在的工具。
+/// `submit_plan` 是计划协议自身的控制工具，不受技能白名单收缩：否则任何没显式列出它的
+/// 技能都会让 planner 交不出计划。
+fn restrict_catalog(catalog: Vec<ToolSpec>, names: &[String]) -> Vec<ToolSpec> {
+    if names.is_empty() {
+        return catalog;
+    }
+    catalog
+        .into_iter()
+        .filter(|spec| spec.name == trit_host::PLAN_TOOL || names.contains(&spec.name))
+        .collect()
+}
+
+/// `plan-exec --task <t> --workspace <dir> (--planner-script P --script E | --provider openai|anthropic|gemini [--protocol <name>]) [--skill <name> ...] [--skills-dir <dir>]`：
 ///
 /// 一键跑 planner → executor 两阶段。planner 只读产出 `PlanHandoff`；executor 的工具与
 /// `WriteClaim` 在计划校验通过后才按 `plan.profile.write_roots` 构造，计划和缓存都不跨阶段共享。
+///
+/// `--skill` / `--skills-dir` 与 `run` 同义：技能 prompt 拼进 objective，工具白名单与
+/// `read_only` 同时作用在 planner 与 executor 两阶段的工具面和模型目录上。
 fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut task: Option<String> = None;
     let mut workspace = PathBuf::from(".");
@@ -4475,6 +4885,9 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     let mut capsule_budget = 4096usize;
     let mut output_format = String::from("md");
     let mut hooks_path: Option<PathBuf> = None;
+    let mut skill_names: Vec<String> = Vec::new();
+    let mut skills_dir = PathBuf::from(".");
+    let mut skills_dir_set = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -4515,6 +4928,11 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                 };
             }
             "--hooks" => hooks_path = Some(PathBuf::from(next(&mut args, "--hooks")?)),
+            "--skill" => skill_names.push(next(&mut args, "--skill")?),
+            "--skills-dir" => {
+                skills_dir = PathBuf::from(next(&mut args, "--skills-dir")?);
+                skills_dir_set = true;
+            }
             other => return Err(fail(format!("plan-exec: unknown argument {other}"))),
         }
     }
@@ -4526,6 +4944,12 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         && provider != "deepseek"
         && provider != "dashscope"
         && provider != "azure"
+        && provider != "bedrock"
+        && provider != "aws-bedrock"
+        && provider != "vertex"
+        && provider != "vertex-ai"
+        && provider != "openai-responses"
+        && provider != "responses"
     {
         return Err(fail(format!("plan-exec: bad --provider {provider}")));
     }
@@ -4542,6 +4966,9 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             "deepseek" => Protocol::DeepSeekChat,
             "dashscope" => Protocol::DashScopeChat,
             "azure" => Protocol::AzureOpenAi,
+            "bedrock" | "aws-bedrock" => Protocol::BedrockConverse,
+            "vertex" | "vertex-ai" => Protocol::VertexGenerateContent,
+            "openai-responses" | "responses" => Protocol::OpenAiResponses,
             _ => Protocol::OpenAiChat,
         },
     };
@@ -4550,13 +4977,46 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         .map(|path| load_hook_registry(path))
         .transpose()?;
 
+    // 技能在 planner / executor 装配之前展开：prompt 进 objective，工具面进白名单。
+    let mut objective = task.clone();
+    let mut skill_tools: Vec<String> = Vec::new();
+    let mut skill_read_only = false;
+    if !skill_names.is_empty() || skills_dir_set {
+        let scan =
+            trit_host::discover_skills_with(&skills_dir, &trit_host::SkillScanOptions::default());
+        let plan = trit_host::plan_skills(&scan, &skill_names, &task).map_err(fail)?;
+        skill_tools = plan.tools.clone();
+        skill_read_only = plan.read_only;
+        for skill in &plan.skills {
+            if skill.prompt_truncated {
+                eprintln!(
+                    "skill: {} prompt truncated at {} chars (from {})",
+                    skill.spec.name,
+                    trit_host::DEFAULT_MAX_PROMPT_CHARS,
+                    skill.path.display()
+                );
+            } else {
+                eprintln!(
+                    "skill: {} ({} chars, from {})",
+                    skill.spec.name,
+                    skill.spec.prompt.chars().count(),
+                    skill.path.display()
+                );
+            }
+        }
+        objective.push_str(&plan.prompt_suffix());
+    }
     // planner 侧只读：即便脚本里塞了写调用，也会被 ReadOnlyTools 拒绝。
     let mut planner_config = WorkspaceConfig::new(&workspace);
     planner_config.allow_write = false;
     let planner_tools: Box<dyn ToolExecutor> = apply_hooks(
-        Box::new(trit_host::ReadOnlyTools::new(LocalTools::new(
-            planner_config,
-        )?)),
+        restrict_tools(
+            Box::new(trit_host::ReadOnlyTools::new(LocalTools::new(
+                planner_config,
+            )?)),
+            &skill_tools,
+            false,
+        ),
         hook_registry.clone(),
     );
 
@@ -4566,7 +5026,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         planner_script.as_deref(),
         "--planner-script",
         planner_model_name.as_deref(),
-        planner_catalog_specs(),
+        restrict_catalog(planner_catalog_specs(), &skill_tools),
     )?;
     let executor_model = plan_exec_model(
         &provider,
@@ -4574,11 +5034,12 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         executor_script.as_deref(),
         "--script",
         executor_model_name.as_deref(),
-        default_tools(),
+        restrict_catalog(default_tools(), &skill_tools),
     )?;
 
     let workspace_for_exec = workspace.clone();
     let hooks_for_exec = hook_registry.clone();
+    let skill_tools_for_exec = skill_tools.clone();
     let executor =
         move |plan: &trit_orch::PlanHandoff| -> Result<ExecutorSetup<Box<dyn ToolExecutor>>, trit_host::AgentError> {
             let mut config = WorkspaceConfig::new(&workspace_for_exec);
@@ -4589,7 +5050,11 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             } else {
                 Box::new(trit_host::ReadOnlyTools::new(local))
             };
-            let tools = apply_hooks(tools, hooks_for_exec.clone());
+            let tools = restrict_tools(
+                apply_hooks(tools, hooks_for_exec.clone()),
+                &skill_tools_for_exec,
+                skill_read_only,
+            );
             if !allow_write {
                 return Ok(ExecutorSetup {
                     tools,
@@ -4628,7 +5093,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         };
 
     let turn = TurnSpec {
-        task: task.clone(),
+        task: objective.clone(),
         objective: task,
         constraints: Vec::new(),
         stop_when: Vec::new(),

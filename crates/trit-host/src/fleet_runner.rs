@@ -25,8 +25,12 @@ use trit_orch::{
 use trit_reasonix::TurnSpec;
 
 use crate::permissions::{WriteClaim, WriteGuard};
+use crate::skills::{SkillScan, plan_skills};
+use crate::tool_policy::ToolPolicy;
 use crate::tools::WorkspaceConfig;
-use crate::{AgentError, ContextPolicy, HeadlessConfig, Model, run_headless};
+use crate::{
+    AgentError, ContextPolicy, HeadlessConfig, Model, run_headless, run_headless_with_policy,
+};
 
 /// 注入子任务 objective 的上游文本上限（字符）。
 const HANDOFF_BUDGET_CHARS: usize = 16_000;
@@ -113,6 +117,10 @@ pub struct HeadlessFleetRunner<F> {
     workspace_id: String,
     dir: PathBuf,
     max_steps: usize,
+    /// 可选技能目录；每个任务按自己的 objective 重新规划，不共享上一次结果。
+    skills: Option<SkillScan>,
+    /// 显式技能名；空时按 objective 触发词自动选择。
+    skill_names: Vec<String>,
     model: Mutex<F>,
 }
 
@@ -124,8 +132,21 @@ impl<F> HeadlessFleetRunner<F> {
             workspace_id: DEFAULT_WORKSPACE.to_string(),
             dir: dir.into(),
             max_steps: 20,
+            skills: None,
+            skill_names: Vec::new(),
             model: Mutex::new(model),
         }
+    }
+
+    /// 启用技能规划：每个子任务用 `scan` 和 `names` 重新选择技能。
+    ///
+    /// `names` 为空时按任务 objective 的触发词自动匹配；显式名字优先。
+    /// 规划失败（未命中触发词、依赖环、缺失依赖）会以 `Policy` 失败关闭，
+    /// 不会悄悄退回“无技能”执行。
+    pub fn with_skills(mut self, scan: SkillScan, names: Vec<String>) -> Self {
+        self.skills = Some(scan);
+        self.skill_names = names;
+        self
     }
 
     /// 声明 runner 绑定的 workspace 标签；默认是 [`DEFAULT_WORKSPACE`]。
@@ -219,8 +240,26 @@ where
             .map_err(|_| FleetJobError::unknown("fleet model factory lock poisoned"))?;
         let model = (*factory)(task);
         drop(factory);
-        let outcome = run_headless(turn_spec_from_task_with_input(task, input), model, config)
-            .map_err(fleet_error_from_agent)?;
+        let mut turn = turn_spec_from_task_with_input(task, input);
+        let policy = if let Some(scan) = self.skills.as_ref() {
+            let plan = plan_skills(scan, &self.skill_names, &task.guidance.objective).map_err(
+                |error| FleetJobError::policy(format!("skills for {}: {error}", task.task.id)),
+            )?;
+            turn.objective.push_str(&plan.prompt_suffix());
+            ToolPolicy {
+                allowed_tools: plan.tools,
+                read_only: plan.read_only,
+                ..ToolPolicy::default()
+            }
+        } else {
+            ToolPolicy::default()
+        };
+        let outcome = if policy.is_unrestricted() {
+            run_headless(turn, model, config)
+        } else {
+            run_headless_with_policy(turn, model, config, policy)
+        }
+        .map_err(fleet_error_from_agent)?;
         if !outcome.judgment.is_complete() {
             return Err(FleetJobError::unverified(format!(
                 "subtask ended without host-proved completion: {:?} / {:?}",

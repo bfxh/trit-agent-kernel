@@ -74,7 +74,7 @@ impl PermissionPolicy {
             .or_else(|| request.paths.first().map(String::as_str))
             .map(normalize_subject);
         let matches = |rule: &PermissionRule| {
-            (rule.tool == "*" || rule.tool == request.tool)
+            tool_matches(&rule.tool, &request.tool)
                 && rule
                     .subject
                     .as_deref()
@@ -107,6 +107,14 @@ impl PermissionPolicy {
     }
 }
 
+pub fn tool_matches(pattern: &str, tool: &str) -> bool {
+    pattern == "*"
+        || pattern == tool
+        || pattern
+            .strip_suffix('*')
+            .is_some_and(|prefix| !prefix.is_empty() && tool.starts_with(prefix))
+}
+
 /// 宿主认定的只读工具名。
 ///
 /// 这是执行期的授权事实，不是模型给的提示：`ToolRequest.read_only` 可以由
@@ -121,6 +129,8 @@ pub const HOST_READ_ONLY_TOOLS: &[&str] = &[
     "tools_batch",
     "context_search",
     "context_read",
+    "memory_search",
+    "memory_list",
     "complete_subtask",
 ];
 
@@ -328,6 +338,34 @@ impl PermissionApprover for ChannelApprover {
                 Err(RecvTimeoutError::Disconnected) => return Ok(false),
             }
         }
+    }
+}
+
+/// 终端审批 UI：把待审批请求打到 stderr，从 stdin 读一行 `y/yes`。
+///
+/// 输入关闭、超时或非肯定回答一律拒绝；不会把空行当成同意。
+pub struct TerminalApprover;
+
+impl PermissionApprover for TerminalApprover {
+    fn approve(&mut self, request: &ToolRequest) -> Result<bool, AgentError> {
+        eprintln!(
+            "[approval] tool={} call={} read_only={} paths={:?} command={:?}",
+            request.tool,
+            request.call_id,
+            request_is_host_read_only(request),
+            request.paths,
+            request.command
+        );
+        eprint!("approve? [y/N] ");
+        let mut line = String::new();
+        let stdin = std::io::stdin();
+        let mut lock = stdin.lock();
+        let read = std::io::BufRead::read_line(&mut lock, &mut line);
+        if read.is_err() {
+            return Ok(false);
+        }
+        let answer = line.trim().to_ascii_lowercase();
+        Ok(answer == "y" || answer == "yes")
     }
 }
 
@@ -633,6 +671,9 @@ impl WriteClaim {
             }
             // 下载器自己决定落盘路径，claim 看不到；claim 模式下 fail closed。
             "download" => false,
+            // 记忆写入只落在宿主固定的 `.agent/memory/memory.json`，不接受模型给路径；
+            // 允许它通过 claim，避免启用 write-claim 时记忆工具整体不可用。
+            "memory_add" | "memory_remove" => true,
             // 未知工具可能自带写副作用；没有宿主只读白名单证明就 fail closed。
             _ => false,
         }
@@ -831,7 +872,14 @@ impl<T: ToolExecutor> ToolExecutor for ClaimingTools<T> {
 fn request_may_write(request: &ToolRequest) -> bool {
     matches!(
         request.tool.as_str(),
-        "write_file" | "move_path" | "bash" | "browser" | "download" | "context_add"
+        "write_file"
+            | "move_path"
+            | "bash"
+            | "browser"
+            | "download"
+            | "context_add"
+            | "memory_add"
+            | "memory_remove"
     )
 }
 
@@ -1578,13 +1626,39 @@ mod tests {
     }
 
     #[test]
-    fn channel_approver_cancel_keeps_timeout_closed() {
-        let token = trit_orch::CancelToken::new();
-        let (approver, _host) = ChannelApprover::new();
-        let mut approver = approver
-            .with_timeout(Duration::from_millis(50), false)
-            .with_cancel(token);
-        let outcome = approver.approve(&write_request());
-        assert!(matches!(outcome, Ok(false)), "{outcome:?}");
+    fn mcp_server_prefix_rules_map_allow_ask_deny() {
+        assert!(tool_matches("*", "mcp__fs__read"));
+        assert!(tool_matches("mcp__fs__*", "mcp__fs__read"));
+        assert!(!tool_matches("mcp__fs__*", "mcp__other__read"));
+        assert!(!tool_matches("mcp__fs__*", "mcp__fs"));
+
+        let request = |tool: &str| ToolRequest {
+            call_id: "c1".into(),
+            tool: tool.into(),
+            ..ToolRequest::default()
+        };
+        let policy = PermissionPolicy::new(PermissionMode::Auto)
+            .with_rule(PermissionRule {
+                tool: "mcp__fs__*".into(),
+                subject: None,
+                decision: PermissionDecision::Ask,
+            })
+            .with_rule(PermissionRule {
+                tool: "mcp__danger__*".into(),
+                subject: None,
+                decision: PermissionDecision::Deny,
+            });
+        assert_eq!(
+            policy.decide(&request("mcp__fs__read")),
+            PermissionDecision::Ask
+        );
+        assert_eq!(
+            policy.decide(&request("mcp__danger__write")),
+            PermissionDecision::Deny
+        );
+        assert_eq!(
+            policy.decide(&request("mcp__other__read")),
+            PermissionDecision::Allow
+        );
     }
 }

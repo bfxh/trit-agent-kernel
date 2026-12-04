@@ -27,6 +27,11 @@ const MAX_SESSION_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 /// 会话 meta 上限；meta 只承载 id/parent/model 等小字段。
 const MAX_META_BYTES: u64 = 1024 * 1024;
+/// `<session>.jsonl.meta` sidecar 的当前布局版本。
+///
+/// 缺省视为 1，兼容早期只写 `project`/`id` 的文件；未来版本 fail-closed，
+/// 只保留路径，不猜测字段语义。
+pub const SESSION_META_SCHEMA: u32 = 1;
 /// 会话目录递归深度；`projects/<name>/sessions` 通常两层。
 const MAX_DEPTH: usize = 4;
 
@@ -77,6 +82,9 @@ pub struct SessionTask {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMeta {
+    /// sidecar 布局版本；缺省为 1。
+    #[serde(default = "default_meta_schema")]
+    pub schema: u32,
     #[serde(default)]
     pub id: Option<String>,
     #[serde(default)]
@@ -564,7 +572,14 @@ fn reasonix_task_text(value: &serde_json::Value) -> String {
     compact.chars().take(200).collect()
 }
 
+fn default_meta_schema() -> u32 {
+    SESSION_META_SCHEMA
+}
+
 /// 读取 `<session>.jsonl.meta`；字段缺失或非法时返回 None，不阻断会话扫描。
+///
+/// 只接受 `schema <= SESSION_META_SCHEMA`。已知字段类型不合法时整份 meta 作废，
+/// 避免把 `turns: "many"` 之类的内容静默当成缺失值继续参与调度。
 fn read_meta(path: &Path) -> Option<SessionMeta> {
     let mut meta_path = path.as_os_str().to_os_string();
     meta_path.push(".meta");
@@ -573,24 +588,48 @@ fn read_meta(path: &Path) -> Option<SessionMeta> {
     }
     let text = fs::read_to_string(meta_path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let field = |key: &str| {
-        value
-            .get(key)
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
+    let invalid = std::cell::Cell::new(false);
+    let field = |key: &str| match value.get(key) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(text)) => Some(text.clone()),
+        Some(_) => {
+            invalid.set(true);
+            None
+        }
+    };
+    let schema = match value.get("schema") {
+        None | Some(serde_json::Value::Null) => SESSION_META_SCHEMA,
+        Some(value) => match value.as_u64() {
+            Some(schema) if schema <= u64::from(SESSION_META_SCHEMA) => schema as u32,
+            _ => return None,
+        },
     };
     let role = field("role").and_then(|role| match role.to_ascii_lowercase().as_str() {
         "subagent" | "sub" => Some(SessionRole::Subagent),
         "primary" | "main" => Some(SessionRole::Primary),
         _ => None,
     });
+    let turns = match value.get("turns") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => match value.as_u64() {
+            Some(turns) => Some(turns),
+            None => {
+                invalid.set(true);
+                None
+            }
+        },
+    };
+    if invalid.get() {
+        return None;
+    }
     Some(SessionMeta {
+        schema,
         id: field("id").or_else(|| field("session_id")),
         parent: field("parent").or_else(|| field("parent_id")),
         project: field("project").or_else(|| field("project_path")),
         role,
         model: field("model"),
-        turns: value.get("turns").and_then(serde_json::Value::as_u64),
+        turns,
         preview: field("preview"),
         finished: value
             .get("finished_at")
@@ -832,6 +871,43 @@ mod tests {
         assert!(report.links.iter().any(|link| {
             link.kind == LinkKind::ParentChild && link.from == "parent-1" && link.to == "child-1"
         }));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn meta_schema_guards_unknown_versions_and_bad_field_types() {
+        let root = temp("meta-schema");
+        let session = root.join("a.jsonl");
+        write_session(
+            &session,
+            &[SessionEvent::TurnStarted {
+                task: "a".into(),
+                objective: "o".into(),
+                max_steps: 1,
+            }],
+        );
+        let mut meta = session.as_os_str().to_os_string();
+        meta.push(".meta");
+        fs::write(&meta, r#"{"schema":99,"project":"future"}"#).unwrap();
+        let report = scan_sessions(&root).unwrap();
+        assert!(
+            report.sessions[0].meta.is_none(),
+            "future schema must fail closed"
+        );
+
+        fs::write(&meta, r#"{"schema":1,"turns":"many","project":"proj"}"#).unwrap();
+        let report = scan_sessions(&root).unwrap();
+        assert!(
+            report.sessions[0].meta.is_none(),
+            "bad field type must drop the sidecar"
+        );
+
+        fs::write(&meta, r#"{"project":"proj","turns":3}"#).unwrap();
+        let report = scan_sessions(&root).unwrap();
+        let meta = report.sessions[0].meta.as_ref().expect("v1 sidecar");
+        assert_eq!(meta.schema, SESSION_META_SCHEMA);
+        assert_eq!(meta.project.as_deref(), Some("proj"));
+        assert_eq!(meta.turns, Some(3));
         let _ = fs::remove_dir_all(&root);
     }
 
