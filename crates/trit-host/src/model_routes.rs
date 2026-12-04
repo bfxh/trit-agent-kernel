@@ -150,12 +150,12 @@ fn validate_route(label: &str, route: &TaskModelRoute) -> Result<(), AgentError>
         }
         protocol_for_provider(provider)?;
     }
-    if let Some(model) = route.model.as_deref() {
-        if model.trim().is_empty() {
-            return Err(AgentError::SessionState(format!(
-                "model routes: {label} model must not be empty"
-            )));
-        }
+    if let Some(model) = route.model.as_deref()
+        && model.trim().is_empty()
+    {
+        return Err(AgentError::SessionState(format!(
+            "model routes: {label} model must not be empty"
+        )));
     }
     Ok(())
 }

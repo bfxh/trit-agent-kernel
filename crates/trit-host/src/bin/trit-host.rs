@@ -1634,6 +1634,7 @@ fn usage() {
          trit-host plan-exec --task <text> --workspace <dir> \\\n    \
          --planner-script <proposals.json> --script <proposals.json> \\\n    \
          [--allow-write [--write-journal]] [--hooks <json>] \\\n    \
+         [--skill <name> [--skill <name> ...]] [--skills-dir <dir>] \\\n    \
          [--max-plan-steps N] [--max-exec-steps N] [--capsule-budget N] \\\n    \
          [--protocol <name>] [--output-format md|json]\n\n\
          scripted: deterministic replay from a JSON array of Proposal objects.\n\
@@ -2245,14 +2246,14 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
         Some(name) => Some(Protocol::parse(name).map_err(|error| fail(error.to_string()))?),
         None => None,
     };
-    if let (Some(provider), Some(explicit)) = (provider_protocol, explicit_protocol) {
-        if provider != explicit {
-            return Err(fail(format!(
-                "--provider selects protocol {} but --protocol is {}",
-                provider.as_str(),
-                explicit.as_str()
-            )));
-        }
+    if let (Some(provider), Some(explicit)) = (provider_protocol, explicit_protocol)
+        && provider != explicit
+    {
+        return Err(fail(format!(
+            "--provider selects protocol {} but --protocol is {}",
+            provider.as_str(),
+            explicit.as_str()
+        )));
     }
     let protocol = explicit_protocol.or(provider_protocol);
     let mut config = match protocol {
@@ -4828,10 +4829,51 @@ fn run_remote_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
     Ok(())
 }
 
-/// `plan-exec --task <t> --workspace <dir> (--planner-script P --script E | --provider openai|anthropic|gemini [--protocol <name>])`：
+/// 技能白名单接到工具执行器外层；名单为空表示技能没有收缩工具面。
+/// 顺序与 `ToolPolicy` 保持一致：hook 在外，白名单其次，只读在最内。
+fn restrict_tools(
+    tools: Box<dyn ToolExecutor>,
+    names: &[String],
+    read_only: bool,
+) -> Box<dyn ToolExecutor> {
+    let tools = if names.is_empty() {
+        tools
+    } else {
+        Box::new(trit_host::ToolWhitelist::new(tools, names.to_vec()))
+    };
+    if read_only {
+        return Box::new(trit_host::ReadOnlyTools::new(tools));
+    }
+    tools
+}
+
+/// 模型看到的工具目录跟着白名单收缩，否则技能限制只停在执行侧，模型仍会调不存在的工具。
+/// `submit_plan` 是计划协议自身的控制工具，不受技能白名单收缩：否则任何没显式列出它的
+/// 技能都会让 planner 交不出计划。
+fn restrict_catalog(catalog: Vec<ToolSpec>, names: &[String]) -> Vec<ToolSpec> {
+    if names.is_empty() {
+        return catalog;
+    }
+    catalog
+        .into_iter()
+        .filter(|spec| spec.name == trit_host::PLAN_TOOL || names.contains(&spec.name))
+        .collect()
+}
+
+/// `plan-exec --task <t> --workspace <dir> (--planner-script P --script E | --provider openai|anthropic|gemini [--protocol <name>]) [--skill <name> ...] [--skills-dir <dir>]`：
 ///
 /// 一键跑 planner → executor 两阶段。planner 只读产出 `PlanHandoff`；executor 的工具与
 /// `WriteClaim` 在计划校验通过后才按 `plan.profile.write_roots` 构造，计划和缓存都不跨阶段共享。
+///
+/// `--skill` / `--skills-dir` 与 `run` 同义：技能 prompt 拼进 objective，工具白名单与
+/// `read_only` 同时作用在 planner 与 executor 两阶段的工具面和模型目录上。
+/// `plan-exec --task <t> --workspace <dir> (--planner-script P --script E | --provider openai|anthropic|gemini [--protocol <name>]) [--skill <name> ...] [--skills-dir <dir>]`：
+///
+/// 一键跑 planner → executor 两阶段。planner 只读产出 `PlanHandoff`；executor 的工具与
+/// `WriteClaim` 在计划校验通过后才按 `plan.profile.write_roots` 构造，计划和缓存都不跨阶段共享。
+///
+/// `--skill` / `--skills-dir` 与 `run` 同义：技能 prompt 拼进 objective，工具白名单与
+/// `read_only` 同时作用在 planner 与 executor 两阶段的工具面和模型目录上。
 fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut task: Option<String> = None;
     let mut workspace = PathBuf::from(".");
@@ -4848,6 +4890,9 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     let mut capsule_budget = 4096usize;
     let mut output_format = String::from("md");
     let mut hooks_path: Option<PathBuf> = None;
+    let mut skill_names: Vec<String> = Vec::new();
+    let mut skills_dir = PathBuf::from(".");
+    let mut skills_dir_set = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -4888,6 +4933,11 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                 };
             }
             "--hooks" => hooks_path = Some(PathBuf::from(next(&mut args, "--hooks")?)),
+            "--skill" => skill_names.push(next(&mut args, "--skill")?),
+            "--skills-dir" => {
+                skills_dir = PathBuf::from(next(&mut args, "--skills-dir")?);
+                skills_dir_set = true;
+            }
             other => return Err(fail(format!("plan-exec: unknown argument {other}"))),
         }
     }
@@ -4932,13 +4982,46 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         .map(|path| load_hook_registry(path))
         .transpose()?;
 
+    // 技能在 planner / executor 装配之前展开：prompt 进 objective，工具面进白名单。
+    let mut objective = task.clone();
+    let mut skill_tools: Vec<String> = Vec::new();
+    let mut skill_read_only = false;
+    if !skill_names.is_empty() || skills_dir_set {
+        let scan =
+            trit_host::discover_skills_with(&skills_dir, &trit_host::SkillScanOptions::default());
+        let plan = trit_host::plan_skills(&scan, &skill_names, &task).map_err(fail)?;
+        skill_tools = plan.tools.clone();
+        skill_read_only = plan.read_only;
+        for skill in &plan.skills {
+            if skill.prompt_truncated {
+                eprintln!(
+                    "skill: {} prompt truncated at {} chars (from {})",
+                    skill.spec.name,
+                    trit_host::DEFAULT_MAX_PROMPT_CHARS,
+                    skill.path.display()
+                );
+            } else {
+                eprintln!(
+                    "skill: {} ({} chars, from {})",
+                    skill.spec.name,
+                    skill.spec.prompt.chars().count(),
+                    skill.path.display()
+                );
+            }
+        }
+        objective.push_str(&plan.prompt_suffix());
+    }
     // planner 侧只读：即便脚本里塞了写调用，也会被 ReadOnlyTools 拒绝。
     let mut planner_config = WorkspaceConfig::new(&workspace);
     planner_config.allow_write = false;
     let planner_tools: Box<dyn ToolExecutor> = apply_hooks(
-        Box::new(trit_host::ReadOnlyTools::new(LocalTools::new(
-            planner_config,
-        )?)),
+        restrict_tools(
+            Box::new(trit_host::ReadOnlyTools::new(LocalTools::new(
+                planner_config,
+            )?)),
+            &skill_tools,
+            false,
+        ),
         hook_registry.clone(),
     );
 
@@ -4948,7 +5031,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         planner_script.as_deref(),
         "--planner-script",
         planner_model_name.as_deref(),
-        planner_catalog_specs(),
+        restrict_catalog(planner_catalog_specs(), &skill_tools),
     )?;
     let executor_model = plan_exec_model(
         &provider,
@@ -4956,11 +5039,12 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         executor_script.as_deref(),
         "--script",
         executor_model_name.as_deref(),
-        default_tools(),
+        restrict_catalog(default_tools(), &skill_tools),
     )?;
 
     let workspace_for_exec = workspace.clone();
     let hooks_for_exec = hook_registry.clone();
+    let skill_tools_for_exec = skill_tools.clone();
     let executor =
         move |plan: &trit_orch::PlanHandoff| -> Result<ExecutorSetup<Box<dyn ToolExecutor>>, trit_host::AgentError> {
             let mut config = WorkspaceConfig::new(&workspace_for_exec);
@@ -4971,7 +5055,11 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             } else {
                 Box::new(trit_host::ReadOnlyTools::new(local))
             };
-            let tools = apply_hooks(tools, hooks_for_exec.clone());
+            let tools = restrict_tools(
+                apply_hooks(tools, hooks_for_exec.clone()),
+                &skill_tools_for_exec,
+                skill_read_only,
+            );
             if !allow_write {
                 return Ok(ExecutorSetup {
                     tools,
@@ -5010,7 +5098,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         };
 
     let turn = TurnSpec {
-        task: task.clone(),
+        task: objective.clone(),
         objective: task,
         constraints: Vec::new(),
         stop_when: Vec::new(),
