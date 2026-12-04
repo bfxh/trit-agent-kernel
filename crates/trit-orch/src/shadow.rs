@@ -42,11 +42,22 @@ pub fn replay(
     policy: &dyn ShadowPolicy,
     steps: &[TraceStep],
 ) -> Result<ShadowReport, crate::Error> {
+    Ok(replay_with_flags(policy, steps)?.0)
+}
+
+/// 回放并逐步给出「该策略与内核是否一致」，供反事实加权使用。
+///
+/// 返回的位图与 `steps` 一一对应；`replay` 只是丢弃位图。
+pub fn replay_with_flags(
+    policy: &dyn ShadowPolicy,
+    steps: &[TraceStep],
+) -> Result<(ShadowReport, Vec<bool>), crate::Error> {
     let mut report = ShadowReport {
         policy: policy.name().to_owned(),
         steps: steps.len(),
         ..ShadowReport::default()
     };
+    let mut flags = Vec::with_capacity(steps.len());
     for (index, step) in steps.iter().enumerate() {
         let plan = Plan::new(step.revision, step.tasks.clone())?;
         let selection = plan.select_with_effects(&step.snapshot, &step.limits, &step.ledger)?;
@@ -68,8 +79,9 @@ pub fn replay(
         if step_agreed {
             report.agreed_steps += 1;
         }
+        flags.push(step_agreed);
     }
-    Ok(report)
+    Ok((report, flags))
 }
 
 fn accumulate(

@@ -480,7 +480,10 @@ fn turn_spec_keeps_guidance_assertions_and_budget() {
     let mut task = spec("t", Vec::new(), "t.txt");
     task.guidance.constraints = vec!["no network".into(), "edit only src".into()];
     task.guidance.stop_when = vec!["tests pass".into()];
-    task.produces = EvidenceSpec { min_assertions: 3 };
+    task.produces = EvidenceSpec {
+        min_assertions: 3,
+        ..Default::default()
+    };
     task.max_tokens = 777;
 
     let spec = turn_spec_from_task(&task);

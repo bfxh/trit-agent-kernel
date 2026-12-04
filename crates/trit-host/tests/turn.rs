@@ -2,7 +2,7 @@ use trit_host::{
     AgentError, AgentHost, Proposal, ScriptedModel, ScriptedTools, ToolOutcome, ToolRequest,
     effect_confirmed,
 };
-use trit_orch::{Effect, EvidenceVerdict, Ternary, TokenUsage};
+use trit_orch::{AdherenceViolation, Effect, EvidenceVerdict, Ternary, TokenUsage};
 use trit_reasonix::{
     ClaimRequest, CriterionKind, CriterionRequest, DiffEvidence, HostUsage, TurnSpec,
 };
@@ -122,6 +122,44 @@ fn backed_verification_proves_and_usage_maps() {
     assert!(markdown.contains("| 工具成功 | 100.00% |"), "{markdown}");
     assert!(markdown.contains("## 工具回执"), "{markdown}");
     assert!(markdown.contains("call-1"), "{markdown}");
+}
+
+#[test]
+fn mixed_hard_and_manual_completion_is_unknown() {
+    let model = ScriptedModel::new(vec![Proposal {
+        tool_calls: vec![verification_tool("call-1", "cargo test")],
+        completion: Some(ClaimRequest {
+            criteria: vec![
+                verification("c1", "cargo test"),
+                CriterionRequest {
+                    id: "manual".into(),
+                    kind: CriterionKind::Manual,
+                },
+            ],
+        }),
+        usage: HostUsage::default(),
+        ..Proposal::default()
+    }]);
+    let tools = ScriptedTools::new(vec![verification_outcome("call-1", "cargo test", true)]);
+    let mut host = AgentHost::new(model, tools);
+
+    let outcome = host.run_turn(&turn(1)).unwrap();
+    assert_eq!(outcome.judgment.verdict, EvidenceVerdict::Neither);
+    assert!(!outcome.judgment.is_complete());
+    assert!(
+        outcome
+            .judgment
+            .adherence
+            .violations
+            .iter()
+            .any(|violation| {
+                matches!(
+                    violation,
+                    AdherenceViolation::EvidenceClassBelowSpec { criteria, .. }
+                        if criteria == &["manual".to_owned()]
+                )
+            })
+    );
 }
 
 #[test]

@@ -273,6 +273,8 @@ fn live_mcp_probe_collects_redacted_stderr() {
         format!("echo {line} 1>&2 & ping -n 3 127.0.0.1 >nul"),
     );
     #[cfg(not(windows))]
+    // 两侧都要是 String：`program.as_str()` 在 &str 上会走到尚未稳定的
+    // `str::as_str`（E0658），非 Windows 侧因此在 CI 上编译失败。
     let (program, script) = ("sh".to_owned(), format!("echo {line} >&2; sleep 2"));
 
     let extra = vec![

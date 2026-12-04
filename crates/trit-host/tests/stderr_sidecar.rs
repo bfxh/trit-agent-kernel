@@ -2,12 +2,16 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use trit_host::{
-    RemoteAgentRecord, RemoteAgentState, RemoteServer, RemoteServerConfig, SubagentProcessConfig,
-    run_remote_subagent,
-};
+use trit_host::{RemoteAgentRecord, RemoteAgentState, RemoteServer, RemoteServerConfig};
+// 下面这组只被 unix 夹具那条测试用到：它靠 `/bin/sh -c` + `printf ... >&2` + `exec`
+// 造带 stderr 的子进程命令，Windows 上没有等价写法。
+#[cfg(unix)]
+use std::path::Path;
+#[cfg(unix)]
+use trit_host::{SubagentProcessConfig, run_remote_subagent};
+#[cfg(unix)]
 use trit_orch::{
     AccessMode, CapsuleEntry, ContextCapsule, RemoteEndpoint, SubagentIdentity, SubagentProfile,
     SubagentRequest, Task, TaskSpec,
@@ -21,6 +25,7 @@ fn temp_dir(tag: &str) -> PathBuf {
     path
 }
 
+#[cfg(unix)]
 fn script(dir: &Path) -> PathBuf {
     let path = dir.join("proposals.json");
     let proposals = serde_json::json!([{
@@ -53,6 +58,7 @@ fn script(dir: &Path) -> PathBuf {
     path
 }
 
+#[cfg(unix)]
 fn request(agent_id: &str, task: &str) -> SubagentRequest {
     let capsule = ContextCapsule::inherit(
         vec![CapsuleEntry {
@@ -115,6 +121,7 @@ fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
     (status, body)
 }
 
+#[cfg(unix)]
 #[test]
 fn exec_writes_stderr_sidecar_and_exposes_it() {
     let root = temp_dir("root");

@@ -131,6 +131,10 @@ pub enum Error {
     },
     #[error("trace io at {path}: {message}")]
     TraceIo { path: String, message: String },
+    #[error("trace lock at {path} is held by another process: {message}")]
+    TraceLockBusy { path: String, message: String },
+    #[error("trace lock at {path} failed: {message}")]
+    TraceLock { path: String, message: String },
     #[error("trace parse at {path}:{line}: {message}")]
     TraceParse {
         path: String,
@@ -243,6 +247,8 @@ pub enum Error {
     },
     #[error("flip-rate window must be positive")]
     FlipWindowZero,
+    #[error("risk model min_samples must be positive")]
+    RiskMinSamplesZero,
     #[error("task brief for {task} is incomplete: {reason}")]
     BriefIncomplete { task: String, reason: String },
     #[error("repo scope rejected: {reason}")]
@@ -331,6 +337,8 @@ impl Error {
             Error::NotPrepared { .. } => "not_prepared",
             Error::PreparedEpochMismatch { .. } => "prepared_epoch_mismatch",
             Error::TraceIo { .. } => "trace_io",
+            Error::TraceLockBusy { .. } => "trace_lock_busy",
+            Error::TraceLock { .. } => "trace_lock",
             Error::TraceParse { .. } => "trace_parse",
             Error::TraceSchema { .. } => "trace_schema",
             Error::TraceMismatch { .. } => "trace_mismatch",
@@ -378,6 +386,7 @@ impl Error {
             Error::LearnWindowZero => "learn_window_zero",
             Error::LearnWindowMismatch { .. } => "learn_window_mismatch",
             Error::FlipWindowZero => "flip_window_zero",
+            Error::RiskMinSamplesZero => "risk_min_samples_zero",
             Error::BriefIncomplete { .. } => "brief_incomplete",
             Error::RepoScopeRejected { .. } => "repo_scope_rejected",
             Error::AlignmentScaffold { .. } => "alignment_scaffold_rejected",

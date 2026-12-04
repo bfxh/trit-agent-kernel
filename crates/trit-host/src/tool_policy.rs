@@ -1,12 +1,17 @@
 //! 工具执行策略：把显式技能声明的 `tools` / `read_only` 与 hook 求值叠在工具外层。
 //!
-//! 包装顺序（从外到内）：`HookTools` → `ToolWhitelist` → `ReadOnlyTools` → 内层工具。
-//! hook 先看到请求；技能白名单与只读限制只影响实际执行。
+//! 包装顺序（从外到内）：`PolicyTools` → `HookTools` → `ToolWhitelist` → `ReadOnlyTools` → 内层工具。
+//! 运行时策略先看到原始请求；hook 其次；技能白名单与只读限制只影响实际执行。
+
+use std::sync::Arc;
+
+use trit_policy::Policy;
 
 use crate::extensions::HookRegistry;
 use crate::hook_tools::HookTools;
-use crate::permissions::ToolWhitelist;
-use crate::permissions::{PermissionGate, PermissionPolicy, TerminalApprover};
+use crate::permissions::{
+    PermissionGate, PermissionPolicy, TerminalApprover, ToolWhitelist, WriteClaim,
+};
 use crate::separation::ReadOnlyTools;
 use crate::{ToolExecutor, ToolSpec};
 
@@ -19,6 +24,8 @@ pub struct ToolPolicy {
     pub allowed_tools: Vec<String>,
     /// 只允许只读工具执行；即使外层给了写权限也会被拒绝。
     pub read_only: bool,
+    /// 三值运行时策略；`None` 表示不启用，保持旧路径逐字节不变。
+    pub runtime_policy: Option<Arc<Policy>>,
     /// 逐调用审批策略；默认 auto，保持既有 allow-write 行为。
     pub permission: PermissionPolicy,
 }
@@ -29,6 +36,7 @@ impl Default for ToolPolicy {
             hooks: None,
             allowed_tools: Vec::new(),
             read_only: false,
+            runtime_policy: None,
             permission: PermissionPolicy::new(crate::permissions::PermissionMode::Auto),
         }
     }
@@ -40,12 +48,23 @@ impl ToolPolicy {
         self.hooks.is_none()
             && self.allowed_tools.is_empty()
             && !self.read_only
+            && self.runtime_policy.is_none()
             && self.permission.mode == crate::permissions::PermissionMode::Auto
             && self.permission.rules.is_empty()
     }
 
     /// 把策略包到工具执行器外层。
     pub fn apply(&self, tools: Box<dyn ToolExecutor>) -> Box<dyn ToolExecutor> {
+        self.apply_with_context(tools, "*", None)
+    }
+
+    /// 带 turn task 与 write claim 的包装；策略事实需要它们。
+    pub fn apply_with_context(
+        &self,
+        tools: Box<dyn ToolExecutor>,
+        task: &str,
+        claim: Option<WriteClaim>,
+    ) -> Box<dyn ToolExecutor> {
         let mut tools = tools;
         let mut gate = PermissionGate::new(tools, self.permission.clone());
         if self.permission.mode == crate::permissions::PermissionMode::Ask {
@@ -60,6 +79,15 @@ impl ToolPolicy {
         }
         if let Some(registry) = self.hooks.as_ref() {
             tools = Box::new(HookTools::new(tools, registry.clone()));
+        }
+        // 策略必须是最外层：它要看到未经白名单/只读层改写的原始请求，
+        // 并且这样宿主才能通过 `drain_session_events` 拿到证书。
+        if let Some(policy) = self.runtime_policy.as_ref() {
+            tools = Box::new(
+                crate::runtime_policy::PolicyTools::new(tools, Arc::clone(policy))
+                    .with_task(task)
+                    .with_claim(claim),
+            );
         }
         tools
     }

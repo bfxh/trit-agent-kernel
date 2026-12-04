@@ -5,9 +5,10 @@
 
 use serde::{Deserialize, Serialize};
 use trit_orch::{
-    AdherenceReport, AdherenceViolation, CheckReport, CheckResult, EffectSpec, EvidenceRails,
-    EvidenceSpec, EvidenceVerdict, Observation, Phase, Resources, Task, TaskBrief, TaskGuidance,
-    TaskSpec, Ternary, TokenUsage, check_adherence,
+    AdherenceReport, AdherenceViolation, AdmissionObligation, CheckReport, CheckResult, EffectSpec,
+    EvidenceClass, EvidenceRails, EvidenceSpec, EvidenceVerdict, ObligationKind, Observation,
+    Phase, Resources, Task, TaskBrief, TaskGuidance, TaskSpec, Ternary, TokenUsage,
+    check_adherence,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -85,6 +86,9 @@ pub struct CriterionClaim {
     pub backed: bool,
     /// 回执本身是否成功；未背书时忽略。
     pub passed: bool,
+    /// 宿主判定的证据类别；`None` 表示没有可用证据（旧 session 缺省时按 kind 兼容）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_class: Option<EvidenceClass>,
     /// 宿主账本与声明冲突（例如未闭合的写操作压在声明路径上）。
     /// 冲突不是「证据不足」：即使回执看起来通过，也不能算完成。
     #[serde(default)]
@@ -147,25 +151,47 @@ impl CompletionJudgment {
     }
 }
 
-/// 把完成声明逐条映射为双轨证据；未背书 / manual 只进 inconclusive。
+impl CriterionClaim {
+    /// 这条 claim 的有效证据类别。`Manual` 永远是软证据；旧 session 没有显式类别时，
+    /// `Verification` / `Diff` 按旧行为视为硬证据。
+    pub fn effective_evidence_class(&self) -> EvidenceClass {
+        match self.kind {
+            CriterionKind::Manual => EvidenceClass::Soft,
+            _ => self.evidence_class.unwrap_or(EvidenceClass::Hard),
+        }
+    }
+
+    /// 是否达到完成闸门要求的“有回执、通过、无冲突、类别足够”。
+    pub fn satisfies_class(&self, required: EvidenceClass) -> bool {
+        self.backed
+            && self.passed
+            && !self.conflicted
+            && self.effective_evidence_class() >= required
+    }
+}
+
+/// 把完成声明逐条映射为双轨证据；未背书 / manual / 软证据只进 inconclusive。
 pub fn claim_rails(claim: &CompletionClaim, epoch: u64) -> EvidenceRails {
     let mut rails = EvidenceRails::default();
     for criterion in &claim.criteria {
+        let hard = criterion.backed && criterion.effective_evidence_class().is_hard();
         let result = if criterion.conflicted {
             CheckResult::Conflicted
+        } else if matches!(criterion.kind, CriterionKind::Manual) || !criterion.backed {
+            CheckResult::Inconclusive
+        } else if !criterion.effective_evidence_class().is_hard() {
+            // 软证据即使“通过”也不能进入支持轨；最多推到 Unknown。
+            CheckResult::Inconclusive
+        } else if criterion.passed {
+            CheckResult::Passed
         } else {
-            match criterion.kind {
-                CriterionKind::Manual => CheckResult::Inconclusive,
-                _ if !criterion.backed => CheckResult::Inconclusive,
-                _ if criterion.passed => CheckResult::Passed,
-                _ => CheckResult::Refuted,
-            }
+            CheckResult::Refuted
         };
         rails.push(
             format!("reasonix:{}", criterion.id),
             CheckReport {
                 epoch,
-                checks: 1,
+                checks: u32::from(hard),
                 result,
             },
         );
@@ -195,7 +221,41 @@ pub fn judge_completion(
         usage: TokenUsage::default(),
     };
     let verdict = observation.judgment(brief.epoch);
-    let adherence = check_adherence(brief, &observation);
+    let mut adherence = check_adherence(brief, &observation);
+    let mut verdict = verdict;
+    // 逐 claim 硬证据闸门：多轨裁决里只要有一条硬证据就能判 Proved，
+    // 但完成声明要求每条 claim 自己都达到 required_class；否则降为 Unknown。
+    if verdict == EvidenceVerdict::Proved {
+        let gaps: Vec<String> = if claim.criteria.is_empty() {
+            vec!["<empty>".to_owned()]
+        } else {
+            claim
+                .criteria
+                .iter()
+                .filter(|criterion| !criterion.satisfies_class(brief.produces.required_class))
+                .map(|criterion| criterion.id.clone())
+                .collect()
+        };
+        if !gaps.is_empty() {
+            let detail = format!(
+                "完成声明缺少 {:?} 证据: {gaps:?}",
+                brief.produces.required_class
+            );
+            adherence
+                .violations
+                .push(AdherenceViolation::EvidenceClassBelowSpec {
+                    required: brief.produces.required_class,
+                    criteria: gaps,
+                });
+            adherence.escalations.push(AdmissionObligation::new(
+                ObligationKind::Escalate,
+                &brief.task,
+                "adherence:evidence_class_below_spec",
+                &detail,
+            ));
+            verdict = EvidenceVerdict::Neither;
+        }
+    }
     // 证据 Floor：低于 `min_assertions` 时不能给可完成的 Proved。
     let verdict = if adherence
         .violations
@@ -249,6 +309,7 @@ impl TurnSpec {
             },
             produces: EvidenceSpec {
                 min_assertions: self.min_assertions.max(1),
+                required_class: EvidenceClass::Hard,
             },
             requirements: Resources::new(1, 1),
             max_tokens: self.max_tokens,

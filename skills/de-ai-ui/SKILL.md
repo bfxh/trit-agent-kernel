@@ -16,6 +16,11 @@ triggers:
   - 前端
   - 设计
   - 改版
+tools:
+  - read_file
+  - search_code
+  - glob
+  - write_file
 read_only: false
 ---
 

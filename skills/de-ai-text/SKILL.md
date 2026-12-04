@@ -13,6 +13,11 @@ triggers:
   - 文案
   - 人味
   - 语气
+tools:
+  - read_file
+  - search_code
+  - glob
+  - write_file
 read_only: false
 ---
 

@@ -301,6 +301,8 @@ fn describe(event: &SessionEvent) -> (&'static str, Option<String>, Option<bool>
         SessionEvent::TurnFinished { .. } => ("turn_finished", None, None, None),
         SessionEvent::TurnCancelled { .. } => ("turn_cancelled", None, None, None),
         SessionEvent::GateChain { status, .. } => ("gate_chain", None, None, Some(status.clone())),
+        SessionEvent::CreditObserved { .. } => ("credit_observed", None, None, None),
+        SessionEvent::PolicyDecided { .. } => ("policy_decided", None, None, None),
     }
 }
 

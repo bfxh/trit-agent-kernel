@@ -28,7 +28,10 @@ pub struct ObligationTaskPolicy {
 }
 
 fn default_produces() -> EvidenceSpec {
-    EvidenceSpec { min_assertions: 1 }
+    EvidenceSpec {
+        min_assertions: 1,
+        required_class: crate::EvidenceClass::Hard,
+    }
 }
 
 impl Default for ObligationTaskPolicy {

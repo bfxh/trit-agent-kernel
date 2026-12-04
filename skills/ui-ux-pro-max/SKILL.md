@@ -9,6 +9,11 @@ triggers:
   - 字体搭配
   - ux
   - 图表
+tools:
+  - read_file
+  - search_code
+  - glob
+  - write_file
 read_only: false
 ---
 

@@ -112,6 +112,14 @@ pub enum SessionEvent {
         #[serde(default)]
         reason: Option<String>,
     },
+    /// 一轮反事实信用结论；只落摘要，不把可回放轨迹写进日志。
+    CreditObserved {
+        task: String,
+        verdict: Ternary,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        net_bp: Option<i64>,
+        band_bp: i64,
+    },
     /// 门链结论：派发前（`pre`）或 run 后复核（`post`）。
     ///
     /// 事件刻意只带判定摘要，不带完整报告；完整报告用 `report` 指向落盘路径。
@@ -133,6 +141,10 @@ pub enum SessionEvent {
         skipped: usize,
         #[serde(default)]
         report: Option<String>,
+    },
+    /// 一次运行时策略判定；证书里的命令文本已替换为摘要。
+    PolicyDecided {
+        certificate: trit_policy::Certificate,
     },
 }
 
@@ -277,6 +289,7 @@ pub fn recovery_context_for_session(
         hooks: Vec::new(),
         cache: Some(cache_ledger_from_records(&records)),
         gate_chains: gate_chains_from_records(&records),
+        credits: credit_records_from_records(&records),
     })
 }
 
@@ -285,6 +298,29 @@ pub fn gate_chains_from_records(records: &[SessionRecord]) -> Vec<GateChainRecor
     records
         .iter()
         .filter_map(|record| gate_chain_record(&record.event))
+        .collect()
+}
+
+/// 从事件里提取逐轮信用结论，供恢复包与 fleet 汇总使用。
+pub fn credit_records_from_records(
+    records: &[SessionRecord],
+) -> Vec<crate::credit_feed::CreditRecord> {
+    records
+        .iter()
+        .filter_map(|record| match &record.event {
+            SessionEvent::CreditObserved {
+                task,
+                verdict,
+                net_bp,
+                band_bp,
+            } => Some(crate::credit_feed::CreditRecord {
+                task: task.clone(),
+                verdict: *verdict,
+                net_bp: *net_bp,
+                band_bp: *band_bp,
+            }),
+            _ => None,
+        })
         .collect()
 }
 
@@ -660,8 +696,12 @@ impl<M: Model, T: ToolExecutor> Session<M, T> {
         let state = recover(&records)?;
         let cache_ledger =
             std::sync::Arc::new(std::sync::Mutex::new(cache_ledger_from_records(&records)));
+        let credit =
+            crate::credit_feed::CreditFeed::new(crate::credit_feed::CreditFeedConfig::default())?;
         Ok(Self {
-            host: AgentHost::new(model, tools).with_cache_ledger(cache_ledger),
+            host: AgentHost::new(model, tools)
+                .with_cache_ledger(cache_ledger)
+                .with_credit_feed(Some(credit)),
             log,
             state,
         })
@@ -675,6 +715,16 @@ impl<M: Model, T: ToolExecutor> Session<M, T> {
     pub fn with_context(mut self, context: crate::ContextPolicy) -> Self {
         self.host = self.host.with_context(context);
         self
+    }
+
+    /// 替换或关闭信用接线；默认开启一套内置策略的累计学习器。
+    pub fn with_credit_feed(mut self, feed: Option<crate::CreditFeed>) -> Self {
+        self.host = self.host.with_credit_feed(feed);
+        self
+    }
+
+    pub fn credit_feed(&self) -> Option<&crate::CreditFeed> {
+        self.host.credit_feed()
     }
 
     /// 把任务级写入范围透传给宿主的完成裁决。
@@ -719,6 +769,7 @@ impl<M: Model, T: ToolExecutor> Session<M, T> {
             hooks: Vec::new(),
             cache,
             gate_chains: self.state().gate_chains.clone(),
+            credits: credit_records_from_records(&self.log.load()?),
         })
     }
 

@@ -10,6 +10,12 @@ triggers:
   - vitest
   - unocss
   - vueuse
+tools:
+  - read_file
+  - search_code
+  - glob
+  - write_file
+  - bash
 read_only: false
 ---
 

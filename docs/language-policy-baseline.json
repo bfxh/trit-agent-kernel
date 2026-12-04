@@ -1,0 +1,22 @@
+{
+  "schema": "trit.language-policy-baseline/v1",
+  "note": "棘轮基线：code_comments / code_strings 的英文数只许减少、中文数不许减少。main 的代码字符串以英文为主，批量翻译时用 --update 收紧。",
+  "files": 421,
+  "counts": {
+    "docs": {
+      "zh": 6057,
+      "en": 138,
+      "neutral": 312
+    },
+    "code_comments": {
+      "zh": 5897,
+      "en": 119,
+      "neutral": 76
+    },
+    "code_strings": {
+      "zh": 1236,
+      "en": 2597,
+      "neutral": 28432
+    }
+  }
+}

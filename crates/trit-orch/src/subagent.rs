@@ -54,12 +54,12 @@ impl SubagentIdentity {
                 message: format!("agent_id must be 16 hex digits: {}", self.agent_id),
             });
         }
-        if let Some(parent) = self.parent_id.as_deref() {
-            if !is_hex_id(parent) {
-                return Err(Error::SubagentProtocol {
-                    message: format!("parent_id must be 16 hex digits: {parent}"),
-                });
-            }
+        if let Some(parent) = self.parent_id.as_deref()
+            && !is_hex_id(parent)
+        {
+            return Err(Error::SubagentProtocol {
+                message: format!("parent_id must be 16 hex digits: {parent}"),
+            });
         }
         if self.depth > 64 {
             return Err(Error::SubagentProtocol {

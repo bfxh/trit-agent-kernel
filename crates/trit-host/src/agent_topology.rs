@@ -925,19 +925,17 @@ impl AgentRegistry {
             return Ok(resolved);
         }
         // 带 `#` / `0x` 的写法强制走十六进制，避免 `#123` 被当十进制。
-        if selector.starts_with('#') || selector.starts_with("0x") {
-            if let Ok(id) = AgentId::parse_hex(selector)
-                && self.nodes.contains_key(&id)
-            {
-                return Ok(id);
-            }
+        if (selector.starts_with('#') || selector.starts_with("0x"))
+            && let Ok(id) = AgentId::parse_hex(selector)
+            && self.nodes.contains_key(&id)
+        {
+            return Ok(id);
         }
-        if selector.chars().all(|ch| ch.is_ascii_digit()) {
-            if let Ok(id) = AgentId::parse(selector)
-                && self.nodes.contains_key(&id)
-            {
-                return Ok(id);
-            }
+        if selector.chars().all(|ch| ch.is_ascii_digit())
+            && let Ok(id) = AgentId::parse(selector)
+            && self.nodes.contains_key(&id)
+        {
+            return Ok(id);
         }
         let hex = selector
             .strip_prefix('#')

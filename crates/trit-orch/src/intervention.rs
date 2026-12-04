@@ -7,7 +7,9 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AdherenceReport, AdherenceViolation, AdmissionObligation, ObligationKind};
+use crate::{
+    AdherenceReport, AdherenceViolation, AdmissionObligation, CounterfactualSignal, ObligationKind,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +64,18 @@ pub fn plan_interventions(
     reports: &[AdherenceReport],
     policy: &InterventionPolicy,
 ) -> InterventionPlan {
+    plan_interventions_with_signal(reports, policy, None)
+}
+
+/// 带反事实信号的干预计划。
+///
+/// 信号只影响**同桶内的任务顺序**：多数已定步为 `False` 的任务前移；
+/// 动作分级、`held` 集合与义务 `priority` 都不变，`Unknown` 不参与排序。
+pub fn plan_interventions_with_signal(
+    reports: &[AdherenceReport],
+    policy: &InterventionPolicy,
+    signal: Option<&CounterfactualSignal>,
+) -> InterventionPlan {
     let mut acted: BTreeSet<String> = BTreeSet::new();
     let mut ignored: BTreeSet<String> = BTreeSet::new();
     let mut below: BTreeSet<String> = BTreeSet::new();
@@ -77,6 +91,9 @@ pub fn plan_interventions(
                 AdherenceViolation::EvidenceBelowSpec { .. } => {
                     below.insert(report.task.clone());
                 }
+                AdherenceViolation::EvidenceClassBelowSpec { .. } => {
+                    below.insert(report.task.clone());
+                }
             }
         }
     }
@@ -90,7 +107,7 @@ pub fn plan_interventions(
 
     let mut plan = InterventionPlan::default();
     if !acted.is_empty() {
-        let tasks: Vec<String> = acted.into_iter().collect();
+        let tasks = ordered_tasks(acted, signal);
         let held = policy.quarantine_unsafe;
         let subject = if held {
             "intervention:quarantine"
@@ -118,7 +135,7 @@ pub fn plan_interventions(
     }
 
     if !ignored.is_empty() {
-        let tasks: Vec<String> = ignored.into_iter().collect();
+        let tasks = ordered_tasks(ignored, signal);
         let detail = format!("有行动但义务未履行；任务: {tasks:?}");
         let obligation = AdmissionObligation::new(
             ObligationKind::Escalate,
@@ -136,7 +153,7 @@ pub fn plan_interventions(
         plan.obligations.push(obligation);
     }
 
-    for task in below {
+    for task in ordered_tasks(below, signal) {
         let detail = format!("证据低于 produces.min_assertions；任务: {task}");
         let obligation = AdmissionObligation::new(
             ObligationKind::Measure,
@@ -155,4 +172,15 @@ pub fn plan_interventions(
     }
 
     plan
+}
+
+/// 同桶内排序：多数已定步为 `False` 的任务前移，其余保持任务 ID 升序。
+///
+/// 稳定排序保证无信号或全 `Unknown` 时输出与旧实现逐字节一致。
+fn ordered_tasks(tasks: BTreeSet<String>, signal: Option<&CounterfactualSignal>) -> Vec<String> {
+    let mut tasks: Vec<String> = tasks.into_iter().collect();
+    if let Some(signal) = signal {
+        tasks.sort_by_key(|task| !signal.is_mostly_false(task));
+    }
+    tasks
 }

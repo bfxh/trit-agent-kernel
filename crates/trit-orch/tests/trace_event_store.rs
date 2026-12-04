@@ -189,3 +189,40 @@ fn concurrent_appends_are_serialized() {
     let loaded = TraceEventStore::new(path.path()).load().unwrap();
     assert_eq!(loaded.len(), 40, "并发 append 不能丢事件");
 }
+
+#[test]
+fn lock_busy_and_lock_failure_are_reported_distinctly() {
+    // 锁被占与抢锁本身撞上文件系统故障，之前都塌成 TraceIo，读日志分不出成因。
+    let event = TraceEvent::new("t1", 0, TraceEventKind::TaskSelected, "c", 1);
+
+    let busy = temp_path("lock-busy");
+    let lock = busy.path().with_extension("lock");
+    std::fs::create_dir_all(&lock).unwrap();
+    // 别的主机持有 ⇒ 永不自动回收，只能等满 5 秒超时。
+    std::fs::write(
+        lock.join("owner.json"),
+        r#"{"pid":1,"host":"another-host","acquired_unix_ms":0}"#,
+    )
+    .unwrap();
+    let error = TraceEventStore::new(busy.path())
+        .append(&event)
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::TraceLockBusy { .. }),
+        "锁被占应报 TraceLockBusy，得到 {error}"
+    );
+    assert_eq!(error.kind(), "trace_lock_busy");
+    let _ = std::fs::remove_dir_all(&lock);
+
+    let root = trit_test_support::TempDir::new("orch-event-store-lock-fault").unwrap();
+    let blocker = root.join("blocker");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    let error = TraceEventStore::new(blocker.join("trace.jsonl"))
+        .append(&event)
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::TraceLock { .. }),
+        "抢锁撞上文件系统故障应报 TraceLock，得到 {error}"
+    );
+    assert_eq!(error.kind(), "trace_lock");
+}

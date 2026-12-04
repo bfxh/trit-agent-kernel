@@ -8,6 +8,7 @@ mod budget;
 mod budget_book;
 mod claim;
 mod context;
+pub mod counterfactual;
 mod delegation;
 pub mod delivery;
 mod digest;
@@ -35,6 +36,7 @@ mod progress;
 mod receipt;
 mod remote;
 pub mod repo;
+mod risk;
 mod selection;
 mod shadow;
 mod shadow_learn;
@@ -65,6 +67,7 @@ pub use context::{
     CompactionBlock, CompactionDecision, ContextFacts, DEFAULT_THRESHOLD_BP, MAX_THRESHOLD_BP,
     MIN_THRESHOLD_BP, Obligation, Overflow, Tier, compaction_gate,
 };
+pub use counterfactual::{CounterfactualSignal, TaskSignal};
 pub use delegation::{
     AccessMode, CapsuleEntry, ContextCapsule, DelegationDecision, DelegationInput,
     DelegationResult, DelegationStatus, SubagentProfile, digest_hex, should_delegate,
@@ -74,7 +77,7 @@ pub use effects::{
     effect_operations, prepare_effects,
 };
 pub use error::Error;
-pub use evidence::{EvidenceSpec, Exit, Receipt};
+pub use evidence::{EvidenceClass, EvidenceSpec, Exit, Receipt};
 pub use evidence_rails::{EvidenceItem, EvidenceRails};
 pub use evidence_writeback::{
     DeferredWriteback, EvidenceWritebackDeferReason, EvidenceWritebackReport,
@@ -88,6 +91,7 @@ pub use flip_rates::{FlipPrior, FlipRates, ScorePolicy};
 pub use guidance::guidance_from_text;
 pub use intervention::{
     Intervention, InterventionAction, InterventionPlan, InterventionPolicy, plan_interventions,
+    plan_interventions_with_signal,
 };
 pub use lanes::{LaneDispute, LaneDriver, LaneReport, LaneState, resolve_lanes};
 pub use mass::{UndecidedMass, undecided_mass};
@@ -122,11 +126,13 @@ pub use receipt::{
 };
 pub use remote::{NodeLease, NodeOutcome, NodeSnapshot, NodeTable, RemoteNode};
 pub use repo::{RepoIdentity, RepoRole, ScopeDecision, gate as repo_gate};
-pub use shadow::{ShadowReport, TraceStep, TraceStore, replay};
+pub use risk::{DEFAULT_RISK_MIN_SAMPLES, RiskKey, RiskModel, RiskPrior, RiskSignal};
+pub use shadow::{ShadowReport, TraceStep, TraceStore, replay, replay_with_flags};
 pub use shadow_learn::{
-    PolicyEvaluation, PolicyLearnDeferReason, PolicyLearnDeferral, PolicyLearning,
-    PolicyRecommendation, ShadowLearner, choose_policy, evaluate_policies, learn_builtin_policies,
-    learn_policy,
+    CreditScore, PolicyEvaluation, PolicyLearnDeferReason, PolicyLearnDeferral, PolicyLearning,
+    PolicyRecommendation, ShadowLearner, choose_policy, credit_score, evaluate_policies,
+    evaluate_policies_with_credit, learn_builtin_policies, learn_builtin_policies_with_credit,
+    learn_policy, learn_policy_with_credit,
 };
 pub use status::Counts;
 pub use subagent::{
@@ -134,7 +140,7 @@ pub use subagent::{
     SubagentRequest, SubagentResponse, SubagentUsage, decode_frame, encode_frame, exit_status,
     validate_stack,
 };
-pub use tick::{Tick, TickInput, tick};
+pub use tick::{Tick, TickInput, tick, tick_with_counterfactual};
 pub use trace::{
     Actor, AppendOutcome, CausalChain, ClaimAction, ClaimRecord, CoordinationFold, EffectRecord,
     EventId, FinishCounts, HandoffRecord, Hlc, LogicalTime, ObligationOutcome, ObligationRecord,

@@ -1,4 +1,8 @@
 //! `subagent_process` 的 stderr sidecar：子进程日志要能在回包里拿到。
+//!
+//! 夹具靠 `/bin/sh -c` + `printf ... >&2` + `exec` 造一条带 stderr 的子进程命令，
+//! Windows 上没有等价写法；被测的捕获路径本身与平台无关，这里只把夹具限定到 unix。
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 

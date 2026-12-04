@@ -90,6 +90,9 @@ pub struct FleetRunOutcome {
     /// 人读告警文本（预算告警、未知模型等）。
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// 按任务会话文件聚合的反事实信用；没有任何信用事件时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit: Option<crate::credit_feed::CreditSummary>,
 }
 
 /// 运行时 token 预算池。
@@ -466,6 +469,7 @@ fn execute_once(
         })
         .collect();
     let session_dir = session_dir.to_path_buf();
+    let session_dir_for_credit = session_dir.clone();
     let max_steps = options.max_steps;
     let skills = options.skills.clone();
     let skill_names = options.skill_names.clone();
@@ -612,6 +616,8 @@ fn execute_once(
         .filter(|(_, result)| result.tokens > 0)
         .map(|(task, result)| (task.clone(), result.tokens))
         .collect();
+    let task_ids: Vec<&str> = report.results.keys().map(String::as_str).collect();
+    let credit = credit_summary_from_sessions(&session_dir_for_credit, &task_ids);
     Ok(FleetRunOutcome {
         schema: SESSION_FLEET_RUN_SCHEMA,
         attempts: 1,
@@ -626,7 +632,35 @@ fn execute_once(
         cost: None,
         budget_alert: None,
         warnings: Vec::new(),
+        credit,
     })
+}
+
+/// 从各任务 session 文件里的信用事件聚合；没有事件时为 `None`。
+///
+/// 只读已落盘摘要，不依赖活体学习器，因此重试与恢复都能复用同一口径。
+fn credit_summary_from_sessions(
+    dir: &Path,
+    tasks: &[&str],
+) -> Option<crate::credit_feed::CreditSummary> {
+    let mut records = Vec::new();
+    for task in tasks {
+        let path = safe_task_path(dir, task);
+        let Ok(log) = SessionLog::open(&path) else {
+            continue;
+        };
+        let Ok(session_records) = log.load() else {
+            continue;
+        };
+        records.extend(crate::session::credit_records_from_records(
+            &session_records,
+        ));
+    }
+    if records.is_empty() {
+        None
+    } else {
+        Some(crate::credit_feed::CreditSummary::from_records(&records))
+    }
 }
 
 /// 只保留 `ids` 中的任务；指向集合外的依赖被移除，再重新分层。
@@ -677,6 +711,9 @@ fn merge_outcomes(
     for (task, tokens) in next.task_tokens {
         *target.task_tokens.entry(task).or_default() += tokens;
     }
+    target.warnings.extend(next.warnings);
+    // 后一轮是从同一批 session 文件重新聚合的，直接以它为准，避免重复累加。
+    target.credit = next.credit;
     target
 }
 
@@ -982,6 +1019,7 @@ mod tests {
             cost: None,
             budget_alert: None,
             warnings: Vec::new(),
+            credit: None,
         };
         let mut first = outcome(10, 3, 7);
         first.task_tokens.insert("a".into(), 5);
@@ -995,6 +1033,41 @@ mod tests {
         assert_eq!(merged.attempts, 2);
         assert_eq!(merged.task_tokens["a"], 7);
         assert_eq!(merged.task_tokens["b"], 3);
+    }
+
+    #[test]
+    fn credit_summary_aggregates_task_sessions() {
+        let dir = std::env::temp_dir().join(format!(
+            "trit-fleet-credit-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = safe_task_path(&dir, "a");
+        let mut log = SessionLog::open(&path).unwrap();
+        log.append(SessionEvent::CreditObserved {
+            task: "a".into(),
+            verdict: Ternary::True,
+            net_bp: Some(4_000),
+            band_bp: 500,
+        })
+        .unwrap();
+        log.append(SessionEvent::CreditObserved {
+            task: "a".into(),
+            verdict: Ternary::Unknown,
+            net_bp: None,
+            band_bp: 500,
+        })
+        .unwrap();
+
+        let summary = credit_summary_from_sessions(&dir, &["a", "missing"]).unwrap();
+        assert_eq!(summary.turns, 2);
+        assert_eq!(summary.true_turns, 1);
+        assert_eq!(summary.unknown_turns, 1);
+        assert_eq!(summary.mean_net_bp, Some(4_000));
+        assert!(summary.policies.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1013,6 +1086,7 @@ mod tests {
             cost: None,
             budget_alert: None,
             warnings: Vec::new(),
+            credit: None,
         };
         assert!(retry_allowed(&outcome(Some(FailureKind::Transient))));
         assert!(!retry_allowed(&outcome(Some(FailureKind::Semantic))));

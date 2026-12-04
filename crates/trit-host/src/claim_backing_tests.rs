@@ -3,6 +3,7 @@
 //! 五类必须不通过：零断言、工具失败、存疑（超时/断流）、伪 diff（空路径）、manual 自证。
 
 use super::*;
+use trit_orch::EvidenceClass;
 use trit_reasonix::CriterionRequest;
 
 fn shell(call: &str, command: &str, passed: bool, assertions: u32, in_doubt: bool) -> ToolOutcome {
@@ -899,6 +900,47 @@ fn failed_write_receipt_with_a_path_cannot_back_a_diff() {
         "工具失败却记录了路径时，只能说明可能写了一半，不能证明改完"
     );
     assert!(!claim.passed);
+}
+
+#[test]
+fn back_claim_assigns_evidence_classes_by_source() {
+    let receipts = vec![shell("call-1", "cargo test", true, 1, false)];
+    let request = ClaimRequest {
+        criteria: vec![
+            CriterionRequest {
+                id: "verification".to_owned(),
+                kind: CriterionKind::Verification {
+                    command: "cargo test".to_owned(),
+                    call_id: None,
+                },
+            },
+            CriterionRequest {
+                id: "manual".to_owned(),
+                kind: CriterionKind::Manual,
+            },
+        ],
+    };
+    let claim = back_claim(&request, "task", &receipts, None);
+    assert_eq!(
+        claim.criteria[0].evidence_class,
+        Some(EvidenceClass::Hard),
+        "受信回执背书是硬证据"
+    );
+    assert_eq!(
+        claim.criteria[1].evidence_class,
+        Some(EvidenceClass::Soft),
+        "人工说明只能是软证据"
+    );
+
+    let unbacked = judged(
+        "unbacked",
+        CriterionKind::Verification {
+            command: "cargo test".to_owned(),
+            call_id: None,
+        },
+        &[],
+    );
+    assert_eq!(unbacked.evidence_class, None, "没有回执就没有证据类别");
 }
 
 #[test]

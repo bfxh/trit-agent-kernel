@@ -17,6 +17,7 @@
 | 本地命令 | CI job | 覆盖 |
 | --- | --- | --- |
 | `cargo fmt --all -- --check` | `test`（ubuntu / windows / macos） | 格式 |
+| `python3 scripts/secret_scan.py --root .` | `test`（Linux 分片） | 高置信度密钥前缀（私钥、GitHub/AWS/Slack/Google/OpenAI 形状） |
 | `cargo clippy --workspace --all-targets -- -D warnings` | `test`（三平台） | lint |
 | `cargo test --workspace` | `test`（三平台） | 单测 + 集成 |
 | `cargo check --workspace --all-targets --target aarch64-unknown-linux-gnu` | `cross-check` | ARM64 整工作区编译 |
@@ -25,6 +26,11 @@
 | `cargo test --locked -p trit-orch --test tick --test coordination --test claim_gate_parity --test budgets -- --test-threads=1`（再跑一次默认并行度） | `stress` | 并发 / 预算不变量 |
 | `cargo test --locked -p trit-host --test supervisor_cli -- --test-threads=1`（重复 5 轮） | `stress` | supervisor / MCP 握手竞态 |
 | `cargo-verus verify`（在 `bfxh/trit` 验证锚点内替换本仓 `trit-core`） | `verified-core` | K3 形式验证 |
+| `python3 scripts/language_policy_scan.py --root . --check` | 未进 CI | 产物语言策略门：文档硬门 + 代码注释/字符串棘轮（见 [LANGUAGE-POLICY.md](LANGUAGE-POLICY.md) §6.1） |
+| `python3 scripts/cfg_flip_check.py --root . --check` | 未进 CI | cfg 覆盖判据 + 合成平台双编译（见 [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md) §4） |
+
+本地一键：`bash scripts/install-hooks.sh` 安装 pre-commit（fmt → 密钥 → clippy）；
+`bash scripts/pre-commit.sh --with-tests` 追加整工作区测试。钩子只是把同一组命令提前到提交前，不替代 CI。
 
 ## 3. 本地环境注意
 
@@ -33,6 +39,8 @@
 - 本地没跑 cross-check 时，至少跑 `cargo check --workspace --all-targets`；
   LoongArch 的 `trit-host` 仍受 TLS 依赖限制，不在编译门内。
 - 国产系统的运行时验证不在 CI 覆盖内，见 [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md)。
+- 末两行是**只在本地跑**的门：接进 CI 会给 `test` job 加两遍整工作区编译 / 一次全仓扫描，
+  属于改动 CI 成本，需要单独决定后再加；在那之前它们不构成合并门禁。
 
 ## 4. 不允许的绕法
 
