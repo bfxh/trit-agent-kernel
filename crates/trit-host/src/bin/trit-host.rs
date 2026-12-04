@@ -4867,13 +4867,6 @@ fn restrict_catalog(catalog: Vec<ToolSpec>, names: &[String]) -> Vec<ToolSpec> {
 ///
 /// `--skill` / `--skills-dir` 与 `run` 同义：技能 prompt 拼进 objective，工具白名单与
 /// `read_only` 同时作用在 planner 与 executor 两阶段的工具面和模型目录上。
-/// `plan-exec --task <t> --workspace <dir> (--planner-script P --script E | --provider openai|anthropic|gemini [--protocol <name>]) [--skill <name> ...] [--skills-dir <dir>]`：
-///
-/// 一键跑 planner → executor 两阶段。planner 只读产出 `PlanHandoff`；executor 的工具与
-/// `WriteClaim` 在计划校验通过后才按 `plan.profile.write_roots` 构造，计划和缓存都不跨阶段共享。
-///
-/// `--skill` / `--skills-dir` 与 `run` 同义：技能 prompt 拼进 objective，工具白名单与
-/// `read_only` 同时作用在 planner 与 executor 两阶段的工具面和模型目录上。
 fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut task: Option<String> = None;
     let mut workspace = PathBuf::from(".");
