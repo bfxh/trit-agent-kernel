@@ -79,6 +79,7 @@ impl ObligationTaskPolicy {
             effects: Vec::new(),
             workspace: DEFAULT_WORKSPACE.to_string(),
             writes: Vec::new(),
+            allow_workspace_writes: false,
             output: None,
             guidance: TaskGuidance {
                 objective,

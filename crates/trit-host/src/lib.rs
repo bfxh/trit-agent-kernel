@@ -1969,7 +1969,7 @@ fn declare_effect(
     task: &str,
     request: &ToolRequest,
 ) -> Result<Option<(Plan, Snapshot, String)>, AgentError> {
-    if request.read_only {
+    if crate::permissions::request_is_host_read_only(request) {
         return Ok(None);
     }
     let Some(effect) = request.host_call(task).effect_spec() else {

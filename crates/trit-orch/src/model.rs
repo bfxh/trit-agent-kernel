@@ -19,6 +19,10 @@ fn is_default_workspace(value: &str) -> bool {
     value == DEFAULT_WORKSPACE
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// 一个任务的完整定义。`epoch` 是该定义自己的版本号：补丁替换定义时递增，
 /// 旧 epoch 的执行与验收结果因此自动失效，与全局计划 revision 解耦。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,16 +48,27 @@ pub struct TaskSpec {
     /// 这个任务会产生的副作用；空表示沿用任务 ID 作为唯一操作。
     #[serde(default)]
     pub effects: Vec<EffectSpec>,
-    /// 这个任务会写的工作区相对路径；空表示未声明。
+    /// 这个任务会写的工作区相对路径；空表示**不写任何文件**。
     ///
-    /// 构造 `Plan` 时会把路径归一化，并拒绝两个**同一 workspace 内可并发**任务
+    /// 构造 `Plan` 时会把路径归一化，并拒绝绝对路径、`..`、空段和 glob
+    /// （`*` / `?` / `[`）：计划层只比较字面路径/子树，不能把 `**` 当成写集。
+    /// 同时拒绝两个**同一 workspace 内可并发**任务
     /// 写同一路径或重叠子树（`out` 与 `out/file`）的组合；有依赖先后关系的任务
     /// 可以写重叠范围，不同 workspace 的同名路径不互相比较。非空写集在宿主
     /// `HeadlessFleetRunner` 里还会转成工具层 `WriteClaim`：任务只能写声明过的
-    /// 路径/子树，`bash` 与 `move_path` 同样受检；空写集不收紧，仍按 workspace
-    /// 级写权限执行。自定义 `FleetJob` 需要自行执行同等约束。
+    /// 路径/子树，`bash` 与 `move_path` 同样受检；空写集默认收紧为只读，不再
+    /// 沿用 workspace 级写权限。确实需要写整个 workspace 的任务必须显式设置
+    /// [`TaskSpec::allow_workspace_writes`]。自定义 `FleetJob` 需要自行执行同等
+    /// 约束。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writes: Vec<String>,
+    /// 显式允许该任务写整个 workspace。
+    ///
+    /// 这是对“空写集 = 只读”的唯一逃生门，仅用于无法预先枚举产物的构建/生成
+    /// 任务；设置后该任务与同一 workspace 内任何其他可写任务都判写冲突，除非
+    /// 两者有真实先后依赖。默认 `false`，不能让空写集静默退回 workspace 级权限。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_workspace_writes: bool,
     /// 这个任务承诺交付的输出格式与大小；`None` 表示未声明。
     ///
     /// 计划层只声明契约，宿主在任务完成后、写入 handoff 前校验；校验失败按
@@ -153,11 +168,40 @@ impl OutputContract {
 }
 
 /// 只认 Markdown ATX 标题：去掉行首 `#` 与空白后，与声明章节逐字相等。
+///
+/// 代码围栏（``` / ~~~）内的 `# 结论` 只是代码内容，不是章节；缩进 4 空格
+/// 或 tab 的 Markdown 代码块同样跳过。否则模型可以把不存在的章节写进围栏
+/// 来通过输出契约。
 fn text_has_section(content: &str, section: &str) -> bool {
-    content.lines().any(|line| {
-        let line = line.trim();
-        line.starts_with('#') && line.trim_start_matches('#').trim() == section
-    })
+    let mut fence: Option<char> = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        match fence {
+            Some(marker) => {
+                // 只有同一种围栏字符才能关闭；``` 里的 ~~~ 仍是代码内容。
+                if trimmed.starts_with(marker) {
+                    fence = None;
+                }
+                continue;
+            }
+            None if trimmed.starts_with("```") => {
+                fence = Some('`');
+                continue;
+            }
+            None if trimmed.starts_with("~~~") => {
+                fence = Some('~');
+                continue;
+            }
+            None => {}
+        }
+        if line.starts_with("    ") || line.starts_with('\t') {
+            continue;
+        }
+        if trimmed.starts_with('#') && trimmed.trim_start_matches('#').trim() == section {
+            return true;
+        }
+    }
+    false
 }
 
 /// 任务引导契约：给执行智能体的目标、硬约束与停止条件。
@@ -200,6 +244,7 @@ impl Default for TaskSpec {
             produces: EvidenceSpec::default(),
             effects: Vec::new(),
             writes: Vec::new(),
+            allow_workspace_writes: false,
             output: None,
             guidance: TaskGuidance::default(),
             requirements: Resources::default(),

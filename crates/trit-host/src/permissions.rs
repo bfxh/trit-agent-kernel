@@ -94,9 +94,10 @@ impl PermissionPolicy {
                 return decision;
             }
         }
-        // `read_only` 必须是宿主可信元数据；shell 命令的只读属性无法证明，
-        // 也绝不允许由模型参数自报，因此 bash 永远不享受只读快路径。
-        if request.read_only && request.tool != "bash" {
+        // `read_only` 是模型可写的请求字段，不能作为放行依据。只有宿主静态
+        // 工具表里的只读工具才享受快路径；bash 等命令即使自报 read_only 也
+        // 必须走审批。
+        if request_is_host_read_only(request) {
             return PermissionDecision::Allow;
         }
         match self.mode {
@@ -104,6 +105,28 @@ impl PermissionPolicy {
             PermissionMode::Auto | PermissionMode::Yolo => PermissionDecision::Allow,
         }
     }
+}
+
+/// 宿主认定的只读工具名。
+///
+/// 这是执行期的授权事实，不是模型给的提示：`ToolRequest.read_only` 可以由
+/// 任意 `Model` / 适配器填写，不能直接拿来跳过审批或 write claim。
+/// `tools_batch` 只允许嵌套 `read_file` / `search_code` / `glob`，由工具实现
+/// 自己保证；`context_search` / `context_read` 只读上下文，不落盘。
+pub const HOST_READ_ONLY_TOOLS: &[&str] = &[
+    "read_file",
+    "search_code",
+    "trit_search",
+    "glob",
+    "tools_batch",
+    "context_search",
+    "context_read",
+    "complete_subtask",
+];
+
+/// 请求对应的工具是否属于宿主静态只读白名单。
+pub fn request_is_host_read_only(request: &ToolRequest) -> bool {
+    HOST_READ_ONLY_TOOLS.contains(&request.tool.as_str())
 }
 
 pub trait PermissionApprover {
@@ -115,20 +138,24 @@ pub trait PermissionApprover {
 /// 字段是宿主渲染审批界面所需的最小事实集；审批方不应依赖模型自述。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingApproval {
+    /// 本次审批在 approver 内的唯一编号；回执必须带回它，避免超时后的
+    /// 迟到应答被下一个请求消费。
+    pub request_id: u64,
     pub call_id: String,
     pub tool: String,
     pub command: Option<String>,
     pub paths: Vec<String>,
+    /// 宿主静态工具表判定，不是模型自报的 `read_only`。
     pub read_only: bool,
 }
 
-/// 宿主侧通道端：应答线程用 `next_request()` 取请求，用 `answer(bool)` 回执。
+/// 宿主侧通道端：应答线程用 `next_request()` 取请求，用 `answer(request_id, bool)` 回执。
 ///
-/// 应答可以先于请求投递（预投递），但每个 `approve` 都会先发出请求，
-/// 因此请求顺序不会被跳过。
+/// 回执绑定 request_id，不再接受无编号的 `answer(bool)`；超时或迟到的
+/// 应答不会被后续请求误用。
 pub struct ApprovalHost {
     requests: Receiver<PendingApproval>,
-    decisions: Sender<bool>,
+    decisions: Sender<(u64, bool)>,
 }
 
 impl ApprovalHost {
@@ -142,9 +169,12 @@ impl ApprovalHost {
         self.requests.try_recv().ok()
     }
 
-    /// 为最早一条待审批请求回执；返回 `false` 表示 approver 已释放。
-    pub fn answer(&self, allow: bool) -> bool {
-        self.decisions.send(allow).is_ok()
+    /// 为指定 request_id 回执；返回 `false` 表示 approver 已释放。
+    ///
+    /// 不接受无编号的 `answer(bool)`：否则超时后迟到的 true 会被下一次审批
+    /// 当成新请求的同意。
+    pub fn answer(&self, request_id: u64, allow: bool) -> bool {
+        self.decisions.send((request_id, allow)).is_ok()
     }
 }
 
@@ -154,7 +184,8 @@ impl ApprovalHost {
 /// 通道断开同样按拒绝处理，不会因为宿主退出而放行。
 pub struct ChannelApprover {
     requests: Sender<PendingApproval>,
-    decisions: Receiver<bool>,
+    decisions: Receiver<(u64, bool)>,
+    next_request_id: u64,
     timeout: Option<Duration>,
     on_timeout: bool,
     cancel: Option<trit_orch::CancelToken>,
@@ -171,6 +202,7 @@ impl ChannelApprover {
             Self {
                 requests,
                 decisions,
+                next_request_id: 1,
                 timeout: None,
                 on_timeout: false,
                 cancel: None,
@@ -220,32 +252,52 @@ impl PermissionApprover for ChannelApprover {
             self.poisoned = true;
             return Err(AgentError::Cancelled);
         }
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.checked_add(1).unwrap_or(1);
         let pending = PendingApproval {
+            request_id,
             call_id: request.call_id.clone(),
             tool: request.tool.clone(),
             command: request.command.clone(),
             paths: request.paths.clone(),
-            read_only: request.read_only,
+            read_only: request_is_host_read_only(request),
         };
-        // 先发请求再等应答：即使宿主提前回执，请求也不会被跳过。
+        // 先发请求再等应答；回执必须带 request_id，避免超时后的旧回执串到下一次。
         if self.requests.send(pending).is_err() {
             return Ok(false);
         }
 
+        let deadline = self.timeout.map(|timeout| Instant::now() + timeout);
         let Some(cancel) = self.cancel.clone() else {
-            let allow = match self.timeout {
-                Some(timeout) => match self.decisions.recv_timeout(timeout) {
-                    Ok(allow) => allow,
-                    Err(RecvTimeoutError::Timeout) => self.on_timeout,
-                    Err(RecvTimeoutError::Disconnected) => false,
-                },
-                None => self.decisions.recv().unwrap_or(false),
-            };
-            return Ok(allow);
+            loop {
+                let slice = match deadline {
+                    Some(deadline) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return Ok(self.on_timeout);
+                        }
+                        Some(remaining)
+                    }
+                    None => None,
+                };
+                let decision = match slice {
+                    Some(slice) => self.decisions.recv_timeout(slice),
+                    None => self
+                        .decisions
+                        .recv()
+                        .map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                match decision {
+                    Ok((id, allow)) if id == request_id => return Ok(allow),
+                    // 旧请求的迟到回执：丢弃，不能授权当前请求。
+                    Ok(_) => continue,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return Ok(false),
+                }
+            }
         };
 
         // 有取消令牌：按固定粒度切片等待，取消命中直接收口；总超时仍按 deadline 计。
-        let deadline = self.timeout.map(|timeout| Instant::now() + timeout);
         loop {
             if cancel.is_cancelled() {
                 self.poisoned = true;
@@ -262,7 +314,7 @@ impl PermissionApprover for ChannelApprover {
                 None => APPROVAL_CANCEL_POLL,
             };
             match self.decisions.recv_timeout(slice) {
-                Ok(allow) => {
+                Ok((id, allow)) if id == request_id => {
                     // 取消与应答同时到达时以取消为准，避免先把工具放出去。
                     if cancel.is_cancelled() {
                         self.poisoned = true;
@@ -270,6 +322,8 @@ impl PermissionApprover for ChannelApprover {
                     }
                     return Ok(allow);
                 }
+                // 旧请求的迟到回执：丢弃。
+                Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(false),
             }
@@ -433,6 +487,80 @@ impl WriteClaim {
             .any(|pattern| pattern.is_match(&relative))
     }
 
+    /// 路径是否字面落在 workspace 根内（不看 claim 子路径）。
+    fn path_is_within_root(&self, raw: &str) -> bool {
+        if raw.trim().is_empty() {
+            return false;
+        }
+        normalize_absolute(&self.root.join(raw)).starts_with(&self.root)
+    }
+
+    /// 已存在的路径组件里是否有 symlink 指到根外。
+    fn path_has_symlink_escaping_root(&self, raw: &str) -> bool {
+        let path = normalize_absolute(&self.root.join(raw));
+        if !path.starts_with(&self.root) {
+            return true;
+        }
+        let Ok(relative) = path.strip_prefix(&self.root) else {
+            return true;
+        };
+        let mut current = self.root.clone();
+        for component in relative.components() {
+            let Component::Normal(part) = component else {
+                continue;
+            };
+            current.push(part);
+            let Ok(metadata) = std::fs::symlink_metadata(&current) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink()
+                && std::fs::canonicalize(&current)
+                    .map(|target| !target.starts_with(&self.root))
+                    .unwrap_or(true)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// claim 的字典序检查不理解 symlink：`out/link/pwn` 可以字面上落在 `out`
+    /// 内，实际却被 `out/link` 指到根外。这里逐组件检查已存在的 symlink，
+    /// 并确认其真实目标仍在 claim 内；不存在的目标由父组件覆盖。
+    fn path_has_escaping_symlink(&self, raw: &str) -> bool {
+        if self.path_has_symlink_escaping_root(raw) {
+            return true;
+        }
+        let path = normalize_absolute(&self.root.join(raw));
+        let Ok(relative) = path.strip_prefix(&self.root) else {
+            return true;
+        };
+        let mut current = self.root.clone();
+        for component in relative.components() {
+            let Component::Normal(part) = component else {
+                continue;
+            };
+            current.push(part);
+            let Ok(metadata) = std::fs::symlink_metadata(&current) else {
+                continue;
+            };
+            if !metadata.file_type().is_symlink() {
+                continue;
+            }
+            let Ok(target) = std::fs::canonicalize(&current) else {
+                return true;
+            };
+            let Ok(target_relative) = target.strip_prefix(&self.root) else {
+                return true;
+            };
+            let target_relative = target_relative.to_string_lossy().replace('\\', "/");
+            if !self.allows_path(&target_relative) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn allows_request(&self, request: &ToolRequest) -> bool {
         // shell 无法从命令文本证明路径范围；claim 存在时 fail-closed。
         // 这条判断必须在 read_only 快路径之前，否则模型自报 read_only 就能绕过 claim。
@@ -445,9 +573,24 @@ impl WriteClaim {
             if !shell_text_is_statically_bounded(command) {
                 return false;
             }
-            // 能提取到写入目标时，要求全部落在 claim 内；提取不到仍 fail closed。
-            let targets = crate::tech_stack::shell_write_targets(command);
-            return !targets.is_empty() && targets.iter().all(|path| self.allows_path(path));
+            // 只解析受支持的命令与重定向；解析不了就 fail closed。写入目标还必须
+            // 不经过 symlink 逃出 claim；读取参数也限制在 workspace 根内。
+            let Some(paths) = shell_claim_paths(command) else {
+                return false;
+            };
+            if paths.writes.is_empty() {
+                return false;
+            }
+            if paths
+                .writes
+                .iter()
+                .any(|path| !self.allows_path(path) || self.path_has_escaping_symlink(path))
+            {
+                return false;
+            }
+            return !paths.reads.iter().any(|path| {
+                !self.path_is_within_root(path) || self.path_has_symlink_escaping_root(path)
+            });
         }
         // browser 的 screenshot 会写宿主文件；路径在 arguments.path 里，不能走
         // read_only 快路径，也不能只看 request.paths。
@@ -465,24 +608,33 @@ impl WriteClaim {
                     .and_then(|args| args.get("path"))
                     .and_then(|value| value.as_str())
                     .unwrap_or("screenshot.png");
-                return self.allows_path(raw);
+                return self.allows_path(raw) && !self.path_has_escaping_symlink(raw);
             }
             return true;
         }
-        if request.read_only {
+        if request_is_host_read_only(request) {
             return true;
         }
         match request.tool.as_str() {
             "write_file" => {
-                !request.paths.is_empty() && request.paths.iter().all(|path| self.allows_path(path))
+                !request.paths.is_empty()
+                    && request
+                        .paths
+                        .iter()
+                        .all(|path| self.allows_path(path) && !self.path_has_escaping_symlink(path))
             }
             // move 的两端都必须被 claim 覆盖：源可读、目标可写。
             "move_path" => {
-                request.paths.len() == 2 && request.paths.iter().all(|path| self.allows_path(path))
+                request.paths.len() == 2
+                    && request
+                        .paths
+                        .iter()
+                        .all(|path| self.allows_path(path) && !self.path_has_escaping_symlink(path))
             }
             // 下载器自己决定落盘路径，claim 看不到；claim 模式下 fail closed。
             "download" => false,
-            _ => true,
+            // 未知工具可能自带写副作用；没有宿主只读白名单证明就 fail closed。
+            _ => false,
         }
     }
 }
@@ -776,6 +928,112 @@ fn shell_text_is_statically_bounded(command: &str) -> bool {
     })
 }
 
+/// shell claim 解析出的读写路径。
+struct ShellClaimPaths {
+    /// 命令会写入/删除的路径；必须全部落在 claim 内。
+    writes: Vec<String>,
+    /// 命令会读取的路径；只要求仍在 workspace 根内，避免 shell 读穿根。
+    reads: Vec<String>,
+}
+
+/// 只接受可静态理解的小命令集，并做真实 argv 级别的目标解析。
+///
+/// 这不是通用 shell 解释器：首 token 必须是固定白名单里的裸命令名（拒绝
+/// `/bin/cp`、`python3`、`git` 等），`cp`/`mv`/`tee` 的目标按实际 argv 规则
+/// 收集；`mv` 的源也要算作写入（删除），不能只看最后一个 token。
+/// 解析不了或写目标为空时返回 `None`，由调用方 fail closed。
+fn shell_claim_paths(command: &str) -> Option<ShellClaimPaths> {
+    if !shell_text_is_statically_bounded(command)
+        || command.chars().any(|ch| ch == '\'' || ch == '"')
+    {
+        return None;
+    }
+    const SAFE_READ_COMMANDS: &[&str] = &[
+        "cat", "echo", "false", "grep", "head", "ls", "pwd", "tail", "true", "wc",
+    ];
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let mut argv: Vec<&str> = Vec::new();
+    let mut writes: Vec<String> = Vec::new();
+    let mut reads: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index];
+        if let Some(redirect_at) = token.find('>') {
+            let mut rest = token[redirect_at + 1..].to_string();
+            while rest.starts_with('>') {
+                rest.remove(0);
+            }
+            if rest.is_empty() {
+                let target = tokens.get(index + 1)?;
+                if target.starts_with('&') {
+                    return None;
+                }
+                writes.push((*target).to_string());
+                index += 2;
+            } else {
+                if rest.starts_with('&') {
+                    return None;
+                }
+                writes.push(rest);
+                index += 1;
+            }
+            continue;
+        }
+        argv.push(token);
+        index += 1;
+    }
+    let program = *argv.first()?;
+    if program.contains('/') || program.contains('\\') {
+        return None;
+    }
+    match program {
+        "cp" => {
+            if argv.len() < 3 {
+                return None;
+            }
+            if argv[1..]
+                .iter()
+                .any(|arg| arg.is_empty() || arg.starts_with('-'))
+            {
+                return None;
+            }
+            reads.extend(argv[1..argv.len() - 1].iter().map(|arg| (*arg).to_string()));
+            writes.push((*argv.last()?).to_string());
+        }
+        "mv" => {
+            if argv.len() < 3 {
+                return None;
+            }
+            if argv[1..]
+                .iter()
+                .any(|arg| arg.is_empty() || arg.starts_with('-'))
+            {
+                return None;
+            }
+            // 源会从原位置删除，目标会写入；两端都必须被 claim 覆盖。
+            writes.extend(argv[1..].iter().map(|arg| (*arg).to_string()));
+        }
+        "tee" => {
+            if argv.len() < 2 {
+                return None;
+            }
+            if argv[1..]
+                .iter()
+                .any(|arg| arg.is_empty() || arg.starts_with('-'))
+            {
+                return None;
+            }
+            writes.extend(argv[1..].iter().map(|arg| (*arg).to_string()));
+        }
+        command if SAFE_READ_COMMANDS.contains(&command) => {
+            // 这些命令只有重定向会写；参数最多是读取，仍限制在根内。
+            reads.extend(argv[1..].iter().map(|arg| (*arg).to_string()));
+        }
+        _ => return None,
+    }
+    Some(ShellClaimPaths { writes, reads })
+}
+
 /// 把 glob 模式折成 workspace 相对、`/` 分隔的形式；拒绝绝对路径与 `..` 逃逸。
 fn normalize_relative(raw: &str) -> Result<String, AgentError> {
     let mut parts: Vec<String> = Vec::new();
@@ -1033,6 +1291,75 @@ mod tests {
     }
 
     #[test]
+    fn model_declared_read_only_does_not_bypass_write_claim_or_ask_gate() {
+        let root = trit_test_support::TempDir::new("claim-read-only-spoof").unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        let claim = WriteClaim::new(root.path(), vec![PathBuf::from("src")]).unwrap();
+
+        let mut tools = ClaimingTools::new(FakeTools::new(), claim);
+        let mut request = ToolRequest::write("call-1", "write_file", "outside.txt", "pwn");
+        request.read_only = true;
+        let outcome = tools.execute(&request).unwrap();
+        assert!(!outcome.passed, "{outcome:?}");
+        assert_eq!(tools.inner().calls, 0, "write claim must still reject");
+
+        let mut gate = PermissionGate::new(FakeTools::new(), PermissionPolicy::default());
+        let mut request = write_request();
+        request.read_only = true;
+        let outcome = gate.execute(&request).unwrap();
+        assert!(!outcome.passed, "{outcome:?}");
+        assert_eq!(gate.inner().calls, 0, "Ask mode must still ask");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn shell_claim_rejects_interpreters_mv_sources_and_root_escapes() {
+        let root = trit_test_support::TempDir::new("claim-shell-targets").unwrap();
+        std::fs::create_dir_all(root.path().join("out")).unwrap();
+        std::fs::create_dir_all(root.path().join("outside")).unwrap();
+        let claim = WriteClaim::new(root.path(), vec![PathBuf::from("out")]).unwrap();
+        let bash = |command: &str| ToolRequest {
+            call_id: "c".into(),
+            tool: "bash".into(),
+            read_only: false,
+            command: Some(command.into()),
+            ..ToolRequest::default()
+        };
+        // 解释器路径/命令不在白名单；脚本内部写入对 claim 不可见。
+        assert!(!claim.allows_request(&bash("python3 out/pwn.txt > out/log")));
+        assert!(!claim.allows_request(&bash("/bin/cp out/a out/b")));
+        // mv 的源会被删除，不能只解析目标。
+        assert!(!claim.allows_request(&bash("mv ../outside/secret out/secret")));
+        // cp 的源不能从 workspace 根外读取。
+        assert!(!claim.allows_request(&bash("cp ../outside/secret out/secret")));
+        // 正常字面写入/复制仍可用。
+        assert!(claim.allows_request(&bash("echo x > out/a.txt")));
+        assert!(claim.allows_request(&bash("cp out/a.txt out/b.txt")));
+        assert!(claim.allows_request(&bash("mv out/a.txt out/b.txt")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_claim_rejects_symlink_escape() {
+        let root = trit_test_support::TempDir::new("claim-shell-symlink").unwrap();
+        std::fs::create_dir_all(root.path().join("out")).unwrap();
+        std::fs::create_dir_all(root.path().join("outside")).unwrap();
+        std::os::unix::fs::symlink(root.path().join("outside"), root.path().join("out/link"))
+            .unwrap();
+        let claim = WriteClaim::new(root.path(), vec![PathBuf::from("out")]).unwrap();
+        let bash = |command: &str| ToolRequest {
+            call_id: "c".into(),
+            tool: "bash".into(),
+            read_only: false,
+            command: Some(command.into()),
+            ..ToolRequest::default()
+        };
+        assert!(!claim.allows_request(&bash("echo pwn > out/link/pwn")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn write_claim_accepts_glob_patterns() {
         let root = trit_test_support::TempDir::new("claim-glob").unwrap();
         std::fs::create_dir_all(root.path().join("src")).unwrap();
@@ -1163,7 +1490,7 @@ mod tests {
             assert_eq!(pending.tool, "write_file");
             assert_eq!(pending.paths, ["src/a.txt"]);
             assert!(!pending.read_only);
-            host.answer(true)
+            host.answer(pending.request_id, true)
         });
         let outcome = gate.execute(&write_request()).unwrap();
         assert!(outcome.passed);
@@ -1175,7 +1502,7 @@ mod tests {
         let answerer = std::thread::spawn(move || {
             let pending = host.next_request().expect("approval request");
             assert_eq!(pending.call_id, "call-1");
-            host.answer(false)
+            host.answer(pending.request_id, false)
         });
         let outcome = gate.execute(&write_request()).unwrap();
         assert!(!outcome.passed, "{outcome:?}");
@@ -1200,15 +1527,25 @@ mod tests {
     }
 
     #[test]
-    fn channel_approver_accepts_pre_answer_without_skipping_request() {
+    fn channel_approver_ignores_late_answer_for_expired_request() {
         let (approver, host) = ChannelApprover::new();
-        assert!(host.answer(true), "预投递应答");
-        let mut gate = PermissionGate::new(FakeTools::new(), PermissionPolicy::default())
-            .with_approver(approver);
-        assert!(gate.execute(&write_request()).unwrap().passed);
-        assert_eq!(gate.inner().calls, 1);
-        let pending = host.try_next_request().expect("请求仍必须被记录");
-        assert_eq!(pending.call_id, "call-1");
+        let mut approver = approver.with_timeout(Duration::from_millis(50), false);
+        assert!(matches!(approver.approve(&write_request()), Ok(false)));
+        let expired = host.try_next_request().expect("request recorded");
+        assert_eq!(expired.call_id, "call-1");
+        assert!(
+            host.answer(expired.request_id, true),
+            "模拟审批界面超时后用户再点允许"
+        );
+
+        // 下一次请求复用同一个 call_id，但 request_id 不同；迟到的 true 必须丢弃。
+        let started = Instant::now();
+        let outcome = approver.approve(&write_request());
+        assert!(matches!(outcome, Ok(false)), "{outcome:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "迟到回执不能把下一次请求当成已同意"
+        );
     }
 
     #[test]
@@ -1221,7 +1558,7 @@ mod tests {
             assert_eq!(pending.call_id, "call-1");
             token.cancel();
             // 迟到应答：取消已置位，不得被下一个请求消费。
-            host.answer(true)
+            let _ = host.answer(pending.request_id, true);
         });
 
         let started = Instant::now();
@@ -1231,7 +1568,7 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "cancel must not wait for the host answer"
         );
-        assert!(answerer.join().unwrap());
+        assert!(answerer.join().is_ok());
 
         // 终止态：后续审批一律取消，迟到的 true 不会把下一次调用放出去。
         assert!(matches!(

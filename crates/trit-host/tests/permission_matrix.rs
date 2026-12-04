@@ -226,10 +226,10 @@ fn claim_shell_requests_require_extractable_targets() {
 
     // 无写入目标：fail closed。
     assert!(!claim.allows_request(&shell("cargo build")));
-    // 目标在 claim 内：放行。
-    assert!(claim.allows_request(&shell("cargo test > src/log.txt")));
+    // 目标在 claim 内、命令在白名单内：放行。
+    assert!(claim.allows_request(&shell("echo ok > src/log.txt")));
     // 目标在 claim 外：拒绝。
-    assert!(!claim.allows_request(&shell("cargo test > /tmp/log.txt")));
+    assert!(!claim.allows_request(&shell("echo ok > /tmp/log.txt")));
     // 多个目标必须全部在 claim 内。
     assert!(!claim.allows_request(&shell("cp src/a.rs src/b.rs > outside.txt")));
     cleanup(&root);

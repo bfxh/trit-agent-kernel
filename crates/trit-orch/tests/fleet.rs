@@ -263,6 +263,34 @@ fn output_contract_accepts_declared_text_sections() {
 }
 
 #[test]
+fn output_contract_rejects_text_section_inside_a_code_fence() {
+    let mut producer = spec("a", vec![]);
+    producer.output = Some(OutputContract {
+        format: OutputFormat::Text,
+        required_text_sections: vec!["结论".into()],
+        ..OutputContract::default()
+    });
+    let plan = Plan::new(15, vec![producer]).unwrap();
+    let report = execute_with_handoff(
+        &plan,
+        FleetConfig::new(1),
+        CancelToken::new(),
+        |_task: &TaskSpec, _cancel, _input| {
+            Ok(FleetOutput {
+                content: "```text\n# 结论\n```\n".as_bytes().to_vec(),
+                tokens: 1,
+                proved: true,
+            })
+        },
+    )
+    .unwrap();
+
+    let failure = report.failed.expect("代码围栏里的标题不是章节");
+    assert_eq!(failure.kind, FailureKind::Semantic);
+    assert!(failure.message.contains("结论"), "{}", failure.message);
+}
+
+#[test]
 fn output_contract_enforces_the_byte_limit() {
     let mut producer = spec("a", vec![]);
     producer.output = Some(OutputContract {
