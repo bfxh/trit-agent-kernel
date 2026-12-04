@@ -33,6 +33,30 @@ fn strings(value: &serde_json::Value, what: &str) -> Vec<String> {
         .collect()
 }
 
+/// 跑语言策略门脚本；`python3` / `python` 都没有就判红（查不到不等于没问题）。
+fn run_language_gate(root: &std::path::Path, args: &[&str]) -> std::process::Output {
+    let script = repo_root().join("scripts/language_policy_scan.py");
+    assert!(
+        script.is_file(),
+        "语言策略门脚本必须存在：{}",
+        script.display()
+    );
+    let mut missing = Vec::new();
+    for interpreter in ["python3", "python"] {
+        match std::process::Command::new(interpreter)
+            .arg(&script)
+            .arg("--root")
+            .arg(root)
+            .args(args)
+            .output()
+        {
+            Ok(output) => return output,
+            Err(error) => missing.push(format!("{interpreter}: {error}")),
+        }
+    }
+    panic!("找不到 python3 / python，语言策略门跑不起来：{missing:?}");
+}
+
 #[test]
 fn language_policy_is_well_formed() {
     let policy = json("docs/agent-language-policy.json");
@@ -101,6 +125,15 @@ fn language_policy_is_well_formed() {
         policy["enforcement"]["manifest_binding"],
         "docs/agent-model-manifest.json#language_policy"
     );
+    for key in ["machine_gate", "baseline"] {
+        let rel = policy["enforcement"][key]
+            .as_str()
+            .unwrap_or_else(|| panic!("enforcement.{key} 缺失"));
+        assert!(
+            repo_root().join(rel).is_file(),
+            "enforcement.{key} 指向的 {rel} 必须存在"
+        );
+    }
 }
 
 #[test]
@@ -197,4 +230,61 @@ fn language_policy_doc_states_the_rule() {
         text.contains("cargo test -p trit-host --test agent_policy"),
         "文档必须给出可执行的检查命令"
     );
+}
+
+/// 机器门必须真的接上：干净树判绿，且红的原因能点名。
+#[test]
+fn language_policy_machine_gate_is_green_on_this_tree() {
+    let output = run_language_gate(&repo_root(), &["--check", "--json"]);
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "门必须输出 JSON（{}）：{}",
+                error,
+                String::from_utf8_lossy(&output.stdout)
+            )
+        });
+    assert_eq!(report["ok"], true, "语言策略门必须绿：{report}");
+    assert!(
+        report["files"].as_u64().unwrap_or(0) > 0,
+        "门必须真扫到文件：{report}"
+    );
+}
+
+/// 反证：纯英文文档必须判红，补一句中文后转绿（证明红不是"基线缺失"的假红）。
+#[test]
+fn language_policy_machine_gate_flags_english_only_documents() {
+    let root = trit_test_support::TempDir::new("language-gate").unwrap();
+    std::fs::write(
+        root.join("README.md"),
+        "This document is written only in english.\n",
+    )
+    .unwrap();
+    let baseline = run_language_gate(root.path(), &["--update"]);
+    assert!(
+        baseline.status.success(),
+        "夹具应能建基线：{}",
+        String::from_utf8_lossy(&baseline.stdout)
+    );
+
+    let red = run_language_gate(root.path(), &["--check", "--json"]);
+    assert!(!red.status.success(), "纯英文文档必须判红");
+    let report: serde_json::Value = serde_json::from_slice(&red.stdout).expect("红也必须输出 JSON");
+    let problems = report["problems"].as_array().expect("problems 必须是数组");
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.as_str().unwrap_or("").contains("硬门")),
+        "红的原因必须点名：{report}"
+    );
+
+    std::fs::write(
+        root.join("README.md"),
+        "This document is written only in english.\n补一句中文。\n",
+    )
+    .unwrap();
+    let green = run_language_gate(root.path(), &["--check", "--json"]);
+    let report: serde_json::Value =
+        serde_json::from_slice(&green.stdout).expect("绿也必须输出 JSON");
+    assert_eq!(report["ok"], true, "补中文后应转绿：{report}");
 }

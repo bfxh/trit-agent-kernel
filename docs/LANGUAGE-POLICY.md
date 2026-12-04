@@ -56,3 +56,26 @@ cargo test -p trit-host --test agent_policy
 
 该测试校验：策略 JSON 的 schema、默认语言与允许语言、产物覆盖、禁止项；
 manifest 是否绑定策略、每个条目是否声明遵守；本文件是否存在并写明"由项目文档决定、不随模型偏好"。
+
+### 6.1 机器门（`scripts/language_policy_scan.py`）
+
+契约测试只校验策略**形状**，不扫源码；产物语言是否真的落地由机器门判：
+
+```bash
+python3 scripts/language_policy_scan.py --root . --check    # 判红/判绿
+python3 scripts/language_policy_scan.py --root . --update   # 收紧基线
+```
+
+- **文档面硬门**：`docs/**/*.md` 与仓库根 `*.md` 每篇必须含中文；纯英文文档直接判红。
+- **代码面棘轮**：注释行与字符串字面量的中文数不得减少、英文数不得增加。
+  基线在 [`language-policy-baseline.json`](language-policy-baseline.json)。
+- `--update` 默认**拒绝放宽**；确实要放宽必须同时给 `--allow-regress --reason`，
+  理由会写进基线的 `regressions`，留痕可查。
+
+**如实说明**：main 的代码字符串目前以英文为主（基线：英文 2597 条 / 中文 1236 条），
+所以代码面只能先棘轮、不能硬拦——按策略逐条硬拦会让门在 main 上立刻红。
+批量翻译时用 `--update` 把基线往下收，直到可以升级成硬门。
+分类器：含 CJK 判中文；含空白、至少 3 个 ASCII 单词且其中一个长度 ≥ 4 判英文；
+其余判中性——标识符、路径、命令行开关（没有空白）与以 `cargo` / `git` / `python3` 等
+开头的命令串都不算英文，因为策略明说这些不翻译。
+**已知盲区**：单个英文词的字面量（如 `"exceeds"`）落进中性，棘轮抓不到。
