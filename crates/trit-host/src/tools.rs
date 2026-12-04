@@ -17,7 +17,9 @@ use globset::{Glob, GlobMatcher};
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
 
+use crate::context_layers::Sensitivity;
 use crate::{AgentError, ToolExecutor, ToolOutcome, ToolRequest};
+use crate::{MEMORY_PATH, MemoryEntry, MemoryFile};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxCommand {
@@ -176,6 +178,7 @@ pub struct LocalTools {
     max_search_file_bytes: usize,
     shell_session: Mutex<Option<ShellSession>>,
     browser: Mutex<Option<crate::browser::Browser>>,
+    memory: Mutex<MemoryFile>,
 }
 
 fn persistent_shell_candidates() -> Vec<(PathBuf, Vec<&'static str>)> {
@@ -365,6 +368,19 @@ impl LocalTools {
                 normalize_absolute(&path)
             })
             .collect();
+        let mut memory_path = root.clone();
+        for component in Path::new(MEMORY_PATH).components() {
+            memory_path.push(component.as_os_str());
+            if let Ok(metadata) = std::fs::symlink_metadata(&memory_path)
+                && metadata.file_type().is_symlink()
+            {
+                return Err(AgentError::Tool(format!(
+                    "refusing symlink memory path: {}",
+                    memory_path.display()
+                )));
+            }
+        }
+        let memory = MemoryFile::load(memory_path)?;
         Ok(Self {
             root,
             dir,
@@ -380,6 +396,7 @@ impl LocalTools {
             max_search_file_bytes: config.max_search_file_bytes,
             shell_session: Mutex::new(None),
             browser: Mutex::new(None),
+            memory: Mutex::new(memory),
         })
     }
 
@@ -520,6 +537,187 @@ impl LocalTools {
             in_doubt: false,
             output: truncate(content, self.max_output_bytes),
         })
+    }
+
+    fn memory_outcome(&self, request: &ToolRequest, passed: bool, output: String) -> ToolOutcome {
+        ToolOutcome {
+            call_id: request.call_id.clone(),
+            tool: request.tool.clone(),
+            command: None,
+            passed,
+            exit_code: None,
+            assertions: 0,
+            written_paths: Vec::new(),
+            in_doubt: false,
+            output,
+        }
+    }
+
+    fn memory_arg<'a>(&self, request: &'a ToolRequest, key: &str) -> Option<&'a str> {
+        request
+            .arguments
+            .as_ref()
+            .and_then(|args| args.get(key))
+            .and_then(|value| value.as_str())
+    }
+
+    fn memory_add(&self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
+        if !self.allow_write {
+            return Ok(self.memory_outcome(
+                request,
+                false,
+                "memory_add requires --allow-write".into(),
+            ));
+        }
+        let id = self
+            .memory_arg(request, "id")
+            .ok_or_else(|| AgentError::Tool("memory_add requires id".into()))?;
+        let text = self
+            .memory_arg(request, "text")
+            .or(request.content.as_deref())
+            .ok_or_else(|| AgentError::Tool("memory_add requires text".into()))?;
+        let tags = request
+            .arguments
+            .as_ref()
+            .and_then(|args| args.get("tags"))
+            .and_then(|value| value.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let sensitivity = match self
+            .memory_arg(request, "sensitivity")
+            .unwrap_or("internal")
+        {
+            "public" => Sensitivity::Public,
+            "internal" => Sensitivity::Internal,
+            "secret" => Sensitivity::Secret,
+            other => {
+                return Err(AgentError::Tool(format!(
+                    "memory_add sensitivity must be public|internal|secret, got {other:?}"
+                )));
+            }
+        };
+        let entry = MemoryEntry {
+            id: id.to_owned(),
+            text: text.to_owned(),
+            tags,
+            sensitivity,
+        };
+        let mut memory = self
+            .memory
+            .lock()
+            .map_err(|_| AgentError::Tool("memory store poisoned".into()))?;
+        let revision = memory.put(entry)?;
+        memory.save()?;
+        let mut outcome = self.memory_outcome(
+            request,
+            true,
+            format!("memory {id} stored at revision {revision}"),
+        );
+        outcome.written_paths = vec![MEMORY_PATH.to_owned()];
+        Ok(outcome)
+    }
+
+    fn memory_remove(&self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
+        if !self.allow_write {
+            return Ok(self.memory_outcome(
+                request,
+                false,
+                "memory_remove requires --allow-write".into(),
+            ));
+        }
+        let id = self
+            .memory_arg(request, "id")
+            .ok_or_else(|| AgentError::Tool("memory_remove requires id".into()))?;
+        let mut memory = self
+            .memory
+            .lock()
+            .map_err(|_| AgentError::Tool("memory store poisoned".into()))?;
+        let Some(revision) = memory.remove(id)? else {
+            return Ok(self.memory_outcome(request, false, format!("memory {id} not found")));
+        };
+        memory.save()?;
+        let mut outcome = self.memory_outcome(
+            request,
+            true,
+            format!("memory {id} removed at revision {revision}"),
+        );
+        outcome.written_paths = vec![MEMORY_PATH.to_owned()];
+        Ok(outcome)
+    }
+
+    fn memory_search(&self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
+        let query = self
+            .memory_arg(request, "query")
+            .or(request.command.as_deref())
+            .unwrap_or("");
+        if query.trim().is_empty() {
+            return Err(AgentError::Tool("memory_search requires query".into()));
+        }
+        let limit = request
+            .arguments
+            .as_ref()
+            .and_then(|args| args.get("limit"))
+            .and_then(|value| value.as_u64())
+            .unwrap_or(10)
+            .clamp(1, 100) as usize;
+        let allow_secret = request
+            .arguments
+            .as_ref()
+            .and_then(|args| args.get("allow_secret"))
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        let memory = self
+            .memory
+            .lock()
+            .map_err(|_| AgentError::Tool("memory store poisoned".into()))?;
+        let hits = memory.search(query, limit, allow_secret);
+        let report = serde_json::json!({
+            "query": query,
+            "count": hits.len(),
+            "hits": hits
+                .iter()
+                .map(|hit| serde_json::json!({
+                    "id": hit.entry.id,
+                    "text": hit.entry.text,
+                    "tags": hit.entry.tags,
+                    "sensitivity": hit.entry.sensitivity,
+                    "score": hit.score,
+                }))
+                .collect::<Vec<_>>(),
+        });
+        Ok(self.memory_outcome(request, true, report.to_string()))
+    }
+
+    fn memory_list(&self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
+        let allow_secret = request
+            .arguments
+            .as_ref()
+            .and_then(|args| args.get("allow_secret"))
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        let memory = self
+            .memory
+            .lock()
+            .map_err(|_| AgentError::Tool("memory store poisoned".into()))?;
+        let entries: Vec<_> = memory
+            .iter()
+            .filter(|entry| allow_secret || entry.sensitivity != Sensitivity::Secret)
+            .map(|entry| {
+                serde_json::json!({
+                    "id": entry.id,
+                    "text": entry.text,
+                    "tags": entry.tags,
+                    "sensitivity": entry.sensitivity,
+                })
+            })
+            .collect();
+        let report = serde_json::json!({"count": entries.len(), "entries": entries});
+        Ok(self.memory_outcome(request, true, report.to_string()))
     }
 
     fn resolve_search_base(&self, raw: Option<&str>) -> Result<PathBuf, AgentError> {
@@ -1186,6 +1384,10 @@ impl ToolExecutor for LocalTools {
             "browser" => self.browser(request),
             "download" => self.download(request),
             "tools_batch" => self.tools_batch(request),
+            "memory_add" => self.memory_add(request),
+            "memory_remove" => self.memory_remove(request),
+            "memory_search" => self.memory_search(request),
+            "memory_list" => self.memory_list(request),
             other => Err(AgentError::Tool(format!("unknown tool: {other}"))),
         }
     }
@@ -1279,6 +1481,8 @@ impl LocalTools {
             "read_file" => self.read_file(request),
             "search_code" => self.search_code(request),
             "glob" => self.glob(request),
+            "memory_search" => self.memory_search(request),
+            "memory_list" => self.memory_list(request),
             other => Err(AgentError::Tool(format!("tool {other} is not read-only"))),
         }
     }
@@ -1288,6 +1492,8 @@ impl LocalTools {
         match request.tool.as_str() {
             "write_file" => self.write_file(request),
             "move_path" => self.move_path(request),
+            "memory_add" => self.memory_add(request),
+            "memory_remove" => self.memory_remove(request),
             other => Err(AgentError::Tool(format!("tool {other} is not writable"))),
         }
     }

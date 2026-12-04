@@ -7,7 +7,7 @@
 
 | 层 | 类型 | 职责 | 明确不做 |
 | --- | --- | --- | --- |
-| 技能 | `SkillIndex` | 名字唯一、触发词最长优先匹配 | 注册表本身不授予工具、不注入 prompt；显式调用见 [SKILLS.md](SKILLS.md) |
+| 技能 | `SkillIndex` | 名字唯一、触发词最长优先匹配 | 注册表本身不授予工具、不注入 prompt；显式/自动调用与 fleet 接线见 [SKILLS.md](SKILLS.md) |
 | 命令 | `CommandRegistry` | 解析 `/name args...`，未知命令/参数不符/缺 `/` fail-closed | 不执行命令 |
 | hook | `HookRegistry` + `HookExecutor` | 事件 + 工具名匹配、失效联动、声明式动作求值 | 不启动进程、不执行 shell、不发网络请求 |
 

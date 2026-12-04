@@ -9,12 +9,14 @@ use trit_policy::Policy;
 
 use crate::extensions::HookRegistry;
 use crate::hook_tools::HookTools;
-use crate::permissions::{ToolWhitelist, WriteClaim};
+use crate::permissions::{
+    PermissionGate, PermissionPolicy, TerminalApprover, ToolWhitelist, WriteClaim,
+};
 use crate::separation::ReadOnlyTools;
 use crate::{ToolExecutor, ToolSpec};
 
 /// 一次运行的工具策略；默认值表示不包装、不过滤。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ToolPolicy {
     /// `pre_tool` / `post_tool` / turn 边界求值；`None` 表示不启用 hook。
     pub hooks: Option<HookRegistry>,
@@ -24,6 +26,20 @@ pub struct ToolPolicy {
     pub read_only: bool,
     /// 三值运行时策略；`None` 表示不启用，保持旧路径逐字节不变。
     pub runtime_policy: Option<Arc<Policy>>,
+    /// 逐调用审批策略；默认 auto，保持既有 allow-write 行为。
+    pub permission: PermissionPolicy,
+}
+
+impl Default for ToolPolicy {
+    fn default() -> Self {
+        Self {
+            hooks: None,
+            allowed_tools: Vec::new(),
+            read_only: false,
+            runtime_policy: None,
+            permission: PermissionPolicy::new(crate::permissions::PermissionMode::Auto),
+        }
+    }
 }
 
 impl ToolPolicy {
@@ -33,6 +49,8 @@ impl ToolPolicy {
             && self.allowed_tools.is_empty()
             && !self.read_only
             && self.runtime_policy.is_none()
+            && self.permission.mode == crate::permissions::PermissionMode::Auto
+            && self.permission.rules.is_empty()
     }
 
     /// 把策略包到工具执行器外层。
@@ -48,6 +66,11 @@ impl ToolPolicy {
         claim: Option<WriteClaim>,
     ) -> Box<dyn ToolExecutor> {
         let mut tools = tools;
+        let mut gate = PermissionGate::new(tools, self.permission.clone());
+        if self.permission.mode == crate::permissions::PermissionMode::Ask {
+            gate = gate.with_approver(TerminalApprover);
+        }
+        tools = Box::new(gate);
         if self.read_only {
             tools = Box::new(ReadOnlyTools::new(tools));
         }

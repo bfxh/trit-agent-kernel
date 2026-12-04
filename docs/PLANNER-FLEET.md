@@ -468,6 +468,60 @@ preflight 探测重新放行隔离节点并返回 `probes`、超龄健康快照�
 初始化、节点表热加载与单实例锁、`--once` CLI 输出）与 `crates/trit-host/tests/remote_ledger.rs`
 （共享账本下双节点单次执行、scope 隔离）。
 
+## 10. 子任务模型路由（主强子弱）
+
+`session-fleet-run` 原来只从环境构造一份 `OpenAiConfig`，所有子任务共用同一个
+provider/model。现在增加任务级路由：主智能体仍由外层 `run` 使用强模型，子智能体
+可以统一用弱模型，也可以按任务 id 分别指定不同模型/不同 provider。
+
+CLI：
+
+```bash
+# 所有子任务默认用弱模型；某个任务单独换模型/ provider
+trit-host session-fleet-run --root .agent \
+  --provider deepseek --model deepseek-chat \
+  --task-model child-a=deepseek-chat \
+  --task-provider child-b=provider.dashscope-chat \
+  --task-model child-b=qwen-turbo \
+  --apply
+
+# 任务多时用路由文件，避免命令行过长
+trit-host session-fleet-run --root .agent --model-routes routes.json --apply
+```
+
+`routes.json`：
+
+```json
+{
+  "default": {"provider": "provider.dashscope-chat", "model": "qwen-turbo"},
+  "tasks": {
+    "child-a": {"model": "deepseek-chat"},
+    "child-b": {"provider": "provider.openai-chat", "model": "gpt-4.1-mini"}
+  }
+}
+```
+
+语义：
+
+- `--provider` / `--model` 是默认子任务路由；`--task-model` / `--task-provider`
+  按任务 id 覆盖；`--model-routes` 提供批量默认 + 任务表，命令行参数最后合并覆盖；
+- `provider` 省略时沿用 base provider，只改模型名，复用 base 的 base_url、key、
+  超时与重试；指定不同 provider 时走该 provider 自己的环境变量（例如
+  `DEEPSEEK_API_KEY` / `DASHSCOPE_API_KEY` / `ANTHROPIC_API_KEY`）；
+- 多 provider 路由时**不要**同时设置 `TRIT_API_KEY` / `TRIT_MODEL` /
+  `TRIT_PROTOCOL` / `TRIT_BASE_URL`：这些通用变量会覆盖每条路由的厂商配置；
+- 任务 id 必须存在于当前 fleet 计划；未知 id、空白 id、空路由（既无 provider
+  也无 model）都在启动任何子任务前 fail closed；
+- 路由表在 `execute_once` 前一次性解析成每个任务的 `OpenAiConfig`；某条弱模型
+  路由缺凭据时，会在启动任何任务前报错，不会跑一半才失败；
+- 库级入口是 `execute_fleet_with_routes`；旧 `execute_fleet` 保持原语义（空路由）；
+- 成本估算仍按 base config 的模型单价汇总总 token，尚未按任务拆分单价；需要精确
+  分任务成本时，应读取每任务 session 的 usage 后另行计价。
+
+回归：`crates/trit-host/src/model_routes.rs` 的单测覆盖 provider id/别名、未知
+任务、空路由、JSON 形状与 model-only 路由；`crates/trit-host/tests/session_fleet_run_cli.rs`
+覆盖 dry-run 路由回显与未知任务 fail closed。
+
 ## 非目标
 
 - 不把 fleet 依赖图塞进 `TaskSpec`：`TaskSpec.deps` 只有三元依赖，图的调度归属

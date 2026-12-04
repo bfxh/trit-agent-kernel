@@ -28,6 +28,169 @@ pub struct ToolSpec {
     pub input_schema: Option<serde_json::Value>,
 }
 
+impl ToolSpec {
+    /// 发送给模型前的统一 schema：显式 schema 规范化，内置工具用契约默认值。
+    pub fn normalized_input_schema(&self) -> serde_json::Value {
+        normalize_tool_schema(&self.name, self.input_schema.as_ref())
+    }
+}
+
+/// 把工具 schema 规范成模型可接受的根对象。
+///
+/// - 显式 schema 必须是 JSON object；根 `type` 缺省补 `object`，非 object 回退到
+///   空对象（不把数组/字符串当成参数表发出去）。
+/// - `properties` 缺失或不是对象时补成 `{}`；`required` 只保留字符串数组。
+/// - 没有显式 schema 的内置工具按名字给最小参数契约；未知工具给空对象。
+pub fn normalize_tool_schema(name: &str, schema: Option<&serde_json::Value>) -> serde_json::Value {
+    let Some(schema) = schema else {
+        return fallback_tool_schema(name);
+    };
+    let Some(object) = schema.as_object() else {
+        return empty_object_schema();
+    };
+    let root_type = object.get("type").and_then(serde_json::Value::as_str);
+    if root_type.is_some_and(|kind| kind != "object") {
+        return empty_object_schema();
+    }
+    let mut normalized = object.clone();
+    normalized.insert("type".into(), serde_json::json!("object"));
+    if !normalized
+        .get("properties")
+        .is_some_and(serde_json::Value::is_object)
+    {
+        normalized.insert("properties".into(), serde_json::json!({}));
+    }
+    let required_valid = normalized.get("required").is_some_and(|required| {
+        required
+            .as_array()
+            .is_some_and(|items| items.iter().all(serde_json::Value::is_string))
+    });
+    if !required_valid {
+        normalized.remove("required");
+    }
+    serde_json::Value::Object(normalized)
+}
+
+fn empty_object_schema() -> serde_json::Value {
+    serde_json::json!({"type": "object", "properties": {}})
+}
+
+/// 内置工具没有显式 schema 时的最小参数契约。
+fn fallback_tool_schema(name: &str) -> serde_json::Value {
+    match name {
+        "read_file" => serde_json::json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"]
+        }),
+        "write_file" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"}
+            },
+            "required": ["path", "content"]
+        }),
+        "bash" => serde_json::json!({
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"]
+        }),
+        "context_search" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "limit": {"type": "integer"}
+            },
+            "required": ["query"]
+        }),
+        "context_add" => serde_json::json!({
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"]
+        }),
+        "context_read" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "handle": {"type": "string"},
+                "offset": {"type": "integer"},
+                "length": {"type": "integer"}
+            },
+            "required": ["handle"]
+        }),
+        "complete_subtask" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "criteria": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "kind": {
+                                "type": "string",
+                                "enum": ["verification", "diff", "manual"]
+                            },
+                            "command": {"type": "string"},
+                            "call_id": {"type": "string"},
+                            "paths": {
+                                "type": "array",
+                                "items": {"type": "string"}
+                            },
+                            "evidence": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": {"type": "string"},
+                                        "locator": {"type": "string"},
+                                        "sha256": {"type": "string"}
+                                    },
+                                    "required": ["path"]
+                                }
+                            }
+                        },
+                        "required": ["id", "kind"]
+                    }
+                }
+            },
+            "required": ["criteria"]
+        }),
+        _ => empty_object_schema(),
+    }
+}
+
+/// 工具目录的契约检查：空名、重名、非对象 schema。
+///
+/// 只报告问题，不改目录；调用方（诊断/测试）决定是否失败关闭。
+pub fn validate_tool_specs(specs: &[ToolSpec]) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for spec in specs {
+        if spec.name.trim().is_empty() {
+            errors.push("tool with empty name".into());
+        }
+        if !seen.insert(spec.name.as_str()) {
+            errors.push(format!("duplicate tool name: {}", spec.name));
+        }
+        if let Some(schema) = spec.input_schema.as_ref() {
+            let valid = schema.as_object().is_some_and(|object| {
+                object
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|kind| kind == "object")
+            });
+            if !valid {
+                errors.push(format!(
+                    "tool {} schema must be a JSON object with root type object",
+                    spec.name
+                ));
+            }
+        }
+    }
+    errors
+}
+
 /// 每轮由宿主提供的上下文计划；ProviderModel 不知道 catalog/ACL。
 /// 启用后宿主还必须用 `ContextReadTools` 包装 ToolExecutor，否则模型调用
 /// `context_read` 时执行器会报 unknown tool。
@@ -366,6 +529,54 @@ fn build_default_tools() -> Vec<ToolSpec> {
             input_schema: None,
         },
         ToolSpec {
+            name: "memory_add".into(),
+            description: "Store or update a durable memory entry in .agent/memory/memory.json; requires allow-write. Secret entries are excluded from search unless explicitly allowed.".into(),
+            read_only: false,
+            input_schema: Some(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "text": {"type": "string"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "sensitivity": {"type": "string", "enum": ["public", "internal", "secret"]}
+                },
+                "required": ["id", "text"]
+            })),
+        },
+        ToolSpec {
+            name: "memory_remove".into(),
+            description: "Remove a durable memory entry by id; requires allow-write.".into(),
+            read_only: false,
+            input_schema: Some(serde_json::json!({
+                "type": "object",
+                "properties": {"id": {"type": "string"}},
+                "required": ["id"]
+            })),
+        },
+        ToolSpec {
+            name: "memory_search".into(),
+            description: "Search durable memory with BM25; Secret entries are excluded unless allow_secret is true.".into(),
+            read_only: true,
+            input_schema: Some(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "allow_secret": {"type": "boolean"}
+                },
+                "required": ["query"]
+            })),
+        },
+        ToolSpec {
+            name: "memory_list".into(),
+            description: "List durable memory entries; Secret entries are excluded unless allow_secret is true.".into(),
+            read_only: true,
+            input_schema: Some(serde_json::json!({
+                "type": "object",
+                "properties": {"allow_secret": {"type": "boolean"}}
+            })),
+        },
+        ToolSpec {
             name: "complete_subtask".into(),
             description: "Submit a completion claim with criteria backed by tool receipts.".into(),
             read_only: true,
@@ -462,6 +673,79 @@ mod tests {
             glob.input_schema.as_ref().unwrap()["required"][0],
             "pattern"
         );
+    }
+
+    #[test]
+    fn tool_schema_normalization_keeps_root_object_and_required_strings() {
+        let normalized = normalize_tool_schema(
+            "mcp__stub__echo",
+            Some(&serde_json::json!({
+                "properties": {"text": {"type": "string"}},
+                "required": ["text", 1]
+            })),
+        );
+        assert_eq!(normalized["type"], "object");
+        assert_eq!(normalized["properties"]["text"]["type"], "string");
+        assert!(
+            normalized.get("required").is_none(),
+            "非全字符串 required 必须被丢弃: {normalized}"
+        );
+
+        let non_object = normalize_tool_schema(
+            "bad",
+            Some(&serde_json::json!({"type": "array", "items": {"type": "string"}})),
+        );
+        assert_eq!(non_object["type"], "object");
+        assert_eq!(non_object["properties"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn built_in_schemas_cover_parameterless_and_required_tools() {
+        let mut read = ToolSpec {
+            name: "read_file".into(),
+            description: "read".into(),
+            read_only: true,
+            input_schema: None,
+        };
+        assert_eq!(read.normalized_input_schema()["required"][0], "path");
+
+        read.name = "complete_subtask".into();
+        let completion = read.normalized_input_schema();
+        assert_eq!(completion["required"][0], "criteria");
+        assert_eq!(
+            completion["properties"]["criteria"]["items"]["properties"]["kind"]["enum"][0],
+            "verification"
+        );
+
+        read.name = "unknown-tool".into();
+        let empty = read.normalized_input_schema();
+        assert_eq!(empty["type"], "object");
+        assert_eq!(empty["properties"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn tool_contract_check_flags_empty_duplicate_and_bad_schema() {
+        let spec = |name: &str, schema: Option<serde_json::Value>| ToolSpec {
+            name: name.into(),
+            description: name.into(),
+            read_only: true,
+            input_schema: schema,
+        };
+        let errors = validate_tool_specs(&[
+            spec("", None),
+            spec("dup", None),
+            spec("dup", None),
+            spec("bad", Some(serde_json::json!({"type": "string"}))),
+            spec("ok", Some(serde_json::json!({"type": "object"}))),
+        ]);
+        assert!(errors.iter().any(|error| error.contains("empty name")));
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("duplicate tool name: dup"))
+        );
+        assert!(errors.iter().any(|error| error.contains("tool bad schema")));
+        assert!(!errors.iter().any(|error| error.contains("tool ok")));
     }
 
     #[test]
