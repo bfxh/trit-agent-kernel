@@ -11,9 +11,9 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use trit_orch::{
-    AdmissionObligation, Effect, InterventionPolicy, Ledger, Limits, ObligationKind, Observation,
-    Plan, PlanPatch, Resources, Snapshot, TaskBrief, Ternary, TickInput, TokenUsage, task_brief,
-    tick,
+    AdmissionObligation, Effect, EvidenceClass, InterventionPolicy, Ledger, Limits, ObligationKind,
+    Observation, Plan, PlanPatch, Resources, Snapshot, TaskBrief, Ternary, TickInput, TokenUsage,
+    task_brief, tick,
 };
 use trit_reasonix::{
     AdapterError, ClaimRequest, CompletionClaim, CompletionJudgment, CriterionClaim, CriterionKind,
@@ -332,6 +332,18 @@ pub trait ToolExecutor {
             .collect()
     }
 
+    /// 取出包装层产生的审计事件；默认没有。
+    ///
+    /// 只有 `PolicyTools` 这类最外层包装器实现它；宿主在工具结束后取走并落 session。
+    fn drain_session_events(&mut self) -> Vec<crate::session::SessionEvent> {
+        Vec::new()
+    }
+
+    /// 取出策略层产生的义务；默认没有。宿主在工具结束后映射成 `AdmissionObligation`。
+    fn drain_policy_obligations(&mut self) -> Vec<trit_policy::PolicyObligation> {
+        Vec::new()
+    }
+
     /// 新一轮开始；检查点/审计工具可在这里准备状态。
     fn begin_turn(&mut self, _turn: usize, _objective: &str) -> Result<(), AgentError> {
         Ok(())
@@ -350,6 +362,14 @@ impl<T: ToolExecutor + ?Sized> ToolExecutor for Box<T> {
 
     fn execute_batch(&mut self, requests: &[ToolRequest]) -> Vec<Result<ToolOutcome, AgentError>> {
         (**self).execute_batch(requests)
+    }
+
+    fn drain_session_events(&mut self) -> Vec<crate::session::SessionEvent> {
+        (**self).drain_session_events()
+    }
+
+    fn drain_policy_obligations(&mut self) -> Vec<trit_policy::PolicyObligation> {
+        (**self).drain_policy_obligations()
     }
 
     fn begin_turn(&mut self, turn: usize, objective: &str) -> Result<(), AgentError> {
@@ -749,6 +769,18 @@ pub struct AgentHost<M, T> {
     cancel: Option<trit_orch::CancelToken>,
     /// 事件观察者：每条 SessionEvent 先通知 observer，再（可选）落盘。
     observer: Option<SessionObserver>,
+    /// 反事实信用接线：每轮结束把决策输入与结局折算成裁决，喂给影子学习器。
+    credit: Option<crate::credit_feed::CreditFeed>,
+}
+
+/// 完成裁决 → 验收结果；冲突保留，不能压成 `Neither`。
+fn credit_check_result(judgment: &CompletionJudgment) -> trit_orch::CheckResult {
+    match judgment.verdict {
+        trit_orch::EvidenceVerdict::Proved => trit_orch::CheckResult::Passed,
+        trit_orch::EvidenceVerdict::Refuted => trit_orch::CheckResult::Refuted,
+        trit_orch::EvidenceVerdict::Conflicted => trit_orch::CheckResult::Conflicted,
+        trit_orch::EvidenceVerdict::Neither => trit_orch::CheckResult::Inconclusive,
+    }
 }
 
 impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
@@ -767,6 +799,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             evidence_root: std::env::current_dir().ok(),
             cancel: None,
             observer: None,
+            credit: None,
         }
     }
 
@@ -784,6 +817,55 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
         self
     }
 
+    /// 接线反事实信用：每轮结束后只读记账，不改变派发或完成裁决。
+    pub fn with_credit_feed(mut self, feed: Option<crate::credit_feed::CreditFeed>) -> Self {
+        self.credit = feed;
+        self
+    }
+
+    /// 当前信用接线；未接线时为 `None`。
+    pub fn credit_feed(&self) -> Option<&crate::credit_feed::CreditFeed> {
+        self.credit.as_ref()
+    }
+
+    /// 把本轮结局折算成观测；失败只留痕，不打断已经成功的 turn。
+    fn observe_credit(
+        &mut self,
+        session: &mut Option<&mut SessionLog>,
+        pre: Option<&crate::credit_feed::TurnSnapshot>,
+        outcome: &TurnOutcome,
+    ) {
+        let (Some(feed), Some(pre)) = (self.credit.as_mut(), pre) else {
+            return;
+        };
+        let after = crate::credit_feed::TurnObservation {
+            result: credit_check_result(&outcome.judgment),
+            epoch: pre.tasks.first().map_or(0, |task| task.epoch),
+            ledger: outcome.effects.clone(),
+            tokens: outcome.metrics.tokens_total,
+            wall_ms: outcome.metrics.elapsed_ms,
+        };
+        match feed.observe(pre, &after) {
+            Ok(Some(turn)) => {
+                let task = pre
+                    .tasks
+                    .first()
+                    .map_or_else(|| outcome.task.clone(), |task| task.task.id.clone());
+                let _ = self.log(
+                    session,
+                    SessionEvent::CreditObserved {
+                        task,
+                        verdict: turn.verdict,
+                        net_bp: turn.net_bp,
+                        band_bp: turn.band_bp,
+                    },
+                );
+            }
+            Ok(None) => {}
+            Err(error) => feed.record_error(error.to_string()),
+        }
+    }
+
     /// 落盘统一入口：先通知 observer，再写 session；无 session 时 observer 仍收到。
     fn log(
         &self,
@@ -794,6 +876,30 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             observer(&event);
         }
         log_session(session, event)
+    }
+
+    /// 工具包装层产生的审计事件（目前是策略证书）按发生顺序落 session；
+    /// 同时把 `Defer` 的义务映射为 `AdmissionObligation` 并入本轮 rebasis。
+    fn drain_policy_events(
+        &mut self,
+        session: &mut Option<&mut SessionLog>,
+        rebasis: &mut Vec<AdmissionObligation>,
+        task: &str,
+    ) -> Result<(), AgentError> {
+        let events = self.tools.drain_session_events();
+        for event in events {
+            self.log(session, event)?;
+        }
+        let obligations = self.tools.drain_policy_obligations();
+        if obligations.is_empty() {
+            return Ok(());
+        }
+        for obligation in admission_obligations(task, &obligations) {
+            if !rebasis.iter().any(|existing| existing.id == obligation.id) {
+                rebasis.push(obligation);
+            }
+        }
+        Ok(())
     }
 
     fn cancelled(&self) -> bool {
@@ -1009,6 +1115,16 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             .ok_or_else(|| AgentError::NoBrief {
                 task: turn.task.clone(),
             })?;
+        // 信用接线只观测开头这份决策输入；中途补丁不改变「这一轮选了谁」。
+        let credit_input = self
+            .credit
+            .as_ref()
+            .map(|_| crate::credit_feed::TurnSnapshot {
+                tasks: plan.tasks().to_vec(),
+                snapshot: snapshot.clone(),
+                limits: limits.clone(),
+                ledger: ledger.clone(),
+            });
 
         if !resumed {
             self.log(
@@ -1323,6 +1439,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             } else {
                 Vec::new()
             };
+            self.drain_policy_events(&mut session, &mut rebasis, &turn.task)?;
             for (index, request) in proposal.tool_calls.iter().enumerate() {
                 // 非并行路径逐条执行：每条请求前检查取消；并行批次已在执行前统一检查，
                 // 这里不能提前返回，否则会丢掉已执行批次的回执。
@@ -1386,7 +1503,9 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                     }
                 } else {
                     self.tools.execute(request)
-                }?;
+                };
+                self.drain_policy_events(&mut session, &mut rebasis, &turn.task)?;
+                let outcome = outcome?;
                 if outcome.call_id != request.call_id {
                     return Err(AgentError::ToolMismatch {
                         expected: request.call_id.clone(),
@@ -1501,7 +1620,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                         metrics: Some(metrics.clone()),
                     },
                 )?;
-                return Ok(TurnOutcome {
+                let outcome = TurnOutcome {
                     task: turn.task.clone(),
                     steps: step + 1,
                     brief,
@@ -1512,7 +1631,9 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                     rebasis,
                     text: proposal.text.clone(),
                     metrics,
-                });
+                };
+                self.observe_credit(&mut session, credit_input.as_ref(), &outcome);
+                return Ok(outcome);
             }
         }
 
@@ -1630,11 +1751,17 @@ fn back_claim_with_journal(
                 }
             }
         };
+        let evidence_class = match &criterion.kind {
+            CriterionKind::Manual => Some(EvidenceClass::Soft),
+            _ if backed => Some(EvidenceClass::Hard),
+            _ => None,
+        };
         criteria.push(CriterionClaim {
             id: criterion.id.clone(),
             kind: criterion.kind.clone(),
             backed,
             passed,
+            evidence_class,
             conflicted,
             question,
         });
@@ -1972,7 +2099,7 @@ pub fn run_headless_with_policy<M: Model>(
     let claim = config.write_guard.as_ref().map(|guard| guard.claim.clone());
     let tools = crate::tools::LocalTools::new(config.workspace)?;
     let tools = crate::permissions::wrap_claim(tools, config.write_guard);
-    let tools = policy.apply(tools);
+    let tools = policy.apply_with_context(tools, &turn.task, claim.clone());
     let mut host = AgentHost::new(model, tools)
         .with_max_steps(config.max_steps)
         .with_context(config.context)
@@ -2009,6 +2136,7 @@ pub mod context_layers;
 pub mod context_projection;
 pub mod context_tools;
 pub mod cost;
+pub mod credit_feed;
 pub mod diagnostics;
 pub mod extensions;
 pub mod fleet_runner;
@@ -2038,6 +2166,7 @@ pub mod remote_fleet;
 pub mod remote_ledger;
 pub mod remote_serve;
 pub mod remote_subagent;
+pub mod runtime_policy;
 pub mod sampling;
 pub mod separation;
 pub mod serve;
@@ -2073,7 +2202,7 @@ pub mod tech_stack;
 pub mod temp_cleanup;
 pub mod tool_policy;
 pub mod tools;
-pub use trit_orch::{RemoteNode, SelectionPressure};
+pub use trit_orch::{RemoteNode, RiskKey, RiskModel, RiskPrior, RiskSignal, SelectionPressure};
 
 pub use bedrock_stream::{
     BedrockStreamAssembler, EventStreamFrame, HeaderValue, read_event_stream,
@@ -2102,6 +2231,10 @@ pub use context_projection::{
 pub use context_tools::{
     AgentContextPlanner, AgentContextTools, CachePressurePolicy, ContextAddRecord,
     ContextReadRecord, ContextReadTools, LowHitPolicy,
+};
+pub use credit_feed::{
+    CreditFeed, CreditFeedConfig, CreditRecord, CreditSummary, PolicyAdvantage, TurnCredit,
+    TurnObservation, TurnSnapshot,
 };
 pub use diagnostics::{
     DiagnosticsOptions, DiagnosticsReport, JournalDiagnostics, KernelVersions, LiveMcpDiagnostics,
@@ -2181,6 +2314,7 @@ pub use remote_subagent::{
     run_remote_subagent_reply_cancellable_scoped, run_remote_subagent_reply_scoped,
     validate_idempotency_scope,
 };
+pub use runtime_policy::{PolicyTools, admission_obligations};
 pub use sampling::OpenAiSamplingHandler;
 pub use separation::{
     PLAN_TOOL, READ_ONLY_TOOLS, ReadOnlyCatalog, ReadOnlyTools, SessionPaths, is_read_only_tool,
@@ -2189,8 +2323,8 @@ pub use separation::{
 pub use serve::{Route, ServeConfig, ServeError, ServeHeaders, authorize, route};
 pub use session::{
     GateChainPhase, GateChainRecord, SESSION_SCHEMA, Session, SessionEvent, SessionLog,
-    SessionRecord, SessionState, TurnRecord, TurnResume, recover, recovery_context_for_session,
-    resume_turn,
+    SessionRecord, SessionState, TurnRecord, TurnResume, credit_records_from_records, recover,
+    recovery_context_for_session, resume_turn,
 };
 pub use session_advance::{
     AdvanceDial, AdvanceOptions, AdvanceReport, SESSION_ADVANCE_SCHEMA, advance, plan_from_scan,
@@ -2277,6 +2411,10 @@ pub use supervisor::{
     SupervisorStatus,
 };
 pub use tool_policy::ToolPolicy;
+pub use trit_policy::{
+    Certificate as PolicyCertificate, FactKey, FactSet, FactValue, ObligationSubject, Policy,
+    PolicyEffect, PolicyError, PolicyObligation, PolicyRule, Predicate, Trigger as PolicyTrigger,
+};
 
 #[cfg(test)]
 mod claim_backing_tests;

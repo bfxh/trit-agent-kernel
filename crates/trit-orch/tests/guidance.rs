@@ -1,7 +1,7 @@
 use trit_orch::{
-    AdherenceReport, AdherenceViolation, EffectSpec, EvidenceSpec, GuidanceMetrics, Ledger, Limits,
-    Observation, Plan, Resources, Snapshot, Task, TaskBrief, TaskGuidance, TaskSpec, Ternary,
-    guidance_from_text, render_brief, task_brief,
+    AdherenceReport, AdherenceViolation, EffectSpec, EvidenceClass, EvidenceSpec, GuidanceMetrics,
+    Ledger, Limits, Observation, Plan, Resources, Snapshot, Task, TaskBrief, TaskGuidance,
+    TaskSpec, Ternary, guidance_from_text, render_brief, task_brief,
 };
 
 fn task(id: &str, effects: Vec<EffectSpec>, min_assertions: u32) -> TaskSpec {
@@ -12,7 +12,10 @@ fn task(id: &str, effects: Vec<EffectSpec>, min_assertions: u32) -> TaskSpec {
             duration: 1,
             deps: vec![],
         },
-        produces: EvidenceSpec { min_assertions },
+        produces: EvidenceSpec {
+            min_assertions,
+            ..EvidenceSpec::default()
+        },
         effects,
         ..TaskSpec::default()
     }
@@ -152,6 +155,10 @@ fn metrics_aggregate_violation_rates() {
                     required: 2,
                     observed: 1,
                 },
+                AdherenceViolation::EvidenceClassBelowSpec {
+                    required: EvidenceClass::Hard,
+                    criteria: vec!["manual".into()],
+                },
             ],
             escalations: Vec::new(),
         },
@@ -162,6 +169,7 @@ fn metrics_aggregate_violation_rates() {
     assert_eq!(metrics.tasks_with_violations, 1);
     assert_eq!(metrics.acted_while_blocked, 1);
     assert_eq!(metrics.evidence_below_spec, 1);
+    assert_eq!(metrics.evidence_class_below_spec, 1);
     assert_eq!(metrics.obligations_ignored, 0);
     assert_eq!(metrics.violation_rate_bp(), 5_000, "ORCH_GUIDANCE_METRICS");
 

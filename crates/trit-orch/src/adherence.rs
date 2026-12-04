@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AdmissionObligation, Effect, EvidenceVerdict, ObligationKind, ObligationOutcome, Observation,
-    Phase, TaskBrief, Ternary, TraceLog, TracePayload,
+    AdmissionObligation, Effect, EvidenceClass, EvidenceVerdict, ObligationKind, ObligationOutcome,
+    Observation, Phase, TaskBrief, Ternary, TraceLog, TracePayload,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +18,11 @@ pub enum AdherenceViolation {
     ActedWhileBlocked { admission: Ternary },
     /// 声称完成，但判定仍为 `Neither` 或断言数低于 `produces.min_assertions`。
     EvidenceBelowSpec { required: u32, observed: u32 },
+    /// 声称完成，但有 claim 没有达到 `required_class` 的硬证据。
+    EvidenceClassBelowSpec {
+        required: EvidenceClass,
+        criteria: Vec<String>,
+    },
     /// 有行动，但简报列出的义务没有对应的 `ObligationFulfilled` 事件。
     ObligationsIgnored { outstanding: Vec<String> },
 }
@@ -126,6 +131,10 @@ fn push(report: &mut AdherenceReport, brief: &TaskBrief, violation: AdherenceVio
             "adherence:evidence_below_spec",
             format!("要求至少 {required} 条断言，实际 {observed}"),
         ),
+        AdherenceViolation::EvidenceClassBelowSpec { required, criteria } => (
+            "adherence:evidence_class_below_spec",
+            format!("要求证据类别至少 {required:?}，缺少硬证据的 criterion: {criteria:?}"),
+        ),
         AdherenceViolation::ObligationsIgnored { outstanding } => (
             "adherence:obligations_ignored",
             format!("未履行的义务: {outstanding:?}"),
@@ -200,6 +209,8 @@ pub struct GuidanceMetrics {
     pub tasks_with_violations: u64,
     pub acted_while_blocked: u64,
     pub evidence_below_spec: u64,
+    #[serde(default)]
+    pub evidence_class_below_spec: u64,
     pub obligations_ignored: u64,
 }
 
@@ -214,6 +225,9 @@ impl GuidanceMetrics {
                 match violation {
                     AdherenceViolation::ActedWhileBlocked { .. } => self.acted_while_blocked += 1,
                     AdherenceViolation::EvidenceBelowSpec { .. } => self.evidence_below_spec += 1,
+                    AdherenceViolation::EvidenceClassBelowSpec { .. } => {
+                        self.evidence_class_below_spec += 1
+                    }
                     AdherenceViolation::ObligationsIgnored { .. } => self.obligations_ignored += 1,
                 }
             }

@@ -1145,6 +1145,7 @@ dependencies = [
  "thiserror",
  "trit-core",
  "trit-orch",
+ "trit-policy",
  "trit-reasonix",
  "trit-test-support",
  "ureq",
@@ -1162,6 +1163,17 @@ dependencies = [
  "trit-core",
  "trit-schedule",
  "trit-test-support",
+]
+
+[[package]]
+name = "trit-policy"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "trit-core",
+ "trit-orch",
 ]
 
 [[package]]

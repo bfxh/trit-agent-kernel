@@ -243,6 +243,8 @@ pub enum Error {
     },
     #[error("flip-rate window must be positive")]
     FlipWindowZero,
+    #[error("risk model min_samples must be positive")]
+    RiskMinSamplesZero,
     #[error("task brief for {task} is incomplete: {reason}")]
     BriefIncomplete { task: String, reason: String },
     #[error("repo scope rejected: {reason}")]
@@ -378,6 +380,7 @@ impl Error {
             Error::LearnWindowZero => "learn_window_zero",
             Error::LearnWindowMismatch { .. } => "learn_window_mismatch",
             Error::FlipWindowZero => "flip_window_zero",
+            Error::RiskMinSamplesZero => "risk_min_samples_zero",
             Error::BriefIncomplete { .. } => "brief_incomplete",
             Error::RepoScopeRejected { .. } => "repo_scope_rejected",
             Error::AlignmentScaffold { .. } => "alignment_scaffold_rejected",

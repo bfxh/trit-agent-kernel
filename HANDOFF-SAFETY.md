@@ -3,7 +3,7 @@
 > 两条硬要求：**构建必须能一键判定红/绿**，**安全门必须默认开、可审计**。
 > 这里写清现状、缺口和逐条可执行的做法；不要把「本机能编过」当成保障。
 >
-> 最后复核：2026-11-29。构建门已落地；安全门仍只落地了一部分，未落地项在 §2 如实标注。
+> 最后复核：2026-12-03。构建门与密钥扫描已落地；依赖审计（`cargo audit` / `cargo deny`）与产物准入未接，未落地项在 §2 如实标注。
 
 ## 1. 构建门（已落地）
 
@@ -23,7 +23,7 @@
 
 | 面 | 现状 | 怎么判 / 还缺什么 |
 |---|---|---|
-| 密钥 | 本仓库没有 `scripts/secret_scan.py` / `ai_vendor_scan.py` | 可从 `bfxh/trit` 复用；接入前不要宣称“已扫” |
+| 密钥 | 已落地 `scripts/secret_scan.py`：高置信度前缀、行内 `allowlist secret`、路径豁免必须写理由；CI `test` 的 Linux 分片执行 | 提交前 `bash scripts/install-hooks.sh` 装 pre-commit；`python3 scripts/secret_scan.py --root .` 退出码 0 |
 | 依赖漏洞 | 未接 `cargo audit` | CI 周任务或改 `Cargo.lock` 时跑；当前没有自动证据 |
 | 许可证 / 来源 | 未接 `cargo deny` | 引入新依赖时按 [RIGHTS.md](docs/RIGHTS.md)、[MERGE-POLICY.md](docs/MERGE-POLICY.md) 人工审 |
 | 产物入库 | `.gitignore` 已挡 `target/` 等；没有提交期 admission | 需要时复用 `repo_admission.py` + `docs/ADMISSION.md` |
@@ -31,8 +31,11 @@
 | 网络 / 子进程 | 代码评审逐条看；没有统一 hazard gate | 复用 `hazard_gate.py` 的做法 |
 
 ```bash
-# 可复用的检查（在 bfxh/trit 里）：
-python3 bfxh/trit/scripts/secret_scan.py
+# 本仓库已落地：
+python3 scripts/secret_scan.py --root .
+bash scripts/install-hooks.sh          # 安装 pre-commit：fmt → 密钥 → clippy
+
+# 仍未接（在 bfxh/trit 里有现成做法）：
 cargo audit
 cargo deny check licenses sources
 git log -1 --format='%an <%ae>'

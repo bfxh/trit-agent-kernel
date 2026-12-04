@@ -705,6 +705,9 @@ pub struct RecoveryContext {
     /// 门链结论历史（与 session 事件一致）；旧恢复包缺省为空。
     #[serde(default)]
     pub gate_chains: Vec<crate::session::GateChainRecord>,
+    /// 逐轮信用结论（与 session 事件一致）；旧恢复包缺省为空。
+    #[serde(default)]
+    pub credits: Vec<crate::credit_feed::CreditRecord>,
 }
 
 impl RecoveryContext {
@@ -729,6 +732,16 @@ impl RecoveryContext {
     pub fn gate_chain_blocked(&self) -> bool {
         self.latest_gate_chain()
             .is_some_and(|record| !record.passed())
+    }
+
+    /// 最近一轮信用结论；没有记录时为 `None`。
+    pub fn latest_credit(&self) -> Option<&crate::credit_feed::CreditRecord> {
+        self.credits.last()
+    }
+
+    /// 恢复包里的信用汇总；没有记录时为空汇总。
+    pub fn credit_summary(&self) -> crate::credit_feed::CreditSummary {
+        crate::credit_feed::CreditSummary::from_records(&self.credits)
     }
 }
 
@@ -3424,6 +3437,7 @@ done
             }],
             cache: Some(CacheLedger::default()),
             gate_chains: Vec::new(),
+            credits: Vec::new(),
         };
         assert_eq!(
             supervisor.ensure_connected(&recovery).unwrap(),

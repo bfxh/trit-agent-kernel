@@ -20,10 +20,36 @@ pub struct Receipt {
     pub assertions_failed: u32,
 }
 
-/// 验收规格：至少要通过多少条断言才算覆盖命题。
+/// 证据强度。软证据可以描述现象，但不能解锁完成；硬证据才可进入 `Passed`。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceClass {
+    /// 模型自述、人工说明、未背书声明等；最多推到 `Unknown`。
+    Soft,
+    /// 受信 executor 回执、宿主对 workspace 的独立观察。
+    #[default]
+    Hard,
+}
+
+impl EvidenceClass {
+    pub const fn is_hard(self) -> bool {
+        matches!(self, Self::Hard)
+    }
+}
+
+/// 验收规格：至少要通过多少条断言、达到什么证据类别，才算覆盖命题。
+///
+/// `Receipt::report` 只负责断言数与退出码；`required_class` 由完成闸门
+/// 在逐条 claim 上检查，因为裸回执本身不带证据类别。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceSpec {
     pub min_assertions: u32,
+    #[serde(default, skip_serializing_if = "is_hard_class")]
+    pub required_class: EvidenceClass,
+}
+
+fn is_hard_class(class: &EvidenceClass) -> bool {
+    class.is_hard()
 }
 
 impl Receipt {

@@ -2,7 +2,7 @@ use trit_orch::{
     AdherenceViolation, Attempt, CheckReport, CheckResult, Effect, EffectSpec, EvidenceSpec,
     InterventionPolicy, Ledger, Limits, ObligationKind, Observation, Phase, Plan, PlanPatch,
     Resources, Snapshot, Task, TaskSpec, Ternary, TickInput, TraceEvent, TraceEventKind, TraceLog,
-    TracePayload, tick,
+    TracePayload, tick, tick_with_counterfactual,
 };
 
 static POLICY: InterventionPolicy = InterventionPolicy {
@@ -17,7 +17,10 @@ fn task(id: &str, effects: Vec<EffectSpec>, min_assertions: u32) -> TaskSpec {
             duration: 1,
             deps: vec![],
         },
-        produces: EvidenceSpec { min_assertions },
+        produces: EvidenceSpec {
+            min_assertions,
+            ..EvidenceSpec::default()
+        },
         effects,
         ..TaskSpec::default()
     }
@@ -260,4 +263,46 @@ fn tick_uses_trace_to_catch_post_brief_actions() {
             .iter()
             .any(|obligation| obligation.kind == ObligationKind::Reconcile)
     );
+}
+
+#[test]
+fn counterfactual_signal_none_keeps_tick_byte_identical() {
+    let tasks = vec![
+        task("a", vec![], 0),
+        task("b", vec![EffectSpec::new("b.write")], 0),
+    ];
+    let plan = Plan::new(1, tasks.clone()).unwrap();
+    let snapshot = snapshot(&tasks, 1);
+    let mut ledger = Ledger::new();
+    let attempt = ledger.prepare("b", 0, "b.write", 1).unwrap();
+    ledger.mark_sending(&attempt, 1).unwrap();
+
+    let plain = tick(TickInput {
+        plan: &plan,
+        snapshot: &snapshot,
+        limits: &limits(),
+        ledger: &ledger,
+        claims: None,
+        briefed: &[],
+        trace: None,
+        since_seq: 0,
+        intervention: &POLICY,
+    })
+    .unwrap();
+    let with_none = tick_with_counterfactual(
+        TickInput {
+            plan: &plan,
+            snapshot: &snapshot,
+            limits: &limits(),
+            ledger: &ledger,
+            claims: None,
+            briefed: &[],
+            trace: None,
+            since_seq: 0,
+            intervention: &POLICY,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(plain, with_none, "无信号时 tick 输出逐字节一致");
 }

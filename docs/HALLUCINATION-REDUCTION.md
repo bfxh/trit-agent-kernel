@@ -39,7 +39,7 @@
 
 | 论文机制 | 本仓库实现 | 位置 |
 | --- | --- | --- |
-| 证据绑定 | `CompletionClaim.criteria[].backed/passed/conflicted` 由宿主填写；`claim_rails` 映射为 `Passed/Refuted/Conflicted/Inconclusive` | `crates/trit-reasonix/src/lib.rs` |
+| 证据绑定 | `CompletionClaim.criteria[].backed/passed/conflicted/evidence_class` 由宿主填写；`claim_rails` 映射为 `Passed/Refuted/Conflicted/Inconclusive`，软证据最多 `Unknown` | `crates/trit-reasonix/src/lib.rs` |
 | 三值 / Belnap 裁决 | `EvidenceRails` 聚合；`is_complete()` 只在 `Proved`；`Neither` / `Conflicted` 都不算完成 | `crates/trit-orch/src/evidence_rails.rs`、`observation.judgment` |
 | 独立验证（CoVe） | `CriterionKind::Verification { command, call_id }` 的回执由宿主工具执行；`call_id` 可把 criterion 绑定到指定那次调用，省略时退回按命令文本匹配。宿主为每条 criterion 生成 `VerificationQuestion`（「是否由宿主独立执行、以退出码 0 结束，并报告至少一条断言？」），答案只来自回执；一条回执回答后即从候选池移除，同一次调用不能为第二条 criterion 自证 | `crates/trit-host/src/lib.rs` 的 `claim_backing` / `verification_backing`、`crates/trit-reasonix/src/lib.rs` 的 `VerificationQuestion` |
 | 回执来源校验 | 无 `call_id` 的回执不进入背书；diff 只认 `passed && !in_doubt` 的写回执，失败但带路径的回执不能证明改完；verification 通过必须有宿主观察到的 `exit_code == Some(0)`，缺退出码时 `passed=true` 也不能自证 | `crates/trit-host/src/lib.rs` 的 `verification_backing` / `diff_backing` |
