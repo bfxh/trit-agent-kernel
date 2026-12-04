@@ -28,13 +28,13 @@ pub enum AgentError {
     ToolExhausted,
     #[error("tool result {actual} does not match request {expected}")]
     ToolMismatch { expected: String, actual: String },
-    #[error("model returned neither tool calls nor a completion claim")]
+    #[error("模型既没有返回工具调用，也没有返回完成声明")]
     EmptyProposal,
-    #[error("turn exceeded {limit} steps without a completion claim")]
+    #[error("轮次超过 {limit} 步仍没有完成声明")]
     StepLimit { limit: usize },
-    #[error("turn cancelled by host")]
+    #[error("轮次被宿主取消")]
     Cancelled,
-    #[error("kernel produced no brief for task {task}")]
+    #[error("内核没有为任务 {task} 生成简报")]
     NoBrief { task: String },
     #[error("tool error: {0}")]
     Tool(String),
@@ -42,13 +42,13 @@ pub enum AgentError {
     ///
     /// 与 [`AgentError::Tool`] 区分：后者是确定失败，可安全重试；前者可能已经
     /// 产生副作用，重试前必须对账。
-    #[error("tool outcome in doubt: {0}")]
+    #[error("工具结果存疑：{0}")]
     ToolInDoubt(String),
-    #[error("tool call id {call_id} was already used in this turn")]
+    #[error("工具调用 id {call_id} 在本轮已被使用")]
     DuplicateCallId { call_id: String },
-    #[error("tool {tool} denied: {reason}")]
+    #[error("工具 {tool} 被拒绝：{reason}")]
     ToolDenied { tool: String, reason: String },
-    #[error("plan protocol: {message}")]
+    #[error("计划协议：{message}")]
     PlanProtocol { message: String },
     #[error("extension: {message}")]
     Extension { message: String },
@@ -58,9 +58,9 @@ pub enum AgentError {
     Io(String),
     #[error("provider error: {0}")]
     Provider(String),
-    #[error("session io at {path}: {message}")]
+    #[error("会话读写失败，路径 {path}：{message}")]
     SessionIo { path: String, message: String },
-    #[error("session parse at {path}:{line}: {message}")]
+    #[error("会话解析失败，路径 {path}:{line}：{message}")]
     SessionParse {
         path: String,
         line: usize,
@@ -74,9 +74,9 @@ pub enum AgentError {
     },
     #[error("session state: {0}")]
     SessionState(String),
-    #[error("rewind cannot undo shell side effects: {0:?}")]
+    #[error("回退无法撤销 shell 的副作用：{0:?}")]
     Unrewindable(Vec<String>),
-    #[error("rewind failed: {original}; rollback failed: {failures:?}")]
+    #[error("回退失败：{original}；撤销失败：{failures:?}")]
     RewindRollback {
         original: String,
         failures: Vec<String>,
@@ -1016,7 +1016,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             Some(resume) => {
                 if resume.task != turn.task {
                     return Err(AgentError::SessionState(format!(
-                        "resume task {} does not match turn {}",
+                        "恢复任务 {} 与轮次 {} 不匹配",
                         resume.task, turn.task
                     )));
                 }
@@ -1044,7 +1044,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                         assertions: 0,
                         written_paths: Vec::new(),
                         in_doubt: true,
-                        output: "resumed after crash: outcome unknown".into(),
+                        output: "崩溃后恢复：结果未知".into(),
                     };
                     self.log(
                         &mut session,
@@ -1175,7 +1175,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                                 digest: compacted.digest.clone(),
                             })
                             .map_err(|error| {
-                                AgentError::SessionState(format!("context projection: {error}"))
+                                AgentError::SessionState(format!("上下文投影：{error}"))
                             })?,
                     )
                 } else {
@@ -1212,7 +1212,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                     });
                     if needs_obligation {
                         let detail = format!(
-                            "context compaction epoch {} -> {}; generation {}; freshness Unknown",
+                            "上下文压缩 epoch {} -> {}；generation {}；新鲜度 Unknown",
                             boundary.epoch_before, boundary.epoch_after, boundary.generation
                         );
                         rebasis.push(AdmissionObligation::new(
@@ -1259,7 +1259,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                 let mut ledger = self
                     .cache_ledger
                     .lock()
-                    .map_err(|_| AgentError::SessionState("cache ledger is poisoned".into()))?;
+                    .map_err(|_| AgentError::SessionState("缓存账本已被污染".into()))?;
                 ledger.observe(cache);
             }
             let mut prefix_changed = proposal
@@ -1304,7 +1304,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                         rebasis: true,
                     },
                 )?;
-                let detail = format!("prompt prefix changed: {prefix_reasons:?}");
+                let detail = format!("提示前缀已变化：{prefix_reasons:?}");
                 let obligation = AdmissionObligation::new(
                     ObligationKind::Rebasis,
                     &turn.task,
@@ -1406,7 +1406,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                             assertions: 0,
                             written_paths: Vec::new(),
                             in_doubt: true,
-                            output: "turn cancelled: outcome unknown".into(),
+                            output: "轮次已取消：结果未知".into(),
                         };
                         self.log(
                             &mut session,
@@ -2120,6 +2120,9 @@ pub fn run_headless_with_policy<M: Model>(
     }
 }
 
+pub mod agent_fleet;
+pub mod agent_sync;
+pub mod agent_topology;
 #[cfg(windows)]
 pub mod appcontainer;
 mod auth;
@@ -2139,6 +2142,7 @@ pub mod cost;
 pub mod credit_feed;
 pub mod diagnostics;
 pub mod extensions;
+mod file_lock;
 pub mod fleet_runner;
 pub mod frontend_compat;
 pub mod git_checkpoint;
@@ -2164,6 +2168,7 @@ pub mod provider_health;
 pub mod provider_stream;
 pub mod reasoning;
 pub mod reasonix_wire;
+pub mod remote_agent_tree;
 pub mod remote_fleet;
 pub mod remote_ledger;
 pub mod remote_serve;
@@ -2204,6 +2209,26 @@ pub mod tech_stack;
 pub mod temp_cleanup;
 pub mod tool_policy;
 pub mod tools;
+pub use agent_fleet::{
+    AgentFleetError, MachineDirectory, MachinePlan, RemoteMachine, default_machine_agents,
+};
+pub use agent_sync::{
+    AGENT_SYNC_PAGE_LIMIT, AGENT_SYNC_SCHEMA, AgentSyncError, DEFAULT_ARTIFACT_DOWNLOAD_BYTES,
+    GlobalAgentRecord, GlobalAgentSnapshot, MAX_ARTIFACT_DOWNLOAD_WORKERS,
+    MAX_REMOTE_ARTIFACT_BYTES, MachineAgentSync, RemoteArtifactBatch, RemoteArtifactDownload,
+    RemoteArtifactDownloadFile, RemoteArtifactFile, RemoteArtifactManifest, count_global_states,
+    download_remote_agent_workspace, download_remote_agent_workspace_with_options,
+    download_remote_artifact_batch_with_options, fetch_all_agent_records,
+    fetch_all_agent_records_with_limit, fetch_remote_agent_artifact, fetch_remote_agent_stderr,
+    fetch_remote_agent_workspace, fetch_remote_agent_workspace_optional, sync_agent_fleet,
+};
+pub use agent_topology::{
+    AgentEvent, AgentEventKind, AgentId, AgentLifecycle, AgentNode, AgentPermissions,
+    AgentRegistry, AgentTaskKind, AgentTier, AgentTopologyError, MAX_AGENT_CHILDREN,
+    MAX_AGENT_DEPTH, MAX_AGENT_EVENTS, MAX_AGENTS, MAX_SPAWN_BATCH, MIN_FREE_MEMORY_BYTES,
+    MemoryPermit, MemoryPolicy, ModelBinding, ModelLineage, ModelSelection, ModelSnapshot,
+    ModelSource, SpawnBatch, SpawnRequest, SystemMemory,
+};
 pub use trit_orch::{RemoteNode, RiskKey, RiskModel, RiskPrior, RiskSignal, SelectionPressure};
 
 pub use bedrock_stream::{
@@ -2301,6 +2326,12 @@ pub use reasonix_wire::{
     REASONIX_EVENT_KINDS, REASONIX_WIRE_VERSION, ReasonixWireProvider, WireCacheDiagnostics,
     WireContractError, WireEvent, WireFixture, WireTool, WireUsage, parse_fixture,
     parse_wire_events,
+};
+pub use remote_agent_tree::{
+    AGENT_PAGE_PATH, AGENT_QUOTA_PATH, AGENTS_PATH, DEFAULT_AGENT_PAGE_LIMIT, MAX_AGENT_PAGE_LIMIT,
+    MAX_REMOTE_AGENT_RECORDS, RemoteAgentPage, RemoteAgentQuota, RemoteAgentRecord,
+    RemoteAgentState, RemoteAgentTree, RemoteAgentTreeError, fetch_remote_agent_page,
+    fetch_remote_agent_page_after, fetch_remote_agent_quota, fetch_remote_agent_snapshot,
 };
 pub use remote_fleet::{
     MAX_HEALTH_PROBE_CONCURRENCY, RemoteAttempt, RemoteHealthFlusher, RemoteHealthReport,
@@ -2404,7 +2435,9 @@ pub use state_layer::{
     AgentState, CompactionState, InProgressState, StateIssue, StateIssueCode, StateIssueSeverity,
     StateLayer, StateValidation, state_layer,
 };
-pub use subagent_cli::{CLI_AGENTS, CliAgentRun, CliAgentSpec, parse_cli_output, run_cli_agent};
+pub use subagent_cli::{
+    CLI_AGENTS, CliAgentRun, CliAgentSpec, parse_cli_output, run_cli_agent, run_cli_agent_with_env,
+};
 pub use subagent_process::{
     SubagentProcessConfig, SubagentReply, run_subagent, run_subagent_reply,
     run_subagent_reply_cancellable,

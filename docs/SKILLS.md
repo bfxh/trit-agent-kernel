@@ -136,11 +136,12 @@ executor 两侧（`run` 只有 executor 一侧）：
 
 ## 内置技能
 
-仓库 `skills/` 下目前有 5 个可直接扫描的技能：
+仓库 `skills/` 下目前有 6 个可直接扫描的技能：
 
 | 技能 | 用途 |
 | --- | --- |
 | `de-ai-ui` | 去 AI 味总控、设计方向和 UI 质检 |
+| `de-ai-text` | 文本去 AI 味、改稿幅度、事实线和文体约束 |
 | `impeccable` | 设计批评、审查、P0–P3 分级 |
 | `design-taste-frontend` | 反模板前端、三个旋钮、pre-flight |
 | `antfu-skills` | Vue / Nuxt / Vite / Pinia / Vitest 规范 |
@@ -151,6 +152,8 @@ executor 两侧（`run` 只有 executor 一侧）：
 .\trit-host.exe run --task "ui 做一个落地页" --workspace .\workspace `
   --provider deepseek --skills-dir .\skills --skill de-ai-ui
 ```
+
+`de-ai-text` 的触发词包含 `de-ai-text`、`去ai味`、`ai味`、`润色`、`改稿`、`文案`、`人味`、`语气`；它默认做中度改写，公文、合同、学术和技术文档只做轻度润色。
 
 `de-ai-ui` 的触发词包含 `ui`、`frontend`、`web`、`landing`、`dashboard`、`html`、`react`、`vue`、`页面`、`界面`、`前端`、`设计`、`改版`。触发词是前缀匹配；只给 `--skills-dir` 且没有命中会失败关闭，所以非 UI 任务不要挂 `--skills-dir`。
 
