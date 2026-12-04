@@ -96,6 +96,48 @@ RUSTC_WRAPPER= cargo test --workspace --quiet
 余量写法。它没在 CI 上挂过，这次**不动**——没有证据就把两条一起改，等于拿没复现的失败当已知的失败。
 它再红一次时，按 `remote_health` 这条路改（服务端在飞峰值 + 相对余量）。
 
+## 6.1 `concurrent_appends_are_serialized`：判成**平台缺陷**，不按 flake 处理
+
+2026-12-04 在 #128 的 head 上实测（同提交 `push` 轮 windows 绿、`pull_request` 轮 windows 红，
+run `47277335991` / job `144854180494`）。表面看符合 §6 的"单平台红 + 同提交另一轮绿"，
+但失败是产品代码返回了 `Err`，不是断言太紧，所以**不进上面那张表**：
+
+```
+panicked at crates\trit-orch\tests\trace_event_store.rs:182
+TraceIo { message: "检查点 I/O 失败: Access is denied. (os error 5)" }
+```
+
+### 已经证实的部分
+
+- 报错前缀 `检查点 I/O 失败` 只存在于 `crates/trit-schedule/src/checkpoint/mod.rs:46`
+  （`CheckpointError::Io`）⇒ 失败来自 `TraceEventStore::lock()` → `lock_dir`
+  （`crates/trit-orch/src/trace_store.rs:45`、`crates/trit-schedule/src/checkpoint/lock.rs:115`），
+  **不是** `append` 的写文件或 `checkpoint` 的 `fs::rename`。
+- `lock_dir` 里 `try_lock_dir(path)?` 与 `break_stale_dir(path)?` 两处都用 `?` 上抛
+  ⇒ 只要这两步返回 `Io`，**5 秒超时重试被完全绕过**，本该是 `LockBusy` 的竞争变成即时失败。
+  这条与平台无关，是逻辑缺陷。
+- 双层字符串化：`trace_store.rs:47` 先 `error.to_string()` 再塞进 `std::io::Error::other(...)`，
+  `LockBusy`（锁被占）和 `Io`（文件系统坏了）到 trace 侧塌成同一个 `TraceIo`，读日志分不出成因。
+- 本机（同为 Windows）**连跑 20 次全绿** ⇒ 低概率竞争，不是必现。
+
+### 尚未证实、已排除的一个猜测
+
+我第一版在这里写的是"Windows 上名字被占时 `create_dir` 报 os error 5 而非 already exists"。
+**这条已自我推翻**：实测 `CreateDirectoryW` 撞已存在的**文件**名与撞已存在的**目录**名，
+两种情形都返回 `winerror=183`（`ERROR_ALREADY_EXISTS`，errno 17），会正常走
+`lock.rs:109` 的"被占 ⇒ `Ok(None)` 重试"分支。所以 error 5 另有来源。
+
+剩下两个候选（要复现出来才能定，别当结论用）：其一，锁目录被另一线程 `remove_dir_all`
+（`Drop for CheckpointLock` 或 `break_stale_dir`）时，同进程另一线程正往该目录里
+`write_owner` —— Windows 删开着的东西正是 `ACCESS_DENIED` 的典型来源；其二，父目录权限/瞬时状态。
+定它需要能稳定复现的夹具（本机 20/20 绿说明得加压力或加 `FILE_SHARE_DELETE` 取证）。
+
+### 修法
+
+不分大小写平台，先把两条已证实的缺陷修掉：`lock_dir` 的竞争类错误继续循环、其余才上抛
+（保住 5 秒语义）；`trace_store.rs` 不再用 `to_string()` 折叠错误类型。
+error 5 的确切来源等复现夹具做出来再单独定，涉及 `trit-schedule` 锁语义，不塞进 #128。
+
 ### 为什么判成 flake 而不是放过
 
 近 15 次红 CI 里 `test (windows-latest, stable)` 失败 14 次，分两类：
