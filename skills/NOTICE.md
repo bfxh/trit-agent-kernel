@@ -1,11 +1,12 @@
-# Third-party skill sources
+# 第三方技能来源
 
-These `SKILL.md` files are runtime-adapted summaries for `trit-host`, not copies of upstream code or installers.
+这些 `SKILL.md` 是为 `trit-host` 运行时改写的**摘要**，不是上游代码或安装脚本的副本。
 
 - `impeccable` — https://github.com/pbakaus/impeccable — Apache-2.0
 - `design-taste-frontend` — https://github.com/Leonxlnx/taste-skill — MIT
 - `antfu-skills` — https://github.com/antfu/skills — MIT
 - `ui-ux-pro-max` — https://github.com/nextlevelbuilder/ui-ux-pro-max-skill — MIT
-- `de-ai-ui` — original synthesis for this package, combining the public design principles above
+- `de-ai-ui` — 本包原创综合，取上面几处公开的设计原则
 
-Keep the upstream license and attribution when redistributing. The package-level `LICENSE-MIT` and `LICENSE-APACHE` cover the kernel, not automatically every upstream skill; check each source before commercial redistribution.
+再分发时必须保留上游的许可证与署名。包级的 `LICENSE-MIT` 与 `LICENSE-APACHE` 覆盖的是内核，
+不自动覆盖每个上游技能；商用再分发前逐个核对来源条款。
