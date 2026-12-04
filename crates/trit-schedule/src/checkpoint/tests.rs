@@ -328,7 +328,9 @@ mod index_tests {
 
 #[cfg(test)]
 mod lock_tests {
-    use super::super::lock::{LockOwner, local_owner, write_owner};
+    use super::super::lock::{
+        LockOwner, local_owner, lock_dir, treats_as_occupied, try_lock_dir, write_owner,
+    };
     use super::*;
 
     fn temp_root() -> trit_test_support::TempDir {
@@ -353,6 +355,11 @@ mod lock_tests {
     }
 
     /// 一个确定已经退出的进程 pid。
+    ///
+    /// 只有 unix / windows 有可靠的"起一个立刻退出的进程"的办法；第三平台上
+    /// [`super::super::lock::process_alive`] 本来就返回 `None`（探测不可用），这个
+    /// 夹具没有意义，整段连同用它的那条测试一起不编。
+    #[cfg(any(unix, windows))]
     fn dead_pid() -> u32 {
         #[cfg(windows)]
         let mut child = std::process::Command::new("cmd")
@@ -368,6 +375,7 @@ mod lock_tests {
         pid
     }
 
+    #[cfg(any(unix, windows))]
     #[test]
     fn stale_lock_from_a_dead_process_is_recovered() {
         // 复审 M05：崩溃/kill 之后 `.lock/` 永久残留，后续进程只能一直超时。
@@ -415,6 +423,96 @@ mod lock_tests {
         write_owner(&store.lock_path(), &other).unwrap();
         drop(lock);
         assert!(store.lock_path().is_dir(), "别人的锁不能被 Drop 删掉");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lock_dir_reports_busy_only_after_waiting_out_the_timeout() {
+        let root = temp_root();
+        let path = root.path().join("busy.lock");
+        fs::create_dir_all(&path).unwrap();
+        // 本进程活着 ⇒ 永远不会被判成陈旧，只能靠超时结束。
+        write_owner(&path, &local_owner()).unwrap();
+        let timeout = Duration::from_millis(120);
+        let started = std::time::Instant::now();
+        let error = lock_dir(&path, timeout).unwrap_err();
+        assert!(
+            matches!(error, CheckpointError::LockBusy),
+            "被占时必须报 LockBusy，得到 {error:?}"
+        );
+        assert!(
+            started.elapsed() >= timeout,
+            "被占时要等满超时才返回，实际 {:?}",
+            started.elapsed()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lock_dir_keeps_retrying_and_surfaces_the_real_error_on_timeout() {
+        // 修前 `try_lock_dir(path)?` 让永久故障立刻上抛，5 秒重试语义形同虚设；
+        // 这里钉住"必须先等满超时"和"超时后报的是真错、不是 LockBusy"两头。
+        let root = temp_root();
+        let blocker = root.path().join("blocker");
+        fs::write(&blocker, b"not a directory").unwrap();
+        let path = blocker.join("state.lock");
+        let timeout = Duration::from_millis(120);
+        let started = std::time::Instant::now();
+        let error = lock_dir(&path, timeout).unwrap_err();
+        assert!(
+            matches!(error, CheckpointError::Io(_)),
+            "永久故障要原样上抛，不能伪装成 LockBusy，得到 {error:?}"
+        );
+        assert!(
+            started.elapsed() >= timeout,
+            "故障要重试满超时才暴露，实际 {:?}",
+            started.elapsed()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lock_dir_acquires_once_the_holder_releases_mid_wait() {
+        let root = temp_root();
+        let path = root.path().join("handoff.lock");
+        let holder = try_lock_dir(&path).unwrap().expect("首次应拿得到锁");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            drop(holder);
+        });
+        let lock = lock_dir(&path, Duration::from_secs(5)).expect("持有者释放后应拿到锁");
+        assert_eq!(lock.owner_pid(), std::process::id());
+        drop(lock);
+        releaser.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn permission_denied_counts_as_occupied_only_when_the_path_exists() {
+        let root = temp_root();
+        let existing = root.path().join("taken.lock");
+        fs::create_dir_all(&existing).unwrap();
+        let missing = root.path().join("missing.lock");
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let exists = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
+        let unrelated = std::io::Error::from(std::io::ErrorKind::InvalidInput);
+
+        assert!(
+            treats_as_occupied(&denied, &existing),
+            "Windows 上被占的锁目录报 ACCESS_DENIED，路径存在就要按被占重试"
+        );
+        assert!(
+            !treats_as_occupied(&denied, &missing),
+            "路径不存在说明父目录真没权限，必须按故障上抛"
+        );
+        assert!(
+            treats_as_occupied(&exists, &missing),
+            "AlreadyExists 一律按被占处理"
+        );
+        assert!(
+            !treats_as_occupied(&unrelated, &existing),
+            "其余类别不是竞争，按故障上抛"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

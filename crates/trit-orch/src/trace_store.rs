@@ -42,9 +42,20 @@ impl TraceEventStore {
         self.path.with_extension("lock")
     }
 
+    /// 抢锁失败分两类：锁被别的进程占着（等满 5 秒仍被占）报 `TraceLockBusy`，
+    /// 抢锁过程本身撞上文件系统故障报 `TraceLock`。两者之前都塌成 `TraceIo`，
+    /// 读日志分不出"有人占着"和"磁盘/权限坏了"。
     fn lock(&self) -> Result<CheckpointLock, Error> {
-        lock_dir(&self.lock_path(), Duration::from_secs(5))
-            .map_err(|error| self.io(std::io::Error::other(error.to_string())))
+        lock_dir(&self.lock_path(), Duration::from_secs(5)).map_err(|error| {
+            let path = self.lock_path().display().to_string();
+            let message = error.to_string();
+            match error {
+                trit_schedule::checkpoint::CheckpointError::LockBusy => {
+                    Error::TraceLockBusy { path, message }
+                }
+                _ => Error::TraceLock { path, message },
+            }
+        })
     }
 
     pub fn append(&self, event: &TraceEvent) -> Result<(), Error> {
