@@ -118,7 +118,11 @@ TraceIo { message: "检查点 I/O 失败: Access is denied. (os error 5)" }
   这条与平台无关，是逻辑缺陷。
 - 双层字符串化：`trace_store.rs:47` 先 `error.to_string()` 再塞进 `std::io::Error::other(...)`，
   `LockBusy`（锁被占）和 `Io`（文件系统坏了）到 trace 侧塌成同一个 `TraceIo`，读日志分不出成因。
-- 本机（同为 Windows）**连跑 20 次全绿** ⇒ 低概率竞争，不是必现。
+- 本机（同为 Windows）**复现不出来**：`cargo test -p trit-orch --test trace_event_store` 20 轮全绿，
+  再直接拿测试二进制以 `--test-threads=8` 压 `concurrent_appends` 120 轮也全绿（合计 140 次零失败）
+  ⇒ 低概率竞争，不是必现。（顺带一条踩坑：测试二进制在
+  `debug/build/trit-orch/<hash>/out/`，不在 `debug/deps/`；按 `deps/trace_event_store-*.exe` 找会拿到空路径，
+  循环 150 轮"全红"其实是一次都没跑起来。）
 
 ### 尚未证实、已排除的一个猜测
 
