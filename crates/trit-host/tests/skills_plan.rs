@@ -82,6 +82,40 @@ fn automatic_selection_matches_multiple_triggers_longest_first() {
 }
 
 #[test]
+fn missing_tools_declaration_fails_closed_and_star_opts_in() {
+    let root = temp_root("no-tools");
+    write_skill(
+        &root,
+        "silent",
+        "name: silent\ntriggers: [silent]",
+        "silent prompt",
+    );
+    let scan = discover_skills(&root);
+    let error = plan_skills(&scan, &["silent".to_owned()], "x").unwrap_err();
+    assert!(
+        error.contains("declares no tools"),
+        "缺 tools 必须失败关闭，实际：{error}"
+    );
+
+    let root2 = temp_root("star");
+    write_skill(
+        &root2,
+        "wide",
+        "name: wide\ntriggers: [wide]\ntools: [\"*\"]",
+        "wide prompt",
+    );
+    let scan = discover_skills(&root2);
+    let plan = plan_skills(&scan, &["wide".to_owned()], "x").unwrap();
+    assert!(
+        plan.tools.is_empty(),
+        "`tools: [\"*\"]` 才表示放开全部工具，实际：{:?}",
+        plan.tools
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&root2);
+}
+
+#[test]
 fn cycles_and_missing_dependencies_fail_closed() {
     let root = temp_root("cycles");
     write_skill(

@@ -655,6 +655,14 @@ pub fn plan_skills(
             return Err(format!("skill {name} has an empty prompt"));
         }
         if source.spec.tools.is_empty() {
+            return Err(format!(
+                "skill {name} declares no tools; write tools: [\"*\"] to opt into the full \
+                 tool set, or list the tools the skill actually needs"
+            ));
+        }
+        // `*` is the only way to ask for an unrestricted tool set; an empty list is a
+        // mistake, not a request to drop the whitelist layer.
+        if source.spec.tools.iter().any(|tool| tool == "*") {
             unrestricted = true;
         }
         tools.extend(source.spec.tools.iter().cloned());

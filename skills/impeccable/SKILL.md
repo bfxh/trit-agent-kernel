@@ -8,6 +8,11 @@ triggers:
   - polish
   - 设计审查
   - 视觉审查
+tools:
+  - read_file
+  - search_code
+  - glob
+  - write_file
 read_only: false
 ---
 
