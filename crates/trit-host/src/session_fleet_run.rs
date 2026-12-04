@@ -32,7 +32,7 @@ use crate::{
 
 pub const SESSION_FLEET_RUN_SCHEMA: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FleetRunOptions {
     pub workers: usize,
     pub max_steps: usize,
@@ -42,6 +42,13 @@ pub struct FleetRunOptions {
     /// 美元预算；0 表示不限。达到 80% 时报告告警，不改变执行行为。
     #[serde(default)]
     pub budget_usd: f64,
+    /// 允许作为任务 workspace 根的目录白名单；空表示只允许 `workspace` 回退根。
+    ///
+    /// 会话 meta 的 `project` / `project_path` 是不可信输入，不能直接当写根。
+    /// 每个根都会 canonicalize；任务 workspace 必须等于某个根或位于其子树内，
+    /// symlink 逃逸也会在 canonicalize 后被拒。
+    #[serde(default)]
+    pub allowed_workspaces: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -346,6 +353,62 @@ fn reject_symlink(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn canonical_workspace_root(path: &Path) -> Result<PathBuf, String> {
+    let canonical =
+        std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if !canonical.is_dir() {
+        return Err(format!("{}: not a directory", canonical.display()));
+    }
+    Ok(canonical)
+}
+
+/// 把会话 meta 里的 workspace 根限制在显式白名单内。
+///
+/// `fallback` 是调用方给的默认根，始终允许；`configured` 为空时只允许
+/// `fallback`。所有路径先 canonicalize，因此 symlink 指向白名单外也会被拒。
+fn resolve_task_workspaces(
+    report: &SessionFleetReport,
+    fallback: &Path,
+    configured: &[PathBuf],
+) -> Result<(PathBuf, BTreeMap<String, PathBuf>), AgentError> {
+    let fallback = canonical_workspace_root(fallback).map_err(AgentError::SessionState)?;
+    let mut roots = vec![fallback.clone()];
+    for root in configured {
+        let canonical = canonical_workspace_root(root).map_err(AgentError::SessionState)?;
+        if !roots.contains(&canonical) {
+            roots.push(canonical);
+        }
+    }
+    let mut workspaces = BTreeMap::new();
+    for task in &report.tasks {
+        let path = match task.workspace.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => {
+                canonical_workspace_root(Path::new(raw)).map_err(|error| {
+                    AgentError::SessionState(format!("task {} workspace: {error}", task.id))
+                })?
+            }
+            _ => fallback.clone(),
+        };
+        if !roots
+            .iter()
+            .any(|root| path == *root || path.starts_with(root))
+        {
+            let allowed = roots
+                .iter()
+                .map(|root| root.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(AgentError::SessionState(format!(
+                "task {} workspace {} is outside allowed roots [{allowed}]",
+                task.id,
+                path.display()
+            )));
+        }
+        workspaces.insert(task.id.clone(), path);
+    }
+    Ok((fallback, workspaces))
+}
+
 fn execute_once(
     report: &SessionFleetReport,
     workspace: &Path,
@@ -357,17 +420,8 @@ fn execute_once(
     reject_symlink(session_dir).map_err(AgentError::SessionState)?;
     let plan = build_plan(report)?;
     let provider = OpenAiProvider::new(config);
-    let fallback_workspace = workspace.to_path_buf();
-    let workspaces: BTreeMap<String, PathBuf> = report
-        .tasks
-        .iter()
-        .filter_map(|task| {
-            task.workspace
-                .as_ref()
-                .filter(|workspace| !workspace.trim().is_empty())
-                .map(|workspace| (task.id.clone(), PathBuf::from(workspace)))
-        })
-        .collect();
+    let (fallback_workspace, workspaces) =
+        resolve_task_workspaces(report, workspace, &options.allowed_workspaces)?;
     let parents: BTreeMap<String, String> = report
         .tasks
         .iter()
@@ -607,6 +661,100 @@ fn merge_outcomes(
 mod tests {
     use super::*;
     use crate::session_fleet::{FleetTask, SESSION_FLEET_SCHEMA};
+
+    fn report_with_workspace(id: &str, workspace: Option<&Path>) -> SessionFleetReport {
+        SessionFleetReport {
+            schema: SESSION_FLEET_SCHEMA,
+            workers: 1,
+            tasks: vec![FleetTask {
+                id: id.into(),
+                task: "run".into(),
+                deps: Vec::new(),
+                workspace: workspace.map(|path| path.display().to_string()),
+                parent: None,
+                max_tokens: 0,
+            }],
+            layers: vec![vec![id.into()]],
+            skipped: Vec::new(),
+            cyclic: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn task_workspace_must_stay_under_an_explicit_root() {
+        let base = std::env::temp_dir().join(format!(
+            "trit-workspace-allowlist-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let fallback = base.join("fallback");
+        let allowed = base.join("allowed");
+        let inside = allowed.join("repo");
+        let outside = base.join("outside");
+        for path in [&fallback, &allowed, &inside, &outside] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+
+        let report = report_with_workspace("t", Some(&outside));
+        let error = resolve_task_workspaces(&report, &fallback, std::slice::from_ref(&allowed))
+            .unwrap_err();
+        assert!(
+            matches!(error, AgentError::SessionState(ref message) if message.contains("outside allowed roots")),
+            "{error:?}"
+        );
+
+        let report = report_with_workspace("t", Some(&inside));
+        let (canonical_fallback, workspaces) =
+            resolve_task_workspaces(&report, &fallback, std::slice::from_ref(&allowed)).unwrap();
+        assert_eq!(
+            canonical_fallback,
+            std::fs::canonicalize(&fallback).unwrap()
+        );
+        assert_eq!(
+            workspaces["t"],
+            std::fs::canonicalize(&inside).unwrap(),
+            "显式白名单内的子目录允许执行"
+        );
+
+        let report = report_with_workspace("t", None);
+        let (_, workspaces) =
+            resolve_task_workspaces(&report, &fallback, std::slice::from_ref(&allowed)).unwrap();
+        assert_eq!(workspaces["t"], canonical_fallback);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_to_an_outside_workspace_is_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "trit-workspace-symlink-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let fallback = base.join("fallback");
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        for path in [&fallback, &allowed, &outside] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let link = allowed.join("escape");
+        symlink(&outside, &link).unwrap();
+
+        let report = report_with_workspace("t", Some(&link));
+        let error = resolve_task_workspaces(&report, &fallback, std::slice::from_ref(&allowed))
+            .unwrap_err();
+        assert!(
+            matches!(error, AgentError::SessionState(ref message) if message.contains("outside allowed roots")),
+            "{error:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn plan_carries_dependencies() {

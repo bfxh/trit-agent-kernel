@@ -22,7 +22,7 @@
 | `session-callback --root <dir>... [--apply]` | 写 parent 的 `delegations.jsonl` | dry-run |
 | `session-callback-verify --root <dir>...` | 对账回填记录与 child 当前状态 | 只读 |
 | `session-fleet --root <dir>... [--workers N] [--budget-tokens N] [--cache <path>]` | 生成依赖分层 + 预算 | 只读 |
-| `session-fleet-run --root <dir>... [--workers N] [--retry N] [--budget-tokens N] [--budget-cny F] [--cache <path>]` | 并发执行 + 自动回填 + 对账 | dry-run |
+| `session-fleet-run --root <dir>... [--workspace <dir>] [--allow-workspace <dir>]... [--workers N] [--retry N] [--budget-tokens N] [--budget-cny F] [--cache <path>]` | 并发执行 + 自动回填 + 对账；会话 meta 的 workspace 必须落在 `--workspace` 或显式 `--allow-workspace` 根内 | dry-run |
 | `session-fleet-remote --root <dir>... --nodes <node-table.json> [--retry N] [--scope S] [--apply]` | 把 fleet 任务按节点表跨机派发 | dry-run |
 | `remote-ledger --token-budget N [--cny-budget F]` | 跨机 claim/complete 的 token/人民币预算 | 预算不设则不限 |
 
@@ -65,6 +65,7 @@ DelegationResult（parent 目录 delegations.jsonl）
 - 派发单只写一条 `TurnStarted`，`objective` 记录来源会话。
 - `session-run` 写到新的 `<resume>.run.jsonl`，不污染派发单。
 - `session-fleet-run` 每任务写到 `<task>.jsonl`，写权限沿用 `WorkspaceConfig`（默认只读）。
+- 会话 meta 的 `project` / `project_path` 是不可信输入：执行前 canonicalize，任务 workspace 必须等于 `--workspace` 回退根或落在显式 `--allow-workspace` 根内，symlink 逃逸同样拒绝。
 
 ## 4. 执行与失败语义
 

@@ -41,7 +41,7 @@ fn cancel_while_waiting_wakes_the_caller() {
         let pending = host.next_request().expect("approval request");
         assert_eq!(pending.call_id, "wait-1");
         token.cancel();
-        host.answer(true)
+        host.answer(pending.request_id, true)
     });
 
     let started = Instant::now();
@@ -108,7 +108,7 @@ fn allow_answer_still_works_when_cancel_is_not_triggered() {
     let driver = std::thread::spawn(move || {
         let pending = host.next_request().expect("approval request");
         assert_eq!(pending.call_id, "allow-1");
-        host.answer(true)
+        host.answer(pending.request_id, true)
     });
 
     let outcome = approver.approve(&write_request("allow-1"));
@@ -125,7 +125,7 @@ fn deny_answer_still_works_when_cancel_is_not_triggered() {
     let driver = std::thread::spawn(move || {
         let pending = host.next_request().expect("approval request");
         assert_eq!(pending.call_id, "deny-1");
-        host.answer(false)
+        host.answer(pending.request_id, false)
     });
 
     let outcome = approver.approve(&write_request("deny-1"));
@@ -141,7 +141,7 @@ fn cancel_after_a_clean_allow_poisons_only_later_calls() {
     let mut approver = approver.with_cancel(token.clone());
     let driver = std::thread::spawn(move || {
         let pending = host.next_request().expect("approval request");
-        assert!(host.answer(true));
+        assert!(host.answer(pending.request_id, true));
         pending.call_id
     });
 

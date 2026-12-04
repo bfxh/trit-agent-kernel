@@ -250,6 +250,37 @@ fn write_paths_are_normalized_and_deduplicated() {
 }
 
 #[test]
+fn workspace_wide_write_is_explicit_and_conflicts_with_any_writer() {
+    let mut a = spec("a", &[], vec![]);
+    a.allow_workspace_writes = true;
+    let b = spec("b", &["src/lib.rs"], vec![]);
+    let error = Plan::new(1, vec![a, b]).unwrap_err();
+    assert!(
+        matches!(error, Error::WriteConflict { ref path, .. } if path == "src/lib.rs"),
+        "{error}"
+    );
+
+    let mut a = spec("a", &[], vec![]);
+    a.allow_workspace_writes = true;
+    let mut b = spec("b", &[], vec![]);
+    b.allow_workspace_writes = true;
+    let error = Plan::new(1, vec![a, b]).unwrap_err();
+    assert!(
+        matches!(error, Error::WriteConflict { ref path, .. } if path == "."),
+        "{error}"
+    );
+}
+
+#[test]
+fn empty_write_set_alone_is_read_only_and_not_a_conflict() {
+    let a = spec("a", &[], vec![]);
+    let b = spec("b", &[], vec![]);
+    let plan = Plan::new(1, vec![a, b]).unwrap();
+    assert!(plan.task("a").unwrap().writes.is_empty());
+    assert!(plan.task("b").unwrap().writes.is_empty());
+}
+
+#[test]
 fn escaped_or_absolute_write_paths_are_rejected() {
     for bad in ["", "   ", "../secret", "/etc/passwd", "\\root", "C:\\x"] {
         let error = Plan::new(1, vec![spec("a", &[bad], vec![])]).unwrap_err();
@@ -257,5 +288,24 @@ fn escaped_or_absolute_write_paths_are_rejected() {
             matches!(error, Error::InvalidWritePath { .. }),
             "{bad:?}: {error}"
         );
+    }
+}
+
+#[test]
+fn glob_write_paths_are_rejected_at_plan_level() {
+    for bad in [
+        "*",
+        "**",
+        "src/*.rs",
+        "src/**/*.rs",
+        "src/a?.rs",
+        "src/[ab].rs",
+    ] {
+        let error = Plan::new(1, vec![spec("a", &[bad], vec![])]).unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidWritePath { .. }),
+            "{bad:?}: {error}"
+        );
+        assert!(error.to_string().contains("glob"), "{bad:?}: {error}");
     }
 }

@@ -382,6 +382,11 @@ fn normalize_write_path(raw: &str, task: &str) -> Result<String, Error> {
         Some("absolute path")
     } else if trimmed.as_bytes().get(1) == Some(&b':') {
         Some("windows drive or alternate stream")
+    } else if trimmed.chars().any(|ch| matches!(ch, '*' | '?' | '[')) {
+        // 计划层的写冲突只做字面路径/子树比较，不能把 glob 当写集：
+        // `**` 会与任意路径重叠，而这里看不到交集。glob 仅保留给 CLI 的
+        // `--write-claim`（运行时 WriteClaim 自己编译并匹配）。
+        Some("glob pattern is not allowed in TaskSpec.writes")
     } else {
         None
     };
@@ -449,6 +454,23 @@ fn overlapping_write_path<'a>(left: &'a [String], right: &'a [String]) -> Option
     None
 }
 
+/// 返回两个任务在写范围内的第一处冲突。
+///
+/// `allow_workspace_writes` 的任务覆盖整个 workspace：它与任何其他可写任务都
+/// 冲突，两个全 workspace 写任务彼此也冲突。二者都只读时没有冲突。
+fn write_conflict_path(left: &TaskSpec, right: &TaskSpec) -> Option<String> {
+    if left.allow_workspace_writes {
+        if right.allow_workspace_writes {
+            return Some(".".to_string());
+        }
+        return right.writes.first().cloned();
+    }
+    if right.allow_workspace_writes {
+        return left.writes.first().cloned();
+    }
+    overlapping_write_path(&left.writes, &right.writes).map(ToOwned::to_owned)
+}
+
 /// 拒绝“可并发且写同一路径或重叠子树”的任务组合。
 ///
 /// 只有 `required=True` 或 `Unknown` 的依赖会阻止下游启动；`required=False`
@@ -485,9 +507,9 @@ fn validate_write_conflicts(tasks: &[TaskSpec]) -> Result<(), Error> {
             if tasks[left].workspace != tasks[right].workspace {
                 continue;
             }
-            if let Some(path) = overlapping_write_path(&tasks[left].writes, &tasks[right].writes) {
+            if let Some(path) = write_conflict_path(&tasks[left], &tasks[right]) {
                 return Err(Error::WriteConflict {
-                    path: path.to_string(),
+                    path,
                     first: tasks[left].task.id.clone(),
                     second: tasks[right].task.id.clone(),
                 });

@@ -219,6 +219,7 @@ pub fn advance(
             max_steps: options.max_steps,
             retries: options.retries,
             budget_usd: options.budget_usd,
+            allowed_workspaces: vec![workspace.to_path_buf()],
         },
     )?;
     let rescanned = match cache {

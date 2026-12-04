@@ -70,8 +70,8 @@
 
 - `ReadOnlyTools<T>` 把任意 `ToolExecutor` 收窄为只读白名单
   （`read_file` / `search_code` / `glob` / `submit_plan`；工具名与 `LocalTools` 实现一致）。
-  非白名单工具或 `read_only == false` 的请求在**转发之前**被拒绝
-  （`AgentError::ToolDenied`），内层执行器看不到写请求。
+  非白名单工具在**转发之前**被拒绝（`AgentError::ToolDenied`）；这里不再读取
+  模型请求里的 `read_only` 字段，只认工具名白名单，内层执行器看不到写请求。
 - `SessionPaths::under(dir)` 给出 `planner.jsonl` 与 `executor.jsonl`；两者必须不同，
   `Session::open` 只从自己的记录重建状态。
 - 两个 session 各自持有独立 `CacheLedger`（不同 `Arc`）：planner 的研究上下文不会
@@ -114,21 +114,24 @@ PlanHandoff { revision, tasks, capsule, profile }
 - 未知依赖、环、只读 profile 带写根都在构造期拒绝，失败不产生交接物；
 - `TaskSpec.workspace` 声明逻辑工作区（默认 `default`，计划期去空白、空值归一）；
   写集只在同一 workspace 内比较，不同 workspace 的同名相对路径互不冲突。
-  `Plan::new` 统一分隔符、拒绝绝对路径/`..`/空段，并拒绝两个**同一 workspace 内
-  可并发**任务写同一路径或重叠子树（`out` 与 `out/file`）。只有
+  `Plan::new` 统一分隔符、拒绝绝对路径/`..`/空段和 glob（`*` / `?` / `[`），并拒绝
+  两个**同一 workspace 内可并发**任务写同一路径或重叠子树（`out` 与 `out/file`）。
+  计划层只比较字面路径/子树；glob 会与任意路径重叠而无法在这里求交，因此只保留给
+  CLI 的 `--write-claim`。只有
   `required=True` 或 `Unknown` 的依赖构成先后顺序，`required=False` 不替写入排队；
-  空 write set 表示未声明，不能当成“这个任务不写”。非空写集在宿主
-  `HeadlessFleetRunner` 里会转成工具层 `WriteClaim`，`write_file`、`bash`、
-  `move_path`、`browser screenshot` 只能落在声明路径/子树内，越界回执直接
-  `blocked`；未声明时仍按 workspace 级权限。内置 runner 只绑定一个 workspace
-  标签，计划里出现其他标签会在执行前 fail closed；多 workspace 需要自定义
-  `FleetJob` 按标签路由 root；
+  空 write set 表示**这个任务不写文件**，不能当成“未声明、可写整个 workspace”。
+  非空写集在宿主 `HeadlessFleetRunner` 里会转成工具层 `WriteClaim`，
+  `write_file`、`bash`、`move_path`、`browser screenshot` 只能落在声明路径/子树内，
+  越界回执直接 `blocked`；空写集收紧为只读。确实需要写整个 workspace 的任务必须
+  显式设置 `TaskSpec.allow_workspace_writes`，该任务会与同一 workspace 内任何其他
+  可写任务判写冲突。内置 runner 只绑定一个 workspace 标签，计划里出现其他标签会在
+  执行前 fail closed；多 workspace 需要自定义 `FleetJob` 按标签路由 root；
 - `TaskSpec.output` 声明输出契约（`Text` / `Json`、`max_bytes` 与必填清单）；宿主
   在任务完成后、写入 handoff 前校验，空输出、超限、非法 JSON、缺少
   `required_json_keys` 或缺少 `required_text_sections` 都按 `Semantic` 失败处理，
   不写 `Completed`，下游也拿不到这段产出。它证明结构可消费且声明的字段/章节存在，
   仍不证明内容本身正确；`Json` 只检查顶层字段，`Text` 只认 Markdown ATX 标题，
-  两种清单各按对应格式生效；
+  并跳过代码围栏（``` / ~~~）和缩进代码块里的伪标题，两种清单各按对应格式生效；
 - JSON 往返后 digest 不变，可直接作为交接产物落盘或跨进程传递。
 
 planner 侧的组合方式：`ReadOnlyTools` 包执行器、`ReadOnlyCatalog` 包工具目录、
