@@ -131,6 +131,10 @@ pub enum Error {
     },
     #[error("trace io at {path}: {message}")]
     TraceIo { path: String, message: String },
+    #[error("trace lock at {path} is held by another process: {message}")]
+    TraceLockBusy { path: String, message: String },
+    #[error("trace lock at {path} failed: {message}")]
+    TraceLock { path: String, message: String },
     #[error("trace parse at {path}:{line}: {message}")]
     TraceParse {
         path: String,
@@ -333,6 +337,8 @@ impl Error {
             Error::NotPrepared { .. } => "not_prepared",
             Error::PreparedEpochMismatch { .. } => "prepared_epoch_mismatch",
             Error::TraceIo { .. } => "trace_io",
+            Error::TraceLockBusy { .. } => "trace_lock_busy",
+            Error::TraceLock { .. } => "trace_lock",
             Error::TraceParse { .. } => "trace_parse",
             Error::TraceSchema { .. } => "trace_schema",
             Error::TraceMismatch { .. } => "trace_mismatch",

@@ -1,0 +1,32 @@
+{
+  "schema": "trit.cfg-flip-ledger/v1",
+  "note": "cfg 双编译门台账。ci_platforms 里的 evidence 必须能在 .github/workflows/ci.yml 里找到，漂移即判红。known_failures 登记合成平台编不过的既有缺陷，必须带 reason / owner / expires。",
+  "ci_platforms": [
+    {
+      "triple": "x86_64-unknown-linux-gnu",
+      "evidence": "ubuntu-latest",
+      "attrs": { "os": "linux", "family": "unix", "arch": "x86_64", "env": "gnu", "vendor": "unknown", "pointer_width": "64" }
+    },
+    {
+      "triple": "x86_64-pc-windows-msvc",
+      "evidence": "windows-latest",
+      "attrs": { "os": "windows", "family": "windows", "arch": "x86_64", "env": "msvc", "vendor": "pc", "pointer_width": "64" }
+    },
+    {
+      "triple": "aarch64-apple-darwin",
+      "evidence": "macos-latest",
+      "attrs": { "os": "macos", "family": "unix", "arch": "aarch64", "env": "", "vendor": "apple", "pointer_width": "64" }
+    },
+    {
+      "triple": "aarch64-unknown-linux-gnu",
+      "evidence": "aarch64-unknown-linux-gnu",
+      "attrs": { "os": "linux", "family": "unix", "arch": "aarch64", "env": "gnu", "vendor": "unknown", "pointer_width": "64" }
+    },
+    {
+      "triple": "loongarch64-unknown-linux-gnu",
+      "evidence": "loongarch64-unknown-linux-gnu",
+      "attrs": { "os": "linux", "family": "unix", "arch": "loongarch64", "env": "gnu", "vendor": "unknown", "pointer_width": "64" }
+    }
+  ],
+  "known_failures": []
+}

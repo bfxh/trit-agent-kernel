@@ -789,6 +789,11 @@ fn kill_process(pid: u32) {
     }
 }
 
+/// 第三平台没有可靠的强杀手段：不编造行为，留给 `terminate` 的超时路径（放弃 join，
+/// 不阻塞调用方）。这条分支此前从未被任何 CI 平台编到。
+#[cfg(not(any(unix, windows)))]
+fn kill_process(_pid: u32) {}
+
 /// 子进程退出由阻塞在 OS wait 上的线程捕获，而不是调用方轮询 `try_wait`。
 struct WaitedChild {
     pid: u32,

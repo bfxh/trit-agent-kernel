@@ -106,27 +106,53 @@ pub fn try_lock_dir(path: &Path) -> Result<Option<CheckpointLock>, CheckpointErr
                 owner,
             }))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Err(error) if treats_as_occupied(&error, path) => Ok(None),
         Err(error) => Err(io_error(error)),
     }
 }
 
+/// `create_dir` 失败时，哪些情况其实只是"锁已被占"而不是故障。
+///
+/// Windows 上锁目录正被别的句柄打开（并发的 `remove_dir_all` / 陈旧探测）时，
+/// `create_dir` 报的是 `ACCESS_DENIED` 而不是 `ALREADY_EXISTS`；把它当故障会让
+/// 一次竞争立刻失败，绕过 [`lock_dir`] 的超时重试。`path` 确实存在才算被占——
+/// 父目录真没权限时路径不存在，仍按故障上抛。
+pub(crate) fn treats_as_occupied(error: &std::io::Error, path: &Path) -> bool {
+    match error.kind() {
+        std::io::ErrorKind::AlreadyExists => true,
+        std::io::ErrorKind::PermissionDenied => path.exists(),
+        _ => false,
+    }
+}
+
 /// 带超时抢占 `path`；等待期间每秒探测一次陈旧锁。
+///
+/// 抢锁期间的错误按"先记下、继续等"处理：超时后把**最后一条错误**原样上抛，
+/// 明确被占（`Ok(None)`）才返回 `LockBusy`。否则一次瞬时故障会立刻失败、
+/// 超时语义形同虚设；同时也保证真坏了的路径不会被伪装成"锁被占"。
+/// 代价是永久性故障要等满 `timeout`（调用方当前都传 ≤ 5 秒）才暴露。
 pub fn lock_dir(path: &Path, timeout: Duration) -> Result<CheckpointLock, CheckpointError> {
     let start = Instant::now();
     let mut probed: Option<Instant> = None;
+    // 每轮开头都会覆盖，所以不初始化；超时后上抛最后一条错误。
+    let mut last_error: Option<CheckpointError>;
     loop {
-        if let Some(lock) = try_lock_dir(path)? {
-            return Ok(lock);
+        match try_lock_dir(path) {
+            Ok(Some(lock)) => return Ok(lock),
+            Ok(None) => last_error = None,
+            Err(error) => last_error = Some(error),
         }
         if probed.is_none_or(|last| last.elapsed() >= Duration::from_secs(1)) {
             probed = Some(Instant::now());
-            if break_stale_dir(path)? {
-                continue;
+            match break_stale_dir(path) {
+                // 清掉陈旧锁后立刻重试；下一轮的 `try_lock_dir` 会覆盖 `last_error`。
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => last_error = Some(error),
             }
         }
         if start.elapsed() >= timeout {
-            return Err(CheckpointError::LockBusy);
+            return Err(last_error.unwrap_or(CheckpointError::LockBusy));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -167,7 +193,10 @@ pub fn break_stale_dir(path: &Path) -> Result<bool, CheckpointError> {
         }
         return Ok(false);
     }
-    fs::remove_dir_all(&quarantine).map_err(io_error)?;
+    // 锁已经改名让出，`path` 空出来了；这一步只是清隔离目录的垃圾。Windows 上隔离
+    // 目录里还有别的句柄开着时 `remove_dir_all` 会报 ACCESS_DENIED，不能因此让整次
+    // 抢锁失败——锁已经释放，清理失败只留一个 `.reap-*` 残留目录。
+    let _ = fs::remove_dir_all(&quarantine);
     Ok(true)
 }
 

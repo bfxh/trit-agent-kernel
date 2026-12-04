@@ -46,6 +46,8 @@
   },
   "enforcement": {
     "contract_test": "crates/trit-host/tests/agent_policy.rs",
+    "machine_gate": "scripts/language_policy_scan.py",
+    "baseline": "docs/language-policy-baseline.json",
     "human_doc": "docs/LANGUAGE-POLICY.md",
     "manifest_binding": "docs/agent-model-manifest.json#language_policy"
   }
