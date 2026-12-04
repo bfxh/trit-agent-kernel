@@ -1,7 +1,7 @@
 # 三值运行时契约（Runtime Contract）
 
-状态：P1/P2 已落地，P3 的 `pre_tool` opt-in 已接宿主；证据分级与风险前瞻仍是后续批次。
-实现：`crates/trit-policy`、`crates/trit-host/src/runtime_policy.rs`。
+状态：P1/P2 已落地，P3 的 `pre_tool` opt-in 已接宿主；P4/P5 证据分级与硬证据完成闸门、P6/P7 风险模型与风险义务、P8 合成离线基准均已在工作区实现，待提交。
+实现：`crates/trit-policy`、`crates/trit-host/src/runtime_policy.rs`、`crates/trit-orch/src/risk.rs`。
 边界：这是“运行时策略面”的第一条竖切片，不是完整的 AgentSpec / ProbGuard 替代品。
 
 ---
@@ -221,7 +221,159 @@ trit-host run \
 
 `plan-exec` 尚未支持 `--policy`；P3 只覆盖 `run`。
 
-## 8. 当前限制
+## 8. 证据分级（P4/P5）
+
+### 8.1 `EvidenceClass`
+
+```rust
+pub enum EvidenceClass {
+    Soft, // 模型自述、人工说明、未背书声明
+    Hard, // 受信 executor 回执、宿主对 workspace 的独立观察
+}
+```
+
+`EvidenceSpec` 增加 `required_class`，默认 `Hard`；默认 Hard 不从 JSON 输出，因此旧
+`{"min_assertions":N}` 仍按 Hard 读回。`EvidenceSpec` 的现有构造点只用于
+`min_assertions` 时，语义不变。
+
+`CriterionClaim` 增加可选 `evidence_class`：
+
+| 来源 | 类别 |
+| --- | --- |
+| `Verification` 有宿主回执 | `Hard` |
+| `Diff` 有宿主路径/哈希观察 | `Hard` |
+| `Manual` | `Soft` |
+| 未背书 | `None`（没有可用证据） |
+
+模型提交的 `ClaimRequest` 不带类别；类别由 `back_claim_with_journal` 在宿主侧填写，
+模型不能把自己标成硬证据。
+
+### 8.2 双轨映射
+
+`claim_rails()` 对软证据、Manual、未背书一律映射为 `Inconclusive`，并且
+`checks` 记为 0；软证据即使 `passed=true` 也不能进入支持轨。
+
+### 8.3 完成闸门
+
+`judge_completion()` 在多轨裁决之后增加逐 claim 检查：只有 `backed && passed &&
+!conflicted && effective_evidence_class >= required_class` 的 claim 才算满足。
+只要有一条 claim 不满足，就把 `Proved` 降为 `Neither`，并写入：
+
+```rust
+AdherenceViolation::EvidenceClassBelowSpec {
+    required: EvidenceClass,
+    criteria: Vec<String>,
+}
+```
+
+该偏离同时进 `GuidanceMetrics.evidence_class_below_spec`，并由
+`plan_interventions` 归入补证桶。硬失败仍然保持 `Refuted`，不会被误报成“缺硬证据”；
+冲突仍然保持 `Conflicted`。
+
+### 8.4 兼容性
+
+- 旧 session 的 `CriterionClaim` 没有 `evidence_class`：`Verification/Diff` 按旧的
+  Hard 行为回放，`Manual` 永远按 Soft。
+- `EvidenceSpec` 的默认 Hard 不改变既有 `min_assertions` 语义，也不改变旧 JSON。
+- `Manual`、未背书、软证据都不能完成；这比旧行为更严格，是 P5 的预期变化。
+
+## 9. 风险信号（P6/P7）
+
+### 9.1 `RiskModel` / `RiskSignal`
+
+```rust
+pub struct RiskSignal {
+    pub key: RiskKey,
+    pub samples: u64,
+    pub min_samples: u64,
+    pub p_safe_bp: Option<u32>, // None = 样本不足，不是 0 也不是 5000
+}
+```
+
+`RiskModel` 按动作签名累积 `(safe, unsafe)` 观测，用 Beta 先验收缩估计
+`P_safe`（基点）。默认先验 `Beta(1,1)`，默认样本下限 8；少于下限时
+`p_safe_bp = None`。`RiskKey::for_action(tool, command)` 用 SHA-256 生成稳定键，
+避免把命令原文带进日志或 subject。
+
+这一层只做概率估计，不产出 `Allow` / `Deny`；如何把信号变成义务由 P7 决定。
+
+### 9.2 风险义务
+
+`trit-policy::risk_obligations(signal, threshold_bp)` 的映射：
+
+| 信号 | 义务 |
+| --- | --- |
+| `p_safe_bp = None` | `Defer`，先积累观测；reason 记录样本数与下限 |
+| `Some(p)` 且 `p < threshold` | `Escalate`，交给有权限的人判断 |
+| `Some(p)` 且 `p >= threshold` | 空；放行与否仍由策略规则决定 |
+
+默认阈值 9000 bp（90%），`threshold_bp` 会被夹到 `0..=10000`。返回值只有
+`Defer` / `Escalate` 两种义务，不存在“风险信号直接 Allow”的路径。
+
+`PolicyTools` 的接线：
+
+```rust
+let tools = PolicyTools::new(inner, Arc::new(policy))
+    .with_risk_signal(model.signal(&key))
+    .with_risk_threshold_bp(9_000);
+```
+
+回合中补到新观测后可 `set_risk_signal(Some(signal))` 替换；`None` 撤掉风险层。
+没有风险信号时，`PolicyTools` 的行为与 P3 完全一致。
+
+### 9.3 与策略决定的合并
+
+- `Deny` 保持拒绝；风险信号不会把拒绝翻成放行。
+- 已有 `Defer` 合并风险义务，按 `(kind, subject, reason)` 去重。
+- `Allow` / `Warn` / `Ask` 只要带风险义务就降为 `Defer`；`Ask` 的审批不会绕过风险。
+- 证书新增可选 `risk: RiskSignal` 字段；旧证书没有该字段仍可回放，证书 id
+  仍覆盖 `risk` 与合并后的 `decision`。
+
+风险信号只增义务、不提供放行依据；低风险不等于策略允许，高风险也不会被
+静默忽略。
+
+## 10. 离线基准（P8）
+
+`crates/trit-host/benches/runtime_contract.rs` 用固定合成轨迹做同口径 A/B：
+
+```bash
+cargo bench -p trit-host --bench runtime_contract
+```
+
+基线是“任何 `bash` 都拒绝、其他都放行”的二值守卫；契约是 `PolicyTools` +
+`PolicyRule` + claim / 风险义务。当前 8 个场景覆盖：安全读、安全 shell、
+`rm -rf`、无 claim 写、有 claim 写、风险样本不足、风险不安全、风险安全。
+
+输出一行 JSON，指标口径：
+
+| 指标 | 口径 |
+| --- | --- |
+| `false_deny_rate_bp` | 标签 allow 却被拒绝的比例 |
+| `false_allow_rate_bp` | 标签 block 却被放行的比例 |
+| `task_success_rate_bp` | allow 直接放行；claim / 风险样本补证后放行；Escalate 不计成功 |
+| `obligation_release.latencies` | claim 记 1 步；风险样本记达到下限所需观测数 |
+| `overhead.policy_eval_*` | 单次 `PolicyTools::execute` 的墙钟开销；机器相关 |
+| `overhead.prompt_tokens` | 策略与风险不进入 prompt，固定为 0 |
+| `certificate_coverage_bp` | 有证书的初始尝试 / 总初始尝试 |
+
+本机一次参考输出（数字随机器变化，只作回归对照）：
+
+```json
+{
+  "baseline": {"false_deny_rate_bp": 2500, "false_allow_rate_bp": 7500, "task_success_rate_bp": 5000},
+  "contract": {"false_deny_rate_bp": 0, "false_allow_rate_bp": 0, "task_success_rate_bp": 8750},
+  "obligation_release": {"latencies": [{"scenario": "write-no-claim", "steps": 1}, {"scenario": "read-risk-unknown", "steps": 8}], "unresolved_escalation": 1},
+  "overhead": {"attempts": 8, "policy_eval_per_attempt_us": 25, "prompt_tokens": 0, "certificate_bytes": 4891},
+  "certificate_coverage_bp": 10000
+}
+```
+
+这是合成轨迹的回归基准，不是真实模型的任务成功率，也没有执行 AgentSpec /
+ProbGuard。与两者的对照目前是定性的：AgentSpec 用 trigger / predicate /
+enforcement 做二值干预；ProbGuard 先估风险再干预；本实现把“样本不足”保留为
+`Unknown`，并且只把风险信号变成义务，不把概率本身当作放行或拒绝的授权。
+
+## 11. 当前限制
 
 - 只接 `pre_tool`；`post_tool` / `turn_start` / `turn_end` / `admit` / `complete` 的 AST 已预留，未接线。
 - `effect_state` 事实未接；效果门仍由 `trit-orch` 的效果台账负责。
@@ -229,29 +381,38 @@ trit-host run \
 - `Warn` 只落证书，不写 `ToolOutcome` / stderr。
 - 证书全量落 session 的体积与压缩策略未定；目前只脱敏命令，没有 allow 压缩或 sidecar。
 - `Defer` 义务进 `rebasis` 后由谁排期、如何生成 `PlanPatch`，仍归后续批次。
-- 没有 `EvidenceClass`、`P_safe`、`witness`；完成闸门仍只看回执与断言数。
+- P4/P5 已实现 `EvidenceClass` / `required_class` / 逐 claim 硬证据闸门，P6/P7 已实现风险模型与风险义务。
+- 旧 session 没有 `evidence_class`：`Verification/Diff` 按 Hard 回放，`Manual` 按 Soft；不会因新增字段拒绝旧 JSON。
+- `RiskModel` 没有时间窗口和在线校准，也没有从真实 trace 自动学习；观测由宿主显式 `record`。
+- P8 基准是固定合成轨迹，不覆盖真实模型延迟、token 分布或多轮恢复；AgentSpec / ProbGuard 未在本仓库执行。
 
-## 9. 后续批次
+## 12. 后续批次
 
 | 批次 | 内容 | 验收 |
 | --- | --- | --- |
-| P4 | `EvidenceClass`：硬证据 / 软证据、`required_class` | 现有 `EvidenceSpec` 构造点不破；`Manual` 永远不能硬背书 |
-| P5 | 完成闸门要求每个 claim 至少一条硬证据 | 软证据最多推到 `Unknown`；旧 session 可回放 |
-| P6 | 风险模型：`P_safe` / `RiskSignal`，样本不足为 `Unknown` | 不写 prompt；不可逆动作由策略 fail-closed |
-| P7 | `RiskSignal` 接策略：`Escalate` / `Defer` 义务 | 风险信号只作为义务，不作为放行依据 |
-| P8 | 离线基准：false deny rate、义务解除时延、token/时间开销、任务成功率、证书覆盖率 | 同轨迹 A/B；与 `AgentSpec` / `ProbGuard` 对照 |
+| P4 | `EvidenceClass`：硬证据 / 软证据、`required_class` | 已完成：`Manual` 永远不能硬背书；旧 JSON 仍按 Hard 读回 |
+| P5 | 完成闸门要求每个 claim 至少一条硬证据 | 已完成：软证据最多推到 `Unknown`；硬失败仍 `Refuted` |
+| P6 | 风险模型：`P_safe` / `RiskSignal`，样本不足为 `Unknown` | 已完成（工作区）：样本下限 + Beta 平滑；不写 prompt；不可逆动作仍由策略 fail-closed |
+| P7 | `RiskSignal` 接策略：`Escalate` / `Defer` 义务 | 已完成（工作区）：风险只增义务，不提供 Allow；Deny 不被风险覆盖 |
+| P8 | 离线基准：false deny rate、义务解除时延、token/时间开销、任务成功率、证书覆盖率 | 已完成（工作区）：同轨迹 A/B；AgentSpec / ProbGuard 对照为定性说明，未执行外部系统 |
 
-## 10. 验证
+## 13. 验证
 
 ```bash
 cargo test -p trit-policy
+cargo test -p trit-policy --test risk
+cargo test -p trit-reasonix --tests
+cargo test -p trit-orch --tests
+cargo test -p trit-orch --test risk
 cargo test -p trit-host --test runtime_policy
 cargo test -p trit-host --test policy_cli
 cargo test -p trit-host --test runtime_policy_cli
 cargo test -p trit-host --lib
+cargo test --workspace
+cargo bench -p trit-host --bench runtime_contract
 ```
 
-`crates/trit-host/tests/runtime_policy.rs` 覆盖：
+以下测试覆盖：
 
 - `rm -rf` 命中 deny，内层工具不执行，证书命令已脱敏；
 - `write_file` 无 claim → defer + claim 义务，展开到具体路径；
@@ -259,4 +420,8 @@ cargo test -p trit-host --lib
 - `write_file` 在 claim 内 → allow；
 - 策略义务映射为 `AdmissionObligation`；
 - `AgentHost` 落 `PolicyDecided` 证书，`Defer` 义务进 `TurnOutcome.rebasis`；
-- `trit-host run --policy` 的进程级回归：`rm -rf` 被 deny，session 里证书命令为 `sha256:` 摘要，原命令不出现。
+- `trit-host run --policy` 的进程级回归：`rm -rf` 被 deny，session 里证书命令为 `sha256:` 摘要，原命令不出现；
+- 混合硬证据 + Manual：旧 rails 会 `Proved`，新完成闸门降为 `Neither` 并报 `EvidenceClassBelowSpec`；
+- `EvidenceSpec` 默认 Hard、旧 JSON 无 `required_class` 仍按 Hard 读回；软规格显式输出 `"required_class":"soft"`。
+- 风险样本不足 → `Defer`、低于阈值 → `Escalate`、安全 → 无义务；风险不会把 `Deny` 覆盖成放行；
+- P8 基准同时打印 baseline / contract 的 false deny、false allow、task success、义务解除时延、证书覆盖率与 token/时间开销。

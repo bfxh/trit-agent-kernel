@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use trit_core::Ternary;
 use trit_core::fingerprint::sha256_hex;
+use trit_orch::RiskSignal;
 
 use crate::CERTIFICATE_SCHEMA;
 use crate::ast::{PolicyEffect, Trigger};
@@ -35,6 +36,9 @@ pub struct Certificate {
     /// 最终决定由哪条规则短路；目前只在 `Deny` 时填写。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_circuited_by: Option<String>,
+    /// 本次判定的风险信号；没有风险模型时缺省，不改变旧证书字节。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<RiskSignal>,
 }
 
 impl Certificate {
@@ -58,6 +62,7 @@ impl Certificate {
             decision,
             warnings,
             short_circuited_by,
+            risk: None,
         };
         certificate.certificate_id = certificate.compute_id();
         certificate
@@ -78,6 +83,13 @@ impl Certificate {
 
     pub fn verify_id(&self) -> bool {
         self.certificate_id == self.compute_id()
+    }
+
+    /// 把风险信号写进证书，并替换成风险闸门合并后的决定；随后重新封 id。
+    pub fn record_risk(&mut self, signal: RiskSignal, decision: PolicyEffect) {
+        self.risk = Some(signal);
+        self.decision = decision;
+        self.certificate_id = self.compute_id();
     }
 
     /// 证书落盘前脱敏命令文本；规则已经求值完，不影响决定。

@@ -163,7 +163,10 @@ fn generated_tasks_carry_native_resolves_and_produces() {
     let plan = Plan::new(7, tasks.clone()).unwrap();
     let snapshot = ready(&tasks, 7);
     let policy = ObligationTaskPolicy {
-        produces: trit_orch::EvidenceSpec { min_assertions: 2 },
+        produces: trit_orch::EvidenceSpec {
+            min_assertions: 2,
+            ..Default::default()
+        },
         ..ObligationTaskPolicy::default()
     };
 

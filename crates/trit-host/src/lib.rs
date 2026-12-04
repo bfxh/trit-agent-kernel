@@ -11,9 +11,9 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use trit_orch::{
-    AdmissionObligation, Effect, InterventionPolicy, Ledger, Limits, ObligationKind, Observation,
-    Plan, PlanPatch, Resources, Snapshot, TaskBrief, Ternary, TickInput, TokenUsage, task_brief,
-    tick,
+    AdmissionObligation, Effect, EvidenceClass, InterventionPolicy, Ledger, Limits, ObligationKind,
+    Observation, Plan, PlanPatch, Resources, Snapshot, TaskBrief, Ternary, TickInput, TokenUsage,
+    task_brief, tick,
 };
 use trit_reasonix::{
     AdapterError, ClaimRequest, CompletionClaim, CompletionJudgment, CriterionClaim, CriterionKind,
@@ -1751,11 +1751,17 @@ fn back_claim_with_journal(
                 }
             }
         };
+        let evidence_class = match &criterion.kind {
+            CriterionKind::Manual => Some(EvidenceClass::Soft),
+            _ if backed => Some(EvidenceClass::Hard),
+            _ => None,
+        };
         criteria.push(CriterionClaim {
             id: criterion.id.clone(),
             kind: criterion.kind.clone(),
             backed,
             passed,
+            evidence_class,
             conflicted,
             question,
         });
@@ -2196,7 +2202,7 @@ pub mod tech_stack;
 pub mod temp_cleanup;
 pub mod tool_policy;
 pub mod tools;
-pub use trit_orch::{RemoteNode, SelectionPressure};
+pub use trit_orch::{RemoteNode, RiskKey, RiskModel, RiskPrior, RiskSignal, SelectionPressure};
 
 pub use bedrock_stream::{
     BedrockStreamAssembler, EventStreamFrame, HeaderValue, read_event_stream,

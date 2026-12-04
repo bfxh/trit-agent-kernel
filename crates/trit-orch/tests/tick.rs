@@ -17,7 +17,10 @@ fn task(id: &str, effects: Vec<EffectSpec>, min_assertions: u32) -> TaskSpec {
             duration: 1,
             deps: vec![],
         },
-        produces: EvidenceSpec { min_assertions },
+        produces: EvidenceSpec {
+            min_assertions,
+            ..EvidenceSpec::default()
+        },
         effects,
         ..TaskSpec::default()
     }

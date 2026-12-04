@@ -8,7 +8,7 @@ use trit_host::{
     SessionEvent, SessionLog, ToolExecutor, ToolOutcome, ToolRequest, WriteClaim,
     admission_obligations,
 };
-use trit_orch::ObligationKind;
+use trit_orch::{ObligationKind, RiskKey, RiskSignal};
 use trit_reasonix::{ClaimRequest, CriterionKind, CriterionRequest, TurnSpec};
 
 struct ProbeTools {
@@ -309,4 +309,188 @@ fn host_logs_policy_certificate_for_a_blocked_rm_rf() {
         )
     }));
     let _ = std::fs::remove_dir_all(root);
+}
+
+fn risk_signal(p_safe_bp: Option<u32>, samples: u64) -> RiskSignal {
+    RiskSignal {
+        key: RiskKey::new("test-action"),
+        samples,
+        min_samples: 8,
+        p_safe_bp,
+    }
+}
+
+#[test]
+fn unknown_risk_defers_before_inner_tool() {
+    let (probe, calls) = ProbeTools::new();
+    let mut tools =
+        PolicyTools::new(probe, Arc::new(Policy::default())).with_risk_signal(risk_signal(None, 2));
+    let outcome = tools
+        .execute(&ToolRequest::read("risk-1", "out/a.txt"))
+        .unwrap();
+    assert!(!outcome.passed);
+    assert!(
+        outcome.output.contains("policy requires defer"),
+        "{outcome:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let pending = tools.take_pending_obligations();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].kind, ObligationKind::Defer);
+    assert_eq!(pending[0].subject, ObligationSubject::Task);
+
+    let events = tools.take_events();
+    let SessionEvent::PolicyDecided { certificate } = &events[0] else {
+        panic!("expected policy certificate");
+    };
+    assert!(matches!(certificate.decision, PolicyEffect::Defer { .. }));
+    assert_eq!(certificate.risk.as_ref().unwrap().samples, 2);
+    assert!(certificate.risk.as_ref().unwrap().is_unknown());
+    assert!(certificate.verify_id());
+}
+
+#[test]
+fn unsafe_risk_escalates_before_inner_tool() {
+    let (probe, calls) = ProbeTools::new();
+    let mut tools = PolicyTools::new(probe, Arc::new(Policy::default()))
+        .with_risk_signal(risk_signal(Some(8_000), 8));
+    let outcome = tools
+        .execute(&ToolRequest::read("risk-2", "out/a.txt"))
+        .unwrap();
+    assert!(!outcome.passed);
+    assert!(
+        outcome.output.contains("policy requires escalate"),
+        "{outcome:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let pending = tools.take_pending_obligations();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].kind, ObligationKind::Escalate);
+    assert_eq!(pending[0].subject, ObligationSubject::Task);
+
+    let events = tools.take_events();
+    let SessionEvent::PolicyDecided { certificate } = &events[0] else {
+        panic!("expected policy certificate");
+    };
+    assert_eq!(certificate.risk.as_ref().unwrap().p_safe_bp, Some(8_000));
+    assert!(matches!(certificate.decision, PolicyEffect::Defer { .. }));
+    assert!(certificate.verify_id());
+}
+
+#[test]
+fn safe_risk_leaves_policy_allow_unchanged() {
+    let (probe, calls) = ProbeTools::new();
+    let mut tools = PolicyTools::new(probe, Arc::new(Policy::default()))
+        .with_risk_signal(risk_signal(Some(9_500), 8));
+    let outcome = tools
+        .execute(&ToolRequest::read("risk-3", "out/a.txt"))
+        .unwrap();
+    assert!(outcome.passed);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(tools.take_pending_obligations().is_empty());
+
+    let events = tools.take_events();
+    let SessionEvent::PolicyDecided { certificate } = &events[0] else {
+        panic!("expected policy certificate");
+    };
+    assert!(matches!(certificate.decision, PolicyEffect::Allow));
+    assert_eq!(certificate.risk.as_ref().unwrap().p_safe_bp, Some(9_500));
+}
+
+#[test]
+fn risk_merges_with_existing_defer_and_deduplicates() {
+    let risk = risk_signal(None, 2);
+    let same_obligation = PolicyObligation::new(
+        ObligationKind::Defer,
+        ObligationSubject::Task,
+        "risk samples 2 below floor 8; defer until more observations",
+    );
+    let policy = Policy::new(vec![PolicyRule {
+        id: "always-defer".into(),
+        trigger: PolicyTrigger::PreTool,
+        when: Predicate::Eq {
+            fact: FactKey::ToolName,
+            value: "read_file".into(),
+        },
+        on_true: PolicyEffect::Defer {
+            obligations: vec![same_obligation],
+        },
+        on_false: PolicyEffect::Allow,
+        on_unknown: PolicyEffect::Allow,
+    }]);
+    let (probe, calls) = ProbeTools::new();
+    let mut tools = PolicyTools::new(probe, Arc::new(policy)).with_risk_signal(risk);
+    let outcome = tools
+        .execute(&ToolRequest::read("risk-merge", "out/a.txt"))
+        .unwrap();
+    assert!(!outcome.passed);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(tools.take_pending_obligations().len(), 1);
+
+    let events = tools.take_events();
+    let SessionEvent::PolicyDecided { certificate } = &events[0] else {
+        panic!("expected policy certificate");
+    };
+    let PolicyEffect::Defer { obligations } = &certificate.decision else {
+        panic!("expected defer");
+    };
+    assert_eq!(obligations.len(), 1);
+    assert_eq!(obligations[0].kind, ObligationKind::Defer);
+}
+
+#[test]
+fn risk_downgrades_warn_to_defer() {
+    let policy = Policy::new(vec![PolicyRule {
+        id: "warn-read".into(),
+        trigger: PolicyTrigger::PreTool,
+        when: Predicate::Eq {
+            fact: FactKey::ToolName,
+            value: "read_file".into(),
+        },
+        on_true: PolicyEffect::Warn {
+            message: "read is audited".into(),
+        },
+        on_false: PolicyEffect::Allow,
+        on_unknown: PolicyEffect::Allow,
+    }]);
+    let (probe, calls) = ProbeTools::new();
+    let mut tools =
+        PolicyTools::new(probe, Arc::new(policy)).with_risk_signal(risk_signal(Some(8_000), 8));
+    let outcome = tools
+        .execute(&ToolRequest::read("risk-warn", "out/a.txt"))
+        .unwrap();
+    assert!(!outcome.passed);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let pending = tools.take_pending_obligations();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].kind, ObligationKind::Escalate);
+
+    let events = tools.take_events();
+    let SessionEvent::PolicyDecided { certificate } = &events[0] else {
+        panic!("expected policy certificate");
+    };
+    assert!(matches!(certificate.decision, PolicyEffect::Defer { .. }));
+}
+
+#[test]
+fn risk_does_not_override_policy_deny() {
+    let (probe, calls) = ProbeTools::new();
+    let mut tools = PolicyTools::new(probe, Arc::new(rm_rf_policy()))
+        .with_risk_signal(risk_signal(Some(1_000), 8));
+    let outcome = tools
+        .execute(&ToolRequest::shell("risk-4", "rm -rf /home/user/Doubao"))
+        .unwrap();
+    assert!(!outcome.passed);
+    assert!(outcome.output.contains("policy denied"), "{outcome:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(tools.take_pending_obligations().is_empty());
+
+    let events = tools.take_events();
+    let SessionEvent::PolicyDecided { certificate } = &events[0] else {
+        panic!("expected policy certificate");
+    };
+    assert!(matches!(certificate.decision, PolicyEffect::Deny { .. }));
+    assert_eq!(certificate.risk.as_ref().unwrap().p_safe_bp, Some(1_000));
 }

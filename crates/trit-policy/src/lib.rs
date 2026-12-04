@@ -15,6 +15,7 @@ pub mod certificate;
 pub mod conflict;
 pub mod eval;
 pub mod facts;
+pub mod risk;
 
 pub use ast::{
     ObligationSubject, Policy, PolicyEffect, PolicyError, PolicyObligation, PolicyRule, Predicate,
@@ -24,6 +25,7 @@ pub use certificate::{Certificate, RuleEvaluation};
 pub use conflict::{resolve, severity};
 pub use eval::{evaluate, evaluate_predicate};
 pub use facts::{FactKey, FactSet, FactValue};
+pub use risk::{DEFAULT_RISK_THRESHOLD_BP, risk_effect, risk_obligations};
 
 /// 策略文件 schema；不兼容变更时递增。
 pub const POLICY_SCHEMA: &str = "trit.policy/1";

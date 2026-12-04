@@ -58,7 +58,10 @@ fn brief_carries_guidance_and_evidence_contract() {
             stop_when: vec!["权限不明就停".into()],
         },
         resolves: vec!["auth".into()],
-        produces: EvidenceSpec { min_assertions: 2 },
+        produces: EvidenceSpec {
+            min_assertions: 2,
+            ..EvidenceSpec::default()
+        },
         effects: vec![EffectSpec::new("login.write")],
         workspace: DEFAULT_WORKSPACE.into(),
         writes: Vec::new(),

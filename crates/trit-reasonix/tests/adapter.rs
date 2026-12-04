@@ -1,6 +1,6 @@
 use trit_orch::{
-    EvidenceVerdict, Limits, Observation, Plan, Resources, Snapshot, TaskBrief, Ternary,
-    TokenUsage, task_brief,
+    AdherenceViolation, EvidenceClass, EvidenceVerdict, Limits, Observation, Plan, Resources,
+    Snapshot, TaskBrief, Ternary, TokenUsage, task_brief,
 };
 use trit_reasonix::{
     AdapterError, CompletionClaim, CriterionClaim, CriterionKind, HostToolCall, HostUsage,
@@ -56,6 +56,7 @@ fn criterion(id: &str, backed: bool, passed: bool) -> CriterionClaim {
         },
         backed,
         passed,
+        evidence_class: None,
         conflicted: false,
         question: None,
     }
@@ -152,6 +153,7 @@ fn unbacked_and_manual_criteria_never_prove() {
                 kind: CriterionKind::Manual,
                 backed: true,
                 passed: true,
+                evidence_class: None,
                 conflicted: false,
                 question: None,
             },
@@ -203,6 +205,76 @@ fn journal_conflicted_criterion_blocks_completion() {
     assert!(
         !judgment.is_complete(),
         "账本未闭合的写操作压在声明路径上，不能判完成"
+    );
+}
+
+#[test]
+fn mixed_hard_and_soft_claims_do_not_prove() {
+    let claim = CompletionClaim {
+        task: "turn-1".into(),
+        criteria: vec![
+            criterion("hard", true, true),
+            CriterionClaim {
+                evidence_class: Some(EvidenceClass::Soft),
+                ..criterion("soft", true, true)
+            },
+        ],
+    };
+    // 多轨裁决只看“有没有一条支持”，所以裸 rails 会给出 Proved；完成闸门必须
+    // 逐 claim 检查硬证据，把这条路径降成 Unknown。
+    assert_eq!(
+        claim_rails(&claim, 1).judgment(1),
+        EvidenceVerdict::Proved,
+        "裸 rails 的旧行为"
+    );
+    let judgment = judge_completion(&brief(1), &claim).unwrap();
+    assert_eq!(judgment.verdict, EvidenceVerdict::Neither);
+    assert_eq!(judgment.ternary, Ternary::Unknown);
+    assert!(!judgment.is_complete());
+    assert!(judgment.adherence.violations.iter().any(|violation| {
+        matches!(
+            violation,
+            AdherenceViolation::EvidenceClassBelowSpec { criteria, .. }
+                if criteria == &["soft".to_owned()]
+        )
+    }));
+}
+
+#[test]
+fn soft_only_evidence_stays_unknown() {
+    let claim = CompletionClaim {
+        task: "turn-1".into(),
+        criteria: vec![CriterionClaim {
+            evidence_class: Some(EvidenceClass::Soft),
+            ..criterion("soft", true, true)
+        }],
+    };
+    let judgment = judge_completion(&brief(1), &claim).unwrap();
+    assert_eq!(judgment.verdict, EvidenceVerdict::Neither);
+    assert_eq!(claim_rails(&claim, 1).judgment(1), EvidenceVerdict::Neither);
+}
+
+#[test]
+fn hard_failure_still_refutes_not_class_gap() {
+    let claim = CompletionClaim {
+        task: "turn-1".into(),
+        criteria: vec![CriterionClaim {
+            evidence_class: Some(EvidenceClass::Hard),
+            ..criterion("failed", true, false)
+        }],
+    };
+    let judgment = judge_completion(&brief(1), &claim).unwrap();
+    assert_eq!(judgment.verdict, EvidenceVerdict::Refuted);
+    assert_eq!(judgment.ternary, Ternary::False);
+    assert!(
+        !judgment
+            .adherence
+            .violations
+            .iter()
+            .any(|violation| matches!(
+                violation,
+                AdherenceViolation::EvidenceClassBelowSpec { .. }
+            ))
     );
 }
 

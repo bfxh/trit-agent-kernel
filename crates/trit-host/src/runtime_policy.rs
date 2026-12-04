@@ -5,10 +5,10 @@
 
 use std::sync::Arc;
 
-use trit_orch::ObligationKind;
+use trit_orch::{ObligationKind, RiskSignal};
 use trit_policy::{
-    Certificate, FactKey, FactSet, ObligationSubject, Policy, PolicyEffect, PolicyObligation,
-    Trigger, evaluate,
+    Certificate, DEFAULT_RISK_THRESHOLD_BP, FactKey, FactSet, ObligationSubject, Policy,
+    PolicyEffect, PolicyObligation, Trigger, evaluate, risk_obligations,
 };
 
 use crate::permissions::{PermissionApprover, WriteClaim};
@@ -21,6 +21,8 @@ pub struct PolicyTools<T> {
     task: String,
     claim: Option<WriteClaim>,
     approver: Option<Box<dyn PermissionApprover>>,
+    risk: Option<RiskSignal>,
+    risk_threshold_bp: u32,
     events: Vec<SessionEvent>,
     pending_obligations: Vec<PolicyObligation>,
 }
@@ -33,6 +35,8 @@ impl<T> PolicyTools<T> {
             task: "*".into(),
             claim: None,
             approver: None,
+            risk: None,
+            risk_threshold_bp: DEFAULT_RISK_THRESHOLD_BP,
             events: Vec::new(),
             pending_obligations: Vec::new(),
         }
@@ -50,6 +54,32 @@ impl<T> PolicyTools<T> {
 
     pub fn with_approver(mut self, approver: impl PermissionApprover + 'static) -> Self {
         self.approver = Some(Box::new(approver));
+        self
+    }
+
+    /// 注入风险信号；风险阈值默认 90%，可用 [`Self::with_risk_threshold_bp`] 覆盖。
+    pub fn with_risk_signal(mut self, signal: RiskSignal) -> Self {
+        self.risk = Some(signal);
+        self
+    }
+
+    pub fn with_risk_threshold_bp(mut self, threshold_bp: u32) -> Self {
+        self.risk_threshold_bp = threshold_bp.min(10_000);
+        self
+    }
+
+    pub fn risk_signal(&self) -> Option<&RiskSignal> {
+        self.risk.as_ref()
+    }
+
+    /// 回合中补到新观测后替换信号；`None` 表示撤掉风险层。
+    pub fn set_risk_signal(&mut self, signal: Option<RiskSignal>) -> &mut Self {
+        self.risk = signal;
+        self
+    }
+
+    pub fn set_risk_threshold_bp(&mut self, threshold_bp: u32) -> &mut Self {
+        self.risk_threshold_bp = threshold_bp.min(10_000);
         self
     }
 
@@ -125,12 +155,19 @@ impl<T> PolicyTools<T> {
 impl<T: ToolExecutor> ToolExecutor for PolicyTools<T> {
     fn execute(&mut self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
         let facts = self.facts(request);
-        let certificate = match evaluate(&self.policy, Trigger::PreTool, &facts) {
+        let mut certificate = match evaluate(&self.policy, Trigger::PreTool, &facts) {
             Ok(certificate) => certificate,
             Err(error) => {
                 return Ok(self.blocked(request, &format!("policy evaluation failed: {error}")));
             }
         };
+        // 风险信号只补义务：未知 -> Defer，低于阈值 -> Escalate；样本足够且安全
+        // 时什么都不做，放行仍由策略规则决定。
+        if let Some(signal) = self.risk.clone() {
+            let obligations = risk_obligations(&signal, self.risk_threshold_bp);
+            let decision = merge_risk_decision(&certificate.decision, &obligations);
+            certificate.record_risk(signal, decision);
+        }
         let decision = certificate.decision.clone();
         match decision {
             PolicyEffect::Allow => {
@@ -197,6 +234,37 @@ impl<T: ToolExecutor> ToolExecutor for PolicyTools<T> {
 
     fn drain_policy_obligations(&mut self) -> Vec<PolicyObligation> {
         self.take_pending_obligations()
+    }
+}
+
+/// 合并策略决定与风险义务。
+///
+/// - `Deny` 保持拒绝，风险信号不会改变已有拒绝；
+/// - 已有 `Defer` 合并义务，按 `(kind, subject, reason)` 去重；
+/// - `Allow` / `Warn` / `Ask` 只要带风险义务就降为 `Defer`，风险本身从不放行。
+fn merge_risk_decision(
+    decision: &PolicyEffect,
+    risk_obligations: &[PolicyObligation],
+) -> PolicyEffect {
+    if risk_obligations.is_empty() {
+        return decision.clone();
+    }
+    match decision {
+        PolicyEffect::Deny { .. } => decision.clone(),
+        PolicyEffect::Defer { obligations } => {
+            let mut merged = obligations.clone();
+            for obligation in risk_obligations {
+                if !merged.contains(obligation) {
+                    merged.push(obligation.clone());
+                }
+            }
+            PolicyEffect::Defer {
+                obligations: merged,
+            }
+        }
+        _ => PolicyEffect::Defer {
+            obligations: risk_obligations.to_vec(),
+        },
     }
 }
 

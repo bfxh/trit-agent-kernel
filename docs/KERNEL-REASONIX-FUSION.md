@@ -500,8 +500,8 @@ Reasonix 的 `Usage` 明确区分 provider-reported 与 `estimated`，且“未�
 
 - **认证平面即产品**：内核不只服务 Reasonix，可作为 ACP/HTTP 服务给任何 agent harness 提供
   “判定 + 义务 + 效果 + 回放”能力；Reasonix 是第一个宿主。
-- **预测型干预**：用 Reasonix 的 usage/cache/prefix 事实 + 内核 P(flip) 做风险预测，
-  但干预仍走“策略提议、内核 gate 兜底”。
+- **预测型干预**：内核已有 `P_safe` / `RiskSignal` 的样本模型和风险义务；下一步把
+  Reasonix 的 usage/cache/prefix 事实接进模型与校准，干预仍走“策略提议、内核 gate 兜底”。
 - **学习型规划**：用回放语料评估 planner/executor 策略；`ShadowLearner` 只产出推荐。
 - **证据归一化**：测试断言、diff、日志、人工确认、静态分析各有可信度；
   在 `EvidenceRails` 上做权重与来源可信度，而不是多数投票。
@@ -531,7 +531,7 @@ Reasonix 的 `Usage` 明确区分 provider-reported 与 `estimated`，且“未�
 - 新 crate `crates/trit-reasonix`：
   - `HostUsage::into_token_usage()`：cache hit/miss、estimated 映射；
   - `CriterionClaim` / `CompletionClaim`：宿主裁决的完成声明；
-  - `claim_rails()`：backed/passed → Passed/Refuted，未背书与 Manual → Inconclusive；
+  - `claim_rails()`：backed/passed → Passed/Refuted；未背书、Manual、软证据 → Inconclusive；软证据 checks 记为 0；
   - `judge_completion()`：三值 / Belnap 判定 + 遵循度检查；
   - `TurnSpec::task_spec()`：objective/constraints/stop_when/produces；
   - `HostToolCall::effect_spec()/claim_paths()`：写工具效果与路径。
