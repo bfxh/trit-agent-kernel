@@ -158,7 +158,7 @@ fn run_subagent_reply_with_cancel(
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| AgentError::Io("subagent stdout unavailable".into()))?;
+        .ok_or_else(|| AgentError::Io("subagent stdout 不可用".into()))?;
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buffer = Vec::with_capacity(64 * 1024);
@@ -213,7 +213,7 @@ fn run_subagent_reply_with_cancel(
                 Ok(Err(message)) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(AgentError::Io(format!("subagent stdin: {message}")));
+                    return Err(AgentError::Io(format!("subagent stdin 失败：{message}")));
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => write_settled = true,

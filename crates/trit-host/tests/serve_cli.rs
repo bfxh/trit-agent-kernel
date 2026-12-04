@@ -54,7 +54,7 @@ fn spawn_server(workspace: &Path, extra: &[&str]) -> (Child, SocketAddr) {
         .args(extra)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().expect("spawn trit-host serve");
+    let mut child = command.spawn().expect("启动 trit-host serve");
     let stdout = child.stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
@@ -62,7 +62,7 @@ fn spawn_server(workspace: &Path, extra: &[&str]) -> (Child, SocketAddr) {
     let addr = line
         .trim()
         .strip_prefix("serving: http://")
-        .unwrap_or_else(|| panic!("unexpected first line: {line:?}"))
+        .unwrap_or_else(|| panic!("意外的首行：{line:?}"))
         .parse()
         .unwrap();
     (child, addr)
@@ -303,7 +303,7 @@ fn api_agents_aggregates_configured_machines() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn remote-echo");
+        .expect("启动 remote-echo");
     let mut reader = BufReader::new(remote.stdout.take().unwrap());
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
@@ -329,10 +329,10 @@ fn api_agents_aggregates_configured_machines() {
         .arg("5")
         .arg("--apply")
         .output()
-        .expect("spawn agent-run");
+        .expect("启动 agent-run");
     assert!(
         run.status.success(),
-        "agent-run stderr: {}",
+        "agent-run 的 stderr：{}",
         String::from_utf8_lossy(&run.stderr)
     );
 
@@ -361,7 +361,7 @@ fn api_agents_cache_survives_short_machine_outage() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn remote-echo");
+        .expect("启动 remote-echo");
     let mut reader = BufReader::new(remote.stdout.take().unwrap());
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
@@ -387,10 +387,10 @@ fn api_agents_cache_survives_short_machine_outage() {
         .arg("5")
         .arg("--apply")
         .output()
-        .expect("spawn agent-run");
+        .expect("启动 agent-run");
     assert!(
         run.status.success(),
-        "agent-run stderr: {}",
+        "agent-run 的 stderr：{}",
         String::from_utf8_lossy(&run.stderr)
     );
 
@@ -415,7 +415,7 @@ fn api_agents_cache_survives_short_machine_outage() {
     let (status, body) = get(addr, "/api/agents");
     assert_eq!(status, 200, "{body}");
     let cached: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(cached["total"], 1, "cache should serve the last snapshot");
+    assert_eq!(cached["total"], 1, "缓存应返回上一份快照");
     assert_eq!(cached["machines"][0]["ok"], true);
 
     std::thread::sleep(std::time::Duration::from_millis(1200));

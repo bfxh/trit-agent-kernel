@@ -11,7 +11,7 @@ fn temp_dir(tag: &str) -> PathBuf {
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("clock after epoch")
+            .expect("系统时钟应晚于纪元")
             .as_nanos()
     ));
     let _ = std::fs::remove_dir_all(&path);
@@ -66,17 +66,14 @@ fn plans_one_thousand_agents_and_never_prints_tokens() {
         .arg("--count")
         .arg("1000")
         .output()
-        .expect("spawn agent-plan");
+        .expect("启动 agent-plan");
     assert!(
         output.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        !stdout.contains("secret-token-xyz"),
-        "token leaked: {stdout}"
-    );
+    assert!(!stdout.contains("secret-token-xyz"), "token 泄漏：{stdout}");
 
     let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(report["requested"], 1000);
@@ -114,12 +111,15 @@ fn over_capacity_fails_without_partial_plan() {
         .arg("--count")
         .arg("1001")
         .output()
-        .expect("spawn agent-plan");
+        .expect("启动 agent-plan");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("requested 1001 agents"), "stderr: {stderr}");
-    assert!(stderr.contains("only 1000 capacity"), "stderr: {stderr}");
-    assert!(output.stdout.is_empty(), "must not print a partial plan");
+    assert!(stderr.contains("请求 1001 个 agent"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("但只有 1000 的可用容量"),
+        "stderr: {stderr}"
+    );
+    assert!(output.stdout.is_empty(), "不得打印半份计划");
 }
 
 #[test]
@@ -135,7 +135,7 @@ fn zero_count_is_rejected() {
         .arg("--count")
         .arg("0")
         .output()
-        .expect("spawn agent-plan");
+        .expect("启动 agent-plan");
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("must be positive"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("必须为正数"));
 }

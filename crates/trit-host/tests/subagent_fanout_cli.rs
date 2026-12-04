@@ -11,7 +11,7 @@ fn temp_workspace(tag: &str) -> PathBuf {
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("clock after epoch")
+            .expect("系统时钟应晚于纪元")
             .as_nanos()
     ));
     let _ = std::fs::remove_dir_all(&path);
@@ -36,7 +36,7 @@ fn run_fanout(workspace: &Path, tasks: &Path, extra: &[&str]) -> std::process::O
         .env("TRIT_SUBAGENT_CODEX_ARGS", "-c")
         .env("TRIT_SUBAGENT_CODEX_AUTO_ARGS", "")
         .output()
-        .expect("spawn subagent-fanout")
+        .expect("启动 subagent-fanout")
 }
 
 #[cfg(unix)]
@@ -66,11 +66,11 @@ fn nested_depth_and_agent_identity_reach_the_child_process() {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("fanout must print JSON");
+        serde_json::from_slice(&output.stdout).expect("fanout 必须打印 JSON");
     assert_eq!(report["results"][0]["exit"], 0);
     assert_eq!(report["memory"]["required_bytes"], 1024 * 1024);
 
-    let seen = std::fs::read_to_string(&probe).expect("child must write probe");
+    let seen = std::fs::read_to_string(&probe).expect("子进程必须写出探针文件");
     assert_eq!(seen.trim(), "2|t1|strong");
 }
 
@@ -89,11 +89,11 @@ fn impossible_memory_floor_fails_before_spawning() {
 
     // 1 GiB 的 1,048,576 倍，远高于任何测试机的可用内存；必须在拉进程前失败。
     let output = run_fanout(&workspace, &tasks, &["--min-free-memory-mb", "1048576"]);
-    assert!(!output.status.success(), "must fail closed on low memory");
+    assert!(!output.status.success(), "内存不足时必须失败关闭");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("bytes free") || stderr.contains("memory is unknown"),
-        "unexpected stderr: {stderr}"
+        stderr.contains("字节空闲") || stderr.contains("可用内存未知"),
+        "意外的 stderr：{stderr}"
     );
-    assert!(!marker.exists(), "child process must not start");
+    assert!(!marker.exists(), "子进程不得启动");
 }

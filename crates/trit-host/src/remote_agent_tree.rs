@@ -80,7 +80,7 @@ pub fn fetch_remote_agent_page_after(
     let mut path = format!("{AGENT_PAGE_PATH}?limit={limit}");
     if let Some(after) = after {
         crate::AgentId::parse_hex(after).map_err(|error| {
-            AgentError::Provider(format!("invalid agent page cursor {after}: {error}"))
+            AgentError::Provider(format!("非法的 agent 分页游标 {after}：{error}"))
         })?;
         path.push_str("&after=");
         path.push_str(after);
@@ -108,26 +108,26 @@ fn fetch_remote_json<T: DeserializeOwned>(
         Ok(response) => response,
         Err(ureq::Error::Status(code, _)) => {
             return Err(AgentError::Provider(format!(
-                "remote agent {label} endpoint rejected the request with HTTP {code}"
+                "远端 agent {label} 端点拒绝请求，HTTP {code}"
             )));
         }
         Err(ureq::Error::Transport(error)) => {
             return Err(AgentError::Provider(format!(
-                "remote agent {label} endpoint unreachable: {error}"
+                "远端 agent {label} 端点不可达：{error}"
             )));
         }
     };
     if !(200..300).contains(&response.status()) {
         return Err(AgentError::Provider(format!(
-            "remote agent {label} endpoint returned HTTP {}",
+            "远端 agent {label} 端点返回 HTTP {}",
             response.status()
         )));
     }
     let text = response
         .into_string()
-        .map_err(|error| AgentError::Provider(format!("read remote agent {label}: {error}")))?;
+        .map_err(|error| AgentError::Provider(format!("读取远端 agent {label}：{error}")))?;
     serde_json::from_str(&text)
-        .map_err(|error| AgentError::Provider(format!("parse remote agent {label}: {error}")))
+        .map_err(|error| AgentError::Provider(format!("解析远端 agent {label}：{error}")))
 }
 
 fn tree_url(url: &str, path: &str) -> String {
@@ -243,26 +243,22 @@ pub struct RemoteAgentFinish {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RemoteAgentTreeError {
-    #[error("agent {agent_id} is already registered with a different identity")]
+    #[error("agent {agent_id} 已用不同的身份注册过")]
     Conflict { agent_id: String },
-    #[error(
-        "agent {agent_id} depth {depth} does not match parent {parent_id} depth {parent_depth}"
-    )]
+    #[error("agent {agent_id} 的深度 {depth} 与父节点 {parent_id} 的深度 {parent_depth} 不匹配")]
     ParentDepthMismatch {
         agent_id: String,
         parent_id: String,
         depth: u32,
         parent_depth: u32,
     },
-    #[error("remote agent tree is full ({max} records)")]
+    #[error("远端 agent 树已满（{max} 条记录）")]
     Capacity { max: usize },
-    #[error("remote machine active agent limit reached ({active}/{max})")]
+    #[error("远程机活跃 agent 数已达上限（{active}/{max}）")]
     ActiveLimit { active: usize, max: usize },
-    #[error("agent depth must be at least 1")]
+    #[error("agent 深度至少为 1")]
     ZeroDepth,
-    #[error(
-        "agent {agent_id} references parent {parent_id} on the same machine, but it is not registered"
-    )]
+    #[error("agent {agent_id} 引用了同机器上的父节点 {parent_id}，但该父节点未注册")]
     UnknownLocalParent { agent_id: String, parent_id: String },
 }
 
@@ -339,7 +335,7 @@ impl RemoteAgentTree {
     ) -> std::io::Result<Self> {
         if records.len() > max_records {
             return Err(invalid_data(format!(
-                "remote agent state has {} records, limit is {max_records}",
+                "远端 agent 状态有 {} 条记录，上限是 {max_records}",
                 records.len()
             )));
         }
@@ -370,16 +366,16 @@ impl RemoteAgentTree {
             };
             identity
                 .validate()
-                .map_err(|error| invalid_data(format!("invalid restored identity: {error}")))?;
+                .map_err(|error| invalid_data(format!("恢复的身份非法：{error}")))?;
             if record.depth == 0 {
                 return Err(invalid_data(format!(
-                    "restored agent {} has zero depth",
+                    "恢复的 agent {} 深度为 0",
                     record.agent_id
                 )));
             }
             if tree.nodes.contains_key(&record.agent_id) {
                 return Err(invalid_data(format!(
-                    "restored agent state repeats {}",
+                    "恢复的 agent 状态重复出现 {}",
                     record.agent_id
                 )));
             }
@@ -971,7 +967,7 @@ fn reject_symlink(path: &Path) -> std::io::Result<()> {
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!("refusing symlink agent state {}", path.display()),
+            format!("拒绝符号链接的 agent 状态文件 {}", path.display()),
         ));
     }
     Ok(())
@@ -997,7 +993,7 @@ fn read_agent_state_file(
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                format!("refusing symlink agent state {}", path.display()),
+                format!("拒绝符号链接的 agent 状态文件 {}", path.display()),
             ));
         }
         Ok(_) => {}
@@ -1011,13 +1007,13 @@ fn read_agent_state_file(
         return Ok((empty_agent_tree(max_records, max_active, terminal_limit), 0));
     }
     let parsed: AgentStateFileCompat = serde_json::from_slice(&bytes)
-        .map_err(|error| invalid_data(format!("parse agent state {}: {error}", path.display())))?;
+        .map_err(|error| invalid_data(format!("解析 agent 状态 {}：{error}", path.display())))?;
     let (records, checkpoint_seq) = match parsed {
         AgentStateFileCompat::Legacy(records) => (records, 0),
         AgentStateFileCompat::Current(state) => {
             if state.version != AGENT_STATE_VERSION {
                 return Err(invalid_data(format!(
-                    "unsupported agent state version {} in {}",
+                    "不支持的 agent 状态版本 {}，文件 {}",
                     state.version,
                     path.display()
                 )));
@@ -1062,7 +1058,7 @@ fn read_agent_journal(path: &Path) -> std::io::Result<Vec<AgentJournalEntry>> {
         }
         let entry: AgentJournalEntry = serde_json::from_slice(line).map_err(|error| {
             invalid_data(format!(
-                "parse agent journal {}: {error}",
+                "解析 agent 日志 {}：{error}",
                 journal_path.display()
             ))
         })?;
@@ -1132,7 +1128,7 @@ pub(crate) fn save_remote_agent_tree(
         records: tree.snapshot(),
     };
     let bytes = serde_json::to_vec_pretty(&state)
-        .map_err(|error| invalid_data(format!("encode agent state: {error}")))?;
+        .map_err(|error| invalid_data(format!("编码 agent 状态：{error}")))?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -1160,7 +1156,7 @@ pub(crate) fn append_agent_journal(path: &Path, entry: &AgentJournalEntry) -> st
         Err(error) => return Err(error),
     };
     let mut bytes = serde_json::to_vec(entry)
-        .map_err(|error| invalid_data(format!("encode agent journal: {error}")))?;
+        .map_err(|error| invalid_data(format!("编码 agent 日志：{error}")))?;
     bytes.push(b'\n');
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -1192,7 +1188,7 @@ pub(crate) fn load_remote_agent_tree(
     for entry in entries {
         if entry.seq == 0 || entry.seq <= last_seq {
             return Err(invalid_data(format!(
-                "agent journal sequence {} is not strictly increasing",
+                "agent 日志序号 {} 不是严格递增",
                 entry.seq
             )));
         }
@@ -1204,13 +1200,13 @@ pub(crate) fn load_remote_agent_tree(
             AgentJournalOp::Register { record } => {
                 if tree.record(&record.agent_id).is_some() {
                     return Err(invalid_data(format!(
-                        "agent journal re-registers existing {}",
+                        "agent 日志重复注册已存在的 {}",
                         record.agent_id
                     )));
                 }
                 if !record.state.is_active() {
                     return Err(invalid_data(format!(
-                        "agent journal registers non-running {}",
+                        "agent 日志注册了非 running 状态的 {}",
                         record.agent_id
                     )));
                 }
@@ -1221,10 +1217,7 @@ pub(crate) fn load_remote_agent_tree(
                     tier: record.tier.clone(),
                 };
                 tree.register(&identity, &record.task).map_err(|error| {
-                    invalid_data(format!(
-                        "replay register {} from journal: {error}",
-                        record.agent_id
-                    ))
+                    invalid_data(format!("从日志重放注册 {}：{error}", record.agent_id))
                 })?;
             }
             AgentJournalOp::Finish {
@@ -1235,13 +1228,13 @@ pub(crate) fn load_remote_agent_tree(
             } => {
                 if state.is_active() {
                     return Err(invalid_data(format!(
-                        "agent journal finishes {agent_id} with active state"
+                        "agent 日志把 {agent_id} 收尾为活跃状态"
                     )));
                 }
                 let outcome = tree.finish_at(&agent_id, state, Some(finished_seq));
                 if !outcome.changed {
                     return Err(invalid_data(format!(
-                        "agent journal finishes unknown or terminal {agent_id}"
+                        "agent 日志收尾了未知或已终态的 {agent_id}"
                     )));
                 }
                 for removed in evicted {

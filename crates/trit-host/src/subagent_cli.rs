@@ -298,7 +298,7 @@ pub fn run_cli_agent_with_env(
         .stderr(Stdio::piped());
     let mut child = command
         .spawn()
-        .map_err(|error| AgentError::Io(format!("spawn subagent {}: {error}", spec.id)))?;
+        .map_err(|error| AgentError::Io(format!("启动 subagent {} 失败：{error}", spec.id)))?;
 
     if let Some(prompt) = stdin_prompt
         && let Some(mut stdin) = child.stdin.take()
@@ -338,7 +338,7 @@ pub fn run_cli_agent_with_env(
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {}
-            Err(error) => return Err(AgentError::Io(format!("wait subagent: {error}"))),
+            Err(error) => return Err(AgentError::Io(format!("等待 subagent 失败：{error}"))),
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -356,7 +356,9 @@ pub fn run_cli_agent_with_env(
         match receiver.recv_timeout(Duration::from_millis(20)) {
             Ok(("out", Ok(_), buffer)) => stdout = buffer,
             Ok(("out", Err(error), _)) => {
-                return Err(AgentError::Io(format!("read subagent stdout: {error}")));
+                return Err(AgentError::Io(format!(
+                    "读取 subagent stdout 失败：{error}"
+                )));
             }
             Ok((_, _, buffer)) => stderr = buffer,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -372,7 +374,7 @@ pub fn run_cli_agent_with_env(
 
     if stdout.len() as u64 > MAX_CLI_OUTPUT_BYTES {
         return Err(AgentError::Io(format!(
-            "subagent {} output exceeds {MAX_CLI_OUTPUT_BYTES} bytes",
+            "subagent {} 输出超过 {MAX_CLI_OUTPUT_BYTES} 字节",
             spec.id
         )));
     }

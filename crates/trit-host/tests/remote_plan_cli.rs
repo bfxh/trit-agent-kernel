@@ -483,7 +483,7 @@ fn remote_plan_cli_failed_probe_keeps_the_node_isolated() {
         report["probes"][0]["error"]
             .as_str()
             .unwrap()
-            .contains("transport"),
+            .contains("传输"),
         "{report}"
     );
     let bad_node = report["nodes"]

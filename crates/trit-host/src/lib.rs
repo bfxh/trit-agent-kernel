@@ -28,13 +28,13 @@ pub enum AgentError {
     ToolExhausted,
     #[error("tool result {actual} does not match request {expected}")]
     ToolMismatch { expected: String, actual: String },
-    #[error("model returned neither tool calls nor a completion claim")]
+    #[error("模型既没有返回工具调用，也没有返回完成声明")]
     EmptyProposal,
-    #[error("turn exceeded {limit} steps without a completion claim")]
+    #[error("轮次超过 {limit} 步仍没有完成声明")]
     StepLimit { limit: usize },
-    #[error("turn cancelled by host")]
+    #[error("轮次被宿主取消")]
     Cancelled,
-    #[error("kernel produced no brief for task {task}")]
+    #[error("内核没有为任务 {task} 生成简报")]
     NoBrief { task: String },
     #[error("tool error: {0}")]
     Tool(String),
@@ -42,13 +42,13 @@ pub enum AgentError {
     ///
     /// 与 [`AgentError::Tool`] 区分：后者是确定失败，可安全重试；前者可能已经
     /// 产生副作用，重试前必须对账。
-    #[error("tool outcome in doubt: {0}")]
+    #[error("工具结果存疑：{0}")]
     ToolInDoubt(String),
-    #[error("tool call id {call_id} was already used in this turn")]
+    #[error("工具调用 id {call_id} 在本轮已被使用")]
     DuplicateCallId { call_id: String },
-    #[error("tool {tool} denied: {reason}")]
+    #[error("工具 {tool} 被拒绝：{reason}")]
     ToolDenied { tool: String, reason: String },
-    #[error("plan protocol: {message}")]
+    #[error("计划协议：{message}")]
     PlanProtocol { message: String },
     #[error("extension: {message}")]
     Extension { message: String },
@@ -58,9 +58,9 @@ pub enum AgentError {
     Io(String),
     #[error("provider error: {0}")]
     Provider(String),
-    #[error("session io at {path}: {message}")]
+    #[error("会话读写失败，路径 {path}：{message}")]
     SessionIo { path: String, message: String },
-    #[error("session parse at {path}:{line}: {message}")]
+    #[error("会话解析失败，路径 {path}:{line}：{message}")]
     SessionParse {
         path: String,
         line: usize,
@@ -74,9 +74,9 @@ pub enum AgentError {
     },
     #[error("session state: {0}")]
     SessionState(String),
-    #[error("rewind cannot undo shell side effects: {0:?}")]
+    #[error("回退无法撤销 shell 的副作用：{0:?}")]
     Unrewindable(Vec<String>),
-    #[error("rewind failed: {original}; rollback failed: {failures:?}")]
+    #[error("回退失败：{original}；撤销失败：{failures:?}")]
     RewindRollback {
         original: String,
         failures: Vec<String>,
@@ -1016,7 +1016,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             Some(resume) => {
                 if resume.task != turn.task {
                     return Err(AgentError::SessionState(format!(
-                        "resume task {} does not match turn {}",
+                        "恢复任务 {} 与轮次 {} 不匹配",
                         resume.task, turn.task
                     )));
                 }
@@ -1044,7 +1044,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                         assertions: 0,
                         written_paths: Vec::new(),
                         in_doubt: true,
-                        output: "resumed after crash: outcome unknown".into(),
+                        output: "崩溃后恢复：结果未知".into(),
                     };
                     self.log(
                         &mut session,
@@ -1175,7 +1175,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                                 digest: compacted.digest.clone(),
                             })
                             .map_err(|error| {
-                                AgentError::SessionState(format!("context projection: {error}"))
+                                AgentError::SessionState(format!("上下文投影：{error}"))
                             })?,
                     )
                 } else {
@@ -1212,7 +1212,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                     });
                     if needs_obligation {
                         let detail = format!(
-                            "context compaction epoch {} -> {}; generation {}; freshness Unknown",
+                            "上下文压缩 epoch {} -> {}；generation {}；新鲜度 Unknown",
                             boundary.epoch_before, boundary.epoch_after, boundary.generation
                         );
                         rebasis.push(AdmissionObligation::new(
@@ -1259,7 +1259,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                 let mut ledger = self
                     .cache_ledger
                     .lock()
-                    .map_err(|_| AgentError::SessionState("cache ledger is poisoned".into()))?;
+                    .map_err(|_| AgentError::SessionState("缓存账本已被污染".into()))?;
                 ledger.observe(cache);
             }
             let mut prefix_changed = proposal
@@ -1304,7 +1304,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                         rebasis: true,
                     },
                 )?;
-                let detail = format!("prompt prefix changed: {prefix_reasons:?}");
+                let detail = format!("提示前缀已变化：{prefix_reasons:?}");
                 let obligation = AdmissionObligation::new(
                     ObligationKind::Rebasis,
                     &turn.task,
@@ -1406,7 +1406,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                             assertions: 0,
                             written_paths: Vec::new(),
                             in_doubt: true,
-                            output: "turn cancelled: outcome unknown".into(),
+                            output: "轮次已取消：结果未知".into(),
                         };
                         self.log(
                             &mut session,

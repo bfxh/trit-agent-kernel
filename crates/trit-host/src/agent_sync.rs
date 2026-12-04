@@ -92,7 +92,7 @@ impl GlobalAgentSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum AgentSyncError {
-    #[error("machine list is empty")]
+    #[error("机器列表为空")]
     EmptyMachines,
 }
 
@@ -109,9 +109,7 @@ pub fn fetch_all_agent_records_with_limit(
     page_limit: usize,
 ) -> Result<Vec<RemoteAgentRecord>, AgentError> {
     if page_limit == 0 {
-        return Err(AgentError::Provider(
-            "agent page limit must be positive".into(),
-        ));
+        return Err(AgentError::Provider("agent 分页上限必须为正数".into()));
     }
     let mut offset = 0usize;
     let mut after: Option<String> = None;
@@ -153,7 +151,7 @@ pub fn fetch_remote_agent_workspace(
     agent_id: &str,
 ) -> Result<RemoteArtifactManifest, AgentError> {
     fetch_remote_agent_workspace_optional(endpoint, agent_id)?
-        .ok_or_else(|| AgentError::Provider("remote workspace is not configured".into()))
+        .ok_or_else(|| AgentError::Provider("远端未配置工作区".into()))
 }
 
 /// 同 [`fetch_remote_agent_workspace`]，但把 HTTP 404（未配置 workspace 或
@@ -175,9 +173,7 @@ pub fn fetch_remote_agent_artifact(
 ) -> Result<Vec<u8>, AgentError> {
     let chunk = fetch_remote_agent_artifact_from(endpoint, agent_id, path, 0)?;
     if chunk.unsatisfiable {
-        return Err(AgentError::Provider(
-            "remote artifact endpoint rejected an empty range".into(),
-        ));
+        return Err(AgentError::Provider("远端产物端点拒绝了空区间".into()));
     }
     Ok(chunk.bytes)
 }
@@ -202,12 +198,12 @@ pub fn fetch_remote_agent_stderr(
         Err(ureq::Error::Status(404, _)) => return Ok(None),
         Err(ureq::Error::Status(code, _)) => {
             return Err(AgentError::Provider(format!(
-                "remote stderr endpoint rejected with HTTP {code}"
+                "远端 stderr 端点拒绝请求，HTTP {code}"
             )));
         }
         Err(ureq::Error::Transport(error)) => {
             return Err(AgentError::Provider(format!(
-                "remote stderr endpoint unreachable: {error}"
+                "远端 stderr 端点不可达：{error}"
             )));
         }
     };
@@ -216,7 +212,7 @@ pub fn fetch_remote_agent_stderr(
     }
     if !(200..300).contains(&response.status()) {
         return Err(AgentError::Provider(format!(
-            "remote stderr endpoint returned HTTP {}",
+            "远端 stderr 端点返回 HTTP {}",
             response.status()
         )));
     }
@@ -225,10 +221,10 @@ pub fn fetch_remote_agent_stderr(
     reader
         .take(MAX_REMOTE_ARTIFACT_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| AgentError::Provider(format!("read remote stderr: {error}")))?;
+        .map_err(|error| AgentError::Provider(format!("读取远端 stderr：{error}")))?;
     if bytes.len() as u64 > MAX_REMOTE_ARTIFACT_BYTES {
         return Err(AgentError::Provider(format!(
-            "remote stderr exceeds {MAX_REMOTE_ARTIFACT_BYTES} bytes"
+            "远端 stderr 超过 {MAX_REMOTE_ARTIFACT_BYTES} 字节"
         )));
     }
     Ok(Some(bytes))
@@ -313,9 +309,7 @@ pub fn download_remote_agent_workspace_with_options(
     workers: usize,
 ) -> Result<Option<RemoteArtifactDownload>, AgentError> {
     if max_bytes == 0 {
-        return Err(AgentError::Provider(
-            "artifact download budget must be positive".into(),
-        ));
+        return Err(AgentError::Provider("产物下载预算必须为正数".into()));
     }
     let Some(manifest) = fetch_remote_agent_workspace_optional(endpoint, agent_id)? else {
         return Ok(None);
@@ -351,33 +345,25 @@ pub fn download_remote_artifact_batch_with_options(
     reuse_cache: bool,
 ) -> Result<RemoteArtifactDownload, AgentError> {
     if max_bytes == 0 {
-        return Err(AgentError::Provider(
-            "artifact download budget must be positive".into(),
-        ));
+        return Err(AgentError::Provider("产物下载预算必须为正数".into()));
     }
     if let Ok(metadata) = std::fs::symlink_metadata(target)
         && metadata.file_type().is_symlink()
     {
         return Err(AgentError::Provider(format!(
-            "artifact target is a symlink: {}",
+            "产物目标是符号链接：{}",
             target.display()
         )));
     }
     std::fs::create_dir_all(target).map_err(|error| {
-        AgentError::Provider(format!(
-            "create artifact directory {}: {error}",
-            target.display()
-        ))
+        AgentError::Provider(format!("创建产物目录 {}：{error}", target.display()))
     })?;
     let target_root = target.canonicalize().map_err(|error| {
-        AgentError::Provider(format!(
-            "canonicalize artifact directory {}: {error}",
-            target.display()
-        ))
+        AgentError::Provider(format!("规范化产物目录 {}：{error}", target.display()))
     })?;
     let target_parent = target_root.parent().ok_or_else(|| {
         AgentError::Provider(format!(
-            "artifact target has no canonical parent: {}",
+            "产物目标没有规范化的父目录：{}",
             target_root.display()
         ))
     })?;
@@ -396,27 +382,24 @@ pub fn download_remote_artifact_batch_with_options(
     let mut needed = 0u64;
     for file in batch.files {
         let relative = safe_artifact_relative_path(&file.path).ok_or_else(|| {
-            AgentError::Provider(format!("manifest contains unsafe path {:?}", file.path))
+            AgentError::Provider(format!("manifest 含有不安全路径 {:?}", file.path))
         })?;
         let destination = target_root.join(&relative);
-        let file_parent = destination.parent().ok_or_else(|| {
-            AgentError::Provider(format!("artifact path has no parent: {:?}", file.path))
-        })?;
+        let file_parent = destination
+            .parent()
+            .ok_or_else(|| AgentError::Provider(format!("产物路径没有父目录：{:?}", file.path)))?;
         std::fs::create_dir_all(file_parent).map_err(|error| {
-            AgentError::Provider(format!(
-                "create artifact parent {}: {error}",
-                file_parent.display()
-            ))
+            AgentError::Provider(format!("创建产物父目录 {}：{error}", file_parent.display()))
         })?;
         let canonical_parent = file_parent.canonicalize().map_err(|error| {
             AgentError::Provider(format!(
-                "canonicalize artifact parent {}: {error}",
+                "规范化产物父目录 {}：{error}",
                 file_parent.display()
             ))
         })?;
         if !canonical_parent.starts_with(&target_root) {
             return Err(AgentError::Provider(format!(
-                "artifact path escapes output directory: {:?}",
+                "产物路径逃出了输出目录：{:?}",
                 file.path
             )));
         }
@@ -446,7 +429,7 @@ pub fn download_remote_artifact_batch_with_options(
             && metadata.file_type().is_symlink()
         {
             return Err(AgentError::Provider(format!(
-                "artifact part is a symlink: {}",
+                "产物分片是符号链接：{}",
                 part.display()
             )));
         }
@@ -454,7 +437,7 @@ pub fn download_remote_artifact_batch_with_options(
             && !metadata.is_file()
         {
             return Err(AgentError::Provider(format!(
-                "artifact part is not a regular file: {}",
+                "产物分片不是普通文件：{}",
                 part.display()
             )));
         }
@@ -462,10 +445,7 @@ pub fn download_remote_artifact_batch_with_options(
             && metadata.len() > file.size
         {
             std::fs::remove_file(&part).map_err(|error| {
-                AgentError::Provider(format!(
-                    "reset oversized artifact part {}: {error}",
-                    part.display()
-                ))
+                AgentError::Provider(format!("重置超长产物分片 {}：{error}", part.display()))
             })?;
         }
         let already = std::fs::symlink_metadata(&part)
@@ -482,7 +462,7 @@ pub fn download_remote_artifact_batch_with_options(
     }
     if needed > max_bytes {
         return Err(AgentError::Provider(format!(
-            "workspace artifacts need {needed} bytes to download, budget is {max_bytes}"
+            "工作区产物需要下载 {needed} 字节，预算只有 {max_bytes}"
         )));
     }
 
@@ -495,19 +475,16 @@ pub fn download_remote_artifact_batch_with_options(
     for file in &files {
         let destination = target_root.join(
             safe_artifact_relative_path(&file.path)
-                .ok_or_else(|| AgentError::Provider("unsafe artifact path".into()))?,
+                .ok_or_else(|| AgentError::Provider("不安全的产物路径".into()))?,
         );
         let size = std::fs::symlink_metadata(&destination)
             .map_err(|error| {
-                AgentError::Provider(format!(
-                    "artifact {:?} missing after sync: {error}",
-                    file.path
-                ))
+                AgentError::Provider(format!("产物 {:?} 在同步后缺失：{error}", file.path))
             })?
             .len();
         if size != file.bytes {
             return Err(AgentError::Provider(format!(
-                "artifact {:?} has {size} bytes, manifest says {}",
+                "产物 {:?} 有 {size} 字节，manifest 声明为 {}",
                 file.path, file.bytes
             )));
         }
@@ -565,15 +542,12 @@ fn lock_artifact_target(parent: &Path, key: &str) -> Result<std::fs::File, Agent
         && metadata.file_type().is_symlink()
     {
         return Err(AgentError::Provider(format!(
-            "artifact lock is a symlink: {}",
+            "产物锁是符号链接：{}",
             path.display()
         )));
     }
     crate::file_lock::lock_exclusive(&path).map_err(|error| {
-        AgentError::Provider(format!(
-            "lock artifact directory {}: {error}",
-            parent.display()
-        ))
+        AgentError::Provider(format!("锁定产物目录 {}：{error}", parent.display()))
     })
 }
 
@@ -656,13 +630,12 @@ fn download_artifact_work(
         && metadata.file_type().is_symlink()
     {
         return Err(AgentError::Provider(format!(
-            "artifact part directory is a symlink: {}",
+            "产物分片目录是符号链接：{}",
             parts.display()
         )));
     }
-    std::fs::create_dir_all(parts).map_err(|error| {
-        AgentError::Provider(format!("create artifact part directory: {error}"))
-    })?;
+    std::fs::create_dir_all(parts)
+        .map_err(|error| AgentError::Provider(format!("创建产物分片目录：{error}")))?;
     prune_artifact_parts(parts, work);
     let worker_count = workers
         .clamp(1, MAX_ARTIFACT_DOWNLOAD_WORKERS)
@@ -710,7 +683,7 @@ fn download_artifact_work(
     }
     if completed.load(Ordering::Relaxed) != work.len() {
         return Err(AgentError::Provider(
-            "artifact worker stopped before all files completed".into(),
+            "产物下载线程在全部文件完成前就停止了".into(),
         ));
     }
     Ok(downloaded.load(Ordering::Relaxed))
@@ -727,23 +700,20 @@ fn download_artifact_file(
         && (metadata.file_type().is_symlink() || !metadata.is_file())
     {
         return Err(AgentError::Provider(format!(
-            "artifact part is not a regular file: {}",
+            "产物分片不是普通文件：{}",
             item.part.display()
         )));
     }
     if expected == 0 {
         std::fs::write(&item.part, b"").map_err(|error| {
-            AgentError::Provider(format!(
-                "create empty artifact part {}: {error}",
-                item.part.display()
-            ))
+            AgentError::Provider(format!("创建空产物分片 {}：{error}", item.part.display()))
         })?;
     }
     if let Ok(metadata) = std::fs::symlink_metadata(&item.destination)
         && !metadata.is_file()
     {
         return Err(AgentError::Provider(format!(
-            "artifact destination is not a regular file: {}",
+            "产物目标不是普通文件：{}",
             item.destination.display()
         )));
     }
@@ -756,10 +726,7 @@ fn download_artifact_file(
             .unwrap_or(0);
         if part_len > expected {
             std::fs::remove_file(&item.part).map_err(|error| {
-                AgentError::Provider(format!(
-                    "reset oversized artifact part {}: {error}",
-                    item.part.display()
-                ))
+                AgentError::Provider(format!("重置超长产物分片 {}：{error}", item.part.display()))
             })?;
             continue;
         }
@@ -773,7 +740,7 @@ fn download_artifact_file(
                 break;
             }
             return Err(AgentError::Provider(format!(
-                "artifact {:?} range rejected at {part_len}/{expected}",
+                "产物 {:?} 的区间请求在 {part_len}/{expected} 处被拒绝",
                 item.file.path
             )));
         }
@@ -785,7 +752,7 @@ fn download_artifact_file(
         };
         if chunk.bytes.len() as u64 > limit {
             return Err(AgentError::Provider(format!(
-                "artifact {:?} returned {} bytes, only {limit} allowed",
+                "产物 {:?} 返回了 {} 字节，只允许 {limit} 字节",
                 item.file.path,
                 chunk.bytes.len()
             )));
@@ -796,29 +763,23 @@ fn download_artifact_file(
             options.truncate(true);
         } else if chunk.start != part_len {
             return Err(AgentError::Provider(format!(
-                "artifact {:?} resumed at {}, expected {part_len}",
+                "产物 {:?} 从 {} 续传，期望 {part_len}",
                 item.file.path, chunk.start
             )));
         } else {
             options.append(true);
         }
         let mut part = options.open(&item.part).map_err(|error| {
-            AgentError::Provider(format!(
-                "open artifact part {}: {error}",
-                item.part.display()
-            ))
+            AgentError::Provider(format!("打开产物分片 {}：{error}", item.part.display()))
         })?;
         use std::io::Write;
         part.write_all(&chunk.bytes).map_err(|error| {
-            AgentError::Provider(format!(
-                "write artifact part {}: {error}",
-                item.part.display()
-            ))
+            AgentError::Provider(format!("写入产物分片 {}：{error}", item.part.display()))
         })?;
         downloaded = downloaded.saturating_add(chunk.bytes.len() as u64);
         if chunk.bytes.is_empty() {
             return Err(AgentError::Provider(format!(
-                "artifact {:?} returned no bytes at {part_len}/{expected}",
+                "产物 {:?} 在 {part_len}/{expected} 处没有返回任何字节",
                 item.file.path
             )));
         }
@@ -829,7 +790,7 @@ fn download_artifact_file(
         .unwrap_or(0);
     if part_len != expected {
         return Err(AgentError::Provider(format!(
-            "artifact {:?} incomplete after resume: {part_len}/{expected}",
+            "产物 {:?} 续传后仍不完整：{part_len}/{expected}",
             item.file.path
         )));
     }
@@ -837,31 +798,25 @@ fn download_artifact_file(
         && !metadata.is_file()
     {
         return Err(AgentError::Provider(format!(
-            "artifact destination is not a regular file: {}",
+            "产物目标不是普通文件：{}",
             item.destination.display()
         )));
     }
     if std::fs::symlink_metadata(&item.destination).is_ok() {
         std::fs::remove_file(&item.destination).map_err(|error| {
-            AgentError::Provider(format!(
-                "replace artifact {}: {error}",
-                item.destination.display()
-            ))
+            AgentError::Provider(format!("替换产物 {}：{error}", item.destination.display()))
         })?;
     }
     std::fs::rename(&item.part, &item.destination).map_err(|error| {
-        AgentError::Provider(format!(
-            "commit artifact {}: {error}",
-            item.destination.display()
-        ))
+        AgentError::Provider(format!("提交产物 {}：{error}", item.destination.display()))
     })?;
     let parent = item
         .destination
         .parent()
-        .ok_or_else(|| AgentError::Provider("artifact destination has no parent".into()))?;
+        .ok_or_else(|| AgentError::Provider("产物目标没有父目录".into()))?;
     if !parent.starts_with(target_root) {
         return Err(AgentError::Provider(format!(
-            "artifact path escapes output directory: {}",
+            "产物路径逃出了输出目录：{}",
             item.destination.display()
         )));
     }
@@ -884,7 +839,7 @@ fn fetch_remote_agent_artifact_from(
 ) -> Result<ArtifactChunk, AgentError> {
     validate_artifact_agent_id(agent_id)?;
     if path.is_empty() {
-        return Err(AgentError::Provider("artifact path is empty".into()));
+        return Err(AgentError::Provider("产物路径为空".into()));
     }
     let encoded = percent_encode(path);
     let url_path = format!("/agents/{agent_id}/file?path={encoded}");
@@ -912,13 +867,11 @@ fn fetch_remote_agent_artifact_from(
         }
         Err(ureq::Error::Status(code, _)) => {
             return Err(AgentError::Provider(format!(
-                "remote artifact endpoint rejected with HTTP {code}"
+                "远端产物端点拒绝请求，HTTP {code}"
             )));
         }
         Err(ureq::Error::Transport(error)) => {
-            return Err(AgentError::Provider(format!(
-                "remote artifact endpoint unreachable: {error}"
-            )));
+            return Err(AgentError::Provider(format!("远端产物端点不可达：{error}")));
         }
     };
     let status = response.status();
@@ -934,19 +887,17 @@ fn fetch_remote_agent_artifact_from(
     }
     if status != 200 && status != 206 {
         return Err(AgentError::Provider(format!(
-            "remote artifact endpoint returned HTTP {status}"
+            "远端产物端点返回 HTTP {status}"
         )));
     }
     let (start, total, expected_len) = if status == 206 {
         let (range_start, range_end, total) = response
             .header("Content-Range")
             .and_then(parse_content_range)
-            .ok_or_else(|| {
-                AgentError::Provider("artifact 206 response has no valid Content-Range".into())
-            })?;
+            .ok_or_else(|| AgentError::Provider("产物 206 响应没有合法的 Content-Range".into()))?;
         if range_start != start || range_end < range_start {
             return Err(AgentError::Provider(format!(
-                "artifact 206 response range {range_start}-{range_end} does not match {start}-"
+                "产物 206 响应的区间 {range_start}-{range_end} 与 {start}- 不匹配"
             )));
         }
         (
@@ -962,17 +913,17 @@ fn fetch_remote_agent_artifact_from(
     reader
         .take(MAX_REMOTE_ARTIFACT_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| AgentError::Provider(format!("read remote artifact: {error}")))?;
+        .map_err(|error| AgentError::Provider(format!("读取远端产物：{error}")))?;
     if bytes.len() as u64 > MAX_REMOTE_ARTIFACT_BYTES {
         return Err(AgentError::Provider(format!(
-            "remote artifact exceeds {MAX_REMOTE_ARTIFACT_BYTES} bytes"
+            "远端产物超过 {MAX_REMOTE_ARTIFACT_BYTES} 字节"
         )));
     }
     if let Some(expected_len) = expected_len
         && bytes.len() as u64 != expected_len
     {
         return Err(AgentError::Provider(format!(
-            "artifact range body has {} bytes, Content-Range declares {expected_len}",
+            "产物区间响应体有 {} 字节，Content-Range 声明为 {expected_len}",
             bytes.len()
         )));
     }
@@ -1037,12 +988,12 @@ fn fetch_remote_artifact_json_optional<T: DeserializeOwned>(
         Err(ureq::Error::Status(404, _)) => return Ok(None),
         Err(ureq::Error::Status(code, _)) => {
             return Err(AgentError::Provider(format!(
-                "remote workspace endpoint rejected with HTTP {code}"
+                "远端工作区端点拒绝请求，HTTP {code}"
             )));
         }
         Err(ureq::Error::Transport(error)) => {
             return Err(AgentError::Provider(format!(
-                "remote workspace endpoint unreachable: {error}"
+                "远端工作区端点不可达：{error}"
             )));
         }
     };
@@ -1051,22 +1002,22 @@ fn fetch_remote_artifact_json_optional<T: DeserializeOwned>(
     }
     if !(200..300).contains(&response.status()) {
         return Err(AgentError::Provider(format!(
-            "remote workspace endpoint returned HTTP {}",
+            "远端工作区端点返回 HTTP {}",
             response.status()
         )));
     }
     let text = response
         .into_string()
-        .map_err(|error| AgentError::Provider(format!("read remote workspace: {error}")))?;
+        .map_err(|error| AgentError::Provider(format!("读取远端工作区：{error}")))?;
     serde_json::from_str(&text)
         .map(Some)
-        .map_err(|error| AgentError::Provider(format!("parse remote workspace: {error}")))
+        .map_err(|error| AgentError::Provider(format!("解析远端工作区：{error}")))
 }
 
 fn validate_artifact_agent_id(agent_id: &str) -> Result<(), AgentError> {
     AgentId::parse_hex(agent_id)
         .map(|_| ())
-        .map_err(|error| AgentError::Provider(format!("invalid agent id {agent_id}: {error}")))
+        .map_err(|error| AgentError::Provider(format!("非法的 agent id {agent_id}：{error}")))
 }
 
 fn agent_base_url(url: &str, path: &str) -> String {
@@ -1157,24 +1108,24 @@ fn sync_machine(
     seen: &BTreeSet<String>,
 ) -> Result<(Vec<GlobalAgentRecord>, RemoteAgentQuota), String> {
     let raw = fetch_all_agent_records(&machine.endpoint)
-        .map_err(|error| format!("read agent page: {error}"))?;
+        .map_err(|error| format!("读取 agent 分页：{error}"))?;
     let quota = fetch_remote_agent_quota(&machine.endpoint)
-        .map_err(|error| format!("read agent quota: {error}"))?;
+        .map_err(|error| format!("读取 agent 配额：{error}"))?;
     let mut local_seen = BTreeSet::new();
     let mut records = Vec::with_capacity(raw.len());
     for record in raw {
         let agent_id = AgentId::parse_hex(&record.agent_id)
-            .map_err(|error| format!("invalid agent id {}: {error}", record.agent_id))?;
+            .map_err(|error| format!("非法的 agent id {}：{error}", record.agent_id))?;
         if agent_id.machine_id() != machine.machine_id
             || agent_id.kernel_epoch() != machine.kernel_epoch
         {
             return Err(format!(
-                "agent {} does not belong to m{:04} epoch {}",
+                "agent {} 不属于 m{:04} 的第 {} 代",
                 record.agent_id, machine.machine_id, machine.kernel_epoch
             ));
         }
         if seen.contains(&record.agent_id) || !local_seen.insert(record.agent_id.clone()) {
-            return Err(format!("duplicate agent id {}", record.agent_id));
+            return Err(format!("agent id {} 重复", record.agent_id));
         }
         records.push(GlobalAgentRecord {
             machine_id: machine.machine_id,
@@ -1309,7 +1260,7 @@ mod tests {
         ] {
             assert!(
                 safe_artifact_relative_path(value).is_none(),
-                "unsafe path accepted: {value:?}"
+                "接受了不安全的路径：{value:?}"
             );
         }
     }
@@ -1352,7 +1303,7 @@ mod tests {
                     assert_eq!(index, 1);
                     assert!(
                         request.to_ascii_lowercase().contains("range: bytes=6-"),
-                        "missing range header: {request}"
+                        "缺少 Range 头：{request}"
                     );
                     write_mock_response(
                         &mut stream,

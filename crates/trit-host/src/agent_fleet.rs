@@ -76,31 +76,29 @@ pub struct MachinePlan {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum AgentFleetError {
-    #[error("machine list is empty")]
+    #[error("机器列表为空")]
     EmptyMachines,
-    #[error("duplicate machine id {machine_id}")]
+    #[error("机器号 {machine_id} 重复")]
     DuplicateMachine { machine_id: u16 },
-    #[error("machine {machine_id} has zero max_agents")]
+    #[error("机器 {machine_id} 的 max_agents 为 0")]
     ZeroCapacity { machine_id: u16 },
-    #[error("machine {machine_id} endpoint is invalid: {reason}")]
+    #[error("机器 {machine_id} 的端点无效：{reason}")]
     InvalidEndpoint { machine_id: u16, reason: String },
-    #[error("requested {requested} agents, only {available} capacity available")]
+    #[error("请求 {requested} 个 agent，但只有 {available} 的可用容量")]
     NotEnoughCapacity { requested: usize, available: usize },
-    #[error("requested count must be positive")]
+    #[error("请求的数量必须为正数")]
     ZeroCount,
-    #[error("machine {machine_id} is unknown")]
+    #[error("机器 {machine_id} 未知")]
     UnknownMachine { machine_id: u16 },
-    #[error(
-        "machine {machine_id} already has {allocated} allocated agents, exceeding max_agents {max_agents}"
-    )]
+    #[error("机器 {machine_id} 已分配 {allocated} 个 agent，超过 max_agents {max_agents}")]
     ExistingRecordsOverCapacity {
         machine_id: u16,
         allocated: usize,
         max_agents: usize,
     },
-    #[error("machine {machine_id} exhausted its 32-bit local sequence")]
+    #[error("机器 {machine_id} 的 32 位本地序号已用尽")]
     SequenceExhausted { machine_id: u16 },
-    #[error("release {count} exceeds allocated {allocated} on machine {machine_id}")]
+    #[error("机器 {machine_id} 上释放 {count} 个，超过已分配的 {allocated} 个")]
     ReleaseOverflow {
         machine_id: u16,
         count: usize,

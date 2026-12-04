@@ -27,7 +27,7 @@ use trit_reasonix::TurnSpec;
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("trit-host: {error}");
+        eprintln!("trit-host 报错：{error}");
         std::process::exit(2);
     }
 }
@@ -171,7 +171,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     if command != "run" {
         usage();
-        return Err(fail(format!("unknown command: {command}")));
+        return Err(fail(format!("未知命令：{command}")));
     }
 
     let mut task = None;
@@ -281,7 +281,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             "--max-steps" => {
                 max_steps = next(&mut args, "--max-steps")?
                     .parse()
-                    .map_err(|error| fail(format!("bad --max-steps: {error}")))?;
+                    .map_err(|error| fail(format!("--max-steps 取值无效：{error}")))?;
             }
             "--allow-write" => allow_write = true,
             "--allow-shell" => allow_shell = true,
@@ -325,7 +325,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             "--context-chars" => {
                 context.max_chars = next(&mut args, "--context-chars")?
                     .parse()
-                    .map_err(|error| fail(format!("bad --context-chars: {error}")))?;
+                    .map_err(|error| fail(format!("--context-chars 取值无效：{error}")))?;
             }
             "--context-output" => {
                 context.max_output_chars = next(&mut args, "--context-output")?
@@ -366,7 +366,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             "--context-read-max" => {
                 context_read_max = next(&mut args, "--context-read-max")?
                     .parse()
-                    .map_err(|error| fail(format!("bad --context-read-max: {error}")))?;
+                    .map_err(|error| fail(format!("--context-read-max 取值无效：{error}")))?;
             }
             "--cache-hit-threshold" => {
                 cache_hit_threshold = next(&mut args, "--cache-hit-threshold")?
@@ -441,7 +441,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 usage();
                 return Ok(());
             }
-            other => return Err(fail(format!("unknown argument: {other}"))),
+            other => return Err(fail(format!("未知参数：{other}"))),
         }
     }
 
@@ -477,7 +477,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 );
             } else {
                 eprintln!(
-                    "skill: {} ({} chars, from {})",
+                    "skill：{}（{} 个字符，来源 {}）",
                     skill.spec.name,
                     skill.spec.prompt.chars().count(),
                     skill.path.display()
@@ -799,7 +799,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             None
         }
-        other => return Err(fail(format!("unknown provider: {other}"))),
+        other => return Err(fail(format!("未知 provider：{other}"))),
     };
     let wire_events = if provider == "reasonix-wire" {
         let path = wire
@@ -1121,7 +1121,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             std::fs::write(path, text.as_bytes())
                 .map_err(|error| fail(format!("write cache ledger {}: {error}", path.display())))?;
         }
-        eprintln!("cache ledger: {text}");
+        eprintln!("缓存账本：{text}");
     }
     let mut stdout = std::io::stdout().lock();
     let rendered = if output_format == "json" {
@@ -1285,7 +1285,7 @@ fn parse_low_hit_policy(value: &str) -> Result<LowHitPolicy, Box<dyn Error>> {
     match value {
         "keep" => Ok(LowHitPolicy::Keep),
         "demote" => Ok(LowHitPolicy::DemotePrefix),
-        other => Err(fail(format!("bad --cache-low-hit-policy: {other}"))),
+        other => Err(fail(format!("--cache-low-hit-policy 取值无效：{other}"))),
     }
 }
 
@@ -1309,11 +1309,11 @@ fn next(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, B
 fn parse_task_model_arg(raw: String, flag: &str) -> Result<(String, String), Box<dyn Error>> {
     let (task, value) = raw
         .split_once('=')
-        .ok_or_else(|| fail(format!("{flag} must be <task-id>=<value>")))?;
+        .ok_or_else(|| fail(format!("{flag} 必须是 <task-id>=<value>")))?;
     let task = task.trim();
     let value = value.trim();
     if task.is_empty() || value.is_empty() {
-        return Err(fail(format!("{flag} must be <task-id>=<value>")));
+        return Err(fail(format!("{flag} 必须是 <task-id>=<value>")));
     }
     Ok((task.to_owned(), value.to_owned()))
 }
@@ -1950,7 +1950,7 @@ fn run_session_status(mut args: impl Iterator<Item = String>) -> Result<(), Box<
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--session" => session = Some(PathBuf::from(next(&mut args, "--session")?)),
-            other => return Err(fail(format!("unknown session-status argument: {other}"))),
+            other => return Err(fail(format!("session-status 未知参数：{other}"))),
         }
     }
     let session = session.ok_or_else(|| fail("--session is required"))?;
@@ -1978,9 +1978,9 @@ fn run_session_status(mut args: impl Iterator<Item = String>) -> Result<(), Box<
     Ok(())
 }
 
-/// `session-fleet-run --root <dir> [--workers N] [--workspace <dir>] [--max-steps N] [--apply]`：
+/// 用法：`session-fleet-run --root <dir> [--workers N] [--workspace <dir>] [--max-steps N] [--apply]`：
 /// dry-run 只打印计划；`--apply` 用环境里的 OpenAI 兼容 provider 执行。
-/// `session-fleet-remote --root <dir> --nodes <node-table.json> [...]`：
+/// 用法：`session-fleet-remote --root <dir> --nodes <node-table.json> [...]`：
 /// 把 session-fleet 任务图按节点表跨机派发；默认 dry-run。
 fn run_session_fleet_remote(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -2028,9 +2028,7 @@ fn run_session_fleet_remote(mut args: impl Iterator<Item = String>) -> Result<()
             "--apply" => apply = true,
             "--compact" => compact = true,
             other => {
-                return Err(fail(format!(
-                    "unknown session-fleet-remote argument: {other}"
-                )));
+                return Err(fail(format!("session-fleet-remote 未知参数：{other}")));
             }
         }
     }
@@ -2367,7 +2365,7 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
     Ok(())
 }
 
-/// `session-fleet --root <dir> [--workers N] [--compact]`：
+/// 用法：`session-fleet --root <dir> [--workers N] [--compact]`：
 /// 生成 resume 项的分层任务图；只读，不启动模型。
 fn run_session_fleet(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -2410,7 +2408,7 @@ fn run_session_fleet(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
     Ok(())
 }
 
-/// `session-callback-verify --root <dir> [--compact]`：
+/// 用法：`session-callback-verify --root <dir> [--compact]`：
 /// 只读对账 delegations.jsonl 与 child 当前状态。
 fn run_session_callback_verify(
     mut args: impl Iterator<Item = String>,
@@ -2443,7 +2441,7 @@ fn run_session_callback_verify(
     Ok(())
 }
 
-/// `session-run --session <resume.jsonl> [--workspace <dir>] [--apply] [-- <run args>]`：
+/// 用法：`session-run --session <resume.jsonl> [--workspace <dir>] [--apply] [-- <run args>]`：
 /// 默认只打印将执行的 `run` 命令；`--apply` 才启动新进程。
 fn run_session_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut session: Option<PathBuf> = None;
@@ -2494,12 +2492,12 @@ fn run_session_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
         .status()
         .map_err(|error| fail(error.to_string()))?;
     if !status.success() {
-        return Err(fail(format!("run exited with {status}")));
+        return Err(fail(format!("run 以 {status} 退出")));
     }
     Ok(())
 }
 
-/// `session-auto --root <dir> [--max-items N] [--apply] [--compact]`：
+/// 用法：`session-auto --root <dir> [--max-items N] [--apply] [--compact]`：
 /// 扫描 + 分配 + 只自动派发 Resume 项；默认 dry-run。
 /// `session-advance --root <dir> [...]`：一条命令推进多会话；默认 dry-run。
 fn run_session_advance(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
@@ -2699,7 +2697,7 @@ fn run_session_auto(mut args: impl Iterator<Item = String>) -> Result<(), Box<dy
     Ok(())
 }
 
-/// `session-callback --root <dir> [--apply] [--compact]`：
+/// 用法：`session-callback --root <dir> [--apply] [--compact]`：
 /// 默认 dry-run；`--apply` 才把 parent/child 结果追加到 delegations.jsonl。
 fn run_session_callback(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -2729,7 +2727,7 @@ fn run_session_callback(mut args: impl Iterator<Item = String>) -> Result<(), Bo
     Ok(())
 }
 
-/// `session-dispatch --root <dir> [--apply] [--compact]`：
+/// 用法：`session-dispatch --root <dir> [--apply] [--compact]`：
 /// 默认 dry-run；`--apply` 才为新会话写 TurnStarted，且拒绝覆盖已有目标。
 fn run_session_dispatch(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -2847,7 +2845,7 @@ fn run_session_scan(mut args: impl Iterator<Item = String>) -> Result<(), Box<dy
     Ok(())
 }
 
-/// `session-index --session <jsonl> --db <path> [--rebuild|--verify]`：
+/// 用法：`session-index --session <jsonl> --db <path> [--rebuild|--verify]`：
 /// 维护会话日志的 SQLite 投影。JSONL 是权威，投影可随时删掉重建。
 fn run_session_index(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut session = None;
@@ -2860,11 +2858,11 @@ fn run_session_index(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
             "--db" => db = Some(PathBuf::from(next(&mut args, "--db")?)),
             "--rebuild" => rebuild = true,
             "--verify" => verify = true,
-            other => return Err(fail(format!("unknown session-index argument: {other}"))),
+            other => return Err(fail(format!("session-index 未知参数：{other}"))),
         }
     }
     let session = session.ok_or_else(|| fail("session-index requires --session"))?;
-    let db = db.ok_or_else(|| fail("session-index requires --db"))?;
+    let db = db.ok_or_else(|| fail("session-index 需要 --db"))?;
     if rebuild && verify {
         return Err(fail("--rebuild and --verify are mutually exclusive"));
     }
@@ -2907,7 +2905,7 @@ fn run_session_index(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
     Ok(())
 }
 
-/// `session-archive --root <dir> [--root ...] [--archive <dir>] [--keep-days N]
+/// 用法：`session-archive --root <dir> [--root ...] [--archive <dir>] [--keep-days N]
 /// [--cache <path>] [--apply] [--compact]`：
 /// 汇总会话；给了 `--archive` 时列出冷数据候选，`--apply` 才真正搬移。
 fn run_session_archive(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
@@ -2972,7 +2970,7 @@ fn run_health(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
                 println!("health: trit-host health [--provider <protocol>] [--json]");
                 return Ok(());
             }
-            other => return Err(fail(format!("unknown health argument: {other}"))),
+            other => return Err(fail(format!("health 未知参数：{other}"))),
         }
     }
     let provider = trit_host::OpenAiProvider::new(trit_host::OpenAiConfig::from_env_for(protocol)?);
@@ -3115,7 +3113,7 @@ fn run_models(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
     Ok(())
 }
 
-/// `tools [--mcp-config <json>] [--compact]`：
+/// 用法：`tools [--mcp-config <json>] [--compact]`：
 /// 列出内置工具；给了 MCP 配置时启动服务器并列出外部工具。
 fn run_tools(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut mcp_config: Option<PathBuf> = None;
@@ -3169,7 +3167,7 @@ fn run_tools(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
     Ok(())
 }
 
-/// `settings [--root <dir>] [--get KEY] [--set KEY=VALUE] [--compact]`：
+/// 用法：`settings [--root <dir>] [--get KEY] [--set KEY=VALUE] [--compact]`：
 /// 读写 `<root>/.agent/settings.json`；键与 `docs/FRONTEND-CONTRACT.md` 第 10 节一致。
 fn run_settings(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut root = PathBuf::from(".");
@@ -3182,14 +3180,14 @@ fn run_settings(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Er
             "--get" => get = Some(next(&mut args, "--get")?),
             "--set" => set = Some(next(&mut args, "--set")?),
             "--compact" => compact = true,
-            other => return Err(fail(format!("unknown settings argument: {other}"))),
+            other => return Err(fail(format!("settings 未知参数：{other}"))),
         }
     }
     let mut settings = trit_host::settings::load(&root)?;
     if let Some(pair) = set {
         let (key, value) = pair
             .split_once('=')
-            .ok_or_else(|| fail("--set requires KEY=VALUE"))?;
+            .ok_or_else(|| fail("--set 需要 KEY=VALUE"))?;
         trit_host::settings::set(&mut settings, key, value).map_err(fail)?;
         trit_host::settings::save(&root, &settings)?;
     }
@@ -3206,7 +3204,7 @@ fn run_settings(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Er
     Ok(())
 }
 
-/// `diagnostics --workspace <dir> [--session <jsonl>] [--db <path>]`：
+/// 用法：`diagnostics --workspace <dir> [--session <jsonl>] [--db <path>]`：
 /// 只读静态诊断。默认不启动 MCP / gateway / 子进程，也不创建目录或账本；
 /// 显式传 `--live-mcp <program>` 才拉起一个 stdio MCP server 做启动探测。
 fn run_diagnostics(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
@@ -3231,7 +3229,7 @@ fn run_diagnostics(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
             "--live-wait-ms" => {
                 live_wait_ms = next(&mut args, "--live-wait-ms")?
                     .parse()
-                    .map_err(|error| fail(format!("bad --live-wait-ms: {error}")))?;
+                    .map_err(|error| fail(format!("--live-wait-ms 取值无效：{error}")))?;
             }
             "--live-max-stderr" => {
                 live_max_stderr = next(&mut args, "--live-max-stderr")?
@@ -3361,7 +3359,7 @@ fn rollback_in_doubt(
         .map_err(|error| fail(error.to_string()))
 }
 
-/// `skills --dir <path> [--max-depth N] [--max-prompt-chars N] [--json] [--match <text>] [--strict]`：
+/// 用法：`skills --dir <path> [--max-depth N] [--max-prompt-chars N] [--json] [--match <text>] [--strict]`：
 /// 扫描目录树里的 `SKILL.md`，输出技能清单与 shadowed / disabled / 解析失败诊断。
 /// 本命令只读，不授予工具、不执行技能。
 fn run_skills(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
@@ -3376,7 +3374,7 @@ fn run_skills(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
             "--max-depth" => {
                 options.max_depth = next(&mut args, "--max-depth")?
                     .parse()
-                    .map_err(|error| fail(format!("bad --max-depth: {error}")))?;
+                    .map_err(|error| fail(format!("--max-depth 取值无效：{error}")))?;
             }
             "--max-prompt-chars" => {
                 options.max_prompt_chars = next(&mut args, "--max-prompt-chars")?
@@ -3472,7 +3470,7 @@ fn run_skills(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
         }
         if let Some(text) = &match_text {
             if matches.is_empty() {
-                println!("match {text:?}: none");
+                println!("匹配 {text:?}：无");
             } else {
                 println!("match {text:?}: {}", matches.join(", "));
             }
@@ -3513,7 +3511,7 @@ fn run_skills(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
     Ok(())
 }
 
-/// `serve --workspace <dir> [--bind <addr>] [--token <t>] [--origin <url>]...
+/// 用法：`serve --workspace <dir> [--bind <addr>] [--token <t>] [--origin <url>]...
 /// [--libraries <json>] [--no-store] [--max-connections N] [--chat-limit N]
 /// [--machines <json>] [--agent-cache-ms N] [--once]`：
 /// 起会话库 HTTP/SSE 服务；默认落盘 `<workspace>/.agent/session-library`。
@@ -3543,28 +3541,28 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
                 max_connections = Some(
                     next(&mut args, "--max-connections")?
                         .parse()
-                        .map_err(|error| fail(format!("bad --max-connections: {error}")))?,
+                        .map_err(|error| fail(format!("--max-connections 取值无效：{error}")))?,
                 );
             }
             "--chat-limit" => {
                 chat_limit = Some(
                     next(&mut args, "--chat-limit")?
                         .parse()
-                        .map_err(|error| fail(format!("bad --chat-limit: {error}")))?,
+                        .map_err(|error| fail(format!("--chat-limit 取值无效：{error}")))?,
                 );
             }
             "--machines" => machines_path = Some(PathBuf::from(next(&mut args, "--machines")?)),
             "--agent-cache-ms" => {
                 agent_cache_ms = Some(next(&mut args, "--agent-cache-ms")?.parse()?)
             }
-            other => return Err(fail(format!("unknown serve argument: {other}"))),
+            other => return Err(fail(format!("serve 未知参数：{other}"))),
         }
     }
 
     let bind: std::net::SocketAddr = bind
         .unwrap_or_else(|| "127.0.0.1:8787".to_owned())
         .parse()
-        .map_err(|error| fail(format!("bad --bind: {error}")))?;
+        .map_err(|error| fail(format!("--bind 取值无效：{error}")))?;
 
     let mut libraries = Vec::new();
     if let Some(path) = libraries_path {
@@ -3589,7 +3587,7 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
             let machines: Vec<trit_host::RemoteMachine> = serde_json::from_str(&text)
                 .map_err(|error| fail(format!("parse {}: {error}", path.display())))?;
             trit_host::MachineDirectory::new(machines.clone())
-                .map_err(|error| fail(format!("serve --machines: {error}")))?;
+                .map_err(|error| fail(format!("serve --machines 失败：{error}")))?;
             Some(machines)
         }
         None => None,
@@ -3606,7 +3604,7 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
     };
     let hub = Arc::new(Mutex::new(trit_host::SessionLibraryHub::new()));
     let mut server = trit_host::SessionApiServer::bind(config, hub, resolver)
-        .map_err(|error| fail(format!("bind {bind}: {error}")))?;
+        .map_err(|error| fail(format!("监听 {bind}：{error}")))?;
     if let Some(limit) = max_connections {
         server = server.with_max_connections(limit);
     }
@@ -3644,13 +3642,13 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
         if auth_enabled { "bearer" } else { "none" }
     );
     println!(
-        "routes: /api/session (POST), /api/session/{{id}}, /api/chat, /v1/turn, /v1/events, /v1/session/status, /api/agents"
+        "路由：/api/session (POST)、/api/session/{{id}}、/api/chat、/v1/turn、/v1/events、/v1/session/status、/api/agents"
     );
 
     if once {
         server
             .serve_once()
-            .map_err(|error| fail(format!("serve once: {error}")))?;
+            .map_err(|error| fail(format!("serve once 失败：{error}")))?;
     } else {
         server
             .serve_forever()
@@ -3674,7 +3672,7 @@ fn load_hook_registry(file: &Path) -> Result<trit_host::HookRegistry, Box<dyn Er
     Ok(registry)
 }
 
-/// `hooks --file <path> --event <event> [--tool <name>] [--json]`：
+/// 用法：`hooks --file <path> --event <event> [--tool <name>] [--json]`：
 /// 从 JSON 数组加载 [`trit_host::HookSpec`]，注册并求值一次；deny 退出码 1。
 fn run_hooks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut file: Option<PathBuf> = None;
@@ -3692,11 +3690,11 @@ fn run_hooks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
             }
             "--tool" => tool = Some(next(&mut args, "--tool")?),
             "--json" => json = true,
-            other => return Err(fail(format!("unknown hooks argument: {other}"))),
+            other => return Err(fail(format!("hooks 未知参数：{other}"))),
         }
     }
-    let file = file.ok_or_else(|| fail("hooks requires --file <path>".to_owned()))?;
-    let event = event.ok_or_else(|| fail("hooks requires --event <event>".to_owned()))?;
+    let file = file.ok_or_else(|| fail("hooks 需要 --file <path>".to_owned()))?;
+    let event = event.ok_or_else(|| fail("hooks 需要 --event <event>".to_owned()))?;
 
     let registry = load_hook_registry(&file)?;
 
@@ -3721,7 +3719,7 @@ fn run_hooks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
     } else {
         println!("file: {}", file.display());
         match &tool {
-            Some(tool) => println!("event: {} tool={tool}", event.as_str()),
+            Some(tool) => println!("事件：{} tool={tool}", event.as_str()),
             None => println!("event: {}", event.as_str()),
         }
         println!("matched: {}", execution.matched.len());
@@ -3743,7 +3741,7 @@ fn run_hooks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
     Ok(())
 }
 
-/// `memory --workspace <dir> [--file <path>] [--json] <add|update|remove|list|search|archive>`：
+/// 用法：`memory --workspace <dir> [--file <path>] [--json] <add|update|remove|list|search|archive>`：
 /// 读写 `.agent/memory/memory.json`；写命令原子替换主文件，更新/删除的旧值追加到
 /// `memory.archive.jsonl`。`list` / `search` / `archive` 只读，不创建目录。
 fn run_memory(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
@@ -3780,7 +3778,7 @@ fn run_memory(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
             "--limit" => {
                 limit = next(&mut args, "--limit")?
                     .parse()
-                    .map_err(|error| fail(format!("bad --limit: {error}")))?;
+                    .map_err(|error| fail(format!("--limit 取值无效：{error}")))?;
             }
             "--allow-secret" => allow_secret = true,
             other if !other.starts_with("--") => {
@@ -3789,7 +3787,7 @@ fn run_memory(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
                 }
                 subcommand = Some(other.to_owned());
             }
-            other => return Err(fail(format!("unknown memory argument: {other}"))),
+            other => return Err(fail(format!("memory 未知参数：{other}"))),
         }
     }
 
@@ -3798,8 +3796,8 @@ fn run_memory(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
 
     match sub.as_str() {
         "add" | "update" | "put" => {
-            let id = id.ok_or_else(|| fail("memory add requires --id".to_owned()))?;
-            let text = text.ok_or_else(|| fail("memory add requires --text".to_owned()))?;
+            let id = id.ok_or_else(|| fail("memory add 需要 --id".to_owned()))?;
+            let text = text.ok_or_else(|| fail("memory add 需要 --text".to_owned()))?;
             let mut file =
                 trit_host::MemoryFile::load(&path).map_err(|error| fail(error.to_string()))?;
             if sub == "add" && file.get(&id).is_some() {
@@ -4044,7 +4042,7 @@ fn run_journal_status(mut args: impl Iterator<Item = String>) -> Result<(), Box<
     Ok(())
 }
 
-/// `rewind-status --checkpoint-dir <dir> [--recover --workspace <root>]`：
+/// 用法：`rewind-status --checkpoint-dir <dir> [--recover --workspace <root>]`：
 /// 默认只读检查回退 journal；加 `--recover` 则按 pre-rewind 备份恢复半写工作区，
 /// 恢复后仍有未闭合操作时退出 1。
 fn run_rewind_status(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
@@ -4155,7 +4153,7 @@ fn run_rewind(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
                 turn = Some(
                     next(&mut args, "--turn")?
                         .parse()
-                        .map_err(|error| fail(format!("bad --turn: {error}")))?,
+                        .map_err(|error| fail(format!("--turn 取值无效：{error}")))?,
                 );
             }
             "--scope" => scope = next(&mut args, "--scope")?,
@@ -4164,14 +4162,14 @@ fn run_rewind(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
                 usage();
                 return Ok(());
             }
-            other => return Err(fail(format!("unknown argument: {other}"))),
+            other => return Err(fail(format!("未知参数：{other}"))),
         }
     }
     let scope = match scope.as_str() {
         "code" => RewindScope::Code,
         "conversation" => RewindScope::Conversation,
         "both" => RewindScope::Both,
-        other => return Err(fail(format!("bad --scope: {other}"))),
+        other => return Err(fail(format!("--scope 取值无效：{other}"))),
     };
     let session = session.ok_or_else(|| fail("rewind requires --session"))?;
     let checkpoint_dir = checkpoint_dir.ok_or_else(|| fail("rewind requires --checkpoint-dir"))?;
@@ -4221,13 +4219,13 @@ fn run_subagent_echo(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
             "--sleep-ms" => sleep_ms = next(&mut args, "--sleep-ms")?.parse()?,
             "--task" => task_override = Some(next(&mut args, "--task")?),
             "--output-bytes" => output_bytes = next(&mut args, "--output-bytes")?.parse()?,
-            other => return Err(fail(format!("unknown subagent-echo argument: {other}"))),
+            other => return Err(fail(format!("subagent-echo 未知参数：{other}"))),
         }
     }
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input)?;
-    let request: trit_orch::SubagentRequest = trit_orch::decode_frame(&mut input)?
-        .ok_or_else(|| fail("subagent-echo: no request frame"))?;
+    let request: trit_orch::SubagentRequest =
+        trit_orch::decode_frame(&mut input)?.ok_or_else(|| fail("subagent-echo：没有请求帧"))?;
     if output_bytes > 0 {
         let mut output = std::io::stdout().lock();
         let chunk = [b'x'; 1024];
@@ -4268,7 +4266,7 @@ fn run_subagent_echo(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
     Ok(())
 }
 
-/// `remote-echo [--bind <addr>] [--token <t>] [--once] [--fail] [--silent] [--sleep-ms N]`
+/// 用法：`remote-echo [--bind <addr>] [--token <t>] [--once] [--fail] [--silent] [--sleep-ms N]`
 /// `[--request-timeout-ms N] [--request-read-timeout-ms N] [--max-connections N] [--max-agents N] [--agent-state <path>] [--terminal-retention N] [--max-cache-bytes N]`
 /// `[--cache-ttl-ms N]`（0 关闭按时间淘汰）
 /// `[--ledger <url>] [--ledger-token <t>]`
@@ -4328,7 +4326,7 @@ fn run_remote_echo(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
             "--ledger-renew-ms" => {
                 ledger_renew_ms = Some(next(&mut args, "--ledger-renew-ms")?.parse()?)
             }
-            other => return Err(fail(format!("unknown remote-echo argument: {other}"))),
+            other => return Err(fail(format!("remote-echo 未知参数：{other}"))),
         }
     }
     if let Some(url) = ledger_url {
@@ -4338,11 +4336,11 @@ fn run_remote_echo(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
             timeout_secs: ledger_timeout_secs,
         });
     } else if ledger_token.is_some() {
-        return Err(fail("--ledger-token requires --ledger <url>"));
+        return Err(fail("--ledger-token 需要 --ledger <url>"));
     }
     if let Some(ms) = ledger_renew_ms {
         if config.ledger.is_none() {
-            return Err(fail("--ledger-renew-ms requires --ledger <url>"));
+            return Err(fail("--ledger-renew-ms 需要 --ledger <url>"));
         }
         config.ledger_renew_interval = std::time::Duration::from_millis(ms);
     }
@@ -4419,7 +4417,7 @@ fn run_remote_plan_cli(mut args: impl Iterator<Item = String>) -> Result<(), Box
             "--health-max-age-ms" => {
                 health_max_age_ms = Some(next(&mut args, "--health-max-age-ms")?.parse()?)
             }
-            other => return Err(fail(format!("unknown remote-plan argument: {other}"))),
+            other => return Err(fail(format!("remote-plan 未知参数：{other}"))),
         }
     }
     if probe && health_path.is_none() {
@@ -4474,10 +4472,10 @@ fn run_remote_plan_cli(mut args: impl Iterator<Item = String>) -> Result<(), Box
             .map_err(|error| fail(format!("read remote plan input {path}: {error}")))?,
     };
     let input: RemotePlanInput = serde_json::from_str(&text)
-        .map_err(|error| fail(format!("parse remote plan input: {error}")))?;
+        .map_err(|error| fail(format!("解析远端 plan 输入：{error}")))?;
 
     let plan = trit_orch::Plan::new(input.revision, input.tasks)
-        .map_err(|error| fail(format!("invalid plan: {error}")))?;
+        .map_err(|error| fail(format!("plan 无效：{error}")))?;
     let mut config = trit_host::RemotePlanConfig::new(input.workers)
         .with_failure_threshold(input.failure_threshold)
         .with_retry_limit(input.retry_limit);
@@ -4562,7 +4560,7 @@ fn run_remote_plan_cli(mut args: impl Iterator<Item = String>) -> Result<(), Box
 /// `remote-health` 单轮默认并行探测 4 个节点；`--probe-concurrency 1` 恢复串行。
 const DEFAULT_HEALTH_PROBE_CONCURRENCY: usize = 4;
 
-/// `remote-health --nodes <path> --health <path> [--interval-ms N] [--once]
+/// 用法：`remote-health --nodes <path> --health <path> [--interval-ms N] [--once]
 /// [--probe-concurrency N] [--probe-all]`：
 /// 独立健康守护。每轮重读节点表，默认只探已隔离节点，成功即写回健康文件；
 /// `--probe-all` 连健康节点一起探，成功刷新时间戳、失败就地隔离。
@@ -4583,7 +4581,7 @@ fn run_remote_health(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
             "--interval-ms" => {
                 interval_ms = next(&mut args, "--interval-ms")?.parse()?;
                 if interval_ms == 0 {
-                    return Err(fail("--interval-ms must be greater than zero"));
+                    return Err(fail("--interval-ms 必须大于 0"));
                 }
             }
             "--probe-concurrency" => {
@@ -4591,7 +4589,7 @@ fn run_remote_health(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
             }
             "--once" => once = true,
             "--probe-all" => scope = trit_host::RemoteHealthScope::All,
-            other => return Err(fail(format!("unknown remote-health argument: {other}"))),
+            other => return Err(fail(format!("remote-health 未知参数：{other}"))),
         }
     }
     if probe_concurrency == 0 {
@@ -4709,7 +4707,7 @@ fn remote_request_for(task: &trit_orch::TaskSpec) -> trit_orch::SubagentRequest 
     trit_orch::SubagentRequest::new(task, capsule, profile)
 }
 
-/// `remote-ledger [--bind <addr>] [--token <t>] [--pending-ttl-ms N] [--max-entries N]`
+/// 用法：`remote-ledger [--bind <addr>] [--token <t>] [--pending-ttl-ms N] [--max-entries N]`
 /// `[--max-state-bytes N] [--state <path>] [--max-connections N] [--request-read-timeout-ms N]`
 /// `[--once]`：共享幂等账本服务端；
 /// 协议见 `trit_host::remote_ledger`。
@@ -4755,7 +4753,7 @@ fn run_remote_ledger(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
                 config = config.with_usd_budget(cny / trit_host::cost::usd_cny_rate());
             }
             "--once" => once = true,
-            other => return Err(fail(format!("unknown remote-ledger argument: {other}"))),
+            other => return Err(fail(format!("remote-ledger 未知参数：{other}"))),
         }
     }
     if let Some(ms) = request_read_timeout_ms {
@@ -4781,7 +4779,7 @@ fn run_remote_ledger(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
     Ok(())
 }
 
-/// `remote-exec [--bind <addr>] [--token <t>] (--workspace <dir> | --workspace-root <dir>)`
+/// 用法：`remote-exec [--bind <addr>] [--token <t>] (--workspace <dir> | --workspace-root <dir>)`
 /// `--script <proposals.json>` `[--max-steps N] [--exec-timeout-secs N]`
 /// `[--request-timeout-ms N] [--request-read-timeout-ms N] [--max-connections N] [--max-agents N] [--agent-state <path>] [--terminal-retention N] [--max-cache-bytes N]`
 /// `[--cache-ttl-ms N] [--once]`
@@ -4850,7 +4848,7 @@ fn run_remote_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
             "--ledger-renew-ms" => {
                 ledger_renew_ms = Some(next(&mut args, "--ledger-renew-ms")?.parse()?)
             }
-            other => return Err(fail(format!("unknown remote-exec argument: {other}"))),
+            other => return Err(fail(format!("remote-exec 未知参数：{other}"))),
         }
     }
     let (workspace, workspace_root) = match (workspace, workspace_root) {
@@ -4863,7 +4861,7 @@ fn run_remote_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
         }
         (None, None) => {
             return Err(fail(
-                "remote-exec requires --workspace <dir> or --workspace-root <dir>",
+                "remote-exec 需要 --workspace <dir> 或 --workspace-root <dir>",
             ));
         }
     };
@@ -4896,11 +4894,11 @@ fn run_remote_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
             timeout_secs: ledger_timeout_secs,
         });
     } else if ledger_token.is_some() {
-        return Err(fail("--ledger-token requires --ledger <url>"));
+        return Err(fail("--ledger-token 需要 --ledger <url>"));
     }
     if let Some(ms) = ledger_renew_ms {
         if config.ledger.is_none() {
-            return Err(fail("--ledger-renew-ms requires --ledger <url>"));
+            return Err(fail("--ledger-renew-ms 需要 --ledger <url>"));
         }
         config.ledger_renew_interval = std::time::Duration::from_millis(ms);
     }
@@ -4962,7 +4960,7 @@ fn restrict_catalog(catalog: Vec<ToolSpec>, names: &[String]) -> Vec<ToolSpec> {
         .collect()
 }
 
-/// `plan-exec --task <t> --workspace <dir> (--planner-script P --script E | --provider openai|anthropic|gemini [--protocol <name>]) [--skill <name> ...] [--skills-dir <dir>]`：
+/// 用法：`plan-exec --task <t> --workspace <dir> (--planner-script P --script E | --provider openai|anthropic|gemini [--protocol <name>]) [--skill <name> ...] [--skills-dir <dir>]`：
 ///
 /// 一键跑 planner → executor 两阶段。planner 只读产出 `PlanHandoff`；executor 的工具与
 /// `WriteClaim` 在计划校验通过后才按 `plan.profile.write_roots` 构造，计划和缓存都不跨阶段共享。
@@ -5008,12 +5006,12 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             "--max-plan-steps" => {
                 plan_max_steps = next(&mut args, "--max-plan-steps")?
                     .parse()
-                    .map_err(|error| fail(format!("bad --max-plan-steps: {error}")))?;
+                    .map_err(|error| fail(format!("--max-plan-steps 取值无效：{error}")))?;
             }
             "--max-exec-steps" => {
                 exec_max_steps = next(&mut args, "--max-exec-steps")?
                     .parse()
-                    .map_err(|error| fail(format!("bad --max-exec-steps: {error}")))?;
+                    .map_err(|error| fail(format!("--max-exec-steps 取值无效：{error}")))?;
             }
             "--capsule-budget" => {
                 capsule_budget = next(&mut args, "--capsule-budget")?
@@ -5033,10 +5031,10 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                 skills_dir = PathBuf::from(next(&mut args, "--skills-dir")?);
                 skills_dir_set = true;
             }
-            other => return Err(fail(format!("plan-exec: unknown argument {other}"))),
+            other => return Err(fail(format!("plan-exec：未知参数 {other}"))),
         }
     }
-    let task = task.ok_or_else(|| fail("plan-exec requires --task"))?;
+    let task = task.ok_or_else(|| fail("plan-exec 需要 --task"))?;
     if provider != "scripted"
         && provider != "openai"
         && provider != "anthropic"
@@ -5051,7 +5049,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         && provider != "openai-responses"
         && provider != "responses"
     {
-        return Err(fail(format!("plan-exec: bad --provider {provider}")));
+        return Err(fail(format!("plan-exec：--provider {provider} 无效")));
     }
     if protocol_arg.is_some() && provider == "scripted" {
         return Err(fail(
@@ -5097,7 +5095,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                 );
             } else {
                 eprintln!(
-                    "skill: {} ({} chars, from {})",
+                    "skill：{}（{} 个字符，来源 {}）",
                     skill.spec.name,
                     skill.spec.prompt.chars().count(),
                     skill.path.display()
@@ -5227,7 +5225,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         });
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
-        println!("plan: {plan_ref}");
+        println!("计划：{plan_ref}");
         print!("{}", outcome.execution.render_markdown());
     }
     if !complete {
@@ -5245,7 +5243,7 @@ fn plan_exec_model(
     tools: Vec<ToolSpec>,
 ) -> Result<Box<dyn Model>, Box<dyn Error>> {
     if provider == "scripted" {
-        let path = script.ok_or_else(|| fail(format!("plan-exec requires {flag}")))?;
+        let path = script.ok_or_else(|| fail(format!("plan-exec 需要 {flag}")))?;
         let text = std::fs::read_to_string(path)?;
         let proposals: Vec<Proposal> = serde_json::from_str(&text)?;
         return Ok(Box::new(ScriptedModel::new(proposals)));
@@ -5261,7 +5259,7 @@ fn plan_exec_model(
     )))
 }
 
-/// `subagent-run --workspace <dir> --script <proposals.json> [--max-steps N]`：
+/// 用法：`subagent-run --workspace <dir> --script <proposals.json> [--max-steps N]`：
 /// 可执行子 agent 参考实现。读一个请求帧，按 profile 权限跑一轮，回响应帧。
 ///
 /// 权限映射：`ReadOnly` → `ReadOnlyTools` 包 `LocalTools` 且 `allow_write = false`；
@@ -5272,7 +5270,7 @@ const MAX_SUBAGENT_DEPTH: u32 = 8;
 /// 单次 fanout 的最大并发 worker；总任务数仍由 tasks 数组长度决定。
 const MAX_SUBAGENT_WORKERS: usize = 1024;
 
-/// `subagent-fanout --workspace <dir> --agents codex,claude-code [--tasks <json|->]
+/// 用法：`subagent-fanout --workspace <dir> --agents codex,claude-code [--tasks <json|->]
 ///   [--workers N] [--depth N] [--min-free-memory-mb N] [--timeout-ms N] [--dry-run]`
 ///
 /// 并行驱动外部编码智能体 CLI；每个任务可指定 `agent`，否则按 `--agents` 轮转。
@@ -5306,11 +5304,11 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
     }
     if !(1..=MAX_SUBAGENT_DEPTH).contains(&depth) {
         return Err(fail(format!(
-            "subagent depth {depth} must be 1..={MAX_SUBAGENT_DEPTH}"
+            "subagent 深度 {depth} 必须在 1..={MAX_SUBAGENT_DEPTH} 之间"
         )));
     }
     if min_free_memory_mb == 0 {
-        return Err(fail("--min-free-memory-mb must be positive"));
+        return Err(fail("--min-free-memory-mb 必须为正数"));
     }
     // 并发上限：避免一个 --workers 参数就开上千线程。
     let workers = workers.clamp(1, MAX_SUBAGENT_WORKERS);
@@ -5348,7 +5346,7 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
         let id = item
             .get("id")
             .and_then(|value| value.as_str())
-            .ok_or_else(|| fail("task id required"))?
+            .ok_or_else(|| fail("缺少 task id"))?
             .to_owned();
         let prompt = item
             .get("prompt")
@@ -5529,19 +5527,19 @@ fn run_agent_plan(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
         match arg.as_str() {
             "--machines" => machines_path = Some(PathBuf::from(next(&mut args, "--machines")?)),
             "--count" => count = Some(next(&mut args, "--count")?.parse()?),
-            other => return Err(fail(format!("unknown agent-plan argument: {other}"))),
+            other => return Err(fail(format!("未知 agent-plan 参数：{other}"))),
         }
     }
-    let machines_path = machines_path.ok_or_else(|| fail("agent-plan requires --machines"))?;
-    let count = count.ok_or_else(|| fail("agent-plan requires --count"))?;
+    let machines_path = machines_path.ok_or_else(|| fail("agent-plan 需要 --machines"))?;
+    let count = count.ok_or_else(|| fail("agent-plan 需要 --count"))?;
     let text = std::fs::read_to_string(&machines_path)?;
     let machines: Vec<trit_host::RemoteMachine> = serde_json::from_str(&text)
-        .map_err(|error| fail(format!("agent-plan machines JSON: {error}")))?;
+        .map_err(|error| fail(format!("agent-plan 的 machines JSON：{error}")))?;
     let mut directory = trit_host::MachineDirectory::new(machines)
-        .map_err(|error| fail(format!("agent-plan: {error}")))?;
+        .map_err(|error| fail(format!("agent-plan 失败：{error}")))?;
     let plans = directory
         .plan(count)
-        .map_err(|error| fail(format!("agent-plan: {error}")))?;
+        .map_err(|error| fail(format!("agent-plan 失败：{error}")))?;
     let report = serde_json::json!({
         "requested": count,
         "total_capacity": directory.total_capacity(),
@@ -5560,7 +5558,7 @@ fn parse_agent_state(value: &str) -> Result<trit_host::RemoteAgentState, Box<dyn
         "failed" => Ok(trit_host::RemoteAgentState::Failed),
         "aborted" => Ok(trit_host::RemoteAgentState::Aborted),
         "deferred" => Ok(trit_host::RemoteAgentState::Deferred),
-        other => Err(fail(format!("unknown agent state: {other}"))),
+        other => Err(fail(format!("未知 agent 状态：{other}"))),
     }
 }
 
@@ -5586,21 +5584,21 @@ fn run_agent_list(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
             "--after" => after = Some(next(&mut args, "--after")?),
             "--limit" => limit = next(&mut args, "--limit")?.parse()?,
             "--state" => state = Some(parse_agent_state(&next(&mut args, "--state")?)?),
-            other => return Err(fail(format!("unknown agent-list argument: {other}"))),
+            other => return Err(fail(format!("未知 agent-list 参数：{other}"))),
         }
     }
-    let endpoint_url = endpoint.ok_or_else(|| fail("agent-list requires --endpoint"))?;
+    let endpoint_url = endpoint.ok_or_else(|| fail("agent-list 需要 --endpoint"))?;
     if limit == 0 || limit > trit_host::MAX_AGENT_PAGE_LIMIT {
         return Err(fail(format!(
-            "--limit must be 1..={}",
+            "--limit 必须在 1..={}",
             trit_host::MAX_AGENT_PAGE_LIMIT
         )));
     }
     if timeout_secs == 0 {
-        return Err(fail("--timeout must be positive"));
+        return Err(fail("--timeout 必须为正数"));
     }
     if after.is_some() && offset != 0 {
-        return Err(fail("--offset and --after are mutually exclusive"));
+        return Err(fail("--offset 与 --after 互斥"));
     }
     let endpoint = trit_orch::RemoteEndpoint {
         url: endpoint_url,
@@ -5609,14 +5607,14 @@ fn run_agent_list(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
     };
     endpoint
         .validate()
-        .map_err(|error| fail(format!("agent-list endpoint: {error}")))?;
+        .map_err(|error| fail(format!("agent-list 端点：{error}")))?;
     let page = match after.as_deref() {
         Some(cursor) => {
             trit_host::fetch_remote_agent_page_after(&endpoint, Some(cursor), limit, state)
         }
         None => trit_host::fetch_remote_agent_page(&endpoint, offset, limit, state),
     }
-    .map_err(|error| fail(format!("agent-list: {error}")))?;
+    .map_err(|error| fail(format!("agent-list 失败：{error}")))?;
     println!("{}", serde_json::to_string_pretty(&page)?);
     Ok(())
 }
@@ -5633,23 +5631,23 @@ fn run_agent_sync(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
         match arg.as_str() {
             "--machines" => machines_path = Some(PathBuf::from(next(&mut args, "--machines")?)),
             "--out" => out = Some(PathBuf::from(next(&mut args, "--out")?)),
-            other => return Err(fail(format!("unknown agent-sync argument: {other}"))),
+            other => return Err(fail(format!("未知 agent-sync 参数：{other}"))),
         }
     }
-    let machines_path = machines_path.ok_or_else(|| fail("agent-sync requires --machines"))?;
+    let machines_path = machines_path.ok_or_else(|| fail("agent-sync 需要 --machines"))?;
     let text = std::fs::read_to_string(&machines_path)?;
     let machines: Vec<trit_host::RemoteMachine> = serde_json::from_str(&text)
-        .map_err(|error| fail(format!("agent-sync machines JSON: {error}")))?;
+        .map_err(|error| fail(format!("agent-sync 的 machines JSON：{error}")))?;
     // 复用目录校验：重复 machine_id、非法 endpoint 在这里就失败，而不是等聚合到一半。
     trit_host::MachineDirectory::new(machines.clone())
-        .map_err(|error| fail(format!("agent-sync: {error}")))?;
+        .map_err(|error| fail(format!("agent-sync 失败：{error}")))?;
     let snapshot = trit_host::sync_agent_fleet(&machines)
-        .map_err(|error| fail(format!("agent-sync: {error}")))?;
+        .map_err(|error| fail(format!("agent-sync 失败：{error}")))?;
     let json = serde_json::to_string_pretty(&snapshot)?;
     if let Some(path) = out {
         std::fs::write(&path, format!("{json}\n"))?;
         eprintln!(
-            "agent-sync: wrote {} records from {} machines to {}",
+            "agent-sync：已把 {} 条记录从 {} 台机器写到 {}",
             snapshot.total,
             snapshot.machines.len(),
             path.display()
@@ -5687,25 +5685,25 @@ fn run_agent_artifacts(mut args: impl Iterator<Item = String>) -> Result<(), Box
             "--force" => force = true,
             "--max-bytes" => max_bytes = next(&mut args, "--max-bytes")?.parse()?,
             "--workers" => workers = next(&mut args, "--workers")?.parse()?,
-            other => return Err(fail(format!("unknown agent-artifacts argument: {other}"))),
+            other => return Err(fail(format!("未知 agent-artifacts 参数：{other}"))),
         }
     }
-    let endpoint_url = endpoint_url.ok_or_else(|| fail("agent-artifacts requires --endpoint"))?;
-    let agent_id = agent_id.ok_or_else(|| fail("agent-artifacts requires --agent-id"))?;
+    let endpoint_url = endpoint_url.ok_or_else(|| fail("agent-artifacts 需要 --endpoint"))?;
+    let agent_id = agent_id.ok_or_else(|| fail("agent-artifacts 需要 --agent-id"))?;
     if timeout_secs == 0 {
-        return Err(fail("--timeout must be positive"));
+        return Err(fail("--timeout 必须为正数"));
     }
     if max_bytes == 0 {
-        return Err(fail("--max-bytes must be positive"));
+        return Err(fail("--max-bytes 必须为正数"));
     }
     if !(1..=trit_host::MAX_ARTIFACT_DOWNLOAD_WORKERS).contains(&workers) {
         return Err(fail(format!(
-            "--workers must be 1..={}",
+            "--workers 必须在 1..={}",
             trit_host::MAX_ARTIFACT_DOWNLOAD_WORKERS
         )));
     }
     if path.is_some() && out.is_none() {
-        return Err(fail("--path requires --out"));
+        return Err(fail("--path 需要 --out"));
     }
     let endpoint = trit_orch::RemoteEndpoint {
         url: endpoint_url,
@@ -5714,16 +5712,16 @@ fn run_agent_artifacts(mut args: impl Iterator<Item = String>) -> Result<(), Box
     };
     endpoint
         .validate()
-        .map_err(|error| fail(format!("agent-artifacts endpoint: {error}")))?;
+        .map_err(|error| fail(format!("agent-artifacts 端点：{error}")))?;
     let manifest = trit_host::fetch_remote_agent_workspace(&endpoint, &agent_id)
-        .map_err(|error| fail(format!("agent-artifacts manifest: {error}")))?;
+        .map_err(|error| fail(format!("agent-artifacts 清单：{error}")))?;
     let Some(out) = out else {
         println!("{}", serde_json::to_string_pretty(&manifest)?);
         return Ok(());
     };
     let target = if manifest.shared {
         let machine_id = trit_host::AgentId::parse_hex(&agent_id)
-            .map_err(|error| fail(format!("invalid agent id {agent_id}: {error}")))?
+            .map_err(|error| fail(format!("非法 agent id {agent_id}：{error}")))?
             .machine_id();
         out.join("_shared")
             .join(format!("m{machine_id:04}"))
@@ -5738,7 +5736,7 @@ fn run_agent_artifacts(mut args: impl Iterator<Item = String>) -> Result<(), Box
             .unwrap_or(false);
         if !empty {
             return Err(fail(format!(
-                "{} already exists and is not empty; pass --force to overwrite",
+                "{} 已存在且非空；加 --force 覆盖",
                 target.display()
             )));
         }
@@ -5746,7 +5744,7 @@ fn run_agent_artifacts(mut args: impl Iterator<Item = String>) -> Result<(), Box
     let selected: Vec<trit_host::RemoteArtifactFile> = match path.as_deref() {
         Some(path) => {
             let Some(file) = manifest.files.iter().find(|file| file.path == path) else {
-                return Err(fail(format!("{} is not in the workspace manifest", path)));
+                return Err(fail(format!("{} 不在 workspace manifest 里", path)));
             };
             vec![file.clone()]
         }
@@ -5765,7 +5763,7 @@ fn run_agent_artifacts(mut args: impl Iterator<Item = String>) -> Result<(), Box
         workers,
         !force,
     )
-    .map_err(|error| fail(format!("download workspace artifacts: {error}")))?;
+    .map_err(|error| fail(format!("下载 workspace 产物：{error}")))?;
     let written: Vec<serde_json::Value> = download
         .files
         .iter()
@@ -5840,45 +5838,43 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                 artifact_workers = next(&mut args, "--results-artifact-workers")?.parse()?
             }
             "--apply" => apply = true,
-            other => return Err(fail(format!("unknown agent-run argument: {other}"))),
+            other => return Err(fail(format!("未知 agent-run 参数：{other}"))),
         }
     }
-    let machines_path = machines_path.ok_or_else(|| fail("agent-run requires --machines"))?;
-    let count = count.ok_or_else(|| fail("agent-run requires --count"))?;
+    let machines_path = machines_path.ok_or_else(|| fail("agent-run 需要 --machines"))?;
+    let count = count.ok_or_else(|| fail("agent-run 需要 --count"))?;
     if base_task.trim().is_empty() {
-        return Err(fail("--task must not be blank"));
+        return Err(fail("--task 不能为空白"));
     }
     if epoch == 0 {
-        return Err(fail("--epoch must be positive"));
+        return Err(fail("--epoch 必须为正数"));
     }
     if !(1..=64).contains(&depth) {
-        return Err(fail("--depth must be 1..=64"));
+        return Err(fail("--depth 必须在 1..=64"));
     }
     if !(1..=trit_host::MAX_ARTIFACT_DOWNLOAD_WORKERS).contains(&artifact_workers) {
         return Err(fail(format!(
-            "--results-artifact-workers must be 1..={}",
+            "--results-artifact-workers 必须在 1..={}",
             trit_host::MAX_ARTIFACT_DOWNLOAD_WORKERS
         )));
     }
     if !matches!(tier.as_str(), "main" | "strong" | "weak" | "interaction") {
-        return Err(fail(format!("unknown --tier: {tier}")));
+        return Err(fail(format!("未知 --tier：{tier}")));
     }
     let read_write = match access.as_str() {
         "read-only" => {
             if !write_roots.is_empty() {
-                return Err(fail("--write-root requires --access read-write"));
+                return Err(fail("--write-root 需要 --access read-write"));
             }
             false
         }
         "read-write" => {
             if write_roots.is_empty() {
-                return Err(fail(
-                    "--access read-write requires at least one --write-root",
-                ));
+                return Err(fail("--access read-write 至少需要一个 --write-root"));
             }
             true
         }
-        other => return Err(fail(format!("unknown --access: {other}"))),
+        other => return Err(fail(format!("未知 --access：{other}"))),
     };
     let probe_profile = trit_orch::SubagentProfile {
         name: "agent-run".into(),
@@ -5897,28 +5893,28 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     };
     probe_profile
         .validate()
-        .map_err(|error| fail(format!("agent-run profile: {error}")))?;
+        .map_err(|error| fail(format!("agent-run 的 profile：{error}")))?;
     if let Some(parent) = parent_id.as_deref()
         && (parent.len() != 16 || !parent.chars().all(|ch| ch.is_ascii_hexdigit()))
     {
-        return Err(fail("--parent-id must be 16 hex digits"));
+        return Err(fail("--parent-id 必须是 16 位十六进制"));
     }
     if verify && !apply {
-        return Err(fail("--verify requires --apply"));
+        return Err(fail("--verify 需要 --apply"));
     }
     if results_dir.is_some() && !apply {
-        return Err(fail("--results-dir requires --apply"));
+        return Err(fail("--results-dir 需要 --apply"));
     }
     if let Some(dir) = &results_dir {
         std::fs::create_dir_all(dir)
-            .map_err(|error| fail(format!("create --results-dir {}: {error}", dir.display())))?;
+            .map_err(|error| fail(format!("创建 --results-dir {}：{error}", dir.display())))?;
     }
     let workers = workers.clamp(1, MAX_SUBAGENT_WORKERS);
     let text = std::fs::read_to_string(&machines_path)?;
     let machines: Vec<trit_host::RemoteMachine> = serde_json::from_str(&text)
-        .map_err(|error| fail(format!("agent-run machines JSON: {error}")))?;
+        .map_err(|error| fail(format!("agent-run 的 machines JSON：{error}")))?;
     let mut directory = trit_host::MachineDirectory::new(machines.clone())
-        .map_err(|error| fail(format!("agent-run: {error}")))?;
+        .map_err(|error| fail(format!("agent-run 失败：{error}")))?;
 
     // 真实派发前先读远端身份树：把已用容量和已用序号接上，避免第二次
     // agent-run 又从 local_seq=1 开始撞旧记录。dry-run 不联网，保持从 1 预览。
@@ -5927,7 +5923,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             let snapshot =
                 trit_host::fetch_all_agent_records(&machine.endpoint).map_err(|error| {
                     fail(format!(
-                        "agent-run seed machine m{:04}: {error}",
+                        "agent-run 预置机器 m{:04}：{error}",
                         machine.machine_id
                     ))
                 })?;
@@ -5935,7 +5931,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             for record in &snapshot {
                 let id = trit_host::AgentId::parse_hex(&record.agent_id).map_err(|error| {
                     fail(format!(
-                        "agent-run seed machine m{:04}: invalid agent id {}: {error}",
+                        "agent-run 预置机器 m{:04}：非法 agent id {}：{error}",
                         machine.machine_id, record.agent_id
                     ))
                 })?;
@@ -5956,7 +5952,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                 )
                 .map_err(|error| {
                     fail(format!(
-                        "agent-run seed machine m{:04}: {error}",
+                        "agent-run 预置机器 m{:04}：{error}",
                         machine.machine_id
                     ))
                 })?;
@@ -5965,7 +5961,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
 
     let plans = directory
         .plan(count)
-        .map_err(|error| fail(format!("agent-run: {error}")))?;
+        .map_err(|error| fail(format!("agent-run 失败：{error}")))?;
 
     // 先按机器记录数量，再跨机交替展开：任务名按实际派发顺序递增，
     // worker 不会先把第一台机器打满。
@@ -5973,7 +5969,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     for plan in &plans {
         let endpoint = directory
             .endpoint(plan.machine_id)
-            .ok_or_else(|| fail(format!("machine {} has no endpoint", plan.machine_id)))?
+            .ok_or_else(|| fail(format!("机器 {} 没有 endpoint", plan.machine_id)))?
             .clone();
         // 本次计划在这台机器命名空间里的起始序号；主节点保留 0。
         per_machine.push((
@@ -5997,10 +5993,10 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         for plan in &plans {
             let endpoint = directory
                 .endpoint(plan.machine_id)
-                .ok_or_else(|| fail(format!("machine {} has no endpoint", plan.machine_id)))?;
+                .ok_or_else(|| fail(format!("机器 {} 没有 endpoint", plan.machine_id)))?;
             let quota = trit_host::fetch_remote_agent_quota(endpoint).map_err(|error| {
                 fail(format!(
-                    "agent-run quota machine m{:04}: {error}",
+                    "agent-run 配额机器 m{:04}：{error}",
                     plan.machine_id
                 ))
             })?;
@@ -6045,9 +6041,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                     .checked_add(index as u64)
                     .and_then(|value| u32::try_from(value).ok())
                     .ok_or_else(|| {
-                        fail(format!(
-                            "agent-run machine m{machine_id:04}: local sequence exhausted"
-                        ))
+                        fail(format!("agent-run 机器 m{machine_id:04}：本机序号已用尽"))
                     })?;
                 let agent_id =
                     trit_host::AgentId::from_parts(*machine_id, *kernel_epoch, local_seq).hex();
@@ -6059,7 +6053,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                 };
                 identity
                     .validate()
-                    .map_err(|error| fail(format!("agent-run identity: {error}")))?;
+                    .map_err(|error| fail(format!("agent-run 身份：{error}")))?;
                 assignments.push((
                     *machine_id,
                     format!("{base_task}-{sequence:04}"),
@@ -6078,11 +6072,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             let local_seq = start_seq
                 .checked_add(index as u64)
                 .and_then(|value| u32::try_from(value).ok())
-                .ok_or_else(|| {
-                    fail(format!(
-                        "agent-run machine m{machine_id:04}: local sequence exhausted"
-                    ))
-                })?;
+                .ok_or_else(|| fail(format!("agent-run 机器 m{machine_id:04}：本机序号已用尽")))?;
             ids.push(trit_host::AgentId::from_parts(*machine_id, *kernel_epoch, local_seq).hex());
         }
         expected.push((*machine_id, endpoint.clone(), ids));
@@ -6127,7 +6117,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         &["goal"],
         512,
     )
-    .map_err(|error| fail(format!("agent-run goal: {error}")))?;
+    .map_err(|error| fail(format!("agent-run 目标：{error}")))?;
 
     let total = assignments.len();
     let queue = std::sync::Arc::new(std::sync::Mutex::new(
@@ -6310,13 +6300,13 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     }
     for handle in handles {
         if handle.join().is_err() {
-            return Err(fail("agent-run worker panicked"));
+            return Err(fail("agent-run worker 崩溃"));
         }
     }
     let mut results = std::sync::Arc::try_unwrap(results)
-        .map_err(|_| fail("agent-run results still shared"))?
+        .map_err(|_| fail("agent-run 结果仍被共享"))?
         .into_inner()
-        .map_err(|_| fail("agent-run results poisoned"))?;
+        .map_err(|_| fail("agent-run 结果已中毒"))?;
     results.sort_by(|left, right| {
         let left = (
             left["machine_id"].as_u64(),
@@ -6355,15 +6345,12 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     let mut verified = 0usize;
     if verify {
         for (machine_id, endpoint, ids) in &expected {
-            let snapshot = trit_host::fetch_all_agent_records(endpoint).map_err(|error| {
-                fail(format!(
-                    "agent-run verify machine m{machine_id:04}: {error}"
-                ))
-            })?;
+            let snapshot = trit_host::fetch_all_agent_records(endpoint)
+                .map_err(|error| fail(format!("agent-run 校验机器 m{machine_id:04}：{error}")))?;
             for id in ids {
                 if !snapshot.iter().any(|record| record.agent_id == *id) {
                     return Err(fail(format!(
-                        "agent-run verify machine m{machine_id:04}: agent {id} is missing from remote tree"
+                        "agent-run 校验机器 m{machine_id:04}：agent {id} 不在远端树里"
                     )));
                 }
                 verified += 1;
@@ -6374,7 +6361,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     for plan in &plans {
         directory
             .release(plan.machine_id, plan.count)
-            .map_err(|error| fail(format!("agent-run release: {error}")))?;
+            .map_err(|error| fail(format!("agent-run 释放：{error}")))?;
     }
     let report = serde_json::json!({
         "dry_run": false,
@@ -6398,12 +6385,12 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     println!("{}", serde_json::to_string_pretty(&report)?);
     if persist_errors > 0 {
         return Err(fail(format!(
-            "agent-run: {persist_errors} result(s) could not be written to --results-dir"
+            "agent-run：{persist_errors} 条结果写不进 --results-dir"
         )));
     }
     if completed != total {
         return Err(fail(format!(
-            "agent-run: {completed}/{total} remote agents completed"
+            "agent-run：远端 agent 完成 {completed}/{total}"
         )));
     }
     Ok(())
@@ -6521,13 +6508,13 @@ fn run_subagent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dy
             "--workspace" => workspace = PathBuf::from(next(&mut args, "--workspace")?),
             "--script" => script = Some(PathBuf::from(next(&mut args, "--script")?)),
             "--max-steps" => max_steps = next(&mut args, "--max-steps")?.parse()?,
-            other => return Err(fail(format!("unknown subagent-run argument: {other}"))),
+            other => return Err(fail(format!("subagent-run 未知参数：{other}"))),
         }
     }
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input)?;
-    let request: trit_orch::SubagentRequest = trit_orch::decode_frame(&mut input)?
-        .ok_or_else(|| fail("subagent-run: no request frame"))?;
+    let request: trit_orch::SubagentRequest =
+        trit_orch::decode_frame(&mut input)?.ok_or_else(|| fail("subagent-run：没有请求帧"))?;
 
     let mut config = WorkspaceConfig::new(&workspace);
     config.allow_write = request.profile.access == trit_orch::AccessMode::ReadWrite;
@@ -6555,7 +6542,7 @@ fn run_subagent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dy
                 .map(PathBuf::from)
                 .collect(),
         )
-        .map_err(|error| fail(format!("subagent write roots: {error}")))?;
+        .map_err(|error| fail(format!("subagent 写入根目录：{error}")))?;
         Some(WriteGuard {
             claim,
             lease: None,

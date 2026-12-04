@@ -238,13 +238,7 @@ impl SessionApiServer {
         let (mut stream, _) = self.listener.accept()?;
         if self.active.fetch_add(1, Ordering::SeqCst) + 1 > self.max_connections {
             self.active.fetch_sub(1, Ordering::SeqCst);
-            return respond_error(
-                &mut stream,
-                503,
-                "server_busy",
-                "too many connections",
-                None,
-            );
+            return respond_error(&mut stream, 503, "server_busy", "连接数过多", None);
         }
         let result = handle_connection(
             stream,
@@ -269,13 +263,7 @@ impl SessionApiServer {
             let (mut stream, _) = self.listener.accept()?;
             if self.active.fetch_add(1, Ordering::SeqCst) + 1 > self.max_connections {
                 self.active.fetch_sub(1, Ordering::SeqCst);
-                let _ = respond_error(
-                    &mut stream,
-                    503,
-                    "server_busy",
-                    "too many connections",
-                    None,
-                );
+                let _ = respond_error(&mut stream, 503, "server_busy", "连接数过多", None);
                 continue;
             }
             let guard = ConnectionGuard(Arc::clone(&self.active));
@@ -338,7 +326,7 @@ fn handle_connection(
             return respond_error(&mut stream, 400, "bad_request", "empty request", None);
         }
         Err(HeaderReadError::TooLarge) => {
-            return respond_error(&mut stream, 431, "bad_request", "headers too large", None);
+            return respond_error(&mut stream, 431, "bad_request", "请求头过大", None);
         }
         Err(HeaderReadError::Io(error)) if is_timeout(&error) => {
             return respond_error(&mut stream, 408, "bad_request", "request timeout", None);
@@ -349,13 +337,7 @@ fn handle_connection(
     let method = parts.next().unwrap_or("").to_ascii_uppercase();
     let path = parts.next().unwrap_or("");
     if method.is_empty() || path.is_empty() {
-        return respond_error(
-            &mut stream,
-            400,
-            "bad_request",
-            "malformed request line",
-            None,
-        );
+        return respond_error(&mut stream, 400, "bad_request", "请求行格式错误", None);
     }
 
     let mut headers = ServeHeaders::default();
@@ -369,7 +351,7 @@ fn handle_connection(
                 return respond_error(&mut stream, 400, "bad_request", "bad header", None);
             }
             Err(HeaderReadError::TooLarge) => {
-                return respond_error(&mut stream, 431, "bad_request", "headers too large", None);
+                return respond_error(&mut stream, 431, "bad_request", "请求头过大", None);
             }
             Err(HeaderReadError::Io(error)) if is_timeout(&error) => {
                 return respond_error(&mut stream, 408, "bad_request", "request timeout", None);
@@ -379,14 +361,14 @@ fn handle_connection(
         header_count += 1;
         header_bytes = header_bytes.saturating_add(line.len());
         if header_count > MAX_HEADERS || header_bytes > MAX_HEADER_BYTES {
-            return respond_error(&mut stream, 431, "bad_request", "headers too large", None);
+            return respond_error(&mut stream, 431, "bad_request", "请求头过大", None);
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
         }
         let Some((name, value)) = trimmed.split_once(':') else {
-            return respond_error(&mut stream, 400, "bad_request", "bad header line", None);
+            return respond_error(&mut stream, 400, "bad_request", "请求头行格式错误", None);
         };
         let name = name.trim().to_ascii_lowercase();
         let value = value.trim();
@@ -396,14 +378,14 @@ fn handle_connection(
             "authorization" => headers.authorization = Some(value.to_string()),
             "content-length" => {
                 content_length = value.parse().map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "bad content-length")
+                    io::Error::new(io::ErrorKind::InvalidInput, "content-length 取值无效")
                 })?;
             }
             _ => {}
         }
     }
     if content_length > MAX_BODY_BYTES {
-        return respond_error(&mut stream, 413, "bad_request", "body too large", None);
+        return respond_error(&mut stream, 413, "bad_request", "请求体过大", None);
     }
 
     let origin = headers.origin.clone();
@@ -489,7 +471,7 @@ fn dispatch(
                     stream,
                     503,
                     "agent_sync_unconfigured",
-                    "serve was started without --machines",
+                    "serve 启动时没有带 --machines",
                     origin,
                 );
             };
@@ -581,7 +563,7 @@ fn dispatch(
                     stream,
                     400,
                     "invalid_request",
-                    "session_id is required (1..=128 characters, no control characters)",
+                    "session_id 必填（1..=128 个字符，不含控制字符）",
                     origin,
                 );
             }
@@ -593,7 +575,7 @@ fn dispatch(
                             stream,
                             400,
                             "invalid_request",
-                            "library requires non-blank id, name, type and version",
+                            "library 的 id、name、type、version 均不能为空",
                             origin,
                         );
                     }
@@ -608,7 +590,7 @@ fn dispatch(
                             stream,
                             400,
                             "invalid_request",
-                            "library or library_id is required",
+                            "library 与 library_id 至少要提供一个",
                             origin,
                         );
                     }
@@ -619,7 +601,7 @@ fn dispatch(
                                 stream,
                                 404,
                                 "library_not_found",
-                                &format!("library {library_id} not found"),
+                                &format!("找不到 library {library_id}"),
                                 origin,
                             );
                         }
@@ -632,7 +614,7 @@ fn dispatch(
                     stream,
                     409,
                     "session_exists",
-                    &format!("session {session_id} already exists"),
+                    &format!("会话 {session_id} 已存在"),
                     origin,
                 );
             }
@@ -665,7 +647,7 @@ fn dispatch(
                     stream,
                     400,
                     "invalid_request",
-                    "target_library_id is required",
+                    "target_library_id 必填",
                     origin,
                 );
             }
@@ -689,7 +671,7 @@ fn dispatch(
                     stream,
                     409,
                     "same_library",
-                    &format!("library {target_id} is already primary"),
+                    &format!("library {target_id} 已经是主库"),
                     origin,
                 );
             }
@@ -700,7 +682,7 @@ fn dispatch(
                         stream,
                         404,
                         "library_not_found",
-                        &format!("library {target_id} not found"),
+                        &format!("找不到 library {target_id}"),
                         origin,
                     );
                 }
@@ -736,7 +718,7 @@ fn dispatch(
                         stream,
                         400,
                         "invalid_request",
-                        "review_enabled must be a boolean",
+                        "review_enabled 必须是布尔值",
                         origin,
                     );
                 }
@@ -777,7 +759,7 @@ fn dispatch(
                     stream,
                     400,
                     "invalid_request",
-                    "session_id and content are required",
+                    "session_id 与 content 必填",
                     origin,
                 );
             }
@@ -786,7 +768,7 @@ fn dispatch(
                     stream,
                     400,
                     "invalid_request",
-                    "content exceeds 8000 characters",
+                    "content 超过 8000 个字符",
                     origin,
                 );
             }
@@ -795,13 +777,7 @@ fn dispatch(
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .allow(session_id)
             {
-                return respond_error(
-                    stream,
-                    429,
-                    "rate_limited",
-                    "too many chat requests for this session",
-                    origin,
-                );
+                return respond_error(stream, 429, "rate_limited", "该会话的对话请求过多", origin);
             }
 
             // 同会话串行：闸门覆盖「落用户消息 → 调模型 → 落回复」，锁序固定 闸门 → hub。
@@ -1068,7 +1044,7 @@ fn read_payload(
                 stream,
                 400,
                 "invalid_request",
-                &format!("invalid json body: {error}"),
+                &format!("请求体不是合法 json：{error}"),
                 origin,
             )?;
             Ok(None)
@@ -1086,7 +1062,7 @@ fn persist(store: &Option<PathBuf>, hub: &SessionLibraryHub) {
         return;
     };
     if let Err(error) = save_hub(hub, dir, now_millis()) {
-        eprintln!("session-library persist failed: {error}");
+        eprintln!("会话库持久化失败：{error}");
     }
 }
 

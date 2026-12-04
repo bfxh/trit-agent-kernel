@@ -429,10 +429,10 @@ fn remote_exec_registers_identity_and_marks_completed() {
         .arg("--out")
         .arg(&artifacts)
         .output()
-        .expect("spawn agent-artifacts");
+        .expect("启动 agent-artifacts");
     assert!(
         pull.status.success(),
-        "agent-artifacts stderr: {}",
+        "agent-artifacts 的 stderr：{}",
         String::from_utf8_lossy(&pull.stderr)
     );
     let pull_report: serde_json::Value =

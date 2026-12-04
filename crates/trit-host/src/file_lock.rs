@@ -54,6 +54,6 @@ fn lock_file(file: &File) -> io::Result<()> {
 fn lock_file(_file: &File) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "file locking is not implemented on this platform",
+        "当前平台未实现文件加锁",
     ))
 }

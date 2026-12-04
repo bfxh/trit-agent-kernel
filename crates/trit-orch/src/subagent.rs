@@ -51,19 +51,19 @@ impl SubagentIdentity {
     pub fn validate(&self) -> Result<(), Error> {
         if !is_hex_id(&self.agent_id) {
             return Err(Error::SubagentProtocol {
-                message: format!("agent_id must be 16 hex digits: {}", self.agent_id),
+                message: format!("agent_id 必须是 16 位十六进制：{}", self.agent_id),
             });
         }
         if let Some(parent) = self.parent_id.as_deref()
             && !is_hex_id(parent)
         {
             return Err(Error::SubagentProtocol {
-                message: format!("parent_id must be 16 hex digits: {parent}"),
+                message: format!("parent_id 必须是 16 位十六进制：{parent}"),
             });
         }
         if self.depth > 64 {
             return Err(Error::SubagentProtocol {
-                message: format!("agent depth {} exceeds 64", self.depth),
+                message: format!("agent 深度 {} 超过 64", self.depth),
             });
         }
         if !matches!(
@@ -71,7 +71,7 @@ impl SubagentIdentity {
             "main" | "strong" | "weak" | "interaction"
         ) {
             return Err(Error::SubagentProtocol {
-                message: format!("unknown agent tier: {}", self.tier),
+                message: format!("未知 agent 档位：{}", self.tier),
             });
         }
         Ok(())
@@ -251,7 +251,7 @@ pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, Error> {
     })?;
     if payload.len() > MAX_FRAME_BYTES {
         return Err(Error::SubagentProtocol {
-            message: format!("frame {} exceeds {MAX_FRAME_BYTES}", payload.len()),
+            message: format!("帧 {} 超过 {MAX_FRAME_BYTES}", payload.len()),
         });
     }
     let mut frame = Vec::with_capacity(4 + payload.len());
@@ -270,7 +270,7 @@ pub fn decode_frame<T: DeserializeOwned>(buffer: &mut Vec<u8>) -> Result<Option<
     let len = u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
     if len > MAX_FRAME_BYTES {
         return Err(Error::SubagentProtocol {
-            message: format!("frame {len} exceeds {MAX_FRAME_BYTES}"),
+            message: format!("帧 {len} 超过 {MAX_FRAME_BYTES}"),
         });
     }
     if buffer.len() < 4 + len {
@@ -293,10 +293,10 @@ pub fn exit_status(exit: Option<i32>) -> DelegationStatus {
     match exit {
         None => DelegationStatus::Aborted,
         Some(0) => DelegationStatus::Failed {
-            message: "subagent exited without a response".into(),
+            message: "subagent 退出但没有返回响应".into(),
         },
         Some(code) => DelegationStatus::Failed {
-            message: format!("subagent exited with status {code}"),
+            message: format!("subagent 以状态 {code} 退出"),
         },
     }
 }
@@ -330,23 +330,23 @@ impl RemoteEndpoint {
     pub fn validate(&self) -> Result<(), Error> {
         if self.url.trim().is_empty() {
             return Err(Error::SubagentProtocol {
-                message: "remote endpoint url is blank".into(),
+                message: "远端 endpoint url 为空".into(),
             });
         }
         if self.timeout_secs == 0 {
             return Err(Error::SubagentProtocol {
-                message: "remote endpoint timeout must be positive".into(),
+                message: "远端 endpoint 超时必须为正数".into(),
             });
         }
         let url = self.url.trim();
         if !url.starts_with("https://") && !is_loopback_http(url) {
             return Err(Error::SubagentProtocol {
-                message: format!("remote endpoint must use https (or loopback http): {url}"),
+                message: format!("远端 endpoint 必须用 https（或回环 http）：{url}"),
             });
         }
         if authority_host(url).is_empty() {
             return Err(Error::SubagentProtocol {
-                message: "remote endpoint has no host".into(),
+                message: "远端 endpoint 没有 host".into(),
             });
         }
         if self
@@ -355,7 +355,7 @@ impl RemoteEndpoint {
             .is_some_and(|token| token.trim().is_empty())
         {
             return Err(Error::SubagentProtocol {
-                message: "remote auth token is blank".into(),
+                message: "远端鉴权 token 为空".into(),
             });
         }
         Ok(())

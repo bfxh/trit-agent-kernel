@@ -993,10 +993,7 @@ fn lock_agent_state(path: &Path) -> std::io::Result<std::fs::File> {
     lock_agent_state_file(&file).map_err(|error| {
         std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
-            format!(
-                "agent state {} is already locked by another process: {error}",
-                path.display()
-            ),
+            format!("agent 状态 {} 已被另一进程锁定：{error}", path.display()),
         )
     })?;
     Ok(file)
@@ -1007,7 +1004,7 @@ fn lock_agent_state(path: &Path) -> std::io::Result<std::fs::File> {
 fn lock_agent_state_file(file: &std::fs::File) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
 
-    // SAFETY: `fd` is owned by `file`, which outlives this call.
+    // SAFETY: `fd` 由 `file` 持有，`file` 的生命周期长于本次调用。
     let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if result == 0 {
         return Ok(());
@@ -1016,7 +1013,7 @@ fn lock_agent_state_file(file: &std::fs::File) -> std::io::Result<()> {
     if error.kind() == std::io::ErrorKind::WouldBlock {
         return Err(std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
-            "flock: another process holds the state lock",
+            "flock：另一进程已持有状态锁",
         ));
     }
     Err(error)
@@ -1031,10 +1028,10 @@ fn lock_agent_state_file(file: &std::fs::File) -> std::io::Result<()> {
     };
     use windows_sys::Win32::System::IO::OVERLAPPED;
 
-    // SAFETY: zeroed OVERLAPPED is the documented initial value for LockFileEx.
+    // SAFETY: 全零的 OVERLAPPED 是 LockFileEx 文档规定的初始值。
     let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
     let handle = file.as_raw_handle() as HANDLE;
-    // SAFETY: handle is valid for the lifetime of `file`; overlapped is stack-owned.
+    // SAFETY: handle 在 `file` 的生命周期内有效；overlapped 由栈持有。
     let ok = unsafe {
         LockFileEx(
             handle,
@@ -1049,11 +1046,11 @@ fn lock_agent_state_file(file: &std::fs::File) -> std::io::Result<()> {
         return Ok(());
     }
     let error = std::io::Error::last_os_error();
-    // ERROR_LOCK_VIOLATION (33): another handle already holds the range.
+    // ERROR_LOCK_VIOLATION (33)：另一个句柄已持有该区间。
     if error.raw_os_error() == Some(33) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
-            "LockFileEx: another process holds the state lock",
+            "LockFileEx：另一进程已持有状态锁",
         ));
     }
     Err(error)
@@ -1063,7 +1060,7 @@ fn lock_agent_state_file(file: &std::fs::File) -> std::io::Result<()> {
 fn lock_agent_state_file(_file: &std::fs::File) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "agent state locking is not implemented on this platform",
+        "当前平台未实现 agent 状态加锁",
     ))
 }
 
@@ -1130,7 +1127,7 @@ impl AgentStore {
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, RemoteAgentTree>, AgentStoreError> {
         self.tree
             .lock()
-            .map_err(|_| AgentStoreError::Io(std::io::Error::other("agent tree lock poisoned")))
+            .map_err(|_| AgentStoreError::Io(std::io::Error::other("agent 树锁已毒化")))
     }
 
     fn lock_journal(
@@ -1138,7 +1135,7 @@ impl AgentStore {
     ) -> Result<std::sync::MutexGuard<'_, AgentJournalState>, AgentStoreError> {
         self.journal
             .lock()
-            .map_err(|_| AgentStoreError::Io(std::io::Error::other("agent journal lock poisoned")))
+            .map_err(|_| AgentStoreError::Io(std::io::Error::other("agent 日志锁已毒化")))
     }
 
     fn maybe_compact(&self, tree: &RemoteAgentTree, journal: &mut AgentJournalState) {
@@ -1150,7 +1147,7 @@ impl AgentStore {
         }
         let checkpoint = journal.next_seq.saturating_sub(1);
         if let Err(error) = save_remote_agent_tree(path, tree, checkpoint) {
-            eprintln!("compact agent state {}: {error}", path.display());
+            eprintln!("压缩 agent 状态 {}：{error}", path.display());
             return;
         }
         match truncate_agent_journal(path) {
@@ -1158,7 +1155,7 @@ impl AgentStore {
                 journal.events = 0;
                 journal.bytes = 0;
             }
-            Err(error) => eprintln!("truncate agent journal after compaction: {error}"),
+            Err(error) => eprintln!("压缩后截断 agent 日志：{error}"),
         }
     }
 
@@ -1179,9 +1176,7 @@ impl AgentStore {
         };
         let mut journal = self.lock_journal()?;
         let record = tree.record(&identity.agent_id).cloned().ok_or_else(|| {
-            AgentStoreError::Io(std::io::Error::other(
-                "registered agent missing from in-memory tree",
-            ))
+            AgentStoreError::Io(std::io::Error::other("已登记的 agent 在内存树中缺失"))
         })?;
         let entry = AgentJournalEntry {
             seq: journal.next_seq,
@@ -1276,7 +1271,7 @@ impl<'a> AgentLease<'a> {
 
     fn finish(&mut self, state: RemoteAgentState) {
         if let Err(AgentStoreError::Io(error)) = self.agents.finish(&self.agent_id, state) {
-            eprintln!("remote agent state write failed: {error}");
+            eprintln!("远端 agent 状态写入失败：{error}");
         }
         self.finished = true;
     }
@@ -1304,16 +1299,16 @@ fn parse_agent_page_query(query: &str) -> Result<AgentPageQuery, &'static str> {
     let mut after = None;
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let Some((name, value)) = pair.split_once('=') else {
-            return Err("agent page query requires key=value");
+            return Err("agent 分页查询要求 key=value");
         };
         match name {
             "offset" => {
-                offset = value.parse().map_err(|_| "invalid agent page offset")?;
+                offset = value.parse().map_err(|_| "agent 分页 offset 无效")?;
             }
             "limit" => {
-                let parsed: usize = value.parse().map_err(|_| "invalid agent page limit")?;
+                let parsed: usize = value.parse().map_err(|_| "agent 分页 limit 无效")?;
                 if !(1..=MAX_AGENT_PAGE_LIMIT).contains(&parsed) {
-                    return Err("agent page limit must be 1..=1000");
+                    return Err("agent 分页 limit 必须在 1..=1000 之间");
                 }
                 limit = parsed;
             }
@@ -1324,20 +1319,20 @@ fn parse_agent_page_query(query: &str) -> Result<AgentPageQuery, &'static str> {
                     "failed" => RemoteAgentState::Failed,
                     "aborted" => RemoteAgentState::Aborted,
                     "deferred" => RemoteAgentState::Deferred,
-                    _ => return Err("unknown agent page state"),
+                    _ => return Err("未知的 agent 分页 state"),
                 });
             }
             "after" => {
                 if AgentId::parse_hex(value).is_err() {
-                    return Err("invalid agent page cursor");
+                    return Err("agent 分页 cursor 无效");
                 }
                 after = Some(value.to_owned());
             }
-            _ => return Err("unknown agent page query parameter"),
+            _ => return Err("未知的 agent 分页查询参数"),
         }
     }
     if after.is_some() && offset != 0 {
-        return Err("agent page offset and after are mutually exclusive");
+        return Err("agent 分页的 offset 与 after 不能同时出现");
     }
     Ok(AgentPageQuery {
         offset,
@@ -1415,11 +1410,11 @@ fn handle_agent_artifact(
 ) -> std::io::Result<()> {
     let record = match agents.record(agent_id) {
         Ok(Some(record)) => record,
-        Ok(None) => return respond(stream, 404, "Not Found", b"agent not found"),
+        Ok(None) => return respond(stream, 404, "Not Found", "找不到 agent".as_bytes()),
         Err(_) => return respond(stream, 500, "Internal Server Error", b""),
     };
     let Some(workspace) = agent_workspace(config, &record) else {
-        return respond(stream, 404, "Not Found", b"workspace not configured");
+        return respond(stream, 404, "Not Found", "未配置 workspace".as_bytes());
     };
     match kind {
         AgentArtifactKind::Workspace => {
@@ -1430,7 +1425,7 @@ fn handle_agent_artifact(
             ) {
                 Ok(manifest) => manifest,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return respond(stream, 404, "Not Found", b"workspace not found");
+                    return respond(stream, 404, "Not Found", "找不到 workspace".as_bytes());
                 }
                 Err(_) => return respond(stream, 500, "Internal Server Error", b""),
             };
@@ -1449,34 +1444,46 @@ fn handle_agent_artifact(
             };
             let relative = match safe_artifact_relative(&relative) {
                 Some(relative) => relative,
-                None => return respond(stream, 400, "Bad Request", b"unsafe artifact path"),
+                None => {
+                    return respond(
+                        stream,
+                        400,
+                        "Bad Request",
+                        "不安全的 artifact 路径".as_bytes(),
+                    );
+                }
             };
             let root = match workspace.canonicalize() {
                 Ok(root) => root,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return respond(stream, 404, "Not Found", b"workspace not found");
+                    return respond(stream, 404, "Not Found", "找不到 workspace".as_bytes());
                 }
                 Err(_) => return respond(stream, 500, "Internal Server Error", b""),
             };
             let target = match workspace.join(&relative).canonicalize() {
                 Ok(target) => target,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return respond(stream, 404, "Not Found", b"artifact not found");
+                    return respond(stream, 404, "Not Found", "找不到 artifact".as_bytes());
                 }
                 Err(_) => return respond(stream, 500, "Internal Server Error", b""),
             };
             if !target.starts_with(&root) {
-                return respond(stream, 403, "Forbidden", b"artifact escapes workspace");
+                return respond(
+                    stream,
+                    403,
+                    "Forbidden",
+                    "artifact 逃出 workspace".as_bytes(),
+                );
             }
             let metadata = match std::fs::metadata(&target) {
                 Ok(metadata) => metadata,
-                Err(_) => return respond(stream, 404, "Not Found", b"artifact not found"),
+                Err(_) => return respond(stream, 404, "Not Found", "找不到 artifact".as_bytes()),
             };
             if !metadata.is_file() {
-                return respond(stream, 400, "Bad Request", b"artifact is not a file");
+                return respond(stream, 400, "Bad Request", "artifact 不是文件".as_bytes());
             }
             if metadata.len() > MAX_ARTIFACT_FILE_BYTES {
-                return respond(stream, 413, "Payload Too Large", b"artifact too large");
+                return respond(stream, 413, "Payload Too Large", "artifact 过大".as_bytes());
             }
             let total = metadata.len();
             let range = match range {
@@ -1510,18 +1517,18 @@ fn handle_agent_artifact(
             let metadata = match std::fs::symlink_metadata(&sidecar) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return respond(stream, 404, "Not Found", b"stderr not found");
+                    return respond(stream, 404, "Not Found", "找不到 stderr".as_bytes());
                 }
                 Err(_) => return respond(stream, 500, "Internal Server Error", b""),
             };
             if metadata.file_type().is_symlink() {
-                return respond(stream, 403, "Forbidden", b"stderr is a symlink");
+                return respond(stream, 403, "Forbidden", "stderr 是符号链接".as_bytes());
             }
             if !metadata.is_file() {
-                return respond(stream, 400, "Bad Request", b"stderr is not a file");
+                return respond(stream, 400, "Bad Request", "stderr 不是文件".as_bytes());
             }
             if metadata.len() > MAX_ARTIFACT_FILE_BYTES {
-                return respond(stream, 413, "Payload Too Large", b"stderr too large");
+                return respond(stream, 413, "Payload Too Large", "stderr 过大".as_bytes());
             }
             // 单工作区模式的 `.agent-stderr` 也可能是指向工作区外的符号链接；
             // 规范化后必须仍在 workspace 内，和 file 端点同一套边界。
@@ -1531,10 +1538,10 @@ fn handle_agent_artifact(
             };
             let target = match sidecar.canonicalize() {
                 Ok(target) => target,
-                Err(_) => return respond(stream, 404, "Not Found", b"stderr not found"),
+                Err(_) => return respond(stream, 404, "Not Found", "找不到 stderr".as_bytes()),
             };
             if !target.starts_with(&root) {
-                return respond(stream, 403, "Forbidden", b"stderr escapes workspace");
+                return respond(stream, 403, "Forbidden", "stderr 逃出 workspace".as_bytes());
             }
             let body = match std::fs::read(&target) {
                 Ok(body) => body,
@@ -1652,12 +1659,11 @@ fn parse_artifact_file_query(query: &str) -> Result<String, String> {
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         if key != "path" {
-            return Err("only path= is accepted".into());
+            return Err("只接受 path= 参数".into());
         }
-        let decoded =
-            percent_decode(value).ok_or_else(|| "invalid percent encoding".to_string())?;
+        let decoded = percent_decode(value).ok_or_else(|| "百分号编码无效".to_string())?;
         if path.replace(decoded).is_some() {
-            return Err("path= may appear once".into());
+            return Err("path= 只能出现一次".into());
         }
     }
     path.ok_or_else(|| "missing path=".into())
@@ -2034,7 +2040,7 @@ fn handle(
                 return respond(&mut stream, 400, "Bad Request", b"");
             }
             Err(AgentStoreError::Io(error)) => {
-                eprintln!("remote agent state write failed: {error}");
+                eprintln!("远端 agent 状态写入失败：{error}");
                 return respond(&mut stream, 500, "Internal Server Error", b"");
             }
         }
@@ -2622,10 +2628,7 @@ mod tests {
             "after=not-hex",
             "after=0001000b00000001&offset=2",
         ] {
-            assert!(
-                parse_agent_page_query(query).is_err(),
-                "{query} must be rejected"
-            );
+            assert!(parse_agent_page_query(query).is_err(), "{query} 必须被拒绝");
         }
     }
 

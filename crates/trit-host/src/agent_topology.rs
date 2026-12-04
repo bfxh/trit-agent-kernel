@@ -50,60 +50,60 @@ pub const LOCAL_SEQUENCE_BITS: u32 = 32;
 /// 拓扑层错误。全部 fail closed，不把未知选择器猜成某个 agent。
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum AgentTopologyError {
-    #[error("agent alias must not be blank")]
+    #[error("agent 别名不能为空白")]
     BlankAlias,
-    #[error("agent alias {alias:?} contains a reserved character")]
+    #[error("agent 别名 {alias:?} 含保留字符")]
     AliasReserved { alias: String },
-    #[error("agent alias {alias:?} is already registered as {existing}")]
+    #[error("agent 别名 {alias:?} 已注册为 {existing}")]
     DuplicateAlias { alias: String, existing: String },
-    #[error("agent {selector:?} is unknown")]
+    #[error("agent {selector:?} 未知")]
     UnknownAgent { selector: String },
-    #[error("agent selector {selector:?} is ambiguous: {candidates:?}")]
+    #[error("agent 选择器 {selector:?} 有歧义：{candidates:?}")]
     AmbiguousAgent {
         selector: String,
         candidates: Vec<String>,
     },
-    #[error("agent {agent} is not active")]
+    #[error("agent {agent} 不是活跃状态")]
     NotActive { agent: String },
-    #[error("main agent cannot be closed")]
+    #[error("主 agent 不能关闭")]
     CannotCloseMain,
-    #[error("agent {agent} still has {children} active child agent(s); use cascade")]
+    #[error("agent {agent} 还有 {children} 个活跃子 agent；请用 cascade")]
     HasActiveChildren { agent: String, children: usize },
-    #[error("depth {depth} exceeds max {max}")]
+    #[error("深度 {depth} 超过上限 {max}")]
     DepthLimit { depth: u32, max: u32 },
-    #[error("parent {parent} already has {children} active child agent(s), max {max}")]
+    #[error("父节点 {parent} 已有 {children} 个活跃子 agent，上限 {max}")]
     ChildLimit {
         parent: String,
         children: usize,
         max: usize,
     },
-    #[error("spawn batch {count} exceeds max {max}")]
+    #[error("批量 spawn {count} 超过上限 {max}")]
     BatchTooLarge { count: usize, max: usize },
-    #[error("weak tier cannot do {task_kind}; set the explicit override")]
+    #[error("弱档不能做 {task_kind}；请显式设置覆盖项")]
     WeakTaskDenied { task_kind: &'static str },
-    #[error("weak tier cannot write without allow_code_edits")]
+    #[error("弱档在未开 allow_code_edits 时不能写")]
     WeakWriteDenied,
-    #[error("write scope {scope:?} is invalid: {reason}")]
+    #[error("写域 {scope:?} 非法：{reason}")]
     InvalidWriteScope { scope: String, reason: String },
-    #[error("read-only profile must not declare a write scope")]
+    #[error("read-only profile 不得声明写域")]
     ReadOnlyWriteScope,
-    #[error("read-write profile must declare a write scope")]
+    #[error("read-write profile 必须声明写域")]
     MissingWriteScope,
-    #[error("sibling write scope {left:?} overlaps {right:?}")]
+    #[error("兄弟写域 {left:?} 与 {right:?} 重叠")]
     SiblingWriteConflict { left: String, right: String },
-    #[error("available memory is unknown; need at least {required} bytes free")]
+    #[error("可用内存未知；至少需要 {required} 字节空闲")]
     MemoryUnknown { required: u64 },
-    #[error("only {available} bytes free, need at least {required}")]
+    #[error("只有 {available} 字节空闲，至少需要 {required}")]
     MemoryLow { available: u64, required: u64 },
-    #[error("model provider/model must not be blank")]
+    #[error("模型 provider/model 不能为空白")]
     BlankModel,
-    #[error("selector {selector:?} is not a valid 64-bit agent id")]
+    #[error("选择器 {selector:?} 不是合法的 64 位 agent id")]
     InvalidAgentId { selector: String },
-    #[error("agent id space exhausted for this machine/epoch")]
+    #[error("本机/本代的 agent id 空间已用尽")]
     AgentIdSpaceExhausted,
-    #[error("registry already has {current} agents, max {max}")]
+    #[error("注册表已有 {current} 个 agent，上限 {max}")]
     AgentLimit { current: usize, max: usize },
-    #[error("agent event message must not be blank")]
+    #[error("agent 事件消息不能为空白")]
     BlankEvent,
 }
 
@@ -215,7 +215,7 @@ impl<'de> Deserialize<'de> for AgentId {
             type Value = AgentId;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a 16-digit hex agent id")
+                formatter.write_str("16 位十六进制 agent id")
             }
 
             fn visit_str<E: de::Error>(self, value: &str) -> Result<AgentId, E> {
@@ -1454,7 +1454,7 @@ fn normalize_scope(scope: &str) -> Result<String, AgentTopologyError> {
     if scope.is_empty() || scope.starts_with('/') {
         return Err(AgentTopologyError::InvalidWriteScope {
             scope,
-            reason: "empty or absolute path".into(),
+            reason: "空路径或绝对路径".into(),
         });
     }
     let mut parts = Vec::new();
@@ -1462,7 +1462,7 @@ fn normalize_scope(scope: &str) -> Result<String, AgentTopologyError> {
         if part.is_empty() || part == "." || part == ".." {
             return Err(AgentTopologyError::InvalidWriteScope {
                 scope,
-                reason: "scope must be a normalized relative subdirectory".into(),
+                reason: "写域必须是规范化的相对子目录".into(),
             });
         }
         parts.push(part);
@@ -1524,7 +1524,7 @@ mod tests {
         assert_eq!(
             registry.resolve(&node.id.short_hex()[4..]).unwrap(),
             ui,
-            "4-char short-hex prefix is the minimum"
+            "短十六进制前缀最少 4 个字符"
         );
         assert!(registry.resolve("nobody").is_err());
     }
@@ -1542,7 +1542,7 @@ mod tests {
         assert_eq!(
             AgentId::parse(&id.raw().to_string()).unwrap(),
             id,
-            "plain decimal is accepted"
+            "纯十进制也可以"
         );
         assert!(AgentId::parse("#1234abcddeadbeef00").is_err());
         assert_eq!(AgentId::parse("0000000000000010").unwrap().raw(), 10);

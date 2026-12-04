@@ -62,7 +62,7 @@ fn state_dir(tag: &str) -> PathBuf {
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("clock after epoch")
+            .expect("系统时钟应晚于纪元")
             .as_nanos()
     ));
     std::fs::create_dir_all(&path).unwrap();
@@ -1311,7 +1311,7 @@ fn echo_server_rejects_conflicting_identity_without_overwriting() {
             &reply.result.status,
             DelegationStatus::Failed { message } if message.contains("400")
         ),
-        "conflicting identity must be rejected with HTTP 400, got {:?}",
+        "冲突身份必须以 HTTP 400 拒绝，实际 {:?}",
         reply.result.status
     );
 
@@ -1339,12 +1339,12 @@ fn agents_snapshot_requires_bearer_token() {
     let error = fetch_remote_agent_snapshot(&endpoint(&url, None, 5)).unwrap_err();
     assert!(
         error.to_string().contains("401"),
-        "snapshot without token must be rejected, got {error}"
+        "不带 token 的快照请求必须被拒绝，实际 {error}"
     );
     let error = fetch_remote_agent_quota(&endpoint(&url, None, 5)).unwrap_err();
     assert!(
         error.to_string().contains("401"),
-        "quota without token must be rejected, got {error}"
+        "不带 token 的配额请求必须被拒绝，实际 {error}"
     );
     handle.join().unwrap();
 }
@@ -1393,7 +1393,7 @@ fn active_agent_limit_rejects_new_identity_and_releases_after_completion() {
             &second_reply.result.status,
             DelegationStatus::Failed { message } if message.contains("400")
         ),
-        "second identity must be rejected by active quota, got {:?}",
+        "第二个身份必须被活跃配额拒绝，实际 {:?}",
         second_reply.result.status
     );
 
@@ -1623,7 +1623,7 @@ fn cli_agent_state_flag_persists_and_reloads_tree() {
     run_remote_subagent_reply(&first_endpoint, &request().with_identity(identity)).unwrap();
     let _ = child.kill();
     let _ = child.wait();
-    assert!(state_path.exists(), "agent state file must be written");
+    assert!(state_path.exists(), "必须写出 agent 状态文件");
 
     let (url, mut restarted) = spawn_echo(&["--agent-state", state_arg.as_str()]);
     let restarted_endpoint = endpoint(&url, None, 5);
@@ -1649,11 +1649,11 @@ fn corrupt_agent_journal_fails_bind_instead_of_starting_empty() {
     let error = match RemoteServer::bind(
         RemoteServerConfig::new("127.0.0.1:0").with_agent_state(&state_path),
     ) {
-        Ok(_) => panic!("corrupt agent journal must not start"),
+        Ok(_) => panic!("损坏的 agent 日志不得启动"),
         Err(error) => error,
     };
     let text = format!("{error:?}");
-    assert!(text.contains("journal"), "unexpected error: {text}");
+    assert!(text.contains("日志"), "意外的错误：{text}");
 }
 
 #[test]
@@ -1664,7 +1664,7 @@ fn corrupt_agent_state_fails_bind_instead_of_starting_empty() {
     let error = match RemoteServer::bind(
         RemoteServerConfig::new("127.0.0.1:0").with_agent_state(&state_path),
     ) {
-        Ok(_) => panic!("corrupt agent state must not start"),
+        Ok(_) => panic!("损坏的 agent 状态不得启动"),
         Err(error) => error,
     };
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);

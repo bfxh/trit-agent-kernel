@@ -12,7 +12,7 @@ fn temp_dir(tag: &str) -> PathBuf {
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("clock after epoch")
+            .expect("系统时钟应晚于纪元")
             .as_nanos()
     ));
     let _ = std::fs::remove_dir_all(&path);
@@ -64,7 +64,7 @@ fn dry_run_interleaves_machines_instead_of_filling_the_first_one() {
         .arg("--count")
         .arg("4")
         .output()
-        .expect("spawn agent-run");
+        .expect("启动 agent-run");
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -94,7 +94,7 @@ fn dry_run_expands_tasks_without_contacting_machines() {
         .arg("--task")
         .arg("worker")
         .output()
-        .expect("spawn agent-run");
+        .expect("启动 agent-run");
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -126,7 +126,7 @@ fn apply_sends_one_real_subagent_frame() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn remote-echo");
+        .expect("启动 remote-echo");
     let stdout = server.stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
@@ -151,7 +151,7 @@ fn apply_sends_one_real_subagent_frame() {
         .arg("1")
         .arg("--apply")
         .output()
-        .expect("spawn agent-run");
+        .expect("启动 agent-run");
     let _ = server.kill();
     let _ = server.wait();
     assert!(
@@ -186,7 +186,7 @@ fn apply_verify_reads_remote_agent_tree() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn remote-echo");
+        .expect("启动 remote-echo");
     let stdout = server.stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
@@ -210,7 +210,7 @@ fn apply_verify_reads_remote_agent_tree() {
         .arg("--apply")
         .arg("--verify")
         .output()
-        .expect("spawn agent-run");
+        .expect("启动 agent-run");
     let _ = server.kill();
     let _ = server.wait();
     assert!(
@@ -235,7 +235,7 @@ fn agent_list_reads_one_filtered_page() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn remote-echo");
+        .expect("启动 remote-echo");
     let stdout = server.stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
@@ -258,10 +258,10 @@ fn agent_list_reads_one_filtered_page() {
         .arg("2")
         .arg("--apply")
         .output()
-        .expect("spawn agent-run");
+        .expect("启动 agent-run");
     assert!(
         run.status.success(),
-        "agent-run stderr: {}",
+        "agent-run 的 stderr：{}",
         String::from_utf8_lossy(&run.stderr)
     );
 
@@ -276,12 +276,12 @@ fn agent_list_reads_one_filtered_page() {
         .arg("--state")
         .arg("completed")
         .output()
-        .expect("spawn agent-list");
+        .expect("启动 agent-list");
     let _ = server.kill();
     let _ = server.wait();
     assert!(
         list.status.success(),
-        "agent-list stderr: {}",
+        "agent-list 的 stderr：{}",
         String::from_utf8_lossy(&list.stderr)
     );
     let page: serde_json::Value =
@@ -307,7 +307,7 @@ fn repeated_apply_batches_advance_agent_ids_and_register_all() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn remote-echo");
+        .expect("启动 remote-echo");
     let stdout = server.stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
@@ -335,7 +335,7 @@ fn repeated_apply_batches_advance_agent_ids_and_register_all() {
             .arg("--apply")
             .arg("--verify")
             .output()
-            .expect("spawn agent-run");
+            .expect("启动 agent-run");
         assert!(
             output.status.success(),
             "stderr: {}",
@@ -382,7 +382,7 @@ fn apply_rejects_batch_before_dispatch_when_remote_quota_is_smaller() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn remote-echo");
+        .expect("启动 remote-echo");
     let stdout = server.stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
@@ -400,19 +400,16 @@ fn apply_rejects_batch_before_dispatch_when_remote_quota_is_smaller() {
         .arg("2")
         .arg("--apply")
         .output()
-        .expect("spawn agent-run");
+        .expect("启动 agent-run");
     let _ = server.kill();
     let _ = server.wait();
-    assert!(!output.status.success(), "quota mismatch must fail closed");
+    assert!(!output.status.success(), "配额不一致必须失败关闭");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("exceeds remote quota"),
-        "expected quota error, got: {stderr}"
+        "应报配额错误，实际：{stderr}"
     );
-    assert!(
-        output.stdout.is_empty(),
-        "no partial report should be printed on quota failure"
-    );
+    assert!(output.stdout.is_empty(), "配额失败时不得打印半份报告");
 }
 
 #[test]
@@ -427,7 +424,7 @@ fn agent_sync_merges_identity_and_quota_from_two_machines() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn first remote-echo");
+        .expect("启动第一个 remote-echo");
     let mut server_two = Command::new(env!("CARGO_BIN_EXE_trit-host"))
         .arg("remote-echo")
         .arg("--bind")
@@ -435,7 +432,7 @@ fn agent_sync_merges_identity_and_quota_from_two_machines() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn second remote-echo");
+        .expect("启动第二个 remote-echo");
     let bind_one = read_bind(&mut server_one);
     let bind_two = read_bind(&mut server_two);
     let fleet = serde_json::json!([
@@ -468,10 +465,10 @@ fn agent_sync_merges_identity_and_quota_from_two_machines() {
         .arg("2")
         .arg("--apply")
         .output()
-        .expect("spawn agent-run");
+        .expect("启动 agent-run");
     assert!(
         run.status.success(),
-        "agent-run stderr: {}",
+        "agent-run 的 stderr：{}",
         String::from_utf8_lossy(&run.stderr)
     );
 
@@ -482,14 +479,14 @@ fn agent_sync_merges_identity_and_quota_from_two_machines() {
         .arg("--out")
         .arg(&out)
         .output()
-        .expect("spawn agent-sync");
+        .expect("启动 agent-sync");
     let _ = server_one.kill();
     let _ = server_two.kill();
     let _ = server_one.wait();
     let _ = server_two.wait();
     assert!(
         sync.status.success(),
-        "agent-sync stderr: {}",
+        "agent-sync 的 stderr：{}",
         String::from_utf8_lossy(&sync.stderr)
     );
     let report: serde_json::Value =
@@ -571,7 +568,7 @@ fn apply_results_dir_pulls_workspace_artifacts() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn remote-exec");
+        .expect("启动 remote-exec");
     let bind = read_bind(&mut server);
     write_machines(&machines, &bind);
 
@@ -593,7 +590,7 @@ fn apply_results_dir_pulls_workspace_artifacts() {
         .arg("--results-dir")
         .arg(&results)
         .output()
-        .expect("spawn agent-run");
+        .expect("启动 agent-run");
     let _ = server.kill();
     let _ = server.wait();
     assert!(
@@ -677,7 +674,7 @@ fn apply_results_dir_uses_shared_workspace_directory() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn remote-exec");
+        .expect("启动 remote-exec");
     let bind = read_bind(&mut server);
     write_machines(&machines, &bind);
 
@@ -699,7 +696,7 @@ fn apply_results_dir_uses_shared_workspace_directory() {
         .arg("--results-dir")
         .arg(&results)
         .output()
-        .expect("spawn agent-run");
+        .expect("启动 agent-run");
     assert!(
         output.status.success(),
         "stdout: {}\nstderr: {}",
@@ -733,10 +730,10 @@ fn apply_results_dir_uses_shared_workspace_directory() {
         .arg("--workers")
         .arg("2")
         .output()
-        .expect("spawn agent-artifacts");
+        .expect("启动 agent-artifacts");
     assert!(
         pull.status.success(),
-        "agent-artifacts stderr: {}",
+        "agent-artifacts 的 stderr：{}",
         String::from_utf8_lossy(&pull.stderr)
     );
     let pull_report: serde_json::Value =
@@ -758,10 +755,10 @@ fn apply_results_dir_uses_shared_workspace_directory() {
         .arg("--out")
         .arg(&artifacts)
         .output()
-        .expect("spawn agent-artifacts again");
+        .expect("再次启动 agent-artifacts");
     assert!(
         pull.status.success(),
-        "agent-artifacts stderr: {}",
+        "agent-artifacts 的 stderr：{}",
         String::from_utf8_lossy(&pull.stderr)
     );
     let pull_report: serde_json::Value =
@@ -784,7 +781,7 @@ fn apply_results_dir_writes_result_and_content() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn remote-echo");
+        .expect("启动 remote-echo");
     let bind = read_bind(&mut server);
     write_machines(&machines, &bind);
 
@@ -802,7 +799,7 @@ fn apply_results_dir_writes_result_and_content() {
         .arg("--results-dir")
         .arg(&results)
         .output()
-        .expect("spawn agent-run");
+        .expect("启动 agent-run");
     let _ = server.kill();
     let _ = server.wait();
     assert!(
