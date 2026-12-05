@@ -353,6 +353,12 @@ fn language_policy_baseline_may_only_tighten() {
     let tight = std::fs::read_to_string(&baseline_path).unwrap();
 
     git(root.path(), &["init", "--quiet"]);
+    // 夹具必须自备钩子目录：全局 core.hooksPath 里的身份守卫会拒掉下面故意用的占位作者，
+    // 于是这个测试在装了全局钩子的机器上必然红，与被测的棘轮逻辑无关。
+    git(
+        root.path(),
+        &["config", "core.hooksPath", ".no-hooks-fixture"],
+    );
     git(root.path(), &["add", "-A"]);
     git(
         root.path(),

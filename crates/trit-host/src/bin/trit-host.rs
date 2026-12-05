@@ -1368,7 +1368,9 @@ fn null_device() -> &'static str {
 /// 会执行它），也可以把 `core.worktree` 指到 workspace 之外（扫描别的目录）。
 /// 这里用命令行配置与环境变量覆盖这两点，仓库配置仍会被读，但不能改变执行面。
 fn git_base_command(root: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new("git");
+    // 必须走 resolve_program：Windows 的 CreateProcess 会在当前目录搜可执行文件，
+    // 工作区里放一个 git.exe 就能伪造 changed 集，同时骗过派发前与派发后两道门。
+    let mut command = Command::new(trit_host::child_env::resolve_program("git"));
     trit_host::child_env::sanitize(&mut command);
     command
         .arg("-C")
@@ -5443,15 +5445,18 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
                     .ok_or_else(|| fail(format!("unknown subagent backend {id}")))?,
                 None => specs[index % specs.len()],
             };
-            let (program, argv, stdin) = spec.command(prompt);
+            let wrapped = trit_host::prompts::subagent_prompt(prompt);
+            let (program, argv, stdin) = spec.command(&wrapped);
             // dry-run 的输出会进日志与远程回包：prompt 正文不外泄，只留长度。
+            // 比对的必须是实际传给 argv 的那个字符串（已包外壳），否则外壳一加就再也匹配不上，
+            // 正文直接进日志。
             let mut shown = argv.clone();
             if stdin.is_none()
-                && shown.last().map(String::as_str) == Some(prompt.as_str())
+                && shown.last().map(String::as_str) == Some(wrapped.as_str())
                 && !shown.is_empty()
             {
                 let last = shown.len() - 1;
-                shown[last] = format!("<prompt 正文已隐藏，{} 字节>", prompt.len());
+                shown[last] = format!("<prompt 正文已隐藏，{} 字节>", wrapped.len());
             }
             plan.push(serde_json::json!({
                 "id": id,
@@ -5518,7 +5523,11 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
                         ("TRIT_AGENT_TIER".to_owned(), "strong".to_owned()),
                     ];
                     let value = match trit_host::run_cli_agent_with_env(
-                        spec, prompt, &workspace, timeout, &extra_env,
+                        spec,
+                        &trit_host::prompts::subagent_prompt(prompt),
+                        &workspace,
+                        timeout,
+                        &extra_env,
                     ) {
                         Ok(run) => serde_json::json!({
                             "id": id,

@@ -97,6 +97,10 @@ const PENDING_TTL_HEADER: &str = "X-Trit-Pending-Ttl-Ms";
 /// 租约令牌长度上限；正常令牌是 16 位十六进制。
 const MAX_LEASE_LEN: usize = 128;
 
+/// 单帧自报 token 上限。`complete` 的 `tokens` 由客户端自报，不设上限的话
+/// 一帧 `u64::MAX` 就能把预算计数器饱和，之后所有 `/claim` 永久 503。
+const MAX_FRAME_TOKENS: u64 = 10_000_000;
+
 static LEASE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// 账本服务端配置。
@@ -602,6 +606,9 @@ fn handle(
                 _ => return respond(&mut stream, 400, "Bad Request", b""),
             };
             if idempotency_scope(&key, &response.task, response.epoch).is_err() {
+                return respond(&mut stream, 400, "Bad Request", b"");
+            }
+            if response.tokens > MAX_FRAME_TOKENS {
                 return respond(&mut stream, 400, "Bad Request", b"");
             }
             let frame = match encode_frame(&response) {
@@ -1257,9 +1264,13 @@ fn invalid_data(message: String) -> std::io::Error {
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
+    // 不用 `format!("{byte:02x}")`：那会给每个字节分配一个 String，
+    // 8 MiB 的响应帧就是 800 万次堆分配，且在全局状态锁内跑。
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut text = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        text.push_str(&format!("{byte:02x}"));
+        text.push(HEX[(byte >> 4) as usize] as char);
+        text.push(HEX[(byte & 0x0f) as usize] as char);
     }
     text
 }

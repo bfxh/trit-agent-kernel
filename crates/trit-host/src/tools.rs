@@ -1991,6 +1991,14 @@ impl LocalTools {
 
     /// 调用外部下载器（默认 FluxDown）创建下载任务；未安装时 fail closed。
     fn download(&self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
+        // 落盘交给外部下载器，不经过 LocalTools 的 open/write，所以 write 守卫和
+        // claim 的路径检查都覆盖不到它；这里必须自己补上与 write_file 同构的门。
+        if !self.allow_write {
+            return Err(AgentError::ToolDenied {
+                tool: "download".into(),
+                reason: "download writes to disk and requires a writable workspace".into(),
+            });
+        }
         let args = request
             .arguments
             .clone()
@@ -2007,6 +2015,25 @@ impl LocalTools {
         {
             return Err(AgentError::Tool(
                 "download requires an http(s) url that does not start with '-'".into(),
+            ));
+        }
+        // 复用 browser 的 host 判定：只判 scheme 的话，云元数据（169.254.169.254）
+        // 和本机服务（127.0.0.1）都能被拉下来，URL 的 query 还能当外发通道。
+        let host = crate::browser::navigation_host(&lower)
+            .ok_or_else(|| AgentError::Tool(format!("download url has no host: {url}")))?;
+        if crate::browser::is_blocked_navigation_host(host)
+            || crate::browser::resolves_to_blocked(host)
+        {
+            return Err(AgentError::Tool(format!(
+                "download to a local or private address is not allowed: {url}"
+            )));
+        }
+        // 与 bash 同构：既没有沙箱也没有显式的无沙箱许可时不裸跑进程。
+        // 注意内置 bwrap 后端带 `--unshare-net`，沙箱内下载会直接失败——这是
+        // fail closed 的正确表现，需要联网下载时由宿主显式开 allow_unsandboxed_shell。
+        if self.sandbox.is_none() && !self.allow_unsandboxed_shell {
+            return Err(AgentError::Tool(
+                "download requires an OS sandbox or allow_unsandboxed_shell".into(),
             ));
         }
         let command = std::env::var("TRIT_FLUXDOWN").unwrap_or_else(|_| "fluxdown".into());

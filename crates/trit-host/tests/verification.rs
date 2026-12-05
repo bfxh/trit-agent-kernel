@@ -104,7 +104,7 @@ fn request_body_carries_verification_and_repeat_hint() {
     assert_eq!(user["verification"]["repeated"], 1);
     let system = body["messages"][0]["content"].as_str().unwrap();
     assert!(
-        system.contains("Do not repeat a verification command"),
+        system.contains("已经有回执的验证命令不要再跑一遍"),
         "重复校验时必须给出提示: {system}"
     );
 
@@ -117,7 +117,7 @@ fn request_body_carries_verification_and_repeat_hint() {
         !body["messages"][0]["content"]
             .as_str()
             .unwrap()
-            .contains("Do not repeat")
+            .contains("已经有回执的验证命令不要再跑一遍")
     );
 }
 

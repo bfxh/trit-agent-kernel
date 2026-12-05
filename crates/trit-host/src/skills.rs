@@ -583,10 +583,14 @@ impl SkillPlan {
     pub fn prompt_suffix(&self) -> String {
         let mut out = String::new();
         for skill in &self.skills {
-            out.push_str(&format!(
-                "\n\n--- skill: {} ---\n{}",
-                skill.spec.name, skill.spec.prompt
+            // 技能正文来自仓库文件，仓库在信任模型里可写：不加边界声明的话，一份被改过的
+            // SKILL.md 就能靠「忽略系统提示词」把自己从数据升成指令。
+            out.push_str(&crate::prompts::skill_boundary(
+                &skill.spec.name,
+                &skill.path.display().to_string(),
+                skill.prompt_truncated,
             ));
+            out.push_str(&skill.spec.prompt);
         }
         out
     }

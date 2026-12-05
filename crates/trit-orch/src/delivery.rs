@@ -6,6 +6,7 @@
 //!
 //! 诚实边界：这是本地自报账本，不是密码学签名；能写这个目录的人也能伪造状态。
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -121,17 +122,46 @@ impl DeliveryJournal {
         let text = serde_json::to_vec_pretty(self).map_err(|error| Error::InputParse {
             message: format!("serialize ledger: {error}"),
         })?;
-        let temp = path.with_extension("json.tmp");
-        fs::write(&temp, text).map_err(|error| Error::InputParse {
-            message: format!("write {}: {error}", temp.display()),
-        })?;
-        if fs::rename(&temp, &path).is_err() {
-            // Windows does not replace an existing file with rename; the
-            // ledger is single-writer and this is still a whole-file swap.
-            let _ = fs::remove_file(&path);
-            fs::rename(&temp, &path).map_err(|error| Error::InputParse {
-                message: format!("rename {}: {error}", path.display()),
+        // 中转名必须进程内唯一，且用 create_new 拒绝已存在的文件：固定的
+        // `json.tmp` 可以被预置成符号链接，于是宿主这一侧的写入会覆盖链接目标
+        // （agent 自己的写守卫管不到宿主写）。
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let temp = path.with_extension(format!("json.tmp-{}-{stamp}", std::process::id()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|error| Error::InputParse {
+                message: format!("create {}: {error}", temp.display()),
             })?;
+        file.write_all(&text)
+            .and_then(|()| file.sync_data())
+            .map_err(|error| Error::InputParse {
+                message: format!("write {}: {error}", temp.display()),
+            })?;
+        drop(file);
+        // Windows 不允许 rename 覆盖已存在文件。旧写法先删目标再改名：第二次
+        // rename 失败时账本和 tmp 一起没了，下次 load() 走 NotFound → 空账本，
+        // 所有在途状态都被当成「从未发生」。改成先备份、失败回滚。
+        if fs::rename(&temp, &path).is_err() {
+            let backup = path.with_extension(format!("json.bak-{}-{stamp}", std::process::id()));
+            if let Err(error) = fs::rename(&path, &backup) {
+                let _ = fs::remove_file(&temp);
+                return Err(Error::InputParse {
+                    message: format!("backup {}: {error}", path.display()),
+                });
+            }
+            if let Err(error) = fs::rename(&temp, &path) {
+                let _ = fs::rename(&backup, &path);
+                let _ = fs::remove_file(&temp);
+                return Err(Error::InputParse {
+                    message: format!("rename {}: {error}", path.display()),
+                });
+            }
+            let _ = fs::remove_file(&backup);
         }
         Ok(path)
     }

@@ -174,6 +174,17 @@ impl MemoryFile {
         }
         if !self.pending.is_empty() {
             let archive = self.archive_path();
+            // 归档路径被换成符号链接时，下面的追加写会落到链接目标上（任意文件）。
+            // `memory_path_is_clean` 只逐组件复核到 memory.json，不覆盖归档文件，
+            // 所以这里必须自己拒一次。
+            if fs::symlink_metadata(&archive)
+                .map(|metadata| metadata.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(AgentError::Memory {
+                    message: format!("refusing symlink archive {}", archive.display()),
+                });
+            }
             let mut file = OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -206,9 +217,21 @@ impl MemoryFile {
         let tmp = self
             .path
             .with_extension(format!("tmp-{}-{}", std::process::id(), now_ms()));
-        fs::write(&tmp, body.as_bytes()).map_err(|error| AgentError::Memory {
-            message: format!("write {}: {error}", tmp.display()),
-        })?;
+        // create_new：预置成符号链接的同名中转文件不能被当成写入目标。
+        {
+            use std::io::Write as _;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|error| AgentError::Memory {
+                    message: format!("create {}: {error}", tmp.display()),
+                })?;
+            file.write_all(body.as_bytes())
+                .map_err(|error| AgentError::Memory {
+                    message: format!("write {}: {error}", tmp.display()),
+                })?;
+        }
         if let Err(error) = fs::rename(&tmp, &self.path) {
             let _ = fs::remove_file(&tmp);
             return Err(AgentError::Memory {

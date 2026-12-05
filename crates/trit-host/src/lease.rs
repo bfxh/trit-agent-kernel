@@ -101,22 +101,38 @@ impl OperationLease {
 
     /// 按**锁文件路径**获取租约（相对 `root` 或绝对）；供恢复工具精确重放
     /// journal 里记录的 lease，而不是重新推导声明路径。
+    ///
+    /// 账本在 workspace 内且可写，所以这里记录的路径不能全信：只接受本进程
+    /// 自己会生成的那两种锁文件位置，其余一律拒绝。否则被篡改的账本可以让
+    /// 回滚在 workspace 之外创建、截断并写入任意文件。
     pub fn acquire_lock_files(
         root: impl AsRef<Path>,
         owner: impl Into<String>,
         lock_paths: &[PathBuf],
     ) -> Result<Self, LeaseError> {
         let root = root.as_ref();
-        let targets: Vec<PathBuf> = lock_paths
-            .iter()
-            .map(|path| {
-                if path.is_absolute() {
-                    path.clone()
-                } else {
-                    root.join(path)
-                }
-            })
-            .collect();
+        let leases_dir = root.join(".agent/leases");
+        let root_lease = root.join(LEASE_PATH);
+        let mut targets: Vec<PathBuf> = Vec::with_capacity(lock_paths.len());
+        for path in lock_paths {
+            let resolved = if path.is_absolute() {
+                path.clone()
+            } else {
+                root.join(path)
+            };
+            let is_path_lock = resolved.parent() == Some(leases_dir.as_path())
+                && resolved
+                    .extension()
+                    .is_some_and(|extension| extension == "lock");
+            if !is_path_lock && resolved != root_lease {
+                return Err(LeaseError::Io(format!(
+                    "refusing lease lock outside {}: {}",
+                    leases_dir.display(),
+                    resolved.display()
+                )));
+            }
+            targets.push(resolved);
+        }
         Self::from_targets(owner, targets)
     }
 

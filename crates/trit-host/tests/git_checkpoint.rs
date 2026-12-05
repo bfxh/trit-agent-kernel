@@ -343,6 +343,15 @@ fn git_checkpoint_rejects_nested_repository() {
     assert!(status.success());
     std::fs::write(nested.join("file.txt"), "nested").unwrap();
     for args in [
+        // 夹具必须自备钩子目录：全局 core.hooksPath 里的身份守卫会拒掉下面故意用的
+        // 占位作者，于是这个测试在装了全局钩子的机器上必然红，与被测的嵌套仓判定无关。
+        vec![
+            "-C",
+            nested.to_str().unwrap(),
+            "config",
+            "core.hooksPath",
+            ".no-hooks-fixture",
+        ],
         vec!["-C", nested.to_str().unwrap(), "add", "."],
         vec![
             "-C",

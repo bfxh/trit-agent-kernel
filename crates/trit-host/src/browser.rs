@@ -66,11 +66,12 @@ fn validate_navigation_url(url: &str) -> Result<(), AgentError> {
 /// 域名解析结果是否落在 loopback / 私网 / 链路本地 / 未指定地址。
 ///
 /// 字面 IP 已由 [`is_blocked_navigation_host`] 拦住；这里防的是「域名解析到
-/// 127.0.0.1 或 169.254.169.254」的绕过。解析失败时不额外拦截（导航本身会失败）。
-fn resolves_to_blocked(host: &str) -> bool {
+/// 127.0.0.1 或 169.254.169.254」的绕过。解析失败按 fail closed 处理：攻击者
+/// 可以用一个解析暂时失败的私有域名先过校验，导航本身也一样会失败。
+pub(crate) fn resolves_to_blocked(host: &str) -> bool {
     use std::net::ToSocketAddrs;
     let Ok(addrs) = (host, 0).to_socket_addrs() else {
-        return false;
+        return true;
     };
     addrs
         .into_iter()
@@ -78,7 +79,7 @@ fn resolves_to_blocked(host: &str) -> bool {
 }
 
 /// 从已小写的 URL 里取 host（处理 IPv6 方括号与 userinfo）。
-fn navigation_host(lower: &str) -> Option<&str> {
+pub(crate) fn navigation_host(lower: &str) -> Option<&str> {
     let rest = lower.split_once("://").map(|(_, rest)| rest)?;
     let authority = rest.split(['/', '?']).next().unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
@@ -87,6 +88,8 @@ fn navigation_host(lower: &str) -> Option<&str> {
     } else {
         host_port.split(':').next().unwrap_or("")
     };
+    // `localhost.` 与 `localhost` 是同一个名字；尾点不去掉会绕过下面的字面比较。
+    let host = host.trim_end_matches('.');
     (!host.is_empty()).then_some(host)
 }
 
@@ -106,8 +109,15 @@ fn blocked_request_url(url: &str) -> bool {
     is_blocked_navigation_host(host) || resolves_to_blocked(host)
 }
 
-fn is_blocked_navigation_host(host: &str) -> bool {
+pub(crate) fn is_blocked_navigation_host(host: &str) -> bool {
     if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    // 云厂商元数据服务的固定域名；它们不一定解析到链路本地地址。
+    if matches!(
+        host,
+        "metadata.google.internal" | "metadata" | "instance-data" | "metadata.goog"
+    ) {
         return true;
     }
     let Ok(ip) = host.parse::<std::net::IpAddr>() else {
@@ -119,16 +129,43 @@ fn is_blocked_navigation_host(host: &str) -> bool {
             v4.is_loopback() || v4.is_unspecified() || v4.is_private() || v4.is_link_local()
         }
         std::net::IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.is_loopback()
-                    || v4.is_unspecified()
-                    || v4.is_private()
-                    || v4.is_link_local();
-            }
-            v6.is_loopback()
+            // 先判原生 IPv6 属性。`::1` 满足 IPv4-compatible 的形式（高 96 位为 0），
+            // 若先走 `to_ipv4()` 会被当成 0.0.0.1 而漏掉 loopback 判定。
+            if v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_unique_local()
                 || v6.is_unicast_link_local()
+            {
+                return true;
+            }
+            // `to_ipv4` 同时覆盖 IPv4-mapped（::ffff:a.b.c.d）与 IPv4-compatible
+            // （::a.b.c.d）两种写法；后者 `to_ipv4_mapped` 拦不到。
+            if let Some(v4) = v6.to_ipv4()
+                && (v4.is_loopback()
+                    || v4.is_unspecified()
+                    || v4.is_private()
+                    || v4.is_link_local())
+            {
+                return true;
+            }
+            // NAT64（64:ff9b::/96 与 64:ff9b:1::/48）把内嵌的 IPv4 露出来。
+            let segments = v6.segments();
+            if segments[0] == 0x0064 && segments[1] == 0xff9b {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segments[6] >> 8) as u8,
+                    segments[6] as u8,
+                    (segments[7] >> 8) as u8,
+                    segments[7] as u8,
+                );
+                if embedded.is_loopback()
+                    || embedded.is_unspecified()
+                    || embedded.is_private()
+                    || embedded.is_link_local()
+                {
+                    return true;
+                }
+            }
+            false
         }
     }
 }
@@ -769,6 +806,12 @@ mod tests {
             "http://10.0.0.1/",
             "http://192.168.1.1/",
             "http://169.254.169.254/latest/meta-data",
+            // IPv4-compatible（::a.b.c.d）与 NAT64（64:ff9b::/96）绕过。
+            "http://[::127.0.0.1]:8080/",
+            "http://[64:ff9b::127.0.0.1]/",
+            // 尾点形式与元数据域名。
+            "http://localhost./",
+            "http://metadata.google.internal/computeMetadata/v1/",
         ] {
             assert!(validate_navigation_url(denied).is_err(), "{denied}");
         }

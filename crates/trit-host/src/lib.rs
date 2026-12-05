@@ -2162,6 +2162,7 @@ pub mod permissions;
 pub mod plan_exec;
 pub mod planner;
 pub mod port_bridge;
+pub mod prompts;
 pub mod protocol;
 pub mod provider;
 pub mod provider_health;

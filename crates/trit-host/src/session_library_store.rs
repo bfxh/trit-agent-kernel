@@ -10,13 +10,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::session_library::{SessionLibraryHub, SessionLibraryState};
+use crate::session_library::{MessageLabel, MessageRole, SessionLibraryHub, SessionLibraryState};
 
 /// 临时文件名序号；同一进程内单调递增。
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 快照格式版本；不匹配即拒绝。
 pub const SESSION_LIBRARY_SCHEMA: &str = "trit.session-library/1";
+
+/// 单个快照文件大小上限。快照在 workspace 内且可写，不设上限的话仓库带一个
+/// 2 GB 的 `.agent/session-library/*.json` 就能让 `serve` 启动时 OOM。
+const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// 磁盘上的会话库快照。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -114,6 +118,13 @@ fn temp_path(path: &Path) -> PathBuf {
 
 /// 读取单个会话；schema 不符或 JSON 损坏都返回错误。
 pub fn load_session(path: &Path) -> Result<SessionLibraryState, StoreError> {
+    let size = fs::metadata(path)?.len();
+    if size > MAX_SNAPSHOT_BYTES {
+        return Err(StoreError::InvalidJson(format!(
+            "snapshot {} is {size} bytes, over the {MAX_SNAPSHOT_BYTES} byte limit",
+            path.display()
+        )));
+    }
     let text = fs::read_to_string(path)?;
     let value: serde_json::Value =
         serde_json::from_str(&text).map_err(|error| StoreError::InvalidJson(error.to_string()))?;
@@ -131,6 +142,13 @@ pub fn load_session(path: &Path) -> Result<SessionLibraryState, StoreError> {
         .map_err(|error| StoreError::InvalidJson(error.to_string()))?;
     let mut state = snapshot.state;
     state.repair_message_seq();
+    // 快照可写，所以 `role=system` 只能信任内核自己会产出的那一种（review 注入）。
+    // 其余一律降级成 tool，否则仓库自带的快照文件就能往 system prompt 里塞指令。
+    for message in &mut state.messages {
+        if message.role == MessageRole::System && message.label != MessageLabel::ReviewInject {
+            message.role = MessageRole::Tool;
+        }
+    }
     Ok(state)
 }
 
