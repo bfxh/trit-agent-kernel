@@ -452,9 +452,10 @@ where
         Err(shared) => shared.lock().map(|list| list.clone()).unwrap_or_default(),
     };
     let failed = report.failed.as_ref().map(|runtime| {
+        // runtime 只保留第一条失败，分类也必须取第一条：取最后一条会让
+        // `FleetFailure.kind` 与 `message` 描述的不是同一次失败。
         let classified = failures
             .iter()
-            .rev()
             .find(|(task, _)| task == &runtime.task)
             .map(|(_, failure)| failure);
         FleetFailure {

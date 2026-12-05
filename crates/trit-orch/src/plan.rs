@@ -324,10 +324,19 @@ fn is_in_flight(snapshot: &Snapshot, id: &str) -> bool {
 }
 
 /// 除 epoch 外的完整定义；epoch 由补丁自动递增，不参与“是否改定义”的判断。
+///
+/// `workspace` / `writes` / `allow_workspace_writes` / `output` 必须参与比较：它们决定
+/// 写集冲突判定与工具层 `WriteClaim` 的边界。漏掉的话，in-flight 任务可以被补丁悄悄
+/// 放宽写集、换 workspace 或改输出契约，却因为“定义没变”既不触发 `ProtectedInFlight`
+/// 也不递增 epoch。
 fn same_spec(current: &TaskSpec, replacement: &TaskSpec) -> bool {
     same_definition(&current.task, &replacement.task)
         && current.requirements == replacement.requirements
         && current.max_tokens == replacement.max_tokens
+        && current.workspace == replacement.workspace
+        && current.writes == replacement.writes
+        && current.allow_workspace_writes == replacement.allow_workspace_writes
+        && current.output == replacement.output
         && current.resolves == replacement.resolves
         && current.produces == replacement.produces
         && current.effects == replacement.effects

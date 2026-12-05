@@ -3,19 +3,23 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use trit_host::{
-    FRAME_CONTENT_TYPE, IDEMPOTENCY_HEADER, MAX_RESPONSE_BYTES, RemoteServer, RemoteServerConfig,
+    FRAME_CONTENT_TYPE, IDEMPOTENCY_HEADER, MAX_RESPONSE_BYTES, RemoteAgentRecord,
+    RemoteAgentState, RemoteMode, RemoteServer, RemoteServerConfig, fetch_remote_agent_page,
+    fetch_remote_agent_page_after, fetch_remote_agent_quota, fetch_remote_agent_snapshot,
     probe_remote_health, run_remote_subagent, run_remote_subagent_reply,
     run_remote_subagent_reply_cancellable, run_remote_subagent_reply_scoped,
 };
 use trit_orch::{
     AccessMode, CancelToken, CapsuleEntry, ContextCapsule, DelegationStatus, RemoteEndpoint,
-    SubagentProfile, SubagentRequest, SubagentResponse, Task, TaskSpec, decode_frame, encode_frame,
+    SubagentIdentity, SubagentProfile, SubagentRequest, SubagentResponse, Task, TaskSpec,
+    decode_frame, encode_frame,
 };
 
 fn task(id: &str, epoch: u64) -> TaskSpec {
@@ -49,6 +53,44 @@ fn request() -> SubagentRequest {
         max_tokens: 100,
     };
     SubagentRequest::new(&task("a", 3), capsule, profile)
+}
+
+fn state_dir(tag: &str) -> PathBuf {
+    let mut path = std::env::temp_dir();
+    path.push(format!(
+        "trit-agent-state-{tag}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("系统时钟应晚于纪元")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+/// 重新绑定同一份状态文件时，上一份 server 的锁偶尔比 `serve_connections`
+/// 返回晚一点释放（macOS 上更容易碰到）。这里做有界重试：等不到就让用例失败，
+/// 不把真正的锁泄漏吞掉。
+fn bind_state_server(state_path: &Path, max_agents: usize) -> RemoteServer {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let result = RemoteServer::bind(
+            RemoteServerConfig::new("127.0.0.1:0")
+                .with_max_agents(max_agents)
+                .with_agent_state(state_path),
+        );
+        match result {
+            Ok(server) => return server,
+            Err(error) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "等 5 秒仍拿不到状态文件锁：{error}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
 }
 
 fn endpoint(url: &str, token: Option<&str>, timeout_secs: u64) -> RemoteEndpoint {
@@ -681,7 +723,7 @@ fn cache_byte_budget_evicts_the_oldest_response() {
         task: first.task.clone(),
         epoch: first.epoch,
         status: DelegationStatus::Completed,
-        content: format!("remote echo {}@{}", first.task, first.epoch).into_bytes(),
+        content: format!("远端回显 {}@{}", first.task, first.epoch).into_bytes(),
         tokens: 0,
         model: None,
         usage: None,
@@ -1146,4 +1188,494 @@ fn cancellation_reaches_slow_server_and_returns_aborted() {
     );
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn echo_server_registers_identity_in_shared_tree() {
+    // 身份合法时不仅执行，还要能落进远端共享注册表；这是跨机树重建的入口。
+    let server = Arc::new(RemoteServer::bind(RemoteServerConfig::new("127.0.0.1:0")).unwrap());
+    let address = server.addr().unwrap();
+    let serving = Arc::clone(&server);
+    let handle = std::thread::spawn(move || {
+        let _ = serving.serve_connections(2);
+    });
+
+    let identity = SubagentIdentity {
+        agent_id: "0001000100000001".into(),
+        parent_id: None,
+        depth: 1,
+        tier: "strong".into(),
+    };
+    let endpoint = endpoint(&format!("http://{address}/run"), None, 5);
+    let request = request().with_identity(identity.clone());
+    let reply = run_remote_subagent_reply(&endpoint, &request).unwrap();
+    assert!(matches!(reply.result.status, DelegationStatus::Completed));
+
+    // 第二个连接走只读快照：必须能从 HTTP 层看到刚落下的身份。
+    let snapshot = fetch_remote_agent_snapshot(&endpoint).unwrap();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].agent_id, identity.agent_id);
+    assert_eq!(snapshot[0].depth, 1);
+    assert_eq!(snapshot[0].tier, "strong");
+    assert_eq!(snapshot[0].task, "a");
+    assert!(!snapshot[0].parent_external);
+
+    handle.join().unwrap();
+    assert_eq!(server.agent_snapshot().len(), 1);
+}
+
+#[test]
+fn agent_page_endpoint_filters_and_pages() {
+    let server = Arc::new(RemoteServer::bind(RemoteServerConfig::new("127.0.0.1:0")).unwrap());
+    let address = server.addr().unwrap();
+    let serving = Arc::clone(&server);
+    let handle = std::thread::spawn(move || {
+        let _ = serving.serve_connections(6);
+    });
+    let endpoint = endpoint(&format!("http://{address}/run"), None, 5);
+    for index in 1..=3 {
+        let agent_id = format!("0001000b0000000{index}");
+        let identity = SubagentIdentity {
+            agent_id: agent_id.clone(),
+            parent_id: None,
+            depth: 1,
+            tier: "strong".into(),
+        };
+        let reply = run_remote_subagent_reply_scoped(
+            &endpoint,
+            &request().with_identity(identity),
+            None,
+            Some(&agent_id),
+        )
+        .unwrap();
+        assert!(matches!(reply.result.status, DelegationStatus::Completed));
+    }
+
+    let page = fetch_remote_agent_page(&endpoint, 1, 1, Some(RemoteAgentState::Completed)).unwrap();
+    assert_eq!(page.total, 3);
+    assert_eq!(page.offset, 1);
+    assert_eq!(page.limit, 1);
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].agent_id, "0001000b00000002");
+    assert_eq!(page.records[0].state, RemoteAgentState::Completed);
+
+    let first = fetch_remote_agent_page_after(&endpoint, None, 2, None).unwrap();
+    assert_eq!(first.total, 3);
+    assert_eq!(first.records.len(), 2);
+    assert!(first.has_more);
+    assert_eq!(first.next_after.as_deref(), Some("0001000b00000002"));
+    let second =
+        fetch_remote_agent_page_after(&endpoint, first.next_after.as_deref(), 2, None).unwrap();
+    assert_eq!(second.records.len(), 1);
+    assert_eq!(second.records[0].agent_id, "0001000b00000003");
+    assert!(!second.has_more);
+    assert!(second.next_after.is_none());
+    handle.join().unwrap();
+}
+
+#[test]
+fn cli_terminal_retention_evicts_oldest_terminal_record() {
+    let (url, mut child) = spawn_echo(&["--terminal-retention", "1"]);
+    let endpoint = endpoint(&url, None, 5);
+    for index in 1..=2 {
+        let agent_id = format!("0001000c0000000{index}");
+        let identity = SubagentIdentity {
+            agent_id: agent_id.clone(),
+            parent_id: None,
+            depth: 1,
+            tier: "strong".into(),
+        };
+        let reply = run_remote_subagent_reply_scoped(
+            &endpoint,
+            &request().with_identity(identity),
+            None,
+            Some(&agent_id),
+        )
+        .unwrap();
+        assert!(matches!(reply.result.status, DelegationStatus::Completed));
+    }
+    let snapshot = fetch_remote_agent_snapshot(&endpoint).unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].agent_id, "0001000c00000002");
+    assert_eq!(snapshot[0].state, RemoteAgentState::Completed);
+}
+
+#[test]
+fn echo_server_rejects_conflicting_identity_without_overwriting() {
+    // 同一个 agent_id 第二次换了深度：400，共享树保持第一次的结构。
+    let server = Arc::new(RemoteServer::bind(RemoteServerConfig::new("127.0.0.1:0")).unwrap());
+    let address = server.addr().unwrap();
+    let serving = Arc::clone(&server);
+    let handle = std::thread::spawn(move || {
+        let _ = serving.serve_connections(2);
+    });
+    let endpoint = endpoint(&format!("http://{address}/run"), None, 5);
+
+    let first = SubagentIdentity {
+        agent_id: "0001000100000001".into(),
+        parent_id: None,
+        depth: 1,
+        tier: "strong".into(),
+    };
+    let reply = run_remote_subagent_reply(&endpoint, &request().with_identity(first)).unwrap();
+    assert!(matches!(reply.result.status, DelegationStatus::Completed));
+
+    let conflicting = SubagentIdentity {
+        agent_id: "0001000100000001".into(),
+        parent_id: None,
+        depth: 2,
+        tier: "strong".into(),
+    };
+    let reply =
+        run_remote_subagent_reply(&endpoint, &request().with_identity(conflicting)).unwrap();
+    assert!(
+        matches!(
+            &reply.result.status,
+            DelegationStatus::Failed { message } if message.contains("400")
+        ),
+        "冲突身份必须以 HTTP 400 拒绝，实际 {:?}",
+        reply.result.status
+    );
+
+    handle.join().unwrap();
+    let snapshot = server.agent_snapshot();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].depth, 1);
+}
+
+#[test]
+fn agents_snapshot_requires_bearer_token() {
+    // `GET /agents` 和任务帧共用鉴权，不能成为绕过 token 的旁路。
+    let server = Arc::new(
+        RemoteServer::bind(RemoteServerConfig::new("127.0.0.1:0").with_token("secret")).unwrap(),
+    );
+    let address = server.addr().unwrap();
+    let serving = Arc::clone(&server);
+    let handle = std::thread::spawn(move || {
+        let _ = serving.serve_connections(3);
+    });
+    let url = format!("http://{address}/run");
+    let authed = endpoint(&url, Some("secret"), 5);
+    run_remote_subagent_reply(&authed, &request()).unwrap();
+
+    let error = fetch_remote_agent_snapshot(&endpoint(&url, None, 5)).unwrap_err();
+    assert!(
+        error.to_string().contains("401"),
+        "不带 token 的快照请求必须被拒绝，实际 {error}"
+    );
+    let error = fetch_remote_agent_quota(&endpoint(&url, None, 5)).unwrap_err();
+    assert!(
+        error.to_string().contains("401"),
+        "不带 token 的配额请求必须被拒绝，实际 {error}"
+    );
+    handle.join().unwrap();
+}
+
+#[test]
+fn active_agent_limit_rejects_new_identity_and_releases_after_completion() {
+    // max_agents=1：第一个身份在 sleep 期间占住活跃配额，第二个新身份 400。
+    let server = Arc::new(
+        RemoteServer::bind(
+            RemoteServerConfig::new("127.0.0.1:0")
+                .with_sleep_ms(500)
+                .with_max_agents(1),
+        )
+        .unwrap(),
+    );
+    let address = server.addr().unwrap();
+    let serving = Arc::clone(&server);
+    let handle = std::thread::spawn(move || {
+        let _ = serving.serve_connections(2);
+    });
+    let endpoint = endpoint(&format!("http://{address}/run"), None, 5);
+
+    let first = SubagentIdentity {
+        agent_id: "0001000100000001".into(),
+        parent_id: None,
+        depth: 1,
+        tier: "strong".into(),
+    };
+    let first_endpoint = endpoint.clone();
+    let first_worker = std::thread::spawn(move || {
+        run_remote_subagent_reply(&first_endpoint, &request().with_identity(first))
+    });
+    // 等第一个请求完成登记并进入 sleep，再打第二个连接。
+    std::thread::sleep(Duration::from_millis(250));
+
+    let second = SubagentIdentity {
+        agent_id: "0001000100000002".into(),
+        parent_id: None,
+        depth: 1,
+        tier: "strong".into(),
+    };
+    let second_reply =
+        run_remote_subagent_reply(&endpoint, &request().with_identity(second)).unwrap();
+    assert!(
+        matches!(
+            &second_reply.result.status,
+            DelegationStatus::Failed { message } if message.contains("400")
+        ),
+        "第二个身份必须被活跃配额拒绝，实际 {:?}",
+        second_reply.result.status
+    );
+
+    let first_reply = first_worker.join().unwrap().unwrap();
+    assert!(matches!(
+        first_reply.result.status,
+        DelegationStatus::Completed
+    ));
+    handle.join().unwrap();
+
+    let snapshot = server.agent_snapshot();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].agent_id, "0001000100000001");
+    assert_eq!(snapshot[0].state, RemoteAgentState::Completed);
+}
+
+#[test]
+fn silent_success_releases_quota_and_records_completed() {
+    // Silent 不回帧，但任务成功；两个顺序请求都能被接受，说明第一个没有把配额留在 Aborted。
+    let server = Arc::new(
+        RemoteServer::bind(
+            RemoteServerConfig::new("127.0.0.1:0")
+                .with_mode(RemoteMode::Silent)
+                .with_max_agents(1),
+        )
+        .unwrap(),
+    );
+    let address = server.addr().unwrap();
+    let serving = Arc::clone(&server);
+    let handle = std::thread::spawn(move || {
+        let _ = serving.serve_connections(2);
+    });
+    let endpoint = endpoint(&format!("http://{address}/run"), None, 5);
+
+    for id in ["0001000100000011", "0001000100000012"] {
+        let identity = SubagentIdentity {
+            agent_id: id.into(),
+            parent_id: None,
+            depth: 1,
+            tier: "strong".into(),
+        };
+        // Silent 响应体为空，客户端解析失败是预期行为；这里只关心服务端账本。
+        let _ = run_remote_subagent_reply(&endpoint, &request().with_identity(identity));
+    }
+    handle.join().unwrap();
+
+    let snapshot = server.agent_snapshot();
+    assert_eq!(snapshot.len(), 2);
+    assert!(
+        snapshot
+            .iter()
+            .all(|record| record.state == RemoteAgentState::Completed)
+    );
+}
+
+#[test]
+fn quota_endpoint_reports_active_and_released_counts() {
+    let server = Arc::new(
+        RemoteServer::bind(
+            RemoteServerConfig::new("127.0.0.1:0")
+                .with_sleep_ms(500)
+                .with_max_agents(2),
+        )
+        .unwrap(),
+    );
+    let address = server.addr().unwrap();
+    let serving = Arc::clone(&server);
+    let handle = std::thread::spawn(move || {
+        let _ = serving.serve_connections(2);
+    });
+    let endpoint = endpoint(&format!("http://{address}/run"), None, 5);
+    let identity = SubagentIdentity {
+        agent_id: "0001000200000001".into(),
+        parent_id: None,
+        depth: 1,
+        tier: "strong".into(),
+    };
+    let worker_endpoint = endpoint.clone();
+    let worker = std::thread::spawn(move || {
+        run_remote_subagent_reply(&worker_endpoint, &request().with_identity(identity))
+    });
+    std::thread::sleep(Duration::from_millis(250));
+
+    let quota = fetch_remote_agent_quota(&endpoint).unwrap();
+    assert_eq!(quota.records, 1);
+    assert_eq!(quota.active, 1);
+    assert_eq!(quota.max_active, 2);
+    assert_eq!(quota.available(), 1);
+
+    worker.join().unwrap().unwrap();
+    handle.join().unwrap();
+    // 连接已关闭，用进程内视图核对终态释放。
+    let quota = server.agent_quota();
+    assert_eq!(quota.active, 0);
+    assert_eq!(quota.records, 1);
+}
+
+#[test]
+fn agent_state_restores_completed_records_across_restart() {
+    let dir = state_dir("restart");
+    let state_path = dir.join("agents.json");
+    let identity = SubagentIdentity {
+        agent_id: "0001000800000001".into(),
+        parent_id: None,
+        depth: 1,
+        tier: "strong".into(),
+    };
+
+    let first = Arc::new(bind_state_server(&state_path, 1));
+    let address = first.addr().unwrap();
+    let serving = Arc::clone(&first);
+    let handle = std::thread::spawn(move || {
+        let _ = serving.serve_connections(1);
+    });
+    let first_endpoint = endpoint(&format!("http://{address}/run"), None, 5);
+    run_remote_subagent_reply(&first_endpoint, &request().with_identity(identity)).unwrap();
+    handle.join().unwrap();
+    assert_eq!(first.agent_snapshot()[0].state, RemoteAgentState::Completed);
+    drop(first);
+
+    // 重启后身份、任务和终态仍在；配额从 0 活跃开始。
+    let second = Arc::new(bind_state_server(&state_path, 1));
+    let address = second.addr().unwrap();
+    let snapshot = second.agent_snapshot();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].agent_id, "0001000800000001");
+    assert_eq!(snapshot[0].task, "a");
+    assert_eq!(snapshot[0].state, RemoteAgentState::Completed);
+    let quota = second.agent_quota();
+    assert_eq!(quota.records, 1);
+    assert_eq!(quota.active, 0);
+    assert_eq!(quota.max_active, 1);
+
+    // 落盘表也能通过 HTTP 快照读回，供 agent-run --verify 使用。
+    let serving = Arc::clone(&second);
+    let handle = std::thread::spawn(move || {
+        let _ = serving.serve_connections(1);
+    });
+    let remote = endpoint(&format!("http://{address}/run"), None, 5);
+    let remote_snapshot = fetch_remote_agent_snapshot(&remote).unwrap();
+    assert_eq!(remote_snapshot.len(), 1);
+    assert_eq!(remote_snapshot[0].state, RemoteAgentState::Completed);
+    handle.join().unwrap();
+}
+
+#[test]
+fn stale_running_record_is_aborted_on_restart_and_frees_quota() {
+    let dir = state_dir("stale");
+    let state_path = dir.join("agents.json");
+    let stale = RemoteAgentRecord {
+        agent_id: "0001000900000001".into(),
+        parent_id: None,
+        depth: 1,
+        tier: "strong".into(),
+        task: "stale@1".into(),
+        parent_external: false,
+        state: RemoteAgentState::Running,
+        finished_seq: 0,
+    };
+    std::fs::write(&state_path, serde_json::to_vec(&[stale]).unwrap()).unwrap();
+
+    let server = Arc::new(
+        RemoteServer::bind(
+            RemoteServerConfig::new("127.0.0.1:0")
+                .with_max_agents(1)
+                .with_agent_state(&state_path),
+        )
+        .unwrap(),
+    );
+    let snapshot = server.agent_snapshot();
+    assert_eq!(snapshot[0].state, RemoteAgentState::Aborted);
+    assert_eq!(server.agent_quota().active, 0);
+
+    // 旧进程留下的 running 不占配额，新 agent 应能登记并完成。
+    let address = server.addr().unwrap();
+    let serving = Arc::clone(&server);
+    let handle = std::thread::spawn(move || {
+        let _ = serving.serve_connections(1);
+    });
+    let endpoint = endpoint(&format!("http://{address}/run"), None, 5);
+    let identity = SubagentIdentity {
+        agent_id: "0001000900000002".into(),
+        parent_id: None,
+        depth: 1,
+        tier: "strong".into(),
+    };
+    let reply = run_remote_subagent_reply(&endpoint, &request().with_identity(identity)).unwrap();
+    assert!(matches!(reply.result.status, DelegationStatus::Completed));
+    handle.join().unwrap();
+    let snapshot = server.agent_snapshot();
+    assert_eq!(snapshot.len(), 2);
+    assert!(
+        snapshot
+            .iter()
+            .any(|record| record.state == RemoteAgentState::Completed)
+    );
+}
+
+#[test]
+fn cli_agent_state_flag_persists_and_reloads_tree() {
+    let dir = state_dir("cli");
+    let state_path = dir.join("agents.json");
+    let state_arg = state_path.to_str().unwrap().to_string();
+    let identity = SubagentIdentity {
+        agent_id: "0001000a00000001".into(),
+        parent_id: None,
+        depth: 1,
+        tier: "strong".into(),
+    };
+
+    let (url, mut child) = spawn_echo(&["--agent-state", state_arg.as_str()]);
+    let first_endpoint = endpoint(&url, None, 5);
+    run_remote_subagent_reply(&first_endpoint, &request().with_identity(identity)).unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(state_path.exists(), "必须写出 agent 状态文件");
+
+    let (url, mut restarted) = spawn_echo(&["--agent-state", state_arg.as_str()]);
+    let restarted_endpoint = endpoint(&url, None, 5);
+    let snapshot = fetch_remote_agent_snapshot(&restarted_endpoint).unwrap();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].agent_id, "0001000a00000001");
+    assert_eq!(snapshot[0].state, RemoteAgentState::Completed);
+    let _ = restarted.kill();
+    let _ = restarted.wait();
+}
+
+#[test]
+fn corrupt_agent_journal_fails_bind_instead_of_starting_empty() {
+    let dir = state_dir("journal-corrupt");
+    let state_path = dir.join("agents.json");
+    std::fs::write(&state_path, b"[]").unwrap();
+    let journal = state_path.with_file_name("agents.json.journal");
+    std::fs::write(
+        &journal,
+        b"{\"seq\":1,\"op\":\"finish\",\"agent_id\":\"0001000800000001\",\"state\":\"completed\"}\nnot json\n",
+    )
+    .unwrap();
+    let error = match RemoteServer::bind(
+        RemoteServerConfig::new("127.0.0.1:0").with_agent_state(&state_path),
+    ) {
+        Ok(_) => panic!("损坏的 agent 日志不得启动"),
+        Err(error) => error,
+    };
+    let text = format!("{error:?}");
+    assert!(text.contains("日志"), "意外的错误：{text}");
+}
+
+#[test]
+fn corrupt_agent_state_fails_bind_instead_of_starting_empty() {
+    let dir = state_dir("corrupt");
+    let state_path = dir.join("agents.json");
+    std::fs::write(&state_path, b"{not-json").unwrap();
+    let error = match RemoteServer::bind(
+        RemoteServerConfig::new("127.0.0.1:0").with_agent_state(&state_path),
+    ) {
+        Ok(_) => panic!("损坏的 agent 状态不得启动"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 }

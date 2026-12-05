@@ -4,15 +4,12 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use trit_core::value::Ternary;
 
-use crate::{DeferredTask, MAX_TASKS, ScheduleError, propagate_unknown_deferrals};
+use crate::{DeferredTask, MAX_TASKS, MAX_WORKERS, ScheduleError, propagate_unknown_deferrals};
 
 use super::types::{
     CancelToken, Job, Resources, RuntimeConfig, RuntimeError, RuntimeMetrics, RuntimeReport,
     RuntimeTask, TaskFailure,
 };
-
-/// 单次调度的 worker 线程上限：`--workers` 来自命令行，必须有界。
-const MAX_WORKERS: usize = 64;
 
 struct Shared {
     jobs: Vec<Option<Job>>,
@@ -153,8 +150,12 @@ pub fn run_with_config(
         }
     }
     if topological.len() != active_count {
+        let mut visited = vec![false; n];
+        for &position in &topological {
+            visited[position] = true;
+        }
         let mut remaining: Vec<&str> = (0..n)
-            .filter(|&position| deferred[position].is_none() && !topological.contains(&position))
+            .filter(|&position| deferred[position].is_none() && !visited[position])
             .map(|position| tasks[position].id.as_str())
             .collect();
         remaining.sort_unstable();
@@ -354,7 +355,11 @@ fn worker(shared: Arc<(Mutex<Shared>, Condvar)>, cancel: CancelToken) {
                     }
                 }
                 Err(message) => {
-                    state.failed = Some(TaskFailure { task: id, message });
+                    // 只记第一次失败：并发下多个任务同时失败时，报告里的失败任务
+                    // 取决于线程调度顺序，同一份输入两次跑出来的报告不一样。
+                    if state.failed.is_none() {
+                        state.failed = Some(TaskFailure { task: id, message });
+                    }
                     state.stop = true;
                     state.cancel_pending();
                 }

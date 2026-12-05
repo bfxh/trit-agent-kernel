@@ -208,8 +208,9 @@ fn update_changes_sensitivity_and_list_shows_it() {
 
     let (ok, stdout, stderr) = run(&workspace, &["list"]);
     assert!(ok, "{stderr}");
-    assert!(stdout.contains("hidden note"), "{stdout}");
-    assert!(stdout.contains("Secret"), "{stdout}");
+    // secret 条目的正文默认不出现在 list 里：只报条数，要看正文得显式 --allow-secret。
+    assert!(!stdout.contains("hidden note"), "{stdout}");
+    assert!(stdout.contains("已隐藏 1 条 secret 条目"), "{stdout}");
 
     // 检索默认看不见，显式放行后可见。
     let (_, stdout, _) = run(&workspace, &["search", "--query", "hidden"]);

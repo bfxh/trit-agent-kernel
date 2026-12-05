@@ -41,7 +41,7 @@ fn in_doubt_effect_cannot_be_re_prepared() {
     let mut ledger = Ledger::new();
     let attempt = prepared(&mut ledger, "pay", 1);
     sending(&mut ledger, &attempt);
-    ledger.mark_unknown(&attempt).unwrap();
+    ledger.mark_unknown(&attempt, attempt.fence).unwrap();
     assert_eq!(ledger.state("pay"), Some(Effect::Unknown));
     assert!(!ledger.may_retry("pay"), "ORCH_EFFECT_NO_BLIND_RETRY");
     assert_eq!(
@@ -58,9 +58,11 @@ fn reconcile_absent_marks_refuted_then_retry_is_allowed() {
     let mut ledger = Ledger::new();
     let first = prepared(&mut ledger, "pay", 1);
     sending(&mut ledger, &first);
-    ledger.mark_unknown(&first).unwrap();
+    ledger.mark_unknown(&first, first.fence).unwrap();
     assert_eq!(
-        ledger.reconcile(&first, Reconcile::Absent).unwrap(),
+        ledger
+            .reconcile(&first, first.fence, Reconcile::Absent)
+            .unwrap(),
         Effect::Refuted,
         "ORCH_EFFECT_RECONCILE"
     );
@@ -76,7 +78,9 @@ fn reconcile_present_confirms_and_blocks_further_attempts() {
     let attempt = prepared(&mut ledger, "pay", 1);
     sending(&mut ledger, &attempt);
     assert_eq!(
-        ledger.reconcile(&attempt, Reconcile::Present).unwrap(),
+        ledger
+            .reconcile(&attempt, attempt.fence, Reconcile::Present)
+            .unwrap(),
         Effect::Confirmed,
         "ORCH_EFFECT_RECONCILE"
     );
@@ -89,7 +93,7 @@ fn reconcile_present_confirms_and_blocks_further_attempts() {
         "ORCH_EFFECT_TERMINAL"
     );
     assert_eq!(
-        ledger.reconcile(&attempt, Reconcile::Absent),
+        ledger.reconcile(&attempt, attempt.fence, Reconcile::Absent),
         Err(Error::InvalidTransition {
             operation: "pay".into(),
             from: "Confirmed".into(),
@@ -103,7 +107,9 @@ fn definitive_failure_refutes_and_allows_new_attempt() {
     let mut ledger = Ledger::new();
     let attempt = prepared(&mut ledger, "pay", 1);
     sending(&mut ledger, &attempt);
-    ledger.record_result(&attempt, false).unwrap();
+    ledger
+        .record_result(&attempt, attempt.fence, false)
+        .unwrap();
     assert_eq!(ledger.state("pay"), Some(Effect::Refuted));
     let next = ledger.prepare("task-a", 1, "pay", 1).unwrap();
     assert_eq!(next.attempt, 2);
@@ -123,7 +129,9 @@ fn stale_fence_cannot_send_or_prepare_over_newer_owner() {
         "ORCH_EFFECT_FENCE"
     );
     ledger.mark_sending(&attempt, 5).unwrap();
-    ledger.record_result(&attempt, false).unwrap();
+    ledger
+        .record_result(&attempt, attempt.fence, false)
+        .unwrap();
     assert_eq!(
         ledger.prepare("task-a", 1, "pay", 3),
         Err(Error::StaleFence {
@@ -166,7 +174,9 @@ fn sent_cannot_reconcile_by_prepare() {
             operation: "pay".into()
         })
     );
-    ledger.reconcile(&attempt, Reconcile::Absent).unwrap();
+    ledger
+        .reconcile(&attempt, attempt.fence, Reconcile::Absent)
+        .unwrap();
     assert!(ledger.may_retry("pay"));
 }
 
@@ -187,7 +197,7 @@ fn unknown_operation_is_reported_not_guessed() {
         })
     );
     assert_eq!(
-        ledger.mark_unknown(&ghost),
+        ledger.mark_unknown(&ghost, ghost.fence),
         Err(Error::UnknownOperation {
             operation: "ghost".into()
         })

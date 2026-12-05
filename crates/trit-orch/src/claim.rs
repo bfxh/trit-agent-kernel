@@ -97,8 +97,15 @@ impl ClaimStore {
 
     /// 从已持久化的认领恢复。允许重叠（恢复数据可能已经是 Contested），
     /// 但拒绝空 id/owner、非法路径、重复 id、时间区间倒置。
-    pub fn from_claims(claims: Vec<Claim>) -> Result<Self, Error> {
-        let mut store = Self::default();
+    ///
+    /// `next_fencing` 必须与认领一起持久化：只从存活认领里取 max 会丢掉已释放/
+    /// 已过期认领用过的号，重启后新认领会复用旧 fence 与 `claim-{fencing}` 这个
+    /// id，旧执行器手里的 renew/release 就会被接受。
+    pub fn from_claims(claims: Vec<Claim>, next_fencing: u64) -> Result<Self, Error> {
+        let mut store = Self {
+            claims: BTreeMap::new(),
+            next_fencing,
+        };
         for claim in claims {
             let id = claim.id.trim().to_owned();
             if id.is_empty() {
@@ -109,6 +116,13 @@ impl ClaimStore {
             if claim.expires_at <= claim.acquired_at {
                 return Err(Error::ClaimTimeRange { id });
             }
+            if claim.fencing > next_fencing {
+                return Err(Error::ClaimFenceAhead {
+                    id,
+                    fencing: claim.fencing,
+                    next_fencing,
+                });
+            }
             let normalized = Claim {
                 id: id.clone(),
                 owner,
@@ -118,7 +132,6 @@ impl ClaimStore {
                 acquired_at: claim.acquired_at,
                 expires_at: claim.expires_at,
             };
-            store.next_fencing = store.next_fencing.max(normalized.fencing);
             if store.claims.insert(id.clone(), normalized).is_some() {
                 return Err(Error::ClaimDuplicateId { id });
             }

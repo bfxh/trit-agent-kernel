@@ -18,7 +18,7 @@ fn unknown_risk_defers_without_guessing() {
     assert_eq!(obligations.len(), 1);
     assert_eq!(obligations[0].kind, ObligationKind::Defer);
     assert_eq!(obligations[0].subject, ObligationSubject::Task);
-    assert!(obligations[0].reason.contains("below floor 8"));
+    assert!(obligations[0].reason.contains("低于下限 8"));
 
     let effect = risk_effect(&signal(None, 3), DEFAULT_RISK_THRESHOLD_BP).unwrap();
     assert!(matches!(effect, PolicyEffect::Defer { .. }));

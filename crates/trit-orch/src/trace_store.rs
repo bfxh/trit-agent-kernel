@@ -1,7 +1,7 @@
 //! 轨迹事件的 JSONL 持久化，以及旧 `TraceStep` 到事件流的迁移。
 
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -66,7 +66,10 @@ impl TraceEventStore {
             });
         }
         let _lock = self.lock()?;
-        let line = serde_json::to_string(event).map_err(|error| Error::TraceParse {
+        // 追加前先读链尾：哈希链按**落盘顺序**串，载入时才能逐行复核。
+        let mut sealed = event.clone();
+        sealed.seal(&self.tail_payload_hash()?)?;
+        let line = serde_json::to_string(&sealed).map_err(|error| Error::TraceParse {
             path: self.path.display().to_string(),
             line: 0,
             message: error.to_string(),
@@ -86,6 +89,56 @@ impl TraceEventStore {
         file.sync_data().map_err(|error| self.io(error))
     }
 
+    /// 文件里最后一条事件的 `payload_hash`；空文件/缺文件返回空串（创世）。
+    fn tail_payload_hash(&self) -> Result<String, Error> {
+        let mut file = match fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(String::new()),
+            Err(error) => return Err(self.io(error)),
+        };
+        let len = file
+            .seek(SeekFrom::End(0))
+            .map_err(|error| self.io(error))?;
+        let mut window: Vec<u8> = Vec::new();
+        let mut cursor = len;
+        let mut chunk = 64 * 1024u64;
+        while cursor > 0 {
+            let read = chunk.min(cursor);
+            cursor -= read;
+            file.seek(SeekFrom::Start(cursor))
+                .map_err(|error| self.io(error))?;
+            let mut buffer = vec![0u8; read as usize];
+            file.read_exact(&mut buffer)
+                .map_err(|error| self.io(error))?;
+            buffer.extend_from_slice(&window);
+            window = buffer;
+            let text = String::from_utf8_lossy(&window);
+            let trimmed = text.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                continue;
+            }
+            // 窗口左边界不是文件开头时，首行可能只是半截：必须落在换行之后。
+            let line = match trimmed.rsplit_once('\n') {
+                Some((_, tail)) => tail,
+                None if cursor == 0 => trimmed,
+                None => {
+                    chunk = chunk.saturating_mul(2);
+                    continue;
+                }
+            };
+            let event: TraceEvent =
+                serde_json::from_str(line.trim_end_matches('\r')).map_err(|error| {
+                    Error::TraceParse {
+                        path: self.path.display().to_string(),
+                        line: 0,
+                        message: format!("链尾事件解析失败：{error}"),
+                    }
+                })?;
+            return Ok(event.payload_hash);
+        }
+        Ok(String::new())
+    }
+
     pub fn load(&self) -> Result<Vec<TraceEvent>, Error> {
         let _lock = self.lock()?;
         self.load_unlocked()
@@ -103,6 +156,7 @@ impl TraceEventStore {
             Err(error) => return Err(self.io(error)),
         };
         let mut events = Vec::new();
+        let mut prev_hash = String::new();
         for (index, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() {
@@ -120,6 +174,24 @@ impl TraceEventStore {
                     expected: TraceEvent::CURRENT_SCHEMA,
                 });
             }
+            // 哈希链必须逐行复核：载荷摘要对不上说明事件被改过，
+            // prev_hash 对不上说明中间被插过/删过一行。
+            event.verify_payload().map_err(|error| match error {
+                Error::TraceMismatch { .. } => Error::TraceParse {
+                    path: self.path.display().to_string(),
+                    line: index + 1,
+                    message: format!("第 {} 行载荷摘要与内容不一致", index + 1),
+                },
+                other => other,
+            })?;
+            if event.prev_hash != prev_hash {
+                return Err(Error::TraceParse {
+                    path: self.path.display().to_string(),
+                    line: index + 1,
+                    message: format!("第 {} 行哈希链断裂：prev_hash 与上一行摘要不符", index + 1),
+                });
+            }
+            prev_hash = event.payload_hash.clone();
             events.push(event);
         }
         Ok(events)
@@ -153,21 +225,28 @@ impl TraceEventStore {
     /// 对 `observed_at < cutoff` 且仍有载荷的事件应用脱敏策略；事件本身全部保留。
     pub fn redact_before(&self, cutoff: u64, policy: &RedactionPolicy) -> Result<usize, Error> {
         self.rewrite(|event| {
-            (event.observed_at < cutoff && event.payload.is_some())
-                .then(|| event.redacted_with(policy))
+            if event.observed_at < cutoff && event.payload.is_some() {
+                event.redacted_with(policy).map(Some)
+            } else {
+                Ok(None)
+            }
         })
     }
 
     /// 丢弃 `observed_at < cutoff` 的旧载荷，保留事件骨架与 payload 哈希。
     pub fn compact_before(&self, cutoff: u64) -> Result<usize, Error> {
         self.rewrite(|event| {
-            (event.observed_at < cutoff && event.payload.is_some()).then(|| event.redacted())
+            if event.observed_at < cutoff && event.payload.is_some() {
+                event.redacted().map(Some)
+            } else {
+                Ok(None)
+            }
         })
     }
 
     fn rewrite(
         &self,
-        transform: impl Fn(&TraceEvent) -> Option<TraceEvent>,
+        transform: impl Fn(&TraceEvent) -> Result<Option<TraceEvent>, Error>,
     ) -> Result<usize, Error> {
         // 重写与 append 共用同一把跨进程锁：否则 load 后的 rename 会吞掉并发 append。
         let _lock = self.lock()?;
@@ -175,7 +254,7 @@ impl TraceEventStore {
         let mut rewritten = Vec::with_capacity(events.len());
         let mut changed = 0;
         for event in events {
-            match transform(&event) {
+            match transform(&event)? {
                 Some(next) => {
                     changed += 1;
                     rewritten.push(next);
@@ -207,8 +286,13 @@ impl TraceEventStore {
                 .create_new(true)
                 .open(&temporary)
                 .map_err(|error| self.io(error))?;
+            // 整份重写必须重新串链：脱敏/压缩改了载荷，prev_hash 也要跟着前移。
+            let mut prev_hash = String::new();
             for event in events {
-                let line = serde_json::to_string(event).map_err(|error| Error::TraceParse {
+                let mut sealed = event.clone();
+                sealed.seal(&prev_hash)?;
+                prev_hash = sealed.payload_hash.clone();
+                let line = serde_json::to_string(&sealed).map_err(|error| Error::TraceParse {
                     path: self.path.display().to_string(),
                     line: 0,
                     message: error.to_string(),

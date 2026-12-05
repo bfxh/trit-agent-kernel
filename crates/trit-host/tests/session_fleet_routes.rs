@@ -40,6 +40,7 @@ fn fleet(report_dir: &Path) -> SessionFleetReport {
         workers: 2,
         tasks: vec![
             FleetTask {
+                path: String::new(),
                 id: "task-a".into(),
                 task: "a".into(),
                 deps: vec![],
@@ -48,6 +49,7 @@ fn fleet(report_dir: &Path) -> SessionFleetReport {
                 max_tokens: 0,
             },
             FleetTask {
+                path: String::new(),
                 id: "task-b".into(),
                 task: "b".into(),
                 deps: vec![],

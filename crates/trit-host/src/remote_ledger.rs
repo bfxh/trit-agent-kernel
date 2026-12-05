@@ -90,6 +90,10 @@ const LEASE_HEADER: &str = "X-Trit-Lease";
 /// `/renew` 命中已完成键时的标记头：持有者应停止在途执行，当前结果已由别人提交。
 const LEASE_DONE_HEADER: &str = "X-Trit-Lease-Done";
 
+/// `/claim` 成功时回传占位 TTL（毫秒）：续租间隔必须小于它的一半，否则占位过期被别的
+/// 节点接管后本机要等下一个心跳才发现。端点据此自校正。
+const PENDING_TTL_HEADER: &str = "X-Trit-Pending-Ttl-Ms";
+
 /// 租约令牌长度上限；正常令牌是 16 位十六进制。
 const MAX_LEASE_LEN: usize = 128;
 
@@ -575,7 +579,14 @@ fn handle(
         "/claim" => {
             let server = LedgerServerView { state, config };
             match server.claim(&key) {
-                Ok(Claim::New { lease }) => respond_with_lease(&mut stream, 200, "OK", b"", &lease),
+                Ok(Claim::New { lease }) => respond_with_lease(
+                    &mut stream,
+                    200,
+                    "OK",
+                    b"",
+                    &lease,
+                    config.pending_ttl.as_millis() as u64,
+                ),
                 Ok(Claim::Pending) => respond(&mut stream, 409, "Conflict", b""),
                 Ok(Claim::Done(frame)) => respond(&mut stream, 200, "OK", &frame),
                 Err(()) => respond(&mut stream, 503, "Service Unavailable", b""),
@@ -728,15 +739,9 @@ impl LedgerServerView<'_> {
         for key in expired_keys {
             state.entries.remove(&key);
         }
-        let victim = if state.entries.len() >= self.config.max_entries {
-            state
-                .entries
-                .iter()
-                .find_map(|(key, entry)| matches!(entry, Entry::Done { .. }).then(|| key.clone()))
-        } else {
-            None
-        };
-        if state.entries.len() >= self.config.max_entries && victim.is_none() {
+        // 容量满了就拒绝：Done 是跨机「只执行一次」的唯一权威，淘汰它等于允许同键重放。
+        // 上面已经清掉过期的 Pending，占满即拒绝新 claim。
+        if state.entries.len() >= self.config.max_entries {
             return Err(());
         }
         let lease = fresh_lease();
@@ -745,14 +750,6 @@ impl LedgerServerView<'_> {
             && append_pending_record(path, key, &lease, expiry_unix_ms(expires_at)).is_err()
         {
             return Err(());
-        }
-        if let Some(victim) = victim
-            && let Some(Entry::Done { frame, lease }) = state.entries.remove(&victim)
-        {
-            state.bytes =
-                state
-                    .bytes
-                    .saturating_sub(record_bytes(&victim, &frame, lease.as_deref()));
         }
         state.entries.insert(
             key.to_string(),
@@ -791,6 +788,7 @@ impl LedgerServerView<'_> {
             new_bytes,
             self.config.max_entries,
             self.config.max_state_bytes,
+            Instant::now(),
         ) else {
             return Err(());
         };
@@ -801,12 +799,8 @@ impl LedgerServerView<'_> {
             return Err(());
         }
         for victim in &victims {
-            if let Some(Entry::Done { frame, lease }) = state.entries.remove(victim) {
-                state.bytes =
-                    state
-                        .bytes
-                        .saturating_sub(record_bytes(victim, &frame, lease.as_deref()));
-            }
+            // 被淘汰的只可能是已过期的占位；`state.bytes` 只累计 Done，不需要回退。
+            state.entries.remove(victim);
         }
         state.entries.insert(
             key.to_string(),
@@ -850,8 +844,17 @@ fn respond_with_lease(
     reason: &str,
     body: &[u8],
     lease: &str,
+    pending_ttl_ms: u64,
 ) -> std::io::Result<()> {
-    write_response(stream, code, reason, &[(LEASE_HEADER, lease)], body)
+    // 顺带回传占位 TTL：端点据此自校正续租间隔，两个值分属不同进程，本地无从校验。
+    let ttl = pending_ttl_ms.to_string();
+    write_response(
+        stream,
+        code,
+        reason,
+        &[(LEASE_HEADER, lease), (PENDING_TTL_HEADER, ttl.as_str())],
+        body,
+    )
 }
 
 fn respond_lease_done(stream: &mut TcpStream, code: u16, reason: &str) -> std::io::Result<()> {
@@ -1104,29 +1107,32 @@ fn first_pending_key_excluding(
         .map(|(_, key)| key)
 }
 
-/// 预先计算完成 `key` 需要淘汰的已完成项；淘汰后仍装不下时返回 `None`。
+/// 预先计算完成 `key` 需要淘汰的过期占位；装不下时返回 `None`。
 fn capacity_victims(
     state: &LedgerState,
     key: &str,
     new_bytes: usize,
     max_entries: usize,
     max_state_bytes: usize,
+    now: Instant,
 ) -> Option<BTreeSet<String>> {
     if new_bytes > max_state_bytes {
         return None;
     }
+    // `state.bytes` 只累计 Done，而 Done 绝不能被淘汰：字节超限只能拒绝完成。
+    if state.bytes.checked_add(new_bytes)? > max_state_bytes {
+        return None;
+    }
     let mut victims = BTreeSet::new();
     let mut projected_entries = state.entries.len() + usize::from(!state.entries.contains_key(key));
-    let mut projected_bytes = state.bytes.checked_add(new_bytes)?;
-    while projected_entries > max_entries || projected_bytes > max_state_bytes {
+    while projected_entries > max_entries {
+        // 只淘汰已过期的占位：Done 是跨机「只执行一次」的唯一权威，淘汰它等于允许同键重放。
         let victim = state.entries.iter().find_map(|(other, entry)| {
-            (other != key && !victims.contains(other) && matches!(entry, Entry::Done { .. }))
-                .then(|| other.clone())
+            (other != key
+                && !victims.contains(other)
+                && matches!(entry, Entry::Pending { expires_at, .. } if now >= *expires_at))
+            .then(|| other.clone())
         })?;
-        if let Some(Entry::Done { frame, lease }) = state.entries.get(&victim) {
-            projected_bytes =
-                projected_bytes.saturating_sub(record_bytes(&victim, frame, lease.as_deref()));
-        }
         victims.insert(victim);
         projected_entries = projected_entries.saturating_sub(1);
     }
@@ -1283,8 +1289,17 @@ fn hex_value(byte: u8) -> Option<u8> {
 
 /// 账本客户端：申请执行权；成功时返回当前持有者租约令牌。
 pub fn claim(endpoint: &RemoteEndpoint, key: &str) -> Result<Claim, String> {
+    claim_with_ttl(endpoint, key).map(|(claim, _)| claim)
+}
+
+/// 申请执行权并一并取回账本的占位 TTL；调用方据此把续租间隔压到 TTL 的一半以下。
+pub fn claim_with_ttl(
+    endpoint: &RemoteEndpoint,
+    key: &str,
+) -> Result<(Claim, Option<Duration>), String> {
     let reply = post(endpoint, "/claim", key, None, None)?;
-    match reply.status {
+    let pending_ttl = reply.pending_ttl;
+    let claim = match reply.status {
         200 if reply.body.is_empty() => match reply.lease.filter(|lease| valid_lease(lease)) {
             Some(lease) => Ok(Claim::New { lease }),
             None => Err("ledger claim: missing or invalid lease header".into()),
@@ -1292,7 +1307,8 @@ pub fn claim(endpoint: &RemoteEndpoint, key: &str) -> Result<Claim, String> {
         200 => Ok(Claim::Done(reply.body)),
         409 => Ok(Claim::Pending),
         other => Err(format!("ledger claim returned HTTP {other}")),
-    }
+    }?;
+    Ok((claim, pending_ttl))
 }
 
 /// 账本客户端：延长一个占位租约。已完成或未知键都不会延长，返回错误。
@@ -1402,6 +1418,8 @@ struct LedgerReply {
     body: Vec<u8>,
     lease: Option<String>,
     done: bool,
+    /// 账本回传的占位 TTL；老版本账本不带这个头时为 `None`。
+    pending_ttl: Option<Duration>,
 }
 
 /// 按 endpoint timeout 复用 ureq 连接池；claim/renew/complete 共享同一 agent。
@@ -1455,6 +1473,11 @@ fn post(
     };
     let lease = response.header(LEASE_HEADER).map(str::to_string);
     let done = response.header(LEASE_DONE_HEADER) == Some("1");
+    let pending_ttl = response
+        .header(PENDING_TTL_HEADER)
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|millis| *millis > 0)
+        .map(Duration::from_millis);
     let mut body = Vec::new();
     response
         .into_reader()
@@ -1466,5 +1489,6 @@ fn post(
         body,
         lease,
         done,
+        pending_ttl,
     })
 }

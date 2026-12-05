@@ -60,6 +60,7 @@ impl FlipPrior {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "FlipRatesWire")]
 pub struct FlipRates {
     counts: BTreeMap<ObligationKind, FlipCounts>,
     #[serde(default)]
@@ -68,6 +69,49 @@ pub struct FlipRates {
     window: Option<usize>,
     #[serde(default)]
     history: BTreeMap<ObligationKind, VecDeque<bool>>,
+}
+
+/// 反序列化用的镜像：先按原结构收下，再复核计数是否自洽。
+#[derive(Debug, Deserialize)]
+struct FlipRatesWire {
+    #[serde(default)]
+    counts: BTreeMap<ObligationKind, FlipCounts>,
+    #[serde(default)]
+    priors: BTreeMap<ObligationKind, FlipPrior>,
+    #[serde(default)]
+    window: Option<usize>,
+    #[serde(default)]
+    history: BTreeMap<ObligationKind, VecDeque<bool>>,
+}
+
+impl TryFrom<FlipRatesWire> for FlipRates {
+    type Error = Error;
+
+    fn try_from(wire: FlipRatesWire) -> Result<Self, Error> {
+        if let Some(window) = wire.window
+            && window == 0
+        {
+            return Err(Error::FlipWindowZero);
+        }
+        for (kind, counts) in &wire.counts {
+            // `flipped > resolved` 不是任何 record 路径能走出来的计数：
+            // 收下它会让 probability_bp 超过 10000，排序与预算都被操纵。
+            if counts.flipped > counts.resolved {
+                return Err(Error::InputParse {
+                    message: format!(
+                        "flip 计数不自洽：{kind:?} 的 flipped {} 大于 resolved {}",
+                        counts.flipped, counts.resolved
+                    ),
+                });
+            }
+        }
+        Ok(Self {
+            counts: wire.counts,
+            priors: wire.priors,
+            window: wire.window,
+            history: wire.history,
+        })
+    }
 }
 
 impl FlipRates {
@@ -139,7 +183,11 @@ impl FlipRates {
             return 5_000;
         }
         let numerator = (u128::from(counts.flipped) + u128::from(prior.alpha)) * 10_000;
-        (numerator / denominator) as u32
+        // `flipped > resolved`（伪造或损坏的计数）会让比值超过 10000：
+        // 不钳制的话 score() 会跟着膨胀，义务排序就能被操纵。
+        u32::try_from(numerator / denominator)
+            .unwrap_or(u32::MAX)
+            .min(10_000)
     }
 
     pub fn prior(&self, kind: ObligationKind) -> FlipPrior {
@@ -159,7 +207,9 @@ impl FlipRates {
         if total == 0 {
             return 0;
         }
-        (strength * 10_000 / total) as u32
+        u32::try_from(strength * 10_000 / total)
+            .unwrap_or(u32::MAX)
+            .min(10_000)
     }
 
     /// 用校准语料估每个 kind 的先验均值，并以 `strength` 作为伪计数总量。
@@ -176,10 +226,13 @@ impl FlipRates {
             if counts.resolved == 0 {
                 continue;
             }
-            let alpha = ((u128::from(counts.flipped) * u128::from(strength)
-                + u128::from(counts.resolved) / 2)
-                / u128::from(counts.resolved)) as u32;
-            let alpha = alpha.min(strength);
+            let alpha = u32::try_from(
+                (u128::from(counts.flipped) * u128::from(strength)
+                    + u128::from(counts.resolved) / 2)
+                    / u128::from(counts.resolved),
+            )
+            .unwrap_or(u32::MAX)
+            .min(strength);
             rates
                 .priors
                 .insert(*kind, FlipPrior::new(alpha, strength - alpha));

@@ -230,8 +230,12 @@ pub fn run_resumable(
         }
     }
     if topological.len() != active_count {
+        let mut visited = vec![false; n];
+        for &position in &topological {
+            visited[position] = true;
+        }
         let mut remaining: Vec<&str> = (0..n)
-            .filter(|&position| deferred[position].is_none() && !topological.contains(&position))
+            .filter(|&position| deferred[position].is_none() && !visited[position])
             .map(|position| specs[position].id.as_str())
             .collect();
         remaining.sort_unstable();
@@ -284,7 +288,14 @@ pub fn run_resumable(
 
     while !ready.is_empty() || !running.is_empty() {
         if cancel.is_cancelled() || failed.is_some() {
-            cancel_pending(&mut ready, &mut running, &mut tasks, &mut cancelled, &ids);
+            cancel_pending(
+                &mut ready,
+                &mut running,
+                &mut tasks,
+                &mut cancelled,
+                &ids,
+                &deferred,
+            );
             break;
         }
 
@@ -296,9 +307,14 @@ pub fn run_resumable(
             if fits {
                 let (_, _, position) = ready.pop().expect("peek 后仍存在");
                 let task = tasks[position].take().expect("ready 任务未被取走");
-                used = used
-                    .checked_add(requirements[position])
-                    .expect("准入检查保证不溢出");
+                // `capacity = None` 时不做单任务预检，累计仍可能溢出：按任务失败处理，
+                // 不能 panic（否则调用方拿不到报告，只拿到一个 panic）。
+                let Some(new_used) = used.checked_add(requirements[position]) else {
+                    drop(task);
+                    failed = Some((ids[position].clone(), "资源累计溢出".to_string()));
+                    break;
+                };
+                used = new_used;
                 peak = peak.max(used);
                 running.insert(position, task);
                 if started_tasks.insert(position) {
@@ -321,6 +337,10 @@ pub fn run_resumable(
                 break;
             }
             preemptions += 1;
+        }
+
+        if failed.is_some() {
+            break;
         }
 
         let mut order: Vec<usize> = running.keys().copied().collect();
@@ -362,7 +382,14 @@ pub fn run_resumable(
         }
     }
 
-    cancel_pending(&mut ready, &mut running, &mut tasks, &mut cancelled, &ids);
+    cancel_pending(
+        &mut ready,
+        &mut running,
+        &mut tasks,
+        &mut cancelled,
+        &ids,
+        &deferred,
+    );
     let mut cancelled: Vec<String> = cancelled.into_iter().collect();
     cancelled.sort();
     let completed: Vec<String> = completed.into_iter().collect();
@@ -418,6 +445,7 @@ fn cancel_pending(
     tasks: &mut [Option<Box<dyn ResumableTask>>],
     cancelled: &mut BTreeSet<String>,
     ids: &[String],
+    deferred: &[Option<crate::DeferReason>],
 ) {
     for position in running.keys() {
         cancelled.insert(ids[*position].clone());
@@ -427,7 +455,9 @@ fn cancel_pending(
         cancelled.insert(id);
     }
     for (position, task) in tasks.iter().enumerate() {
-        if task.is_some() {
+        // deferred 任务从未被 take、也永远不会进 ready：把它算进 cancelled 会让
+        // report.cancelled 与 report.deferred 交集非空、metrics.cancelled 虚高。
+        if task.is_some() && deferred[position].is_none() {
             cancelled.insert(ids[position].clone());
         }
     }

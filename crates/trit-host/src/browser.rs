@@ -90,6 +90,22 @@ fn navigation_host(lower: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
+/// 页面内任意请求（含 `eval` 里的 fetch/XHR/WebSocket）是否必须拦掉。
+///
+/// 只校验顶层导航 URL 是不够的：`eval` 把任意表达式丢给 `Runtime.evaluate`，
+/// 页面自己的 JS 也能直接 fetch `127.0.0.1` 或 `169.254.169.254`。
+fn blocked_request_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.starts_with("data:") || lower.starts_with("blob:") || lower.starts_with("about:") {
+        return false;
+    }
+    let Some(host) = navigation_host(&lower) else {
+        // 没有 host 的非 data/blob/about 请求（file: 等）一律拦掉。
+        return true;
+    };
+    is_blocked_navigation_host(host) || resolves_to_blocked(host)
+}
+
 fn is_blocked_navigation_host(host: &str) -> bool {
     if host == "localhost" || host.ends_with(".localhost") {
         return true;
@@ -147,6 +163,8 @@ impl Browser {
         std::fs::create_dir_all(&user_data_dir)
             .map_err(|error| AgentError::Io(format!("chrome user-data-dir: {error}")))?;
         let mut command = Command::new(&chrome);
+        // Chrome 跑在宿主全权限下：不 sanitize 会把 provider key 等全量环境带进去。
+        crate::child_env::sanitize(&mut command);
         command
             .arg(if config.headless {
                 "--headless=new"
@@ -206,6 +224,12 @@ impl Browser {
             .to_owned();
         self.command_with(Some(&session_id), "Page.enable", json!({}))?;
         self.command_with(Some(&session_id), "Runtime.enable", json!({}))?;
+        // 在 CDP 层拦全部网络请求：导航 URL 校验管不到 eval 里的 fetch 与页面 JS。
+        self.command_with(
+            Some(&session_id),
+            "Fetch.enable",
+            json!({"patterns": [{"urlPattern": "*"}]}),
+        )?;
         self.navigate_and_wait(&session_id, url)?;
         self.tabs.push(BrowserTab {
             target_id,
@@ -267,6 +291,9 @@ impl Browser {
             let text = self.socket.read_text()?;
             let value: Value = serde_json::from_str(&text)
                 .map_err(|error| AgentError::Tool(format!("CDP frame: {error}")))?;
+            if self.handle_event(&value)? {
+                continue;
+            }
             if value.get("id").and_then(Value::as_u64) == Some(id) {
                 if let Some(error) = value.get("error") {
                     return Err(AgentError::Tool(format!("CDP Page.navigate: {error}")));
@@ -343,6 +370,9 @@ impl Browser {
             let text = self.socket.read_text()?;
             let value: Value = serde_json::from_str(&text)
                 .map_err(|error| AgentError::Tool(format!("CDP frame: {error}")))?;
+            if self.handle_event(&value)? {
+                continue;
+            }
             if value.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
             }
@@ -351,6 +381,50 @@ impl Browser {
             }
             return Ok(value.get("result").cloned().unwrap_or(Value::Null));
         }
+    }
+
+    /// 处理需要本端应答的 CDP 事件；返回 `true` 表示这条消息已被消费。
+    ///
+    /// `Fetch.requestPaused` 必须当场放行或拒绝，否则页面会一直挂着。
+    fn handle_event(&mut self, value: &Value) -> Result<bool, AgentError> {
+        if value.get("method").and_then(Value::as_str) != Some("Fetch.requestPaused") {
+            return Ok(false);
+        }
+        let Some(params) = value.get("params") else {
+            return Ok(true);
+        };
+        let Some(request_id) = params.get("requestId").and_then(Value::as_str) else {
+            return Ok(true);
+        };
+        let url = params
+            .get("request")
+            .and_then(|request| request.get("url"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let (method, extra) = if blocked_request_url(url) {
+            (
+                "Fetch.failRequest",
+                json!({"errorReason": "BlockedByClient"}),
+            )
+        } else {
+            ("Fetch.continueRequest", json!({}))
+        };
+        self.next_id += 1;
+        let mut message = json!({
+            "id": self.next_id,
+            "method": method,
+            "params": {"requestId": request_id},
+        });
+        if let Some(object) = message["params"].as_object_mut() {
+            for (key, item) in extra.as_object().into_iter().flatten() {
+                object.insert(key.clone(), item.clone());
+            }
+        }
+        if let Some(session) = value.get("sessionId").and_then(Value::as_str) {
+            message["sessionId"] = json!(session);
+        }
+        self.socket.send_text(&message.to_string())?;
+        Ok(true)
     }
 }
 

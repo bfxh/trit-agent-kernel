@@ -175,6 +175,24 @@ impl FactSet {
         }
     }
 
+    /// 取文本谓词的候选值：单值事实给一个元素，`texts` 事实（paths）给全部元素。
+    ///
+    /// 缺失仍是 `Ok(None)`（三值 Unknown）；布尔事实仍是类型错误而不是静默 False。
+    /// 没有这条通道时，策略里引用 `paths` 会让每次求值都报类型错误，宿主于是
+    /// 拦下**所有**工具调用。
+    pub fn text_candidates(&self, key: FactKey) -> Result<Option<Vec<&str>>, PolicyError> {
+        match self.values.get(&key) {
+            None => Ok(None),
+            Some(FactValue::Text(value)) => Ok(Some(vec![value.as_str()])),
+            Some(FactValue::Texts(values)) => Ok(Some(values.iter().map(String::as_str).collect())),
+            Some(other) => Err(PolicyError::FactType {
+                fact: key,
+                expected: "text",
+                actual: other.kind(),
+            }),
+        }
+    }
+
     /// 把命令事实替换成 SHA-256 摘要，供证书落盘脱敏。
     ///
     /// 求值必须用原始事实；脱敏只应发生在证书封存前。

@@ -27,7 +27,7 @@ use trit_reasonix::TurnSpec;
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("trit-host: {error}");
+        eprintln!("trit-host 报错：{error}");
         std::process::exit(2);
     }
 }
@@ -136,6 +136,21 @@ fn run() -> Result<(), Box<dyn Error>> {
     if command == "subagent-fanout" {
         return run_subagent_fanout(args);
     }
+    if command == "agent-plan" {
+        return run_agent_plan(args);
+    }
+    if command == "agent-run" {
+        return run_agent_run(args);
+    }
+    if command == "agent-list" {
+        return run_agent_list(args);
+    }
+    if command == "agent-sync" {
+        return run_agent_sync(args);
+    }
+    if command == "agent-artifacts" {
+        return run_agent_artifacts(args);
+    }
     if command == "plan-exec" {
         return run_plan_exec(args);
     }
@@ -156,7 +171,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     if command != "run" {
         usage();
-        return Err(fail(format!("unknown command: {command}")));
+        return Err(fail(format!("未知命令：{command}")));
     }
 
     let mut task = None;
@@ -266,7 +281,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             "--max-steps" => {
                 max_steps = next(&mut args, "--max-steps")?
                     .parse()
-                    .map_err(|error| fail(format!("bad --max-steps: {error}")))?;
+                    .map_err(|error| fail(format!("--max-steps 取值无效：{error}")))?;
             }
             "--allow-write" => allow_write = true,
             "--allow-shell" => allow_shell = true,
@@ -310,7 +325,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             "--context-chars" => {
                 context.max_chars = next(&mut args, "--context-chars")?
                     .parse()
-                    .map_err(|error| fail(format!("bad --context-chars: {error}")))?;
+                    .map_err(|error| fail(format!("--context-chars 取值无效：{error}")))?;
             }
             "--context-output" => {
                 context.max_output_chars = next(&mut args, "--context-output")?
@@ -351,7 +366,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             "--context-read-max" => {
                 context_read_max = next(&mut args, "--context-read-max")?
                     .parse()
-                    .map_err(|error| fail(format!("bad --context-read-max: {error}")))?;
+                    .map_err(|error| fail(format!("--context-read-max 取值无效：{error}")))?;
             }
             "--cache-hit-threshold" => {
                 cache_hit_threshold = next(&mut args, "--cache-hit-threshold")?
@@ -426,7 +441,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 usage();
                 return Ok(());
             }
-            other => return Err(fail(format!("unknown argument: {other}"))),
+            other => return Err(fail(format!("未知参数：{other}"))),
         }
     }
 
@@ -462,7 +477,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 );
             } else {
                 eprintln!(
-                    "skill: {} ({} chars, from {})",
+                    "skill：{}（{} 个字符，来源 {}）",
                     skill.spec.name,
                     skill.spec.prompt.chars().count(),
                     skill.path.display()
@@ -666,7 +681,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         } else if alignment_no_git_changed {
             None
         } else {
-            git_changed(&workspace_root)
+            // 变更集读不出来（非 UTF-8 路径、git 报错等）时放弃自动取值，而不是
+            // 让整条门链失败；原因由 degrade_alignment_changed 打到 stderr。
+            degrade_alignment_changed(git_changed(&workspace_root))
         };
         let manifest = manifest_path.clone();
         let report = gate_chain_mod::run(&GateChainOptions {
@@ -784,7 +801,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             None
         }
-        other => return Err(fail(format!("unknown provider: {other}"))),
+        other => return Err(fail(format!("未知 provider：{other}"))),
     };
     let wire_events = if provider == "reasonix-wire" {
         let path = wire
@@ -1106,7 +1123,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             std::fs::write(path, text.as_bytes())
                 .map_err(|error| fail(format!("write cache ledger {}: {error}", path.display())))?;
         }
-        eprintln!("cache ledger: {text}");
+        eprintln!("缓存账本：{text}");
     }
     let mut stdout = std::io::stdout().lock();
     let rendered = if output_format == "json" {
@@ -1270,7 +1287,7 @@ fn parse_low_hit_policy(value: &str) -> Result<LowHitPolicy, Box<dyn Error>> {
     match value {
         "keep" => Ok(LowHitPolicy::Keep),
         "demote" => Ok(LowHitPolicy::DemotePrefix),
-        other => Err(fail(format!("bad --cache-low-hit-policy: {other}"))),
+        other => Err(fail(format!("--cache-low-hit-policy 取值无效：{other}"))),
     }
 }
 
@@ -1294,11 +1311,11 @@ fn next(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, B
 fn parse_task_model_arg(raw: String, flag: &str) -> Result<(String, String), Box<dyn Error>> {
     let (task, value) = raw
         .split_once('=')
-        .ok_or_else(|| fail(format!("{flag} must be <task-id>=<value>")))?;
+        .ok_or_else(|| fail(format!("{flag} 必须是 <task-id>=<value>")))?;
     let task = task.trim();
     let value = value.trim();
     if task.is_empty() || value.is_empty() {
-        return Err(fail(format!("{flag} must be <task-id>=<value>")));
+        return Err(fail(format!("{flag} 必须是 <task-id>=<value>")));
     }
     Ok((task.to_owned(), value.to_owned()))
 }
@@ -1378,7 +1395,7 @@ fn parse_git_status(prefix: &str, stdout: &[u8]) -> Result<Vec<String>, String> 
         }
         let status = &entry[..2];
         let path = std::str::from_utf8(&entry[3..])
-            .map_err(|_| "git status returned a non-UTF-8 path".to_owned())?;
+            .map_err(|_| "git status 返回了非 UTF-8 路径".to_owned())?;
         let path = path.trim();
         if path.is_empty() {
             continue;
@@ -1396,7 +1413,7 @@ fn parse_git_status(prefix: &str, stdout: &[u8]) -> Result<Vec<String>, String> 
         paths.push(rest.replace('\\', "/"));
         if paths.len() > MAX_CHANGED_PATHS {
             return Err(format!(
-                "git status returned more than {MAX_CHANGED_PATHS} paths"
+                "git status 返回的变更路径超过 {MAX_CHANGED_PATHS} 条"
             ));
         }
     }
@@ -1405,45 +1422,74 @@ fn parse_git_status(prefix: &str, stdout: &[u8]) -> Result<Vec<String>, String> 
     Ok(paths)
 }
 
+/// 自动 changed 取值读不出来时降级为 `None`，并保留一行原因提示。
+///
+/// 派发前的 changed 是“子集”语义：门链只检查已给出的变更有没有对齐，不要求
+/// 声明的 changes 全部兑现。`git_changed` 返回 `Err` 只说明变更集不可读
+/// （非 UTF-8 路径、git 报错），不代表变更未对齐，因此这里放弃自动取值，而不是
+/// 让整条门链失败。需要显式控制时用 `--alignment-no-git-changed` 或
+/// `--alignment-changed`。
+///
+/// 注意：这只用于派发前的自动取值。`verify_post_alignment` 的那次调用保持
+/// fail-closed，不经过本函数。
+fn degrade_alignment_changed(changed: Result<Option<Vec<String>>, String>) -> Option<Vec<String>> {
+    match changed {
+        Ok(paths) => paths,
+        Err(reason) => {
+            eprintln!(
+                "trit-host: 放弃自动 changed 取值（{reason}）；\
+                 如需显式控制请加 --alignment-no-git-changed"
+            );
+            None
+        }
+    }
+}
+
 /// 取 workspace 当前 git 变更路径（相对 workspace，含未跟踪文件）。
 ///
-/// 不是 git 仓、命令失败、路径不是 UTF-8 或输出读不出时返回 `None`：调用方据此
-/// 保持“未给 changed”的语义，而不是把空集当成“没有变更”。
-fn git_changed(root: &Path) -> Option<Vec<String>> {
+/// 三态返回，调用方必须区分：
+/// - `Ok(Some(paths))`：拿到了变更集；
+/// - `Ok(None)`：workspace 根本不是 git 仓，本来就没有变更集可查（既定语义）；
+/// - `Err(reason)`：是 git 仓却取不到——git 缺失、命令失败、路径非 UTF-8、
+///   变更路径超上限。怎么处置由调用方决定：`verify_post_alignment` 必须
+///   fail-closed（把「查不到」当成「不用查」会让对齐门整段跳过变更校验，agent
+///   造 10001 个未跟踪文件就能关掉这道门）；派发前的自动取值走
+///   [`degrade_alignment_changed`] 降级，理由见该函数的文档。
+fn git_changed(root: &Path) -> Result<Option<Vec<String>>, String> {
     // `git status` 没有 `--relative`，用 `--show-prefix` 拿到当前目录相对 repo 根
     // 的前缀，再把 status 的 repo-relative 路径裁成 workspace-relative。
     let prefix = {
         let output = git_base_command(root, &["rev-parse", "--show-prefix"])
             .output()
-            .ok()?;
+            .map_err(|error| format!("无法执行 git rev-parse：{error}"))?;
         if !output.status.success() {
-            return None;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("not a git repository") {
+                return Ok(None);
+            }
+            return Err(format!(
+                "git rev-parse --show-prefix 失败：{}",
+                stderr.trim()
+            ));
         }
-        let Ok(text) = std::str::from_utf8(&output.stdout) else {
-            eprintln!(
-                "trit-host: git rev-parse returned a non-UTF-8 prefix; \
-                 skipping automatic changed set"
-            );
-            return None;
-        };
-        text.trim_end_matches(['\r', '\n']).to_owned()
+        std::str::from_utf8(&output.stdout)
+            .map_err(|_| "git rev-parse 返回了非 UTF-8 前缀".to_owned())?
+            .trim_end_matches(['\r', '\n'])
+            .to_owned()
     };
     let output = git_base_command(
         root,
         &["status", "--porcelain", "--untracked-files=all", "-z"],
     )
     .output()
-    .ok()?;
+    .map_err(|error| format!("无法执行 git status：{error}"))?;
     if !output.status.success() {
-        return None;
+        return Err(format!(
+            "git status 失败：{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
-    match parse_git_status(&prefix, &output.stdout) {
-        Ok(paths) => Some(paths),
-        Err(reason) => {
-            eprintln!("trit-host: {reason}; skipping automatic changed set");
-            None
-        }
-    }
+    parse_git_status(&prefix, &output.stdout).map(Some)
 }
 
 /// 把 `--alignment-changed` 的输入折成 workspace 相对的 `/` 路径。
@@ -1501,11 +1547,18 @@ fn verify_post_alignment(
     exclude: &[&Path],
     session: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
-    let Some(mut changed) = git_changed(root) else {
-        return Err(fail(
-            "gate chain post: cannot read actual git changes (not a git repository, \
-             or more than 10000 changed paths)",
-        ));
+    let mut changed = match git_changed(root) {
+        Ok(Some(paths)) => paths,
+        Ok(None) => {
+            return Err(fail(
+                "gate chain post：workspace 不是 git 仓，读不到实际落盘变更",
+            ));
+        }
+        Err(reason) => {
+            return Err(fail(format!(
+                "gate chain post：读取实际 git 变更失败：{reason}"
+            )));
+        }
     };
     for path in exclude {
         if let Some(relative) = relative_to_root(root, path) {
@@ -1793,6 +1846,43 @@ fn usage() {
          [--workers N] [--max-concurrency N] [--retry N] [--budget-tokens N] [--scope S] [--health-probe]\n\
          [--cache <path>] [--apply] [--compact]\n\
          dispatches session fleet tasks to remote nodes through NodeTable; dry-run by default.\n\
+         agent-plan: trit-host agent-plan --machines <machines.json> --count N\n\
+         reads [{{\"machine_id\":1,\"kernel_epoch\":0,\"endpoint\":{{\"url\":\"https://...\"}},\"max_agents\":512}}]\n\
+         and prints how many agents go to each remote machine; bearer tokens are never printed.\n\
+         agent-run: trit-host agent-run --machines <machines.json> --count N [--task <id>] [--epoch N]\n\
+         [--goal <text>] [--workers N] [--parent-id <hex>] [--depth N] [--tier main|strong|weak|interaction]\n\
+         [--access read-only|read-write] [--write-root <relative>] [--apply] [--verify]\n\
+         [--results-dir <dir>] [--results-artifact-max-bytes N] [--results-artifact-workers N]\n\
+         dry-run prints the per-machine task list; --apply sends one subagent frame per agent to\n\
+         the planned remote endpoints and reports each response. --verify additionally reads the\n\
+         remote /agents/page snapshot page by page and fails if any dispatched agent_id is missing\n\
+         from the tree. Every frame carries a structured agent_id / parent_id / depth / tier identity.\n\
+         Tasks default to a read-only profile; --access read-write plus one or more --write-root\n\
+         <relative> lets the child produce workspace artifacts inside the declared roots.\n\
+         --results-dir writes each reply, stderr sidecar and workspace artifacts; artifact downloads\n\
+         are best-effort and limited per agent by --results-artifact-max-bytes (default 64 MiB, 0 disables).\n\
+         --results-artifact-workers sets per-workspace file concurrency (default 4, max 8); incomplete\n\
+         files resume from .trit-artifact-parts with Range requests, and shared workspaces are cached\n\
+         once under _shared/m<machine_id> instead of being copied into every agent directory.\n\
+         --apply seeds local_seq after the remote tree's existing identities (also read page by page),\n\
+         so repeated runs do not reuse old agent ids; idempotency is scoped by agent_id, so the same\n\
+         --task in a new batch is not replayed from the server cache. The same trit-host kernel must\n\
+         be running there.\n\
+         agent-list: trit-host agent-list --endpoint <url> [--token <token>] [--timeout N]\n\
+         [--offset N] [--limit N] [--state running|completed|failed|aborted|deferred]\n\
+         reads one page of the remote /agents/page snapshot and prints {{total, offset, limit, records}}.\n\
+         agent-sync: trit-host agent-sync --machines <machines.json> [--out <path>]\n\
+         reads every machine's /agents/page and /agents/quota, validates that each agent_id\n\
+         belongs to its machine, and prints one global snapshot {{schema, total, active, records, machines}}.\n\
+         A machine that fails is reported in machines[*] with ok=false; the other machines still\n\
+         contribute records. This is the main computer's read-only cross-machine view.\n\
+         agent-artifacts: trit-host agent-artifacts --endpoint <url> --agent-id <16hex>\n\
+         [--token <token>] [--timeout N] [--out <dir>] [--path <relative>] [--force] [--max-bytes N] [--workers N]\n\
+         reads the remote /agents/<id>/workspace manifest; with --out downloads the listed files\n\
+         into <out>/<agent_id>, or <out>/_shared/m<machine_id>/workspace when the manifest is shared.\n\
+         --path downloads only one manifest path. Downloads resume from parts with Range and can run\n\
+         --workers files in parallel (default 4, max 8). --force allows a non-empty target and ignores\n\
+         the previous cache marker. Default output is the manifest.\n\
          tools: trit-host tools [--mcp-config <json>] [--compact]\n\
          lists built-in tools; with --mcp-config starts MCP servers and lists external tools\n\
          (server/tool/description/read_only_hint) without entering the tool loop.\n\
@@ -1825,11 +1915,12 @@ fn usage() {
          pre_tool are rejected before evaluation.\n\
          serve: trit-host serve --workspace <dir> [--bind 127.0.0.1:8787] [--token <t>]\n\
          [--origin <url>]... [--libraries <json>] [--no-store] [--max-connections N]\n\
-         [--chat-limit N] [--once]\n\
+         [--chat-limit N] [--machines <machines.json>] [--once]\n\
          serves the session library API over loopback; POST /api/session creates a session\n\
          (inline library object or library_id from --libraries), /v1/turn and /v1/events are\n\
          compatibility aliases, /v1/session/status reports the hub; --once handles one\n\
-         connection and exits.\n\
+         connection and exits. With --machines, GET /api/agents returns the cross-machine\n\
+         identity/quota snapshot aggregated from those machines.\n\
          memory: trit-host memory --workspace <dir> [--file <path>] [--json] <subcommand>\n\
          subcommands: add|update --id <id> --text <text> [--tag <t>]... [--scope public|internal|secret];\n\
          remove --id <id>; list; search --query <q> [--limit N] [--allow-secret]; archive.\n\
@@ -1854,9 +1945,10 @@ fn usage() {
          [--allow-unrewindable]\n\n\
          remote-echo: trit-host remote-echo [--bind <addr>] [--token <t>] [--once] \\\n\
          [--fail] [--silent] [--sleep-ms N] [--request-timeout-ms N] [--request-read-timeout-ms N] \\\n\
-         [--max-connections N] [--max-cache-bytes N] [--cache-ttl-ms N] [--ledger <url>] [--ledger-token <t>] \\\n\
+         [--max-connections N] [--max-agents N] [--agent-state <path>] [--max-cache-bytes N] [--cache-ttl-ms N] [--ledger <url>] [--ledger-token <t>] \\\n\
          [--ledger-timeout-secs N] [--ledger-renew-ms N]\n\
          reference remote endpoint: HTTP POST of one subagent frame per request;\n\
+         --agent-state persists the remote identity tree across restarts;\n\
          prints {{\"bind\":\"127.0.0.1:PORT\"}} before accepting.\n\n\
          remote-ledger: trit-host remote-ledger [--bind <addr>] [--token <t>] \\\n\
          [--pending-ttl-ms N] [--max-entries N] [--max-state-bytes N] [--state <path>] \\\n\
@@ -1867,9 +1959,10 @@ fn usage() {
          remote-exec: trit-host remote-exec [--bind <addr>] [--token <t>] \\\n\
          (--workspace <dir> | --workspace-root <dir>) --script <proposals.json> \\\n\
          [--max-steps N] [--exec-timeout-secs N] [--request-timeout-ms N] [--request-read-timeout-ms N] \\\n\
-         [--once] [--max-connections N] [--max-cache-bytes N] [--cache-ttl-ms N] [--ledger <url>] [--ledger-token <t>] \\\n\
+         [--once] [--max-connections N] [--max-agents N] [--agent-state <path>] [--max-cache-bytes N] [--cache-ttl-ms N] [--ledger <url>] [--ledger-token <t>] \\\n\
          [--ledger-timeout-secs N] [--ledger-renew-ms N]\n\
-         executable endpoint: spawns subagent-run per request (stdin/stdout frames).\n\n\
+         executable endpoint: spawns subagent-run per request (stdin/stdout frames);\n\
+         --agent-state persists the remote identity tree across restarts.\n\n\
          remote-plan: trit-host remote-plan [--input <json|->] [--health <path>] [--probe]\n\
          [--probe-interval-ms N] [--probe-concurrency N] [--health-flush-ms N]\n\
          [--health-max-age-ms N]\n\
@@ -1895,7 +1988,7 @@ fn run_session_status(mut args: impl Iterator<Item = String>) -> Result<(), Box<
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--session" => session = Some(PathBuf::from(next(&mut args, "--session")?)),
-            other => return Err(fail(format!("unknown session-status argument: {other}"))),
+            other => return Err(fail(format!("session-status 未知参数：{other}"))),
         }
     }
     let session = session.ok_or_else(|| fail("--session is required"))?;
@@ -1923,9 +2016,9 @@ fn run_session_status(mut args: impl Iterator<Item = String>) -> Result<(), Box<
     Ok(())
 }
 
-/// `session-fleet-run --root <dir> [--workers N] [--workspace <dir>] [--max-steps N] [--apply]`：
+/// 用法：`session-fleet-run --root <dir> [--workers N] [--workspace <dir>] [--max-steps N] [--apply]`：
 /// dry-run 只打印计划；`--apply` 用环境里的 OpenAI 兼容 provider 执行。
-/// `session-fleet-remote --root <dir> --nodes <node-table.json> [...]`：
+/// 用法：`session-fleet-remote --root <dir> --nodes <node-table.json> [...]`：
 /// 把 session-fleet 任务图按节点表跨机派发；默认 dry-run。
 fn run_session_fleet_remote(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -1973,9 +2066,7 @@ fn run_session_fleet_remote(mut args: impl Iterator<Item = String>) -> Result<()
             "--apply" => apply = true,
             "--compact" => compact = true,
             other => {
-                return Err(fail(format!(
-                    "unknown session-fleet-remote argument: {other}"
-                )));
+                return Err(fail(format!("session-fleet-remote 未知参数：{other}")));
             }
         }
     }
@@ -2091,6 +2182,7 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
                 if !budget_usd.is_finite() || budget_usd < 0.0 {
                     return Err(fail("--budget-usd must be a non-negative number"));
                 }
+                budget_given = true;
             }
             "--budget-cny" => {
                 let cny: f64 = next(&mut args, "--budget-cny")?
@@ -2312,7 +2404,7 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
     Ok(())
 }
 
-/// `session-fleet --root <dir> [--workers N] [--compact]`：
+/// 用法：`session-fleet --root <dir> [--workers N] [--compact]`：
 /// 生成 resume 项的分层任务图；只读，不启动模型。
 fn run_session_fleet(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -2355,7 +2447,7 @@ fn run_session_fleet(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
     Ok(())
 }
 
-/// `session-callback-verify --root <dir> [--compact]`：
+/// 用法：`session-callback-verify --root <dir> [--compact]`：
 /// 只读对账 delegations.jsonl 与 child 当前状态。
 fn run_session_callback_verify(
     mut args: impl Iterator<Item = String>,
@@ -2388,7 +2480,7 @@ fn run_session_callback_verify(
     Ok(())
 }
 
-/// `session-run --session <resume.jsonl> [--workspace <dir>] [--apply] [-- <run args>]`：
+/// 用法：`session-run --session <resume.jsonl> [--workspace <dir>] [--apply] [-- <run args>]`：
 /// 默认只打印将执行的 `run` 命令；`--apply` 才启动新进程。
 fn run_session_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut session: Option<PathBuf> = None;
@@ -2433,18 +2525,27 @@ fn run_session_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
         return Ok(());
     }
     let exe = std::env::current_exe().map_err(|error| fail(error.to_string()))?;
-    let status = std::process::Command::new(exe)
+    // 子进程的 stdout 不能混进上面那份 JSON 报告：解析方拿到的必须是单一文档，
+    // 所以这里捕获后改走 stderr。
+    let output = std::process::Command::new(exe)
         .args(&command)
         .args(&extra)
-        .status()
+        .stdin(std::process::Stdio::inherit())
+        .output()
         .map_err(|error| fail(error.to_string()))?;
-    if !status.success() {
-        return Err(fail(format!("run exited with {status}")));
+    if !output.stdout.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&output.stdout));
+    }
+    if !output.stderr.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    }
+    if !output.status.success() {
+        return Err(fail(format!("run 以 {} 退出", output.status)));
     }
     Ok(())
 }
 
-/// `session-auto --root <dir> [--max-items N] [--apply] [--compact]`：
+/// 用法：`session-auto --root <dir> [--max-items N] [--apply] [--compact]`：
 /// 扫描 + 分配 + 只自动派发 Resume 项；默认 dry-run。
 /// `session-advance --root <dir> [...]`：一条命令推进多会话；默认 dry-run。
 fn run_session_advance(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
@@ -2513,6 +2614,7 @@ fn run_session_advance(mut args: impl Iterator<Item = String>) -> Result<(), Box
                 if !budget_usd.is_finite() || budget_usd < 0.0 {
                     return Err(fail("--budget-usd must be a non-negative number"));
                 }
+                budget_given = true;
             }
             "--budget-cny" => {
                 let cny: f64 = next(&mut args, "--budget-cny")?
@@ -2644,7 +2746,7 @@ fn run_session_auto(mut args: impl Iterator<Item = String>) -> Result<(), Box<dy
     Ok(())
 }
 
-/// `session-callback --root <dir> [--apply] [--compact]`：
+/// 用法：`session-callback --root <dir> [--apply] [--compact]`：
 /// 默认 dry-run；`--apply` 才把 parent/child 结果追加到 delegations.jsonl。
 fn run_session_callback(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -2674,7 +2776,7 @@ fn run_session_callback(mut args: impl Iterator<Item = String>) -> Result<(), Bo
     Ok(())
 }
 
-/// `session-dispatch --root <dir> [--apply] [--compact]`：
+/// 用法：`session-dispatch --root <dir> [--apply] [--compact]`：
 /// 默认 dry-run；`--apply` 才为新会话写 TurnStarted，且拒绝覆盖已有目标。
 fn run_session_dispatch(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -2792,7 +2894,7 @@ fn run_session_scan(mut args: impl Iterator<Item = String>) -> Result<(), Box<dy
     Ok(())
 }
 
-/// `session-index --session <jsonl> --db <path> [--rebuild|--verify]`：
+/// 用法：`session-index --session <jsonl> --db <path> [--rebuild|--verify]`：
 /// 维护会话日志的 SQLite 投影。JSONL 是权威，投影可随时删掉重建。
 fn run_session_index(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut session = None;
@@ -2805,11 +2907,11 @@ fn run_session_index(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
             "--db" => db = Some(PathBuf::from(next(&mut args, "--db")?)),
             "--rebuild" => rebuild = true,
             "--verify" => verify = true,
-            other => return Err(fail(format!("unknown session-index argument: {other}"))),
+            other => return Err(fail(format!("session-index 未知参数：{other}"))),
         }
     }
     let session = session.ok_or_else(|| fail("session-index requires --session"))?;
-    let db = db.ok_or_else(|| fail("session-index requires --db"))?;
+    let db = db.ok_or_else(|| fail("session-index 需要 --db"))?;
     if rebuild && verify {
         return Err(fail("--rebuild and --verify are mutually exclusive"));
     }
@@ -2852,7 +2954,7 @@ fn run_session_index(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
     Ok(())
 }
 
-/// `session-archive --root <dir> [--root ...] [--archive <dir>] [--keep-days N]
+/// 用法：`session-archive --root <dir> [--root ...] [--archive <dir>] [--keep-days N]
 /// [--cache <path>] [--apply] [--compact]`：
 /// 汇总会话；给了 `--archive` 时列出冷数据候选，`--apply` 才真正搬移。
 fn run_session_archive(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
@@ -2917,7 +3019,7 @@ fn run_health(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
                 println!("health: trit-host health [--provider <protocol>] [--json]");
                 return Ok(());
             }
-            other => return Err(fail(format!("unknown health argument: {other}"))),
+            other => return Err(fail(format!("health 未知参数：{other}"))),
         }
     }
     let provider = trit_host::OpenAiProvider::new(trit_host::OpenAiConfig::from_env_for(protocol)?);
@@ -3060,7 +3162,7 @@ fn run_models(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
     Ok(())
 }
 
-/// `tools [--mcp-config <json>] [--compact]`：
+/// 用法：`tools [--mcp-config <json>] [--compact]`：
 /// 列出内置工具；给了 MCP 配置时启动服务器并列出外部工具。
 fn run_tools(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut mcp_config: Option<PathBuf> = None;
@@ -3114,7 +3216,7 @@ fn run_tools(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
     Ok(())
 }
 
-/// `settings [--root <dir>] [--get KEY] [--set KEY=VALUE] [--compact]`：
+/// 用法：`settings [--root <dir>] [--get KEY] [--set KEY=VALUE] [--compact]`：
 /// 读写 `<root>/.agent/settings.json`；键与 `docs/FRONTEND-CONTRACT.md` 第 10 节一致。
 fn run_settings(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut root = PathBuf::from(".");
@@ -3127,14 +3229,14 @@ fn run_settings(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Er
             "--get" => get = Some(next(&mut args, "--get")?),
             "--set" => set = Some(next(&mut args, "--set")?),
             "--compact" => compact = true,
-            other => return Err(fail(format!("unknown settings argument: {other}"))),
+            other => return Err(fail(format!("settings 未知参数：{other}"))),
         }
     }
     let mut settings = trit_host::settings::load(&root)?;
     if let Some(pair) = set {
         let (key, value) = pair
             .split_once('=')
-            .ok_or_else(|| fail("--set requires KEY=VALUE"))?;
+            .ok_or_else(|| fail("--set 需要 KEY=VALUE"))?;
         trit_host::settings::set(&mut settings, key, value).map_err(fail)?;
         trit_host::settings::save(&root, &settings)?;
     }
@@ -3151,7 +3253,7 @@ fn run_settings(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Er
     Ok(())
 }
 
-/// `diagnostics --workspace <dir> [--session <jsonl>] [--db <path>]`：
+/// 用法：`diagnostics --workspace <dir> [--session <jsonl>] [--db <path>]`：
 /// 只读静态诊断。默认不启动 MCP / gateway / 子进程，也不创建目录或账本；
 /// 显式传 `--live-mcp <program>` 才拉起一个 stdio MCP server 做启动探测。
 fn run_diagnostics(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
@@ -3176,7 +3278,7 @@ fn run_diagnostics(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
             "--live-wait-ms" => {
                 live_wait_ms = next(&mut args, "--live-wait-ms")?
                     .parse()
-                    .map_err(|error| fail(format!("bad --live-wait-ms: {error}")))?;
+                    .map_err(|error| fail(format!("--live-wait-ms 取值无效：{error}")))?;
             }
             "--live-max-stderr" => {
                 live_max_stderr = next(&mut args, "--live-max-stderr")?
@@ -3306,7 +3408,7 @@ fn rollback_in_doubt(
         .map_err(|error| fail(error.to_string()))
 }
 
-/// `skills --dir <path> [--max-depth N] [--max-prompt-chars N] [--json] [--match <text>] [--strict]`：
+/// 用法：`skills --dir <path> [--max-depth N] [--max-prompt-chars N] [--json] [--match <text>] [--strict]`：
 /// 扫描目录树里的 `SKILL.md`，输出技能清单与 shadowed / disabled / 解析失败诊断。
 /// 本命令只读，不授予工具、不执行技能。
 fn run_skills(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
@@ -3321,7 +3423,7 @@ fn run_skills(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
             "--max-depth" => {
                 options.max_depth = next(&mut args, "--max-depth")?
                     .parse()
-                    .map_err(|error| fail(format!("bad --max-depth: {error}")))?;
+                    .map_err(|error| fail(format!("--max-depth 取值无效：{error}")))?;
             }
             "--max-prompt-chars" => {
                 options.max_prompt_chars = next(&mut args, "--max-prompt-chars")?
@@ -3417,7 +3519,7 @@ fn run_skills(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
         }
         if let Some(text) = &match_text {
             if matches.is_empty() {
-                println!("match {text:?}: none");
+                println!("匹配 {text:?}：无");
             } else {
                 println!("match {text:?}: {}", matches.join(", "));
             }
@@ -3458,8 +3560,9 @@ fn run_skills(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
     Ok(())
 }
 
-/// `serve --workspace <dir> [--bind <addr>] [--token <t>] [--origin <url>]...
-/// [--libraries <json>] [--no-store] [--max-connections N] [--chat-limit N] [--once]`：
+/// 用法：`serve --workspace <dir> [--bind <addr>] [--token <t>] [--origin <url>]...
+/// [--libraries <json>] [--no-store] [--max-connections N] [--chat-limit N]
+/// [--machines <json>] [--agent-cache-ms N] [--once]`：
 /// 起会话库 HTTP/SSE 服务；默认落盘 `<workspace>/.agent/session-library`。
 fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut workspace = PathBuf::from(".");
@@ -3471,6 +3574,8 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
     let mut once = false;
     let mut max_connections: Option<usize> = None;
     let mut chat_limit: Option<usize> = None;
+    let mut machines_path: Option<PathBuf> = None;
+    let mut agent_cache_ms: Option<u64> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -3485,24 +3590,28 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
                 max_connections = Some(
                     next(&mut args, "--max-connections")?
                         .parse()
-                        .map_err(|error| fail(format!("bad --max-connections: {error}")))?,
+                        .map_err(|error| fail(format!("--max-connections 取值无效：{error}")))?,
                 );
             }
             "--chat-limit" => {
                 chat_limit = Some(
                     next(&mut args, "--chat-limit")?
                         .parse()
-                        .map_err(|error| fail(format!("bad --chat-limit: {error}")))?,
+                        .map_err(|error| fail(format!("--chat-limit 取值无效：{error}")))?,
                 );
             }
-            other => return Err(fail(format!("unknown serve argument: {other}"))),
+            "--machines" => machines_path = Some(PathBuf::from(next(&mut args, "--machines")?)),
+            "--agent-cache-ms" => {
+                agent_cache_ms = Some(next(&mut args, "--agent-cache-ms")?.parse()?)
+            }
+            other => return Err(fail(format!("serve 未知参数：{other}"))),
         }
     }
 
     let bind: std::net::SocketAddr = bind
         .unwrap_or_else(|| "127.0.0.1:8787".to_owned())
         .parse()
-        .map_err(|error| fail(format!("bad --bind: {error}")))?;
+        .map_err(|error| fail(format!("--bind 取值无效：{error}")))?;
 
     let mut libraries = Vec::new();
     if let Some(path) = libraries_path {
@@ -3520,6 +3629,18 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
             }
         }
     }
+    let agent_machines = match machines_path {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|error| fail(format!("read {}: {error}", path.display())))?;
+            let machines: Vec<trit_host::RemoteMachine> = serde_json::from_str(&text)
+                .map_err(|error| fail(format!("parse {}: {error}", path.display())))?;
+            trit_host::MachineDirectory::new(machines.clone())
+                .map_err(|error| fail(format!("serve --machines 失败：{error}")))?;
+            Some(machines)
+        }
+        None => None,
+    };
     let library_count = libraries.len();
     let resolver =
         Arc::new(move |id: &str| libraries.iter().find(|library| library.id == id).cloned());
@@ -3532,12 +3653,18 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
     };
     let hub = Arc::new(Mutex::new(trit_host::SessionLibraryHub::new()));
     let mut server = trit_host::SessionApiServer::bind(config, hub, resolver)
-        .map_err(|error| fail(format!("bind {bind}: {error}")))?;
+        .map_err(|error| fail(format!("监听 {bind}：{error}")))?;
     if let Some(limit) = max_connections {
         server = server.with_max_connections(limit);
     }
     if let Some(limit) = chat_limit {
         server = server.with_chat_rate_limit(limit, std::time::Duration::from_secs(60));
+    }
+    if let Some(machines) = agent_machines {
+        server = server.with_agent_machines(machines);
+    }
+    if let Some(ms) = agent_cache_ms {
+        server = server.with_agent_cache_ttl(std::time::Duration::from_millis(ms));
     }
 
     let store = (!no_store).then(|| workspace.join(".agent").join("session-library"));
@@ -3564,13 +3691,13 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
         if auth_enabled { "bearer" } else { "none" }
     );
     println!(
-        "routes: /api/session (POST), /api/session/{{id}}, /api/chat, /v1/turn, /v1/events, /v1/session/status"
+        "路由：/api/session (POST)、/api/session/{{id}}、/api/chat、/v1/turn、/v1/events、/v1/session/status、/api/agents"
     );
 
     if once {
         server
             .serve_once()
-            .map_err(|error| fail(format!("serve once: {error}")))?;
+            .map_err(|error| fail(format!("serve once 失败：{error}")))?;
     } else {
         server
             .serve_forever()
@@ -3594,7 +3721,7 @@ fn load_hook_registry(file: &Path) -> Result<trit_host::HookRegistry, Box<dyn Er
     Ok(registry)
 }
 
-/// `hooks --file <path> --event <event> [--tool <name>] [--json]`：
+/// 用法：`hooks --file <path> --event <event> [--tool <name>] [--json]`：
 /// 从 JSON 数组加载 [`trit_host::HookSpec`]，注册并求值一次；deny 退出码 1。
 fn run_hooks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut file: Option<PathBuf> = None;
@@ -3612,11 +3739,11 @@ fn run_hooks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
             }
             "--tool" => tool = Some(next(&mut args, "--tool")?),
             "--json" => json = true,
-            other => return Err(fail(format!("unknown hooks argument: {other}"))),
+            other => return Err(fail(format!("hooks 未知参数：{other}"))),
         }
     }
-    let file = file.ok_or_else(|| fail("hooks requires --file <path>".to_owned()))?;
-    let event = event.ok_or_else(|| fail("hooks requires --event <event>".to_owned()))?;
+    let file = file.ok_or_else(|| fail("hooks 需要 --file <path>".to_owned()))?;
+    let event = event.ok_or_else(|| fail("hooks 需要 --event <event>".to_owned()))?;
 
     let registry = load_hook_registry(&file)?;
 
@@ -3641,7 +3768,7 @@ fn run_hooks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
     } else {
         println!("file: {}", file.display());
         match &tool {
-            Some(tool) => println!("event: {} tool={tool}", event.as_str()),
+            Some(tool) => println!("事件：{} tool={tool}", event.as_str()),
             None => println!("event: {}", event.as_str()),
         }
         println!("matched: {}", execution.matched.len());
@@ -3663,7 +3790,7 @@ fn run_hooks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
     Ok(())
 }
 
-/// `memory --workspace <dir> [--file <path>] [--json] <add|update|remove|list|search|archive>`：
+/// 用法：`memory --workspace <dir> [--file <path>] [--json] <add|update|remove|list|search|archive>`：
 /// 读写 `.agent/memory/memory.json`；写命令原子替换主文件，更新/删除的旧值追加到
 /// `memory.archive.jsonl`。`list` / `search` / `archive` 只读，不创建目录。
 fn run_memory(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
@@ -3700,7 +3827,7 @@ fn run_memory(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
             "--limit" => {
                 limit = next(&mut args, "--limit")?
                     .parse()
-                    .map_err(|error| fail(format!("bad --limit: {error}")))?;
+                    .map_err(|error| fail(format!("--limit 取值无效：{error}")))?;
             }
             "--allow-secret" => allow_secret = true,
             other if !other.starts_with("--") => {
@@ -3709,7 +3836,7 @@ fn run_memory(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
                 }
                 subcommand = Some(other.to_owned());
             }
-            other => return Err(fail(format!("unknown memory argument: {other}"))),
+            other => return Err(fail(format!("memory 未知参数：{other}"))),
         }
     }
 
@@ -3718,8 +3845,8 @@ fn run_memory(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
 
     match sub.as_str() {
         "add" | "update" | "put" => {
-            let id = id.ok_or_else(|| fail("memory add requires --id".to_owned()))?;
-            let text = text.ok_or_else(|| fail("memory add requires --text".to_owned()))?;
+            let id = id.ok_or_else(|| fail("memory add 需要 --id".to_owned()))?;
+            let text = text.ok_or_else(|| fail("memory add 需要 --text".to_owned()))?;
             let mut file =
                 trit_host::MemoryFile::load(&path).map_err(|error| fail(error.to_string()))?;
             if sub == "add" && file.get(&id).is_some() {
@@ -3798,20 +3925,30 @@ fn run_memory(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
         "list" | "ls" => {
             let file =
                 trit_host::MemoryFile::load(&path).map_err(|error| fail(error.to_string()))?;
+            // secret 条目默认不给正文：list 的输出会进 CI 日志与远程回包，
+            // 与 search 侧同一口径，必须显式 --allow-secret 才显示全文。
+            let entries: Vec<&trit_host::MemoryEntry> = file
+                .iter()
+                .filter(|entry| allow_secret || entry.sensitivity != Sensitivity::Secret)
+                .collect();
+            let hidden = file.len() - entries.len();
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "path": path,
                         "revision": file.revision(),
-                        "entries": file.iter().collect::<Vec<_>>(),
+                        "allow_secret": allow_secret,
+                        "hidden_secret": hidden,
+                        "entries": entries,
                     }))
                     .map_err(|error| fail(error.to_string()))?
                 );
-            } else if file.is_empty() {
-                println!("memory is empty ({})", path.display());
             } else {
-                for entry in file.iter() {
+                if file.is_empty() {
+                    println!("memory is empty ({})", path.display());
+                }
+                for entry in entries {
                     let tags = if entry.tags.is_empty() {
                         String::new()
                     } else {
@@ -3821,6 +3958,9 @@ fn run_memory(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
                         "{}\t{:?}\t{}{tags}",
                         entry.id, entry.sensitivity, entry.text
                     );
+                }
+                if hidden > 0 {
+                    println!("已隐藏 {hidden} 条 secret 条目；加 --allow-secret 显示正文");
                 }
             }
             Ok(())
@@ -3964,7 +4104,7 @@ fn run_journal_status(mut args: impl Iterator<Item = String>) -> Result<(), Box<
     Ok(())
 }
 
-/// `rewind-status --checkpoint-dir <dir> [--recover --workspace <root>]`：
+/// 用法：`rewind-status --checkpoint-dir <dir> [--recover --workspace <root>]`：
 /// 默认只读检查回退 journal；加 `--recover` 则按 pre-rewind 备份恢复半写工作区，
 /// 恢复后仍有未闭合操作时退出 1。
 fn run_rewind_status(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
@@ -4075,7 +4215,7 @@ fn run_rewind(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
                 turn = Some(
                     next(&mut args, "--turn")?
                         .parse()
-                        .map_err(|error| fail(format!("bad --turn: {error}")))?,
+                        .map_err(|error| fail(format!("--turn 取值无效：{error}")))?,
                 );
             }
             "--scope" => scope = next(&mut args, "--scope")?,
@@ -4084,14 +4224,14 @@ fn run_rewind(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
                 usage();
                 return Ok(());
             }
-            other => return Err(fail(format!("unknown argument: {other}"))),
+            other => return Err(fail(format!("未知参数：{other}"))),
         }
     }
     let scope = match scope.as_str() {
         "code" => RewindScope::Code,
         "conversation" => RewindScope::Conversation,
         "both" => RewindScope::Both,
-        other => return Err(fail(format!("bad --scope: {other}"))),
+        other => return Err(fail(format!("--scope 取值无效：{other}"))),
     };
     let session = session.ok_or_else(|| fail("rewind requires --session"))?;
     let checkpoint_dir = checkpoint_dir.ok_or_else(|| fail("rewind requires --checkpoint-dir"))?;
@@ -4141,13 +4281,13 @@ fn run_subagent_echo(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
             "--sleep-ms" => sleep_ms = next(&mut args, "--sleep-ms")?.parse()?,
             "--task" => task_override = Some(next(&mut args, "--task")?),
             "--output-bytes" => output_bytes = next(&mut args, "--output-bytes")?.parse()?,
-            other => return Err(fail(format!("unknown subagent-echo argument: {other}"))),
+            other => return Err(fail(format!("subagent-echo 未知参数：{other}"))),
         }
     }
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input)?;
-    let request: trit_orch::SubagentRequest = trit_orch::decode_frame(&mut input)?
-        .ok_or_else(|| fail("subagent-echo: no request frame"))?;
+    let request: trit_orch::SubagentRequest =
+        trit_orch::decode_frame(&mut input)?.ok_or_else(|| fail("subagent-echo：没有请求帧"))?;
     if output_bytes > 0 {
         let mut output = std::io::stdout().lock();
         let chunk = [b'x'; 1024];
@@ -4188,8 +4328,8 @@ fn run_subagent_echo(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
     Ok(())
 }
 
-/// `remote-echo [--bind <addr>] [--token <t>] [--once] [--fail] [--silent] [--sleep-ms N]`
-/// `[--request-timeout-ms N] [--request-read-timeout-ms N] [--max-connections N] [--max-cache-bytes N]`
+/// 用法：`remote-echo [--bind <addr>] [--token <t>] [--once] [--fail] [--silent] [--sleep-ms N]`
+/// `[--request-timeout-ms N] [--request-read-timeout-ms N] [--max-connections N] [--max-agents N] [--agent-state <path>] [--terminal-retention N] [--max-cache-bytes N]`
 /// `[--cache-ttl-ms N]`（0 关闭按时间淘汰）
 /// `[--ledger <url>] [--ledger-token <t>]`
 /// `[--ledger-timeout-secs N] [--ledger-renew-ms N]`：
@@ -4224,6 +4364,14 @@ fn run_remote_echo(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
             "--max-connections" => {
                 config.max_connections = next(&mut args, "--max-connections")?.parse()?
             }
+            "--max-agents" => config.max_agents = next(&mut args, "--max-agents")?.parse()?,
+            "--agent-state" => {
+                config.agent_state_path = Some(PathBuf::from(next(&mut args, "--agent-state")?))
+            }
+            "--terminal-retention" => {
+                config = config
+                    .with_terminal_retention(next(&mut args, "--terminal-retention")?.parse()?)
+            }
             "--max-cache-bytes" => {
                 config.max_cache_bytes = next(&mut args, "--max-cache-bytes")?.parse()?
             }
@@ -4240,7 +4388,7 @@ fn run_remote_echo(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
             "--ledger-renew-ms" => {
                 ledger_renew_ms = Some(next(&mut args, "--ledger-renew-ms")?.parse()?)
             }
-            other => return Err(fail(format!("unknown remote-echo argument: {other}"))),
+            other => return Err(fail(format!("remote-echo 未知参数：{other}"))),
         }
     }
     if let Some(url) = ledger_url {
@@ -4250,11 +4398,11 @@ fn run_remote_echo(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
             timeout_secs: ledger_timeout_secs,
         });
     } else if ledger_token.is_some() {
-        return Err(fail("--ledger-token requires --ledger <url>"));
+        return Err(fail("--ledger-token 需要 --ledger <url>"));
     }
     if let Some(ms) = ledger_renew_ms {
         if config.ledger.is_none() {
-            return Err(fail("--ledger-renew-ms requires --ledger <url>"));
+            return Err(fail("--ledger-renew-ms 需要 --ledger <url>"));
         }
         config.ledger_renew_interval = std::time::Duration::from_millis(ms);
     }
@@ -4331,7 +4479,7 @@ fn run_remote_plan_cli(mut args: impl Iterator<Item = String>) -> Result<(), Box
             "--health-max-age-ms" => {
                 health_max_age_ms = Some(next(&mut args, "--health-max-age-ms")?.parse()?)
             }
-            other => return Err(fail(format!("unknown remote-plan argument: {other}"))),
+            other => return Err(fail(format!("remote-plan 未知参数：{other}"))),
         }
     }
     if probe && health_path.is_none() {
@@ -4386,10 +4534,10 @@ fn run_remote_plan_cli(mut args: impl Iterator<Item = String>) -> Result<(), Box
             .map_err(|error| fail(format!("read remote plan input {path}: {error}")))?,
     };
     let input: RemotePlanInput = serde_json::from_str(&text)
-        .map_err(|error| fail(format!("parse remote plan input: {error}")))?;
+        .map_err(|error| fail(format!("解析远端 plan 输入：{error}")))?;
 
     let plan = trit_orch::Plan::new(input.revision, input.tasks)
-        .map_err(|error| fail(format!("invalid plan: {error}")))?;
+        .map_err(|error| fail(format!("plan 无效：{error}")))?;
     let mut config = trit_host::RemotePlanConfig::new(input.workers)
         .with_failure_threshold(input.failure_threshold)
         .with_retry_limit(input.retry_limit);
@@ -4474,7 +4622,7 @@ fn run_remote_plan_cli(mut args: impl Iterator<Item = String>) -> Result<(), Box
 /// `remote-health` 单轮默认并行探测 4 个节点；`--probe-concurrency 1` 恢复串行。
 const DEFAULT_HEALTH_PROBE_CONCURRENCY: usize = 4;
 
-/// `remote-health --nodes <path> --health <path> [--interval-ms N] [--once]
+/// 用法：`remote-health --nodes <path> --health <path> [--interval-ms N] [--once]
 /// [--probe-concurrency N] [--probe-all]`：
 /// 独立健康守护。每轮重读节点表，默认只探已隔离节点，成功即写回健康文件；
 /// `--probe-all` 连健康节点一起探，成功刷新时间戳、失败就地隔离。
@@ -4495,7 +4643,7 @@ fn run_remote_health(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
             "--interval-ms" => {
                 interval_ms = next(&mut args, "--interval-ms")?.parse()?;
                 if interval_ms == 0 {
-                    return Err(fail("--interval-ms must be greater than zero"));
+                    return Err(fail("--interval-ms 必须大于 0"));
                 }
             }
             "--probe-concurrency" => {
@@ -4503,7 +4651,7 @@ fn run_remote_health(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
             }
             "--once" => once = true,
             "--probe-all" => scope = trit_host::RemoteHealthScope::All,
-            other => return Err(fail(format!("unknown remote-health argument: {other}"))),
+            other => return Err(fail(format!("remote-health 未知参数：{other}"))),
         }
     }
     if probe_concurrency == 0 {
@@ -4621,7 +4769,7 @@ fn remote_request_for(task: &trit_orch::TaskSpec) -> trit_orch::SubagentRequest 
     trit_orch::SubagentRequest::new(task, capsule, profile)
 }
 
-/// `remote-ledger [--bind <addr>] [--token <t>] [--pending-ttl-ms N] [--max-entries N]`
+/// 用法：`remote-ledger [--bind <addr>] [--token <t>] [--pending-ttl-ms N] [--max-entries N]`
 /// `[--max-state-bytes N] [--state <path>] [--max-connections N] [--request-read-timeout-ms N]`
 /// `[--once]`：共享幂等账本服务端；
 /// 协议见 `trit_host::remote_ledger`。
@@ -4667,7 +4815,7 @@ fn run_remote_ledger(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
                 config = config.with_usd_budget(cny / trit_host::cost::usd_cny_rate());
             }
             "--once" => once = true,
-            other => return Err(fail(format!("unknown remote-ledger argument: {other}"))),
+            other => return Err(fail(format!("remote-ledger 未知参数：{other}"))),
         }
     }
     if let Some(ms) = request_read_timeout_ms {
@@ -4693,9 +4841,9 @@ fn run_remote_ledger(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
     Ok(())
 }
 
-/// `remote-exec [--bind <addr>] [--token <t>] (--workspace <dir> | --workspace-root <dir>)`
+/// 用法：`remote-exec [--bind <addr>] [--token <t>] (--workspace <dir> | --workspace-root <dir>)`
 /// `--script <proposals.json>` `[--max-steps N] [--exec-timeout-secs N]`
-/// `[--request-timeout-ms N] [--request-read-timeout-ms N] [--max-connections N] [--max-cache-bytes N]`
+/// `[--request-timeout-ms N] [--request-read-timeout-ms N] [--max-connections N] [--max-agents N] [--agent-state <path>] [--terminal-retention N] [--max-cache-bytes N]`
 /// `[--cache-ttl-ms N] [--once]`
 /// `[--ledger <url> ...]`：可执行的远程端点。每个请求 spawn 一个 `subagent-run`
 /// 子进程，帧走 stdin/stdout。`--workspace-root` 会按任务 ID 建独立子目录；
@@ -4728,6 +4876,14 @@ fn run_remote_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
             "--max-connections" => {
                 config.max_connections = next(&mut args, "--max-connections")?.parse()?
             }
+            "--max-agents" => config.max_agents = next(&mut args, "--max-agents")?.parse()?,
+            "--agent-state" => {
+                config.agent_state_path = Some(PathBuf::from(next(&mut args, "--agent-state")?))
+            }
+            "--terminal-retention" => {
+                config = config
+                    .with_terminal_retention(next(&mut args, "--terminal-retention")?.parse()?)
+            }
             "--max-cache-bytes" => {
                 config.max_cache_bytes = next(&mut args, "--max-cache-bytes")?.parse()?
             }
@@ -4754,7 +4910,7 @@ fn run_remote_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
             "--ledger-renew-ms" => {
                 ledger_renew_ms = Some(next(&mut args, "--ledger-renew-ms")?.parse()?)
             }
-            other => return Err(fail(format!("unknown remote-exec argument: {other}"))),
+            other => return Err(fail(format!("remote-exec 未知参数：{other}"))),
         }
     }
     let (workspace, workspace_root) = match (workspace, workspace_root) {
@@ -4767,11 +4923,12 @@ fn run_remote_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
         }
         (None, None) => {
             return Err(fail(
-                "remote-exec requires --workspace <dir> or --workspace-root <dir>",
+                "remote-exec 需要 --workspace <dir> 或 --workspace-root <dir>",
             ));
         }
     };
     let script = script.ok_or_else(|| fail("remote-exec requires --script <proposals.json>"))?;
+    let artifact_workspace = workspace_root.is_none().then(|| workspace.clone());
     let program = std::env::current_exe()
         .map_err(|error| fail(format!("resolve current executable: {error}")))?;
     let exec = trit_host::SubagentProcessConfig::new(program)
@@ -4788,6 +4945,9 @@ fn run_remote_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
     if let Some(root) = workspace_root {
         config.exec_workspace_root = Some(root);
     }
+    if let Some(path) = artifact_workspace {
+        config.artifact_workspace = Some(path);
+    }
     config = config.with_exec(exec);
     if let Some(url) = ledger_url {
         config.ledger = Some(trit_orch::RemoteEndpoint {
@@ -4796,11 +4956,11 @@ fn run_remote_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
             timeout_secs: ledger_timeout_secs,
         });
     } else if ledger_token.is_some() {
-        return Err(fail("--ledger-token requires --ledger <url>"));
+        return Err(fail("--ledger-token 需要 --ledger <url>"));
     }
     if let Some(ms) = ledger_renew_ms {
         if config.ledger.is_none() {
-            return Err(fail("--ledger-renew-ms requires --ledger <url>"));
+            return Err(fail("--ledger-renew-ms 需要 --ledger <url>"));
         }
         config.ledger_renew_interval = std::time::Duration::from_millis(ms);
     }
@@ -4862,7 +5022,7 @@ fn restrict_catalog(catalog: Vec<ToolSpec>, names: &[String]) -> Vec<ToolSpec> {
         .collect()
 }
 
-/// `plan-exec --task <t> --workspace <dir> (--planner-script P --script E | --provider openai|anthropic|gemini [--protocol <name>]) [--skill <name> ...] [--skills-dir <dir>]`：
+/// 用法：`plan-exec --task <t> --workspace <dir> (--planner-script P --script E | --provider openai|anthropic|gemini [--protocol <name>]) [--skill <name> ...] [--skills-dir <dir>]`：
 ///
 /// 一键跑 planner → executor 两阶段。planner 只读产出 `PlanHandoff`；executor 的工具与
 /// `WriteClaim` 在计划校验通过后才按 `plan.profile.write_roots` 构造，计划和缓存都不跨阶段共享。
@@ -4908,12 +5068,12 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             "--max-plan-steps" => {
                 plan_max_steps = next(&mut args, "--max-plan-steps")?
                     .parse()
-                    .map_err(|error| fail(format!("bad --max-plan-steps: {error}")))?;
+                    .map_err(|error| fail(format!("--max-plan-steps 取值无效：{error}")))?;
             }
             "--max-exec-steps" => {
                 exec_max_steps = next(&mut args, "--max-exec-steps")?
                     .parse()
-                    .map_err(|error| fail(format!("bad --max-exec-steps: {error}")))?;
+                    .map_err(|error| fail(format!("--max-exec-steps 取值无效：{error}")))?;
             }
             "--capsule-budget" => {
                 capsule_budget = next(&mut args, "--capsule-budget")?
@@ -4933,10 +5093,10 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                 skills_dir = PathBuf::from(next(&mut args, "--skills-dir")?);
                 skills_dir_set = true;
             }
-            other => return Err(fail(format!("plan-exec: unknown argument {other}"))),
+            other => return Err(fail(format!("plan-exec：未知参数 {other}"))),
         }
     }
-    let task = task.ok_or_else(|| fail("plan-exec requires --task"))?;
+    let task = task.ok_or_else(|| fail("plan-exec 需要 --task"))?;
     if provider != "scripted"
         && provider != "openai"
         && provider != "anthropic"
@@ -4951,7 +5111,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         && provider != "openai-responses"
         && provider != "responses"
     {
-        return Err(fail(format!("plan-exec: bad --provider {provider}")));
+        return Err(fail(format!("plan-exec：--provider {provider} 无效")));
     }
     if protocol_arg.is_some() && provider == "scripted" {
         return Err(fail(
@@ -4997,7 +5157,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                 );
             } else {
                 eprintln!(
-                    "skill: {} ({} chars, from {})",
+                    "skill：{}（{} 个字符，来源 {}）",
                     skill.spec.name,
                     skill.spec.prompt.chars().count(),
                     skill.path.display()
@@ -5127,7 +5287,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         });
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
-        println!("plan: {plan_ref}");
+        println!("计划：{plan_ref}");
         print!("{}", outcome.execution.render_markdown());
     }
     if !complete {
@@ -5145,7 +5305,7 @@ fn plan_exec_model(
     tools: Vec<ToolSpec>,
 ) -> Result<Box<dyn Model>, Box<dyn Error>> {
     if provider == "scripted" {
-        let path = script.ok_or_else(|| fail(format!("plan-exec requires {flag}")))?;
+        let path = script.ok_or_else(|| fail(format!("plan-exec 需要 {flag}")))?;
         let text = std::fs::read_to_string(path)?;
         let proposals: Vec<Proposal> = serde_json::from_str(&text)?;
         return Ok(Box::new(ScriptedModel::new(proposals)));
@@ -5161,17 +5321,19 @@ fn plan_exec_model(
     )))
 }
 
-/// `subagent-run --workspace <dir> --script <proposals.json> [--max-steps N]`：
+/// 用法：`subagent-run --workspace <dir> --script <proposals.json> [--max-steps N]`：
 /// 可执行子 agent 参考实现。读一个请求帧，按 profile 权限跑一轮，回响应帧。
 ///
 /// 权限映射：`ReadOnly` → `ReadOnlyTools` 包 `LocalTools` 且 `allow_write = false`；
 /// `ReadWrite` → 直接用 `LocalTools` 且 `allow_write = true`。响应状态只有
 /// `judgment.is_complete()` 为 true 时才是 `Completed`。
 /// 子智能体最大嵌套深度：超过即拒绝，避免递归无限派发。
-const MAX_SUBAGENT_DEPTH: u32 = 3;
+const MAX_SUBAGENT_DEPTH: u32 = 8;
+/// 单次 fanout 的最大并发 worker；总任务数仍由 tasks 数组长度决定。
+const MAX_SUBAGENT_WORKERS: usize = 1024;
 
-/// `subagent-fanout --workspace <dir> --agents codex,claude-code [--tasks <json|->]
-///   [--workers N] [--depth N] [--timeout-ms N] [--dry-run]`
+/// 用法：`subagent-fanout --workspace <dir> --agents codex,claude-code [--tasks <json|->]
+///   [--workers N] [--depth N] [--min-free-memory-mb N] [--timeout-ms N] [--dry-run]`
 ///
 /// 并行驱动外部编码智能体 CLI；每个任务可指定 `agent`，否则按 `--agents` 轮转。
 /// 汇总结果与异议（dissent）；异议必须由调用方显式处理，不能静默丢弃。
@@ -5185,6 +5347,7 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
         .and_then(|value| value.parse().ok())
         .unwrap_or(1);
     let mut timeout_ms: u64 = 900_000;
+    let mut min_free_memory_mb: u64 = trit_host::MIN_FREE_MEMORY_BYTES / (1024 * 1024);
     let mut dry_run = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -5194,17 +5357,23 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
             "--workers" => workers = next(&mut args, "--workers")?.parse()?,
             "--depth" => depth = next(&mut args, "--depth")?.parse()?,
             "--timeout-ms" => timeout_ms = next(&mut args, "--timeout-ms")?.parse()?,
+            "--min-free-memory-mb" => {
+                min_free_memory_mb = next(&mut args, "--min-free-memory-mb")?.parse()?
+            }
             "--dry-run" => dry_run = true,
             other => return Err(fail(format!("unknown subagent-fanout argument: {other}"))),
         }
     }
     if !(1..=MAX_SUBAGENT_DEPTH).contains(&depth) {
         return Err(fail(format!(
-            "subagent depth {depth} must be 1..={MAX_SUBAGENT_DEPTH}"
+            "subagent 深度 {depth} 必须在 1..={MAX_SUBAGENT_DEPTH} 之间"
         )));
     }
+    if min_free_memory_mb == 0 {
+        return Err(fail("--min-free-memory-mb 必须为正数"));
+    }
     // 并发上限：避免一个 --workers 参数就开上千线程。
-    let workers = workers.clamp(1, 32);
+    let workers = workers.clamp(1, MAX_SUBAGENT_WORKERS);
     let specs: Vec<_> = agents
         .split(',')
         .map(str::trim)
@@ -5239,7 +5408,7 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
         let id = item
             .get("id")
             .and_then(|value| value.as_str())
-            .ok_or_else(|| fail("task id required"))?
+            .ok_or_else(|| fail("缺少 task id"))?
             .to_owned();
         let prompt = item
             .get("prompt")
@@ -5256,6 +5425,16 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
         return Err(fail("subagent-fanout requires at least one task"));
     }
 
+    let memory_policy = trit_host::MemoryPolicy::default()
+        .with_min_free_bytes(min_free_memory_mb.saturating_mul(1024 * 1024));
+    let memory = trit_host::SystemMemory::read();
+    let memory_required = memory_policy.required_bytes(1);
+    if !dry_run {
+        memory_policy
+            .check(memory.available_bytes, 1)
+            .map_err(|error| fail(error.to_string()))?;
+    }
+
     if dry_run {
         let mut plan = Vec::new();
         for (index, (id, prompt, agent)) in tasks.iter().enumerate() {
@@ -5265,13 +5444,23 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
                 None => specs[index % specs.len()],
             };
             let (program, argv, stdin) = spec.command(prompt);
+            // dry-run 的输出会进日志与远程回包：prompt 正文不外泄，只留长度。
+            let mut shown = argv.clone();
+            if stdin.is_none()
+                && shown.last().map(String::as_str) == Some(prompt.as_str())
+                && !shown.is_empty()
+            {
+                let last = shown.len() - 1;
+                shown[last] = format!("<prompt 正文已隐藏，{} 字节>", prompt.len());
+            }
             plan.push(serde_json::json!({
                 "id": id,
                 "agent": spec.id,
                 "program": program,
-                "args": argv,
+                "args": shown,
                 "stdin": stdin.is_some(),
                 "depth": depth,
+                "child_depth": depth.saturating_sub(1),
             }));
         }
         println!(
@@ -5280,6 +5469,11 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
                 "plan": plan,
                 "workers": workers,
                 "depth": depth,
+                "memory": {
+                    "available_bytes": memory.available_bytes,
+                    "required_bytes": memory_required,
+                    "ok": memory.available_bytes.is_some_and(|available| available >= memory_required),
+                },
             }))?
         );
         return Ok(());
@@ -5315,7 +5509,17 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
                         },
                         None => specs[index % specs.len()],
                     };
-                    let value = match trit_host::run_cli_agent(spec, prompt, &workspace, timeout) {
+                    let extra_env = [
+                        (
+                            "TRIT_SUBAGENT_DEPTH".to_owned(),
+                            depth.saturating_sub(1).to_string(),
+                        ),
+                        ("TRIT_AGENT_ALIAS".to_owned(), id.clone()),
+                        ("TRIT_AGENT_TIER".to_owned(), "strong".to_owned()),
+                    ];
+                    let value = match trit_host::run_cli_agent_with_env(
+                        spec, prompt, &workspace, timeout, &extra_env,
+                    ) {
                         Ok(run) => serde_json::json!({
                             "id": id,
                             "agent": spec.id,
@@ -5365,6 +5569,11 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
             "dissents": dissents,
             "workers": workers,
             "depth": depth,
+            "memory": {
+                "available_bytes": memory.available_bytes,
+                "required_bytes": memory_required,
+                "ok": true,
+            },
             "violations": violations.clone(),
         }))?
     );
@@ -5378,6 +5587,989 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
     Ok(())
 }
 
+/// `agent-plan --machines <machines.json> --count N`：按远程机容量生成分配计划。
+///
+/// 输入是一个 `RemoteMachine` 数组；输出是每台机器分到多少 agent、分配后还剩多少
+/// 容量。计划里只出现 endpoint URL，bearer token 留在进程内，不落输出。
+fn run_agent_plan(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut machines_path: Option<PathBuf> = None;
+    let mut count: Option<usize> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--machines" => machines_path = Some(PathBuf::from(next(&mut args, "--machines")?)),
+            "--count" => count = Some(next(&mut args, "--count")?.parse()?),
+            other => return Err(fail(format!("未知 agent-plan 参数：{other}"))),
+        }
+    }
+    let machines_path = machines_path.ok_or_else(|| fail("agent-plan 需要 --machines"))?;
+    let count = count.ok_or_else(|| fail("agent-plan 需要 --count"))?;
+    let text = std::fs::read_to_string(&machines_path)?;
+    let machines: Vec<trit_host::RemoteMachine> = serde_json::from_str(&text)
+        .map_err(|error| fail(format!("agent-plan 的 machines JSON：{error}")))?;
+    let mut directory = trit_host::MachineDirectory::new(machines)
+        .map_err(|error| fail(format!("agent-plan 失败：{error}")))?;
+    let plans = directory
+        .plan(count)
+        .map_err(|error| fail(format!("agent-plan 失败：{error}")))?;
+    let report = serde_json::json!({
+        "requested": count,
+        "total_capacity": directory.total_capacity(),
+        "total_allocated": directory.total_allocated(),
+        "available": directory.available(),
+        "machines": plans,
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn parse_agent_state(value: &str) -> Result<trit_host::RemoteAgentState, Box<dyn Error>> {
+    match value {
+        "running" => Ok(trit_host::RemoteAgentState::Running),
+        "completed" => Ok(trit_host::RemoteAgentState::Completed),
+        "failed" => Ok(trit_host::RemoteAgentState::Failed),
+        "aborted" => Ok(trit_host::RemoteAgentState::Aborted),
+        "deferred" => Ok(trit_host::RemoteAgentState::Deferred),
+        other => Err(fail(format!("未知 agent 状态：{other}"))),
+    }
+}
+
+/// `agent-list --endpoint <url> [--token <token>] [--timeout N]
+///   [--offset N] [--after <agent_id>] [--limit N] [--state running|completed|failed|aborted|deferred]`
+///
+/// 只取一页；输出与服务端 `/agents/page` 相同的
+/// `{total, offset, limit, after, next_after, has_more, records}`。
+fn run_agent_list(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut endpoint: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut timeout_secs = 30u64;
+    let mut offset = 0usize;
+    let mut after: Option<String> = None;
+    let mut limit = trit_host::DEFAULT_AGENT_PAGE_LIMIT;
+    let mut state = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--endpoint" => endpoint = Some(next(&mut args, "--endpoint")?),
+            "--token" => token = Some(next(&mut args, "--token")?),
+            "--timeout" => timeout_secs = next(&mut args, "--timeout")?.parse()?,
+            "--offset" => offset = next(&mut args, "--offset")?.parse()?,
+            "--after" => after = Some(next(&mut args, "--after")?),
+            "--limit" => limit = next(&mut args, "--limit")?.parse()?,
+            "--state" => state = Some(parse_agent_state(&next(&mut args, "--state")?)?),
+            other => return Err(fail(format!("未知 agent-list 参数：{other}"))),
+        }
+    }
+    let endpoint_url = endpoint.ok_or_else(|| fail("agent-list 需要 --endpoint"))?;
+    if limit == 0 || limit > trit_host::MAX_AGENT_PAGE_LIMIT {
+        return Err(fail(format!(
+            "--limit 必须在 1..={}",
+            trit_host::MAX_AGENT_PAGE_LIMIT
+        )));
+    }
+    if timeout_secs == 0 {
+        return Err(fail("--timeout 必须为正数"));
+    }
+    if after.is_some() && offset != 0 {
+        return Err(fail("--offset 与 --after 互斥"));
+    }
+    let endpoint = trit_orch::RemoteEndpoint {
+        url: endpoint_url,
+        auth_token: token,
+        timeout_secs,
+    };
+    endpoint
+        .validate()
+        .map_err(|error| fail(format!("agent-list 端点：{error}")))?;
+    let page = match after.as_deref() {
+        Some(cursor) => {
+            trit_host::fetch_remote_agent_page_after(&endpoint, Some(cursor), limit, state)
+        }
+        None => trit_host::fetch_remote_agent_page(&endpoint, offset, limit, state),
+    }
+    .map_err(|error| fail(format!("agent-list 失败：{error}")))?;
+    println!("{}", serde_json::to_string_pretty(&page)?);
+    Ok(())
+}
+
+/// `agent-sync --machines <machines.json> [--out <path>]`
+///
+/// 主计算机的只读聚合：按机器逐页读 `/agents/page`，再读 `/agents/quota`，
+/// 校验每条 `agent_id` 的 machine_id/epoch 与来源机器一致，最后输出一张全局表。
+/// 单机失败不会抹掉其他机器的记录，失败原因留在 `machines[*].error`。
+fn run_agent_sync(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut machines_path: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--machines" => machines_path = Some(PathBuf::from(next(&mut args, "--machines")?)),
+            "--out" => out = Some(PathBuf::from(next(&mut args, "--out")?)),
+            other => return Err(fail(format!("未知 agent-sync 参数：{other}"))),
+        }
+    }
+    let machines_path = machines_path.ok_or_else(|| fail("agent-sync 需要 --machines"))?;
+    let text = std::fs::read_to_string(&machines_path)?;
+    let machines: Vec<trit_host::RemoteMachine> = serde_json::from_str(&text)
+        .map_err(|error| fail(format!("agent-sync 的 machines JSON：{error}")))?;
+    // 复用目录校验：重复 machine_id、非法 endpoint 在这里就失败，而不是等聚合到一半。
+    trit_host::MachineDirectory::new(machines.clone())
+        .map_err(|error| fail(format!("agent-sync 失败：{error}")))?;
+    let snapshot = trit_host::sync_agent_fleet(&machines)
+        .map_err(|error| fail(format!("agent-sync 失败：{error}")))?;
+    let json = serde_json::to_string_pretty(&snapshot)?;
+    if let Some(path) = out {
+        std::fs::write(&path, format!("{json}\n"))?;
+        eprintln!(
+            "agent-sync：已把 {} 条记录从 {} 台机器写到 {}",
+            snapshot.total,
+            snapshot.machines.len(),
+            path.display()
+        );
+    } else {
+        println!("{json}");
+    }
+    Ok(())
+}
+
+/// `agent-artifacts --endpoint <url> --agent-id <16hex> [--out <dir>] [--path <relative>]`
+///
+/// 先读远端 manifest，再按 manifest 下载。主计算机落盘前会重新做一次相对路径
+/// 检查，拒绝 `..`、绝对路径和反斜杠；下载走断点续传和并行文件 worker，完成一个
+/// 文件才 rename 到目标。`shared: true` 的 workspace 落到 `<out>/_shared/mXXXX/workspace`，
+/// 多个 agent 共用缓存。
+fn run_agent_artifacts(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut endpoint_url: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut timeout_secs = 30u64;
+    let mut agent_id: Option<String> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut path: Option<String> = None;
+    let mut force = false;
+    let mut max_bytes = trit_host::DEFAULT_ARTIFACT_DOWNLOAD_BYTES;
+    let mut workers = 4usize;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--endpoint" => endpoint_url = Some(next(&mut args, "--endpoint")?),
+            "--token" => token = Some(next(&mut args, "--token")?),
+            "--timeout" => timeout_secs = next(&mut args, "--timeout")?.parse()?,
+            "--agent-id" => agent_id = Some(next(&mut args, "--agent-id")?),
+            "--out" => out = Some(PathBuf::from(next(&mut args, "--out")?)),
+            "--path" => path = Some(next(&mut args, "--path")?),
+            "--force" => force = true,
+            "--max-bytes" => max_bytes = next(&mut args, "--max-bytes")?.parse()?,
+            "--workers" => workers = next(&mut args, "--workers")?.parse()?,
+            other => return Err(fail(format!("未知 agent-artifacts 参数：{other}"))),
+        }
+    }
+    let endpoint_url = endpoint_url.ok_or_else(|| fail("agent-artifacts 需要 --endpoint"))?;
+    let agent_id = agent_id.ok_or_else(|| fail("agent-artifacts 需要 --agent-id"))?;
+    if timeout_secs == 0 {
+        return Err(fail("--timeout 必须为正数"));
+    }
+    if max_bytes == 0 {
+        return Err(fail("--max-bytes 必须为正数"));
+    }
+    if !(1..=trit_host::MAX_ARTIFACT_DOWNLOAD_WORKERS).contains(&workers) {
+        return Err(fail(format!(
+            "--workers 必须在 1..={}",
+            trit_host::MAX_ARTIFACT_DOWNLOAD_WORKERS
+        )));
+    }
+    if path.is_some() && out.is_none() {
+        return Err(fail("--path 需要 --out"));
+    }
+    let endpoint = trit_orch::RemoteEndpoint {
+        url: endpoint_url,
+        auth_token: token,
+        timeout_secs,
+    };
+    endpoint
+        .validate()
+        .map_err(|error| fail(format!("agent-artifacts 端点：{error}")))?;
+    let manifest = trit_host::fetch_remote_agent_workspace(&endpoint, &agent_id)
+        .map_err(|error| fail(format!("agent-artifacts 清单：{error}")))?;
+    let Some(out) = out else {
+        println!("{}", serde_json::to_string_pretty(&manifest)?);
+        return Ok(());
+    };
+    let target = if manifest.shared {
+        let machine_id = trit_host::AgentId::parse_hex(&agent_id)
+            .map_err(|error| fail(format!("非法 agent id {agent_id}：{error}")))?
+            .machine_id();
+        out.join("_shared")
+            .join(format!("m{machine_id:04}"))
+            .join("workspace")
+    } else {
+        out.join(&agent_id)
+    };
+    if !force && !manifest.shared && target.exists() {
+        let empty = target
+            .read_dir()
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        if !empty {
+            return Err(fail(format!(
+                "{} 已存在且非空；加 --force 覆盖",
+                target.display()
+            )));
+        }
+    }
+    let selected: Vec<trit_host::RemoteArtifactFile> = match path.as_deref() {
+        Some(path) => {
+            let Some(file) = manifest.files.iter().find(|file| file.path == path) else {
+                return Err(fail(format!("{} 不在 workspace manifest 里", path)));
+            };
+            vec![file.clone()]
+        }
+        None => manifest.files.clone(),
+    };
+    let download = trit_host::download_remote_artifact_batch_with_options(
+        &endpoint,
+        &agent_id,
+        &target,
+        trit_host::RemoteArtifactBatch {
+            files: &selected,
+            shared: manifest.shared,
+            truncated: manifest.truncated,
+        },
+        max_bytes,
+        workers,
+        !force,
+    )
+    .map_err(|error| fail(format!("下载 workspace 产物：{error}")))?;
+    let written: Vec<serde_json::Value> = download
+        .files
+        .iter()
+        .map(|file| {
+            serde_json::json!({
+                "path": file.path,
+                "bytes": file.bytes,
+            })
+        })
+        .collect();
+    let report = serde_json::json!({
+        "agent_id": agent_id,
+        "out": download.directory.display().to_string(),
+        "files": written,
+        "total_bytes": download.total_bytes,
+        "downloaded_bytes": download.downloaded_bytes,
+        "reused": download.reused,
+        "truncated": download.truncated,
+        "shared": download.shared,
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+/// `agent-run --machines <machines.json> --count N [--task <id>] [--epoch N]
+///   [--goal <text>] [--workers N] [--parent-id <hex>] [--depth N] [--tier ...]
+///   [--access read-only|read-write] [--write-root <relative>] [--apply] [--verify]
+///   [--results-dir <dir>] [--results-artifact-max-bytes N] [--results-artifact-workers N]`
+///
+/// 默认只做 dry-run：把容量计划展开成每台机器的任务清单。加 `--apply` 后按
+/// `MachineDirectory` 的计划，把每个 agent 作为一个 subagent 帧 POST 到对应端点。
+/// 加 `--verify` 后再按页读远端 `/agents/page`，逐个核对派发的 agent_id 是否已挂进树。
+/// 配 `--results-dir` 时逐 agent 落盘回包内容、stderr sidecar 和工作区产物。
+/// 任务 profile 默认只读；显式 `--access read-write` + `--write-root` 才允许子机写工作区。
+/// 远程机必须跑同一版本的 `trit-host`（`remote-echo` / `remote-exec` / `serve`）。
+fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut machines_path: Option<PathBuf> = None;
+    let mut count: Option<usize> = None;
+    let mut base_task = String::from("agent");
+    let mut epoch: u64 = 1;
+    let mut goal = String::from("remote agent");
+    let mut workers = 8usize;
+    let mut apply = false;
+    let mut parent_id: Option<String> = None;
+    let mut depth: u32 = 1;
+    let mut tier = String::from("strong");
+    let mut verify = false;
+    let mut results_dir: Option<PathBuf> = None;
+    let mut artifact_max_bytes = trit_host::DEFAULT_ARTIFACT_DOWNLOAD_BYTES;
+    let mut artifact_workers = 4usize;
+    let mut access = String::from("read-only");
+    let mut write_roots: Vec<String> = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--machines" => machines_path = Some(PathBuf::from(next(&mut args, "--machines")?)),
+            "--count" => count = Some(next(&mut args, "--count")?.parse()?),
+            "--task" => base_task = next(&mut args, "--task")?,
+            "--epoch" => epoch = next(&mut args, "--epoch")?.parse()?,
+            "--goal" => goal = next(&mut args, "--goal")?,
+            "--workers" => workers = next(&mut args, "--workers")?.parse()?,
+            "--parent-id" => parent_id = Some(next(&mut args, "--parent-id")?),
+            "--depth" => depth = next(&mut args, "--depth")?.parse()?,
+            "--tier" => tier = next(&mut args, "--tier")?,
+            "--access" => access = next(&mut args, "--access")?,
+            "--write-root" => write_roots.push(next(&mut args, "--write-root")?),
+            "--verify" => verify = true,
+            "--results-dir" => results_dir = Some(PathBuf::from(next(&mut args, "--results-dir")?)),
+            "--results-artifact-max-bytes" => {
+                artifact_max_bytes = next(&mut args, "--results-artifact-max-bytes")?.parse()?
+            }
+            "--results-artifact-workers" => {
+                artifact_workers = next(&mut args, "--results-artifact-workers")?.parse()?
+            }
+            "--apply" => apply = true,
+            other => return Err(fail(format!("未知 agent-run 参数：{other}"))),
+        }
+    }
+    let machines_path = machines_path.ok_or_else(|| fail("agent-run 需要 --machines"))?;
+    let count = count.ok_or_else(|| fail("agent-run 需要 --count"))?;
+    if base_task.trim().is_empty() {
+        return Err(fail("--task 不能为空白"));
+    }
+    if epoch == 0 {
+        return Err(fail("--epoch 必须为正数"));
+    }
+    if !(1..=64).contains(&depth) {
+        return Err(fail("--depth 必须在 1..=64"));
+    }
+    if !(1..=trit_host::MAX_ARTIFACT_DOWNLOAD_WORKERS).contains(&artifact_workers) {
+        return Err(fail(format!(
+            "--results-artifact-workers 必须在 1..={}",
+            trit_host::MAX_ARTIFACT_DOWNLOAD_WORKERS
+        )));
+    }
+    if !matches!(tier.as_str(), "main" | "strong" | "weak" | "interaction") {
+        return Err(fail(format!("未知 --tier：{tier}")));
+    }
+    let read_write = match access.as_str() {
+        "read-only" => {
+            if !write_roots.is_empty() {
+                return Err(fail("--write-root 需要 --access read-write"));
+            }
+            false
+        }
+        "read-write" => {
+            if write_roots.is_empty() {
+                return Err(fail("--access read-write 至少需要一个 --write-root"));
+            }
+            true
+        }
+        other => return Err(fail(format!("未知 --access：{other}"))),
+    };
+    let probe_profile = trit_orch::SubagentProfile {
+        name: "agent-run".into(),
+        access: if read_write {
+            trit_orch::AccessMode::ReadWrite
+        } else {
+            trit_orch::AccessMode::ReadOnly
+        },
+        write_roots: write_roots.clone(),
+        tools: if read_write {
+            vec!["read_file".into(), "write_file".into()]
+        } else {
+            vec!["read_file".into()]
+        },
+        max_tokens: 1,
+    };
+    probe_profile
+        .validate()
+        .map_err(|error| fail(format!("agent-run 的 profile：{error}")))?;
+    if let Some(parent) = parent_id.as_deref()
+        && (parent.len() != 16 || !parent.chars().all(|ch| ch.is_ascii_hexdigit()))
+    {
+        return Err(fail("--parent-id 必须是 16 位十六进制"));
+    }
+    if verify && !apply {
+        return Err(fail("--verify 需要 --apply"));
+    }
+    if results_dir.is_some() && !apply {
+        return Err(fail("--results-dir 需要 --apply"));
+    }
+    if let Some(dir) = &results_dir {
+        std::fs::create_dir_all(dir)
+            .map_err(|error| fail(format!("创建 --results-dir {}：{error}", dir.display())))?;
+    }
+    let workers = workers.clamp(1, MAX_SUBAGENT_WORKERS);
+    let text = std::fs::read_to_string(&machines_path)?;
+    let machines: Vec<trit_host::RemoteMachine> = serde_json::from_str(&text)
+        .map_err(|error| fail(format!("agent-run 的 machines JSON：{error}")))?;
+    let mut directory = trit_host::MachineDirectory::new(machines.clone())
+        .map_err(|error| fail(format!("agent-run 失败：{error}")))?;
+
+    // 真实派发前先读远端身份树：把已用容量和已用序号接上，避免第二次
+    // agent-run 又从 local_seq=1 开始撞旧记录。dry-run 不联网，保持从 1 预览。
+    if apply {
+        for machine in &machines {
+            let snapshot =
+                trit_host::fetch_all_agent_records(&machine.endpoint).map_err(|error| {
+                    fail(format!(
+                        "agent-run 预置机器 m{:04}：{error}",
+                        machine.machine_id
+                    ))
+                })?;
+            let mut next_seq = 1u64;
+            for record in &snapshot {
+                let id = trit_host::AgentId::parse_hex(&record.agent_id).map_err(|error| {
+                    fail(format!(
+                        "agent-run 预置机器 m{:04}：非法 agent id {}：{error}",
+                        machine.machine_id, record.agent_id
+                    ))
+                })?;
+                if id.machine_id() == machine.machine_id
+                    && id.kernel_epoch() == machine.kernel_epoch
+                {
+                    next_seq = next_seq.max(id.sequence() as u64 + 1);
+                }
+            }
+            directory
+                .seed_usage(
+                    machine.machine_id,
+                    snapshot
+                        .iter()
+                        .filter(|record| record.state.is_active())
+                        .count(),
+                    next_seq,
+                )
+                .map_err(|error| {
+                    fail(format!(
+                        "agent-run 预置机器 m{:04}：{error}",
+                        machine.machine_id
+                    ))
+                })?;
+        }
+    }
+
+    let plans = directory
+        .plan(count)
+        .map_err(|error| fail(format!("agent-run 失败：{error}")))?;
+
+    // 先按机器记录数量，再跨机交替展开：任务名按实际派发顺序递增，
+    // worker 不会先把第一台机器打满。
+    let mut per_machine: Vec<(u16, u16, trit_orch::RemoteEndpoint, usize, u64)> = Vec::new();
+    for plan in &plans {
+        let endpoint = directory
+            .endpoint(plan.machine_id)
+            .ok_or_else(|| fail(format!("机器 {} 没有 endpoint", plan.machine_id)))?
+            .clone();
+        // 本次计划在这台机器命名空间里的起始序号；主节点保留 0。
+        per_machine.push((
+            plan.machine_id,
+            plan.kernel_epoch,
+            endpoint,
+            plan.count,
+            plan.start_seq,
+        ));
+    }
+    let max_tasks = per_machine
+        .iter()
+        .map(|(_, _, _, count, _)| *count)
+        .max()
+        .unwrap_or(0);
+
+    // 服务端实际配额可能小于 machines.json 的 max_agents（例如启动时 --max-agents 调小）。
+    // 派发前逐台核对，任何一台接不下整批就整批失败，不产生半份派发。
+    let mut quotas = Vec::new();
+    if apply {
+        for plan in &plans {
+            let endpoint = directory
+                .endpoint(plan.machine_id)
+                .ok_or_else(|| fail(format!("机器 {} 没有 endpoint", plan.machine_id)))?;
+            let quota = trit_host::fetch_remote_agent_quota(endpoint).map_err(|error| {
+                fail(format!(
+                    "agent-run 配额机器 m{:04}：{error}",
+                    plan.machine_id
+                ))
+            })?;
+            if !quota.can_admit(plan.count) {
+                return Err(fail(format!(
+                    "agent-run 配额机器 m{:04}：计划 {} 超出远端配额 \
+                     （活动 {}/{}，记录 {}/{}）",
+                    plan.machine_id,
+                    plan.count,
+                    quota.active,
+                    quota.max_active,
+                    quota.records,
+                    quota.max_records
+                )));
+            }
+            quotas.push(serde_json::json!({
+                "machine_id": plan.machine_id,
+                "requested": plan.count,
+                "active": quota.active,
+                "max_active": quota.max_active,
+                "records": quota.records,
+                "max_records": quota.max_records,
+                "terminal": quota.terminal,
+                "terminal_limit": quota.terminal_limit,
+                "terminal_over_limit": quota.terminal_over_limit,
+            }));
+        }
+    }
+
+    let mut assignments: Vec<(
+        u16,
+        String,
+        trit_orch::RemoteEndpoint,
+        trit_orch::SubagentIdentity,
+    )> = Vec::with_capacity(count);
+    let mut sequence = 0usize;
+    for index in 0..max_tasks {
+        for (machine_id, kernel_epoch, endpoint, machine_count, start_seq) in &per_machine {
+            if index < *machine_count {
+                sequence += 1;
+                let local_seq = start_seq
+                    .checked_add(index as u64)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or_else(|| {
+                        fail(format!("agent-run 机器 m{machine_id:04}：本机序号已用尽"))
+                    })?;
+                let agent_id =
+                    trit_host::AgentId::from_parts(*machine_id, *kernel_epoch, local_seq).hex();
+                let identity = trit_orch::SubagentIdentity {
+                    agent_id,
+                    parent_id: parent_id.clone(),
+                    depth,
+                    tier: tier.clone(),
+                };
+                identity
+                    .validate()
+                    .map_err(|error| fail(format!("agent-run 身份：{error}")))?;
+                assignments.push((
+                    *machine_id,
+                    format!("{base_task}-{sequence:04}"),
+                    endpoint.clone(),
+                    identity,
+                ));
+            }
+        }
+    }
+
+    // 验证阶段按机器重新算一遍预期 ID；不依赖已被 worker 移走的 assignments。
+    let mut expected: Vec<(u16, trit_orch::RemoteEndpoint, Vec<String>)> = Vec::new();
+    for (machine_id, kernel_epoch, endpoint, machine_count, start_seq) in &per_machine {
+        let mut ids = Vec::with_capacity(*machine_count);
+        for index in 0..*machine_count {
+            let local_seq = start_seq
+                .checked_add(index as u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| fail(format!("agent-run 机器 m{machine_id:04}：本机序号已用尽")))?;
+            ids.push(trit_host::AgentId::from_parts(*machine_id, *kernel_epoch, local_seq).hex());
+        }
+        expected.push((*machine_id, endpoint.clone(), ids));
+    }
+
+    if !apply {
+        let preview: Vec<_> = assignments
+            .iter()
+            .map(|(machine_id, task, _, identity)| {
+                serde_json::json!({
+                    "machine_id": machine_id,
+                    "task": task,
+                    "agent_id": identity.agent_id,
+                    "parent_id": identity.parent_id,
+                    "depth": identity.depth,
+                    "tier": identity.tier,
+                })
+            })
+            .collect();
+        let report = serde_json::json!({
+            "dry_run": true,
+            "requested": count,
+            "total_capacity": directory.total_capacity(),
+            "total_allocated": directory.total_allocated(),
+            "available": directory.available(),
+            "machines": plans,
+            "tasks": preview,
+        });
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    // 截断 goal，和 remote_request_for 的 capsule 预算保持一致。
+    if goal.chars().count() > 256 {
+        goal = goal.chars().take(256).collect();
+    }
+    let capsule = trit_orch::ContextCapsule::inherit(
+        vec![trit_orch::CapsuleEntry {
+            key: "goal".into(),
+            value: goal,
+        }],
+        &["goal"],
+        512,
+    )
+    .map_err(|error| fail(format!("agent-run 目标：{error}")))?;
+
+    let total = assignments.len();
+    let queue = std::sync::Arc::new(std::sync::Mutex::new(
+        assignments
+            .into_iter()
+            .collect::<std::collections::VecDeque<_>>(),
+    ));
+    let results = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let write_roots = std::sync::Arc::new(write_roots);
+    let mut handles = Vec::new();
+    for _ in 0..workers.min(total) {
+        let queue = std::sync::Arc::clone(&queue);
+        let results = std::sync::Arc::clone(&results);
+        let capsule = capsule.clone();
+        let results_dir = results_dir.clone();
+        let write_roots = std::sync::Arc::clone(&write_roots);
+        let artifact_max_bytes = artifact_max_bytes;
+        handles.push(std::thread::spawn(move || {
+            loop {
+                let next = match queue.lock() {
+                    Ok(mut queue) => queue.pop_front(),
+                    Err(_) => None,
+                };
+                let Some((machine_id, task, endpoint, identity)) = next else {
+                    break;
+                };
+                let agent_id = identity.agent_id.clone();
+                let profile = trit_orch::SubagentProfile {
+                    name: format!("{task}@m{machine_id:04}"),
+                    access: if read_write {
+                        trit_orch::AccessMode::ReadWrite
+                    } else {
+                        trit_orch::AccessMode::ReadOnly
+                    },
+                    write_roots: if read_write {
+                        (*write_roots).clone()
+                    } else {
+                        Vec::new()
+                    },
+                    tools: if read_write {
+                        vec!["read_file".into(), "write_file".into()]
+                    } else {
+                        vec!["read_file".into()]
+                    },
+                    max_tokens: 4096,
+                };
+                let request = trit_orch::SubagentRequest {
+                    task: task.clone(),
+                    epoch,
+                    capsule: capsule.clone(),
+                    profile,
+                    identity: Some(identity),
+                };
+                // 用 agent_id 作为幂等作用域：同一个任务名在不同批次的 ID 不同，
+                // 不能被服务端内存缓存当成同一次执行；同时让每个 agent 有独立工作目录。
+                let value = match trit_host::run_remote_subagent_reply_scoped(
+                    &endpoint,
+                    &request,
+                    None,
+                    Some(&agent_id),
+                ) {
+                    Ok(reply) => {
+                        let completed =
+                            matches!(reply.result.status, trit_orch::DelegationStatus::Completed);
+                        // stderr 不在回包协议里；配了结果目录就顺带问服务端要 sidecar。
+                        // 工作区产物同样走独立端点，总量受 `--results-artifact-max-bytes`
+                        // 约束；两者都 best-effort，失败只记报告，不推翻任务结果。
+                        let stderr = results_dir
+                            .as_deref()
+                            .map(|_| trit_host::fetch_remote_agent_stderr(&endpoint, &agent_id));
+                        let artifacts = results_dir.as_deref().map(|dir| {
+                            if artifact_max_bytes == 0 {
+                                Ok(None)
+                            } else {
+                                let target = dir.join(&agent_id).join("workspace");
+                                let shared = dir
+                                    .join("_shared")
+                                    .join(format!("m{machine_id:04}"))
+                                    .join("workspace");
+                                trit_host::download_remote_agent_workspace_with_options(
+                                    &endpoint,
+                                    &agent_id,
+                                    &target,
+                                    Some(&shared),
+                                    artifact_max_bytes,
+                                    artifact_workers,
+                                )
+                            }
+                        });
+                        let artifact_ref = artifacts
+                            .as_ref()
+                            .and_then(|result| result.as_ref().ok())
+                            .and_then(|result| result.as_ref());
+                        let artifact_error = artifacts
+                            .as_ref()
+                            .and_then(|result| result.as_ref().err())
+                            .map(|error| error.to_string());
+                        let persisted = results_dir.as_deref().map(|dir| {
+                            let bytes = match stderr.as_ref() {
+                                Some(Ok(Some(bytes))) => Some(bytes.as_slice()),
+                                _ => None,
+                            };
+                            persist_agent_result(
+                                dir,
+                                AgentResultPersist {
+                                    machine_id,
+                                    task: &task,
+                                    agent_id: &agent_id,
+                                    reply: &reply,
+                                    stderr: bytes,
+                                    artifacts: artifact_ref,
+                                    artifact_error: artifact_error.as_deref(),
+                                },
+                            )
+                        });
+                        let mut value = serde_json::json!({
+                            "machine_id": machine_id,
+                            "task": task,
+                            "agent_id": agent_id,
+                            "completed": completed,
+                            "status": reply.result.status,
+                            "digest": reply.result.digest,
+                            "tokens": reply.result.tokens,
+                            "model": reply.model,
+                            "usage": reply.usage,
+                            "content_bytes": reply.content.len(),
+                            "lease_lost": reply.lease_lost,
+                            "deadline_exceeded": reply.deadline_exceeded,
+                        });
+                        match stderr.as_ref() {
+                            Some(Ok(Some(bytes))) => {
+                                value["stderr_bytes"] = serde_json::json!(bytes.len());
+                            }
+                            Some(Err(error)) => {
+                                value["stderr_error"] =
+                                    serde_json::Value::String(error.to_string());
+                            }
+                            _ => {}
+                        }
+                        if let Some(artifacts) = artifact_ref {
+                            value["artifact_files"] = serde_json::json!(artifacts.files.len());
+                            value["artifact_bytes"] = serde_json::json!(artifacts.total_bytes);
+                            value["artifact_downloaded_bytes"] =
+                                serde_json::json!(artifacts.downloaded_bytes);
+                            value["artifact_reused"] = serde_json::json!(artifacts.reused);
+                            value["artifact_path"] = serde_json::Value::String(
+                                artifact_relative_path(machine_id, artifacts.shared),
+                            );
+                            value["artifact_truncated"] = serde_json::json!(artifacts.truncated);
+                            value["artifact_shared"] = serde_json::json!(artifacts.shared);
+                        }
+                        if let Some(error) = artifact_error.as_deref() {
+                            value["artifact_error"] = serde_json::Value::String(error.into());
+                        }
+                        if let Some(Err(error)) = persisted {
+                            value["persist_error"] = serde_json::Value::String(error.to_string());
+                        }
+                        value
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        if let Some(dir) = results_dir.as_deref() {
+                            let _ =
+                                persist_agent_error(dir, machine_id, &task, &agent_id, &message);
+                        }
+                        serde_json::json!({
+                            "machine_id": machine_id,
+                            "task": task,
+                            "agent_id": agent_id,
+                            "completed": false,
+                            "error": message,
+                        })
+                    }
+                };
+                if let Ok(mut results) = results.lock() {
+                    results.push(value);
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        if handle.join().is_err() {
+            return Err(fail("agent-run worker 崩溃"));
+        }
+    }
+    let mut results = std::sync::Arc::try_unwrap(results)
+        .map_err(|_| fail("agent-run 结果仍被共享"))?
+        .into_inner()
+        .map_err(|_| fail("agent-run 结果已中毒"))?;
+    results.sort_by(|left, right| {
+        let left = (
+            left["machine_id"].as_u64(),
+            left["task"].as_str().unwrap_or_default(),
+        );
+        let right = (
+            right["machine_id"].as_u64(),
+            right["task"].as_str().unwrap_or_default(),
+        );
+        left.cmp(&right)
+    });
+    let completed = results
+        .iter()
+        .filter(|value| value["completed"].as_bool() == Some(true))
+        .count();
+    let persist_errors = results
+        .iter()
+        .filter(|value| value.get("persist_error").is_some())
+        .count();
+    let stderr_errors = results
+        .iter()
+        .filter(|value| value.get("stderr_error").is_some())
+        .count();
+    let artifact_errors = results
+        .iter()
+        .filter(|value| value.get("artifact_error").is_some())
+        .count();
+    let artifact_downloaded_bytes = results
+        .iter()
+        .filter_map(|value| value["artifact_downloaded_bytes"].as_u64())
+        .sum::<u64>();
+    let artifacts_reused = results
+        .iter()
+        .filter(|value| value["artifact_reused"].as_bool() == Some(true))
+        .count();
+    let mut verified = 0usize;
+    if verify {
+        for (machine_id, endpoint, ids) in &expected {
+            let snapshot = trit_host::fetch_all_agent_records(endpoint)
+                .map_err(|error| fail(format!("agent-run 校验机器 m{machine_id:04}：{error}")))?;
+            for id in ids {
+                if !snapshot.iter().any(|record| record.agent_id == *id) {
+                    return Err(fail(format!(
+                        "agent-run 校验机器 m{machine_id:04}：agent {id} 不在远端树里"
+                    )));
+                }
+                verified += 1;
+            }
+        }
+    }
+    // 一次性命令：所有请求结束后归还计划占用的容量，避免目录状态悬空。
+    for plan in &plans {
+        directory
+            .release(plan.machine_id, plan.count)
+            .map_err(|error| fail(format!("agent-run 释放：{error}")))?;
+    }
+    let report = serde_json::json!({
+        "dry_run": false,
+        "requested": count,
+        "completed": completed,
+        "failed": total - completed,
+        "verified_agents": if verify { Some(verified) } else { None },
+        "total_capacity": directory.total_capacity(),
+        "available": directory.available(),
+        "quotas": quotas,
+        "results_dir": results_dir.as_ref().map(|path| path.display().to_string()),
+        "persist_errors": persist_errors,
+        "stderr_errors": stderr_errors,
+        "artifact_errors": artifact_errors,
+        "artifact_max_bytes": artifact_max_bytes,
+        "artifact_workers": artifact_workers,
+        "artifact_downloaded_bytes": artifact_downloaded_bytes,
+        "artifacts_reused": artifacts_reused,
+        "results": results,
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    if persist_errors > 0 {
+        return Err(fail(format!(
+            "agent-run：{persist_errors} 条结果写不进 --results-dir"
+        )));
+    }
+    if completed != total {
+        return Err(fail(format!(
+            "agent-run：远端 agent 完成 {completed}/{total}"
+        )));
+    }
+    Ok(())
+}
+
+/// 产物目录相对 `<results-dir>/<agent_id>/` 的路径。
+fn artifact_relative_path(machine_id: u16, shared: bool) -> String {
+    if shared {
+        format!("../_shared/m{machine_id:04}/workspace")
+    } else {
+        "workspace".into()
+    }
+}
+
+/// `persist_agent_result` 的字段集合；避免把七个上下文参数摊在签名里。
+struct AgentResultPersist<'a> {
+    machine_id: u16,
+    task: &'a str,
+    agent_id: &'a str,
+    reply: &'a trit_host::RemoteReply,
+    stderr: Option<&'a [u8]>,
+    artifacts: Option<&'a trit_host::RemoteArtifactDownload>,
+    artifact_error: Option<&'a str>,
+}
+
+/// 主机侧结果落盘：`<results-dir>/<agent_id>/result.json` + `content.bin`，
+/// 有 stderr sidecar 时再加 `stderr.log`，有工作区产物时写到 `workspace/`。
+///
+/// 先写内容/日志/产物，最后写 `result.json` 作为提交标记；目录名只使用 16 位
+/// 十六进制 agent_id，不接受任务名里的路径片段。远程回包已经携带完整内容，
+/// 因此主机不需要再向子机拉结果。
+fn persist_agent_result(root: &Path, result: AgentResultPersist<'_>) -> std::io::Result<()> {
+    let AgentResultPersist {
+        machine_id,
+        task,
+        agent_id,
+        reply,
+        stderr,
+        artifacts,
+        artifact_error,
+    } = result;
+    let dir = root.join(agent_id);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("content.bin"), &reply.content)?;
+    let mut value = serde_json::json!({
+        "schema": "trit.agent-result.v1",
+        "machine_id": machine_id,
+        "task": task,
+        "agent_id": agent_id,
+        "status": reply.result.status,
+        "digest": reply.result.digest,
+        "tokens": reply.result.tokens,
+        "model": reply.model,
+        "usage": reply.usage,
+        "content_bytes": reply.content.len(),
+        "content_path": "content.bin",
+        "lease_lost": reply.lease_lost,
+        "deadline_exceeded": reply.deadline_exceeded,
+    });
+    if let Some(stderr) = stderr {
+        std::fs::write(dir.join("stderr.log"), stderr)?;
+        value["stderr_bytes"] = serde_json::json!(stderr.len());
+        value["stderr_path"] = serde_json::Value::String("stderr.log".into());
+    }
+    if let Some(artifacts) = artifacts {
+        value["artifact_files"] = serde_json::json!(artifacts.files.len());
+        value["artifact_bytes"] = serde_json::json!(artifacts.total_bytes);
+        value["artifact_downloaded_bytes"] = serde_json::json!(artifacts.downloaded_bytes);
+        value["artifact_reused"] = serde_json::json!(artifacts.reused);
+        value["artifact_path"] =
+            serde_json::Value::String(artifact_relative_path(machine_id, artifacts.shared));
+        value["artifact_truncated"] = serde_json::json!(artifacts.truncated);
+        value["artifact_shared"] = serde_json::json!(artifacts.shared);
+    }
+    if let Some(error) = artifact_error {
+        value["artifact_error"] = serde_json::Value::String(error.into());
+    }
+    write_result_json(&dir.join("result.json"), &value)
+}
+
+fn persist_agent_error(
+    root: &Path,
+    machine_id: u16,
+    task: &str,
+    agent_id: &str,
+    error: &str,
+) -> std::io::Result<()> {
+    let dir = root.join(agent_id);
+    std::fs::create_dir_all(&dir)?;
+    let value = serde_json::json!({
+        "schema": "trit.agent-result.v1",
+        "machine_id": machine_id,
+        "task": task,
+        "agent_id": agent_id,
+        "completed": false,
+        "error": error,
+    });
+    write_result_json(&dir.join("result.json"), &value)
+}
+
+fn write_result_json(path: &Path, value: &serde_json::Value) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
 fn run_subagent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut workspace = PathBuf::from(".");
     let mut script: Option<PathBuf> = None;
@@ -5387,13 +6579,13 @@ fn run_subagent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dy
             "--workspace" => workspace = PathBuf::from(next(&mut args, "--workspace")?),
             "--script" => script = Some(PathBuf::from(next(&mut args, "--script")?)),
             "--max-steps" => max_steps = next(&mut args, "--max-steps")?.parse()?,
-            other => return Err(fail(format!("unknown subagent-run argument: {other}"))),
+            other => return Err(fail(format!("subagent-run 未知参数：{other}"))),
         }
     }
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input)?;
-    let request: trit_orch::SubagentRequest = trit_orch::decode_frame(&mut input)?
-        .ok_or_else(|| fail("subagent-run: no request frame"))?;
+    let request: trit_orch::SubagentRequest =
+        trit_orch::decode_frame(&mut input)?.ok_or_else(|| fail("subagent-run：没有请求帧"))?;
 
     let mut config = WorkspaceConfig::new(&workspace);
     config.allow_write = request.profile.access == trit_orch::AccessMode::ReadWrite;
@@ -5421,7 +6613,7 @@ fn run_subagent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dy
                 .map(PathBuf::from)
                 .collect(),
         )
-        .map_err(|error| fail(format!("subagent write roots: {error}")))?;
+        .map_err(|error| fail(format!("subagent 写入根目录：{error}")))?;
         Some(WriteGuard {
             claim,
             lease: None,
@@ -5492,6 +6684,15 @@ mod tests {
     };
 
     #[test]
+    fn shared_artifact_path_points_at_machine_cache() {
+        assert_eq!(
+            artifact_relative_path(7, true),
+            "../_shared/m0007/workspace"
+        );
+        assert_eq!(artifact_relative_path(7, false), "workspace");
+    }
+
+    #[test]
     fn loads_context_catalog_json() {
         let entry = ResolvedContext {
             reference: ContextRef {
@@ -5547,6 +6748,21 @@ mod tests {
         // 排序去重。
         let dup = b"?? b.py\0?? a.py\0?? a.py\0";
         assert_eq!(parse_git_status("", dup).unwrap(), ["a.py", "b.py"]);
+    }
+
+    #[test]
+    fn degrades_alignment_changed_when_git_changed_errors() {
+        // 变更集读不出来时放弃自动取值，而不是让门链失败。
+        assert_eq!(
+            degrade_alignment_changed(Err("git status 返回了非 UTF-8 路径".to_owned())),
+            None
+        );
+        // 不是 git 仓（Ok(None)）与正常读到（Ok(Some)）原样透传。
+        assert_eq!(degrade_alignment_changed(Ok(None)), None);
+        assert_eq!(
+            degrade_alignment_changed(Ok(Some(vec!["a.py".to_owned()]))),
+            Some(vec!["a.py".to_owned()])
+        );
     }
 
     #[test]

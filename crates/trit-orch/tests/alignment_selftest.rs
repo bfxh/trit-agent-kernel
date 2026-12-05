@@ -193,8 +193,9 @@ fn selftest_goal_tree_and_schemas() {
     let report = check_doc(&root, &v1_with_goals, &AlignmentOptions::default());
     expect_code(&report, "goals-field");
 
+    // 没有执行记录时 run 证据必须 fail closed：清单自报「跑过」不算数。
     let report = check_doc(&root, &v3(), &AlignmentOptions::default());
-    expect_aligned(&report);
+    expect_code(&report, "evidence-not-executed");
     assert_eq!(report.counts.provenance_verified, 0, "{report:?}");
     let report = check_doc(
         &root,
@@ -280,8 +281,10 @@ fn selftest_provenance_and_length_rules() {
         .as_object_mut()
         .unwrap()
         .remove("command");
+    // 全是 may 的清单没有任何 must 可判：对齐门必须拒绝，而不是「没有失败即通过」。
     let report = check_doc(&root, &optional, &AlignmentOptions::default());
-    expect_aligned(&report);
+    expect_code(&report, "must-missing");
+    assert_ne!(report.status, "aligned", "{report:?}");
     assert!(
         report
             .warnings
@@ -383,7 +386,8 @@ fn selftest_field_and_path_failures() {
     optional_no_artifact["requirements"][0]["priority"] = json!("may");
     optional_no_artifact["requirements"][0]["artifacts"] = json!([]);
     let report = check_doc(&root, &optional_no_artifact, &AlignmentOptions::default());
-    expect_aligned(&report);
+    expect_code(&report, "must-missing");
+    assert_ne!(report.status, "aligned", "{report:?}");
     assert!(
         report
             .warnings

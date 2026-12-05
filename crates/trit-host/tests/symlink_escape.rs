@@ -11,18 +11,29 @@ use trit_host::{
 };
 
 #[cfg(unix)]
-fn link_dir(target: &std::path::Path, link: &std::path::Path) -> bool {
+fn make_link(target: &std::path::Path, link: &std::path::Path) -> bool {
     std::os::unix::fs::symlink(target, link).is_ok()
 }
 
 #[cfg(windows)]
-fn link_dir(target: &std::path::Path, link: &std::path::Path) -> bool {
+fn make_link(target: &std::path::Path, link: &std::path::Path) -> bool {
     std::os::windows::fs::symlink_dir(target, link).is_ok()
 }
 
 #[cfg(not(any(unix, windows)))]
-fn link_dir(_target: &std::path::Path, _link: &std::path::Path) -> bool {
+fn make_link(_target: &std::path::Path, _link: &std::path::Path) -> bool {
     false
+}
+
+/// 建符号链接；建不出来直接判红。
+///
+/// 以前这里是 `eprintln!` + `return`：环境不支持就静默绿，三条逃逸回归等于一条都没跑。
+fn link_dir(target: &std::path::Path, link: &std::path::Path) {
+    assert!(
+        make_link(target, link),
+        "建不出符号链接 {}：这条逃逸回归以前是静默 skip 的，等于没测；要么修环境，要么显式登记",
+        link.display()
+    );
 }
 
 fn temp(tag: &str) -> PathBuf {
@@ -41,10 +52,7 @@ fn checkpoint_snapshot_refuses_symlinked_parent() {
     let root = temp("ws");
     let outside = temp("outside");
     fs::write(outside.join("secret.txt"), "T0PSECRET-CHECKPOINT").unwrap();
-    if !link_dir(&outside, &root.join("link")) {
-        eprintln!("skip: symlink creation unavailable");
-        return;
-    }
+    link_dir(&outside, &root.join("link"));
 
     let store_dir = temp("store");
     let store = CheckpointStore::open(&store_dir).unwrap();
@@ -74,10 +82,7 @@ fn journal_backup_skips_symlinked_parent() {
     let outside = temp("journal-outside");
     fs::write(outside.join("secret.txt"), "T0PSECRET-JOURNAL").unwrap();
     fs::create_dir_all(root.join("src")).unwrap();
-    if !link_dir(&outside, &root.join("src/link")) {
-        eprintln!("skip: symlink creation unavailable");
-        return;
-    }
+    link_dir(&outside, &root.join("src/link"));
 
     let mut journal = MutationJournal::open(&root).unwrap();
     let request = ToolRequest::write("c1", "write_file", "src/link/secret.txt", "new");
@@ -116,10 +121,7 @@ fn journal_rollback_refuses_symlinked_target() {
     let outside = temp("rollback-outside");
     fs::write(outside.join("victim.txt"), "original").unwrap();
     fs::create_dir_all(root.join("src")).unwrap();
-    if !link_dir(&outside, &root.join("src/link")) {
-        eprintln!("skip: symlink creation unavailable");
-        return;
-    }
+    link_dir(&outside, &root.join("src/link"));
 
     let journal = MutationJournal::open(&root).unwrap();
     let backup_dir = root.join(".agent/journal-backups/7");

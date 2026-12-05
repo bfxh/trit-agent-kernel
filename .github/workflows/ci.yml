@@ -7,31 +7,39 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
+  # 与 rust-toolchain.toml 的 channel 保持一致；升级时两处一起改。
+  RUST_CHANNEL: "1.100.1"
 
 jobs:
   test:
+    # 必需检查名是 test (<os>, stable)（见仓库 ruleset 101），名字必须逐字保持，
+    # 所以显式写死；实际装的工具链由 RUST_CHANNEL 决定。
+    name: test (${{ matrix.os }}, stable)
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            rust: stable
-          - os: windows-latest
-            rust: stable
-          - os: macos-latest
-            rust: stable
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
+          toolchain: ${{ env.RUST_CHANNEL }}
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - if: runner.os == 'Linux'
         run: python3 scripts/secret_scan.py --root .
+      - if: runner.os == 'Linux'
+        run: git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
+      - if: runner.os == 'Linux'
+        run: python3 scripts/language_policy_scan.py --root . --check --compare-ref origin/main
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
@@ -56,9 +64,10 @@ jobs:
       AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
+          toolchain: ${{ env.RUST_CHANNEL }}
           targets: ${{ matrix.target }}
       - if: matrix.install_gcc
         run: |
@@ -71,8 +80,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: ${{ env.RUST_CHANNEL }}
       # 崩溃点回放：串行跑，避免测试之间共享临时文件掩盖恢复顺序问题。
       - name: crash-point replay (serial)
         run: cargo test --locked -p trit-orch --test recovery --test durable --test trace_replay -- --test-threads=1
@@ -104,6 +115,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: ${{ env.RUST_CHANNEL }}
       - run: cargo bench --workspace --no-run --locked

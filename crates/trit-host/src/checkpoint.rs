@@ -88,7 +88,17 @@ impl CheckpointStore {
     }
 
     pub fn list(&self) -> Result<Vec<Checkpoint>, AgentError> {
+        self.list_inner().map(|(checkpoints, _)| checkpoints)
+    }
+
+    /// 列出可用 checkpoint 与被跳过的损坏文件名。
+    ///
+    /// 单个坏文件不能废掉整个目录（`prune` 每轮 `end_turn` 都跑，一旦整体报错，
+    /// 之后每一轮都无法收尾）；但回退路径必须知道有文件被跳过，否则会按残缺的
+    /// 快照集合静默少恢复一批路径。
+    fn list_inner(&self) -> Result<(Vec<Checkpoint>, Vec<String>), AgentError> {
         let mut checkpoints = BTreeMap::new();
+        let mut corrupt = Vec::new();
         let entries = std::fs::read_dir(&self.dir).map_err(|error| {
             AgentError::Io(format!("checkpoint dir {}: {error}", self.dir.display()))
         })?;
@@ -96,36 +106,33 @@ impl CheckpointStore {
             let entry =
                 entry.map_err(|error| AgentError::Io(format!("checkpoint dir: {error}")))?;
             let name = entry.file_name();
-            if !name.to_string_lossy().starts_with("checkpoint-")
-                || !name.to_string_lossy().ends_with(".json")
-            {
+            let label = name.to_string_lossy().to_string();
+            if !label.starts_with("checkpoint-") || !label.ends_with(".json") {
                 continue;
             }
-            if std::fs::metadata(entry.path())
-                .is_ok_and(|metadata| metadata.len() > MAX_STATE_FILE_BYTES)
+            let path = entry.path();
+            if std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > MAX_STATE_FILE_BYTES)
             {
-                return Err(AgentError::SessionState(format!(
-                    "checkpoint too large: {}",
-                    entry.path().display()
-                )));
+                corrupt.push(label);
+                continue;
             }
-            let text = std::fs::read_to_string(entry.path()).map_err(|error| {
-                AgentError::Io(format!("checkpoint {}: {error}", entry.path().display()))
-            })?;
-            let checkpoint: Checkpoint = serde_json::from_str(&text).map_err(|error| {
-                AgentError::SessionState(format!("checkpoint {}: {error}", entry.path().display()))
-            })?;
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                corrupt.push(label);
+                continue;
+            };
+            let Ok(checkpoint) = serde_json::from_str::<Checkpoint>(&text) else {
+                corrupt.push(label);
+                continue;
+            };
             if checkpoint.schema != CHECKPOINT_SCHEMA {
-                return Err(AgentError::SessionState(format!(
-                    "checkpoint schema {} (expected {})",
-                    checkpoint.schema, CHECKPOINT_SCHEMA
-                )));
+                corrupt.push(label);
+                continue;
             }
             if checkpoints.insert(checkpoint.turn, checkpoint).is_some() {
                 return Err(AgentError::SessionState("duplicate checkpoint turn".into()));
             }
         }
-        Ok(checkpoints.into_values().collect())
+        Ok((checkpoints.into_values().collect(), corrupt))
     }
 
     pub fn begin(&self, turn: usize, objective: &str) -> CheckpointRecorder {
@@ -187,7 +194,13 @@ impl CheckpointStore {
     /// 应用中途失败会按逆序回滚，避免留下半恢复的工作区。
     /// 目标 turn 的 checkpoint 不存在时 fail-closed（可能被保留策略清理）。
     pub fn rewind_code(&self, root: &Path, turn: usize) -> Result<RewindReport, AgentError> {
-        let checkpoints = self.list()?;
+        let (checkpoints, corrupt) = self.list_inner()?;
+        if !corrupt.is_empty() {
+            return Err(AgentError::SessionState(format!(
+                "检查点目录有损坏文件，拒绝回退：{}",
+                corrupt.join(", ")
+            )));
+        }
         if !checkpoints.iter().any(|checkpoint| checkpoint.turn == turn) {
             return Err(AgentError::SessionState(format!(
                 "checkpoint for turn {turn} is missing"
@@ -316,7 +329,13 @@ impl CheckpointStore {
 
     /// 只读列出 `turn` 及之后的 shell 命令，供调用方在恢复前做 fail-closed 判断。
     pub fn commands_since(&self, turn: usize) -> Result<Vec<String>, AgentError> {
-        let checkpoints = self.list()?;
+        let (checkpoints, corrupt) = self.list_inner()?;
+        if !corrupt.is_empty() {
+            return Err(AgentError::SessionState(format!(
+                "检查点目录有损坏文件，拒绝回退：{}",
+                corrupt.join(", ")
+            )));
+        }
         if !checkpoints.iter().any(|checkpoint| checkpoint.turn == turn) {
             return Err(AgentError::SessionState(format!(
                 "checkpoint for turn {turn} is missing"
@@ -369,14 +388,38 @@ impl CheckpointStore {
         ));
         std::fs::write(&temporary, text)
             .map_err(|error| AgentError::Io(format!("checkpoint write: {error}")))?;
+        // 断电后 rename 可能先于数据落盘，留下零长/半截的 checkpoint，整个目录会因此
+        // 不可用。先刷临时文件，rename 之后再刷目录项。
+        sync_path(&temporary)?;
         match std::fs::rename(&temporary, &path) {
-            Ok(()) => Ok(()),
+            Ok(()) => {}
             Err(_) => {
                 let _ = std::fs::remove_file(&path);
                 std::fs::rename(&temporary, &path)
-                    .map_err(|error| AgentError::Io(format!("checkpoint rename: {error}")))
+                    .map_err(|error| AgentError::Io(format!("checkpoint rename: {error}")))?;
             }
         }
+        sync_dir(&self.dir);
+        Ok(())
+    }
+}
+
+/// 把文件内容刷到磁盘；checkpoint 与 rewind pre-image 不允许静默半写。
+fn sync_path(path: &Path) -> Result<(), AgentError> {
+    // Windows 的 `FlushFileBuffers` 要求句柄带写权限，只读句柄会直接拒绝访问（os error 5），
+    // 于是整条 checkpoint 落盘在 Windows 上必红。两个调用点写的都是本进程刚建的文件。
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|error| AgentError::Io(format!("checkpoint 落盘 {}：{error}", path.display())))?;
+    file.sync_all()
+        .map_err(|error| AgentError::Io(format!("checkpoint 落盘 {}：{error}", path.display())))
+}
+
+/// rename 之后把目录项也落盘；Windows 打不开目录句柄，失败不影响已完成的 rename。
+fn sync_dir(dir: &Path) {
+    if let Ok(handle) = std::fs::File::open(dir) {
+        let _ = handle.sync_all();
     }
 }
 
@@ -520,6 +563,10 @@ impl RewindJournal {
                     "rewind journal is locked by another rewind/recover operation".into(),
                 )
             })?;
+        // 只有持锁的写路径才修尾：与正在写的 `begin`/`applying` 竞争时，
+        // `set_len` 会截掉写者已落盘的前半行，写者剩余字节落在截断点上形成中间坏行，
+        // 之后 `read_rewind_records` 永久报错，整个回退目录 fail-closed。
+        repair_rewind_tail(&dir.join(REWIND_JOURNAL))?;
         Self::open_locked(dir, Some(lock))
     }
 
@@ -527,6 +574,7 @@ impl RewindJournal {
     pub(crate) fn open_readonly(dir: &Path) -> Result<Self, AgentError> {
         std::fs::create_dir_all(dir)
             .map_err(|error| AgentError::Io(format!("rewind journal dir: {error}")))?;
+        // 不修尾：只读路径绝不能改写账本。
         Self::open_locked(dir, None)
     }
 
@@ -535,7 +583,6 @@ impl RewindJournal {
         lock: Option<crate::lease::SingleInstanceLock>,
     ) -> Result<Self, AgentError> {
         let path = dir.join(REWIND_JOURNAL);
-        repair_rewind_tail(&path)?;
         let records = read_rewind_records(&path)?;
         let seq = records.last().map_or(0, |record| record.seq);
         Ok(Self {
@@ -562,9 +609,12 @@ impl RewindJournal {
                     std::fs::create_dir_all(&backup_dir)
                         .map_err(|error| AgentError::Io(format!("rewind backup dir: {error}")))?;
                     let name = index.to_string();
-                    std::fs::write(backup_dir.join(&name), bytes).map_err(|error| {
+                    let backup_file = backup_dir.join(&name);
+                    std::fs::write(&backup_file, bytes).map_err(|error| {
                         AgentError::Io(format!("rewind backup {path}: {error}"))
                     })?;
+                    // pre-image 是 recover_rewind 的唯一依据：必须落盘。
+                    sync_path(&backup_file)?;
                     backups.push(RewindBackup {
                         path: path.clone(),
                         existed: true,
@@ -749,6 +799,9 @@ impl RewindJournal {
             .open(&self.path)
             .map_err(|error| AgentError::Io(format!("open {}: {error}", self.path.display())))?;
         file.write_all(line.as_bytes())
+            .map_err(|error| AgentError::Io(format!("write rewind journal: {error}")))?;
+        // 回退账本是崩溃后 recover_rewind 的唯一依据：记录必须落盘。
+        file.sync_data()
             .map_err(|error| AgentError::Io(format!("write rewind journal: {error}")))
     }
 }
@@ -1269,12 +1322,20 @@ fn capture_current(dir: &Dir, relative: &Path, raw: &str) -> Result<Option<Vec<u
     }
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
-    let mut file = dir
+    let file = dir
         .open_with(relative, &options)
         .map_err(|error| AgentError::Io(format!("rewind read {raw}: {error}")))?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    file.take(MAX_CHECKPOINT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|error| AgentError::Io(format!("rewind read {raw}: {error}")))?;
+    // 回退路径是安全关键路径：turn 结束后被 shell 写到 GB 级的文件不能整份读进内存，
+    // 而 `previous` 会把所有路径的当前内容同时留在内存里。与 `snapshot` 同口径超限即拒。
+    if bytes.len() as u64 > MAX_CHECKPOINT_FILE_BYTES {
+        return Err(AgentError::Tool(format!(
+            "rewind {raw}：当前内容超过 {MAX_CHECKPOINT_FILE_BYTES} 字节上限"
+        )));
+    }
     Ok(Some(bytes))
 }
 

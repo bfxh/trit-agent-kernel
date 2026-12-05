@@ -84,8 +84,12 @@ fn declared_effects_gate_every_operation() {
     );
     assert_eq!(decision.obligations[0].kind, ObligationKind::Reconcile);
 
-    ledger.reconcile(&docs, Reconcile::Absent).unwrap();
-    ledger.reconcile(&api, Reconcile::Absent).unwrap();
+    ledger
+        .reconcile(&docs, docs.fence, Reconcile::Absent)
+        .unwrap();
+    ledger
+        .reconcile(&api, api.fence, Reconcile::Absent)
+        .unwrap();
     let selection = plan.select_with_effects(&snap, &limits(), &ledger).unwrap();
     assert_eq!(selection.selected, ["deploy"]);
 }
@@ -176,7 +180,9 @@ fn confirmed_declared_operation_blocks_without_obligation() {
     let mut ledger = Ledger::new();
     let attempt = ledger.prepare("deploy", 0, "deploy.api", 1).unwrap();
     ledger.mark_sending(&attempt, 1).unwrap();
-    ledger.reconcile(&attempt, Reconcile::Present).unwrap();
+    ledger
+        .reconcile(&attempt, attempt.fence, Reconcile::Present)
+        .unwrap();
 
     let selection = plan
         .select_with_effects(&snapshot(&tasks), &limits(), &ledger)
@@ -239,7 +245,7 @@ fn prepare_effects_is_all_or_nothing() {
     let mut stale = Ledger::new();
     let ship = stale.prepare("deploy", 0, "ship", 5).unwrap();
     stale.mark_sending(&ship, 5).unwrap();
-    stale.record_result(&ship, false).unwrap();
+    stale.record_result(&ship, ship.fence, false).unwrap();
     assert_eq!(
         stale.state("ship"),
         Some(Effect::Refuted),
@@ -258,7 +264,8 @@ fn prepare_effects_is_all_or_nothing() {
     let mut done = Ledger::new();
     let ship = done.prepare("deploy", 0, "ship", 1).unwrap();
     done.mark_sending(&ship, 1).unwrap();
-    done.reconcile(&ship, Reconcile::Present).unwrap();
+    done.reconcile(&ship, ship.fence, Reconcile::Present)
+        .unwrap();
     assert_eq!(
         prepare_effects(&mut done, &tasks[0], 2),
         Err(Error::EffectAlreadyApplied {

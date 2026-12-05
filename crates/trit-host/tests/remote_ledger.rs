@@ -550,7 +550,7 @@ fn pending_renewal_records_do_not_evict_done_on_restart() {
 }
 
 #[test]
-fn capacity_evictions_replay_in_the_same_key_order() {
+fn done_records_are_never_evicted_and_a_full_ledger_rejects_new_keys() {
     let path = state_file("capacity-order");
     let config = || {
         LedgerServerConfig::new("127.0.0.1:0")
@@ -563,11 +563,11 @@ fn capacity_evictions_replay_in_the_same_key_order() {
     let ledger_endpoint = endpoint(&format!("http://{address}"), None, 5);
     let server = Arc::clone(&ledger);
     let handle = thread::spawn(move || {
-        for _ in 0..6 {
+        for _ in 0..5 {
             server.serve_once().unwrap();
         }
     });
-    for task in ["y", "z", "a"] {
+    for task in ["y", "z"] {
         let key = format!("{task}@0");
         let Claim::New { lease } = remote_ledger::claim(&ledger_endpoint, &key).unwrap() else {
             panic!("expected {key} claim");
@@ -585,6 +585,9 @@ fn capacity_evictions_replay_in_the_same_key_order() {
         .unwrap();
         remote_ledger::complete(&ledger_endpoint, &key, &lease, &frame).unwrap();
     }
+    // 两条 Done 就把容量占满，第三条新键必须 503：淘汰 Done 等于允许同键重放。
+    let error = remote_ledger::claim(&ledger_endpoint, "a@0").unwrap_err();
+    assert!(error.contains("503"), "{error}");
     handle.join().unwrap();
     drop(ledger);
 
@@ -597,19 +600,17 @@ fn capacity_evictions_replay_in_the_same_key_order() {
             server.serve_once().unwrap();
         }
     });
-    // 运行时先淘汰 y，再插入 a，最终是 z+a；回放不能因为 a 的 key 更小就反过来淘汰 a。
-    assert!(matches!(
-        remote_ledger::claim(&ledger_endpoint, "a@0").unwrap(),
-        Claim::Done(_)
-    ));
+    // 回放不能因为 key 更小就反过来淘汰谁：y / z 都还在，新键仍然 503。
     assert!(matches!(
         remote_ledger::claim(&ledger_endpoint, "y@0").unwrap(),
-        Claim::New { .. }
+        Claim::Done(_)
     ));
     assert!(matches!(
         remote_ledger::claim(&ledger_endpoint, "z@0").unwrap(),
         Claim::Done(_)
     ));
+    let error = remote_ledger::claim(&ledger_endpoint, "a@0").unwrap_err();
+    assert!(error.contains("503"), "{error}");
     handle.join().unwrap();
     let _ = std::fs::remove_file(&path);
 }
@@ -844,6 +845,8 @@ fn state_file_respects_byte_budget_and_compacts() {
             running.serve_once().unwrap();
         }
     });
+    let mut done = Vec::new();
+    let mut rejected = 0usize;
     for epoch in 0..8 {
         let key = format!("plan|t1@{epoch}");
         let Claim::New { lease } = remote_ledger::claim(&ledger_endpoint, &key).unwrap() else {
@@ -860,10 +863,24 @@ fn state_file_respects_byte_budget_and_compacts() {
             dissent: None,
         })
         .unwrap();
-        remote_ledger::complete(&ledger_endpoint, &key, &lease, &frame).unwrap();
+        match remote_ledger::complete(&ledger_endpoint, &key, &lease, &frame) {
+            Ok(()) => done.push(key),
+            Err(error) => {
+                // 字节预算满了只能拒绝完成：Done 是跨机「只执行一次」的唯一权威，
+                // 为了腾位置淘汰它等于允许同键重放。
+                assert!(error.contains("503"), "{error}");
+                rejected += 1;
+            }
+        }
     }
     handle.join().unwrap();
     drop(ledger);
+
+    assert!(!done.is_empty(), "至少第一条必须能完成");
+    assert!(
+        rejected > 0,
+        "字节预算满了之后必须拒绝完成，不能靠淘汰 Done 腾位"
+    );
 
     let physical = std::fs::metadata(&path).unwrap().len();
     assert!(
@@ -871,7 +888,7 @@ fn state_file_respects_byte_budget_and_compacts() {
         "compaction must bound the physical log near the cap, got {physical} bytes"
     );
 
-    // 重启触发压缩并回放：最旧键已被字节上限淘汰，最新键仍可回放。
+    // 重启回放：一条 Done 都不能被字节上限淘汰，否则同键可以重放。
     let restarted = Arc::new(
         LedgerServer::bind(
             LedgerServerConfig::new("127.0.0.1:0")
@@ -882,29 +899,24 @@ fn state_file_respects_byte_budget_and_compacts() {
     );
     let address = restarted.addr().unwrap();
     let restarted_endpoint = endpoint(&format!("http://{address}"), None, 5);
+    let replays = done.len();
     let server = Arc::clone(&restarted);
     let handle = thread::spawn(move || {
-        server.serve_once().unwrap();
-        server.serve_once().unwrap();
+        for _ in 0..replays {
+            server.serve_once().unwrap();
+        }
     });
-    assert!(matches!(
-        remote_ledger::claim(&restarted_endpoint, "plan|t1@7").unwrap(),
-        Claim::Done(_)
-    ));
-    assert!(
-        matches!(
-            remote_ledger::claim(&restarted_endpoint, "plan|t1@0").unwrap(),
-            Claim::New { .. }
-        ),
-        "the byte cap must have evicted the oldest record"
-    );
+    for key in &done {
+        assert!(
+            matches!(
+                remote_ledger::claim(&restarted_endpoint, key).unwrap(),
+                Claim::Done(_)
+            ),
+            "{key} 重启后必须仍可回放"
+        );
+    }
     handle.join().unwrap();
     assert_eq!(restarted.completions(), 0);
-    let physical = std::fs::metadata(&path).unwrap().len();
-    assert!(
-        physical <= 1024,
-        "startup compaction must bring the log under the cap, got {physical} bytes"
-    );
     let _ = std::fs::remove_file(&path);
 }
 
@@ -999,9 +1011,11 @@ fn slow_remote_execution_heartbeat_prevents_lease_takeover() {
 
 #[test]
 fn lease_loss_aborts_in_flight_execution() {
+    // 节点会按 /claim 回传的 TTL 自校正续约间隔：min(配置值, ttl/2).max(50ms)。
+    // 要让外部持有者抢到租约，夹具的 TTL 必须低于那个 50ms 下限，否则心跳永远赶得上。
     let ledger = Arc::new(
         LedgerServer::bind(
-            LedgerServerConfig::new("127.0.0.1:0").with_pending_ttl(Duration::from_millis(100)),
+            LedgerServerConfig::new("127.0.0.1:0").with_pending_ttl(Duration::from_millis(10)),
         )
         .unwrap(),
     );
@@ -1025,12 +1039,13 @@ fn lease_loss_aborts_in_flight_execution() {
     let client =
         thread::spawn(move || run_remote_subagent_reply(&endpoint_for_call, &request_for_call));
 
-    // 等节点拿到占位且其短 TTL 已过，再声称接管；下一次 800ms 心跳会拿到 403。
+    // 等节点拿到占位；TTL 只有 10ms，所以下一个 50ms 心跳之后租约必定已过期，
+    // 外部持有者此时声称接管，下一次心跳就会拿到 403。
     thread::sleep(Duration::from_millis(500));
     loop {
         match remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap() {
             Claim::New { .. } => break,
-            Claim::Pending => thread::sleep(Duration::from_millis(25)),
+            Claim::Pending => thread::sleep(Duration::from_millis(5)),
             Claim::Done(_) => panic!("unexpected completion before takeover"),
         }
     }
@@ -1063,7 +1078,7 @@ fn lease_loss_aborts_in_flight_execution() {
 fn stale_completion_is_aborted_instead_of_returned() {
     let ledger = Arc::new(
         LedgerServer::bind(
-            LedgerServerConfig::new("127.0.0.1:0").with_pending_ttl(Duration::from_millis(50)),
+            LedgerServerConfig::new("127.0.0.1:0").with_pending_ttl(Duration::from_millis(10)),
         )
         .unwrap(),
     );
@@ -1076,7 +1091,9 @@ fn stale_completion_is_aborted_instead_of_returned() {
         RemoteServerConfig::new("127.0.0.1:0")
             .with_sleep_ms(300)
             .with_ledger(ledger_endpoint.clone())
-            // 心跳晚于执行结束：让“登记完成时才发现租约丢失”的路径必然发生。
+            // 配置值再大也会被自校正成 min(配置值, ttl/2).max(50ms)，所以让外部持有者
+            // 抢得到租约的是上面那个低于 50ms 下限的 TTL；节点被抢后不会在执行中途发现，
+            // 要到登记完成时才撞上 403——这条路径正是本用例要钉的。
             .with_ledger_renew_interval(Duration::from_secs(30)),
     )
     .unwrap();
@@ -1090,7 +1107,7 @@ fn stale_completion_is_aborted_instead_of_returned() {
     let lease = loop {
         match remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap() {
             Claim::New { lease } => break lease,
-            Claim::Pending => thread::sleep(Duration::from_millis(25)),
+            Claim::Pending => thread::sleep(Duration::from_millis(5)),
             Claim::Done(_) => panic!("unexpected completion before takeover"),
         }
     };
@@ -1201,9 +1218,11 @@ fn deadline_covers_ledger_wait_and_keeps_the_timeout_flag() {
 
 #[test]
 fn superseded_node_stays_healthy_and_retry_reads_completion() {
+    // TTL 必须低于节点自校正续约间隔的 50ms 下限，否则 node-a 的心跳永远赶得上，
+    // 外部持有者永远等不到过期窗口。
     let ledger = Arc::new(
         LedgerServer::bind(
-            LedgerServerConfig::new("127.0.0.1:0").with_pending_ttl(Duration::from_millis(100)),
+            LedgerServerConfig::new("127.0.0.1:0").with_pending_ttl(Duration::from_millis(10)),
         )
         .unwrap(),
     );
@@ -1258,7 +1277,7 @@ fn superseded_node_stays_healthy_and_retry_reads_completion() {
     let lease = loop {
         match remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap() {
             Claim::New { lease } => break lease,
-            Claim::Pending => thread::sleep(Duration::from_millis(25)),
+            Claim::Pending => thread::sleep(Duration::from_millis(5)),
             Claim::Done(_) => panic!("unexpected completion before takeover"),
         }
     };
@@ -1436,7 +1455,7 @@ fn token_budget_survives_restart() {
 fn losing_lease_holder_aborts_without_duplicate_execution() {
     let ledger = Arc::new(
         LedgerServer::bind(
-            LedgerServerConfig::new("127.0.0.1:0").with_pending_ttl(Duration::from_millis(120)),
+            LedgerServerConfig::new("127.0.0.1:0").with_pending_ttl(Duration::from_millis(10)),
         )
         .unwrap(),
     );
@@ -1456,7 +1475,8 @@ fn losing_lease_holder_aborts_without_duplicate_execution() {
             RemoteServerConfig::new("127.0.0.1:0")
                 .with_sleep_ms(800)
                 .with_ledger(endpoint(&ledger_url, None, 5))
-                // 续约间隔故意大于 pending_ttl：外部持有者才有机会接管。
+                // 节点会把续约间隔自校正成 min(配置值, ttl/2).max(50ms)，所以真正让
+                // 外部持有者抢得到的是上面那个低于 50ms 下限的 pending_ttl。
                 .with_ledger_renew_interval(Duration::from_millis(400)),
         )
         .unwrap(),
@@ -1894,10 +1914,14 @@ fn all_pending_capacity_rejects_new_claims_until_something_completes() {
     .unwrap();
     remote_ledger::complete(&ledger_endpoint, "t1@0", &lease, &frame).unwrap();
 
-    // 完成记录可以被淘汰后，新键才能进来。
+    // 完成不腾容量：Done 是跨机「只执行一次」的唯一权威，淘汰它等于允许同键重放，
+    // 所以满账本对新键一律 503，只有过期的 Pending 才会被清掉。
+    let error = remote_ledger::claim(&ledger_endpoint, "t2@0").unwrap_err();
+    assert!(error.contains("503"), "{error}");
+    // 同键重放仍然命中已完成记录，不会重复执行。
     assert!(matches!(
-        remote_ledger::claim(&ledger_endpoint, "t2@0").unwrap(),
-        Claim::New { .. }
+        remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap(),
+        Claim::Done(_)
     ));
 }
 

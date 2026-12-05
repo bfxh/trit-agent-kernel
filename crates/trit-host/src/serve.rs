@@ -70,7 +70,7 @@ impl ServeError {
         Self::new(
             405,
             "method_not_allowed",
-            format!("method {method} not allowed for {path}"),
+            format!("方法 {method} 不适用于 {path}"),
         )
     }
 }
@@ -78,28 +78,30 @@ impl ServeError {
 /// golden 路由。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
-    /// `GET /health`。
+    /// 路由：`GET /health`。
     Health,
-    /// `GET /v1/session/status`。
+    /// 路由：`GET /v1/session/status`。
     SessionStatus,
-    /// `POST /v1/turn`。
+    /// 路由：`POST /v1/turn`。
     Turn,
-    /// `GET /v1/events`（SSE）。
+    /// 路由：`GET /v1/events`（SSE）。
     Events,
-    /// `POST /api/session`：创建会话（显式库对象或经 resolver 解析 `library_id`）。
+    /// 路由：`POST /api/session`：创建会话（显式库对象或经 resolver 解析 `library_id`）。
     CreateSession,
-    /// `GET /api/session/{session_id}`。
+    /// 路由：`GET /api/session/{session_id}`。
     ApiSession(String),
-    /// `POST /api/session/{session_id}/switch-library`。
+    /// 路由：`POST /api/session/{session_id}/switch-library`。
     ApiSwitchLibrary(String),
-    /// `POST /api/session/{session_id}/review-setting`。
+    /// 路由：`POST /api/session/{session_id}/review-setting`。
     ApiReviewSetting(String),
-    /// `GET /api/session/{session_id}/status-full`。
+    /// 路由：`GET /api/session/{session_id}/status-full`。
     ApiStatusFull(String),
-    /// `GET /api/session/{session_id}/stream`（SSE）。
+    /// 路由：`GET /api/session/{session_id}/stream`（SSE）。
     ApiStream(String),
-    /// `POST /api/chat`。
+    /// 路由：`POST /api/chat`。
     ApiChat,
+    /// 路由：`GET /api/agents`：主计算机侧跨机身份/配额聚合快照。
+    ApiAgents,
 }
 
 impl Route {
@@ -130,7 +132,7 @@ impl ServeConfig {
             .as_deref()
             .is_some_and(|token| token.trim().is_empty())
         {
-            return Err(ServeError::forbidden("auth token is blank"));
+            return Err(ServeError::forbidden("鉴权 token 为空"));
         }
         Ok(())
     }
@@ -145,9 +147,9 @@ pub fn authorize(config: &ServeConfig, headers: &ServeHeaders) -> Result<(), Ser
     let host = headers
         .host
         .as_deref()
-        .ok_or_else(|| ServeError::bad_request("missing Host header"))?;
+        .ok_or_else(|| ServeError::bad_request("缺少 Host 头"))?;
     if !host_allowed(host, config) {
-        return Err(ServeError::forbidden(format!("host not allowed: {host}")));
+        return Err(ServeError::forbidden(format!("host 不在白名单：{host}")));
     }
 
     if let Some(origin) = headers
@@ -156,14 +158,14 @@ pub fn authorize(config: &ServeConfig, headers: &ServeHeaders) -> Result<(), Ser
         .filter(|origin| !origin_allowed(origin, host, config))
     {
         return Err(ServeError::forbidden(format!(
-            "origin not allowed: {origin}"
+            "origin 不在白名单：{origin}"
         )));
     }
 
     if let Some(token) = &config.auth_token {
         let header = headers.authorization.as_deref().unwrap_or_default();
         if !bearer_matches(header, token) {
-            return Err(ServeError::unauthorized("invalid or missing bearer token"));
+            return Err(ServeError::unauthorized("bearer token 无效或缺失"));
         }
     }
     Ok(())
@@ -180,11 +182,12 @@ pub fn route(method: &str, path: &str) -> Result<Route, ServeError> {
         ("GET", "/v1/events") => Ok(Route::Events),
         ("POST", "/api/session") => Ok(Route::CreateSession),
         ("POST", "/api/chat") => Ok(Route::ApiChat),
+        ("GET", "/api/agents") => Ok(Route::ApiAgents),
         (method, path) if path.starts_with("/api/session/") => session_api_route(method, path),
         (method, known) if is_known_path(known) => {
             Err(ServeError::method_not_allowed(method, known))
         }
-        (_, _) => Err(ServeError::not_found(format!("unknown path: {path}"))),
+        (_, _) => Err(ServeError::not_found(format!("未知路径：{path}"))),
     }
 }
 
@@ -196,7 +199,7 @@ fn session_api_route(method: &str, path: &str) -> Result<Route, ServeError> {
         None => (rest, None),
     };
     if session_id.is_empty() {
-        return Err(ServeError::not_found("session id is empty"));
+        return Err(ServeError::not_found("会话 id 为空"));
     }
     let action = match (method, tail) {
         ("GET", None) => return Ok(Route::ApiSession(session_id.to_string())),
@@ -209,7 +212,7 @@ fn session_api_route(method: &str, path: &str) -> Result<Route, ServeError> {
             return Err(ServeError::method_not_allowed(method, path));
         }
         (_, Some(_)) => {
-            return Err(ServeError::not_found(format!("unknown path: {path}")));
+            return Err(ServeError::not_found(format!("未知路径：{path}")));
         }
     };
     Ok(action)
@@ -225,7 +228,13 @@ fn is_known_session_action(action: &str) -> bool {
 fn is_known_path(path: &str) -> bool {
     matches!(
         path,
-        "/health" | "/v1/session/status" | "/v1/turn" | "/v1/events" | "/api/chat" | "/api/session"
+        "/health"
+            | "/v1/session/status"
+            | "/v1/turn"
+            | "/v1/events"
+            | "/api/chat"
+            | "/api/session"
+            | "/api/agents"
     ) || path.starts_with("/api/session/")
 }
 

@@ -43,7 +43,7 @@ use crate::AgentError;
 pub const FRAME_CONTENT_TYPE: &str = "application/x-trit-frame";
 
 /// 按 timeout 复用 ureq 连接池；send/cancel/health 共享同一个 agent。
-fn agent_for(timeout_secs: u64) -> ureq::Agent {
+pub(crate) fn agent_for(timeout_secs: u64) -> ureq::Agent {
     static AGENTS: OnceLock<Mutex<BTreeMap<u64, ureq::Agent>>> = OnceLock::new();
     let agents = AGENTS.get_or_init(|| Mutex::new(BTreeMap::new()));
     let mut agents = agents
@@ -161,7 +161,7 @@ pub fn idempotency_scope<'a>(
     }
     let Some((scope, rest)) = key.split_once(IDEMPOTENCY_SCOPE_SEPARATOR) else {
         return Err(AgentError::Kernel(trit_orch::Error::SubagentProtocol {
-            message: "idempotency key does not match task@epoch".into(),
+            message: "幂等键与 task@epoch 不匹配".into(),
         }));
     };
     if rest != frame_key
@@ -169,7 +169,7 @@ pub fn idempotency_scope<'a>(
         || !is_safe_namespace_component(scope)
     {
         return Err(AgentError::Kernel(trit_orch::Error::SubagentProtocol {
-            message: "idempotency key does not match task@epoch".into(),
+            message: "幂等键与 task@epoch 不匹配".into(),
         }));
     }
     Ok(Some(scope))
@@ -259,7 +259,7 @@ pub fn run_remote_subagent_reply_scoped(
             return Ok(unresolved_reply(
                 request,
                 DelegationStatus::Failed {
-                    message: format!("remote endpoint rejected the request with HTTP {code}"),
+                    message: format!("远端 endpoint 以 HTTP {code} 拒绝了请求"),
                 },
             ));
         }
@@ -274,7 +274,7 @@ pub fn run_remote_subagent_reply_scoped(
         return Ok(unresolved_reply(
             request,
             DelegationStatus::Failed {
-                message: format!("remote endpoint answered HTTP {}", response.status()),
+                message: format!("远端 endpoint 返回 HTTP {}", response.status()),
             },
         ));
     }
@@ -392,9 +392,7 @@ pub fn run_remote_subagent_reply_cancellable_scoped(
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(AgentError::Io(
-                    "remote request worker ended without a reply".into(),
-                ));
+                return Err(AgentError::Io("远端请求工作线程结束但没有回复".into()));
             }
         }
     }
@@ -436,9 +434,9 @@ pub fn cancel_remote_subagent(endpoint: &RemoteEndpoint, key: &str) -> Result<()
     }
     match call.send_bytes(&[]) {
         Ok(response) if (200..300).contains(&response.status()) => Ok(()),
-        Ok(response) => Err(format!("cancel rejected with HTTP {}", response.status())),
-        Err(ureq::Error::Status(code, _)) => Err(format!("cancel rejected with HTTP {code}")),
-        Err(ureq::Error::Transport(error)) => Err(format!("cancel transport: {error}")),
+        Ok(response) => Err(format!("取消被拒绝，HTTP {}", response.status())),
+        Err(ureq::Error::Status(code, _)) => Err(format!("取消被拒绝，HTTP {code}")),
+        Err(ureq::Error::Transport(error)) => Err(format!("取消传输失败：{error}")),
     }
 }
 
@@ -456,9 +454,9 @@ pub fn probe_remote_health(endpoint: &RemoteEndpoint) -> Result<(), String> {
     }
     match call.call() {
         Ok(response) if (200..300).contains(&response.status()) => Ok(()),
-        Ok(response) => Err(format!("health rejected with HTTP {}", response.status())),
-        Err(ureq::Error::Status(code, _)) => Err(format!("health rejected with HTTP {code}")),
-        Err(ureq::Error::Transport(error)) => Err(format!("health transport: {error}")),
+        Ok(response) => Err(format!("健康检查被拒绝，HTTP {}", response.status())),
+        Err(ureq::Error::Status(code, _)) => Err(format!("健康检查被拒绝，HTTP {code}")),
+        Err(ureq::Error::Transport(error)) => Err(format!("健康检查传输失败：{error}")),
     }
 }
 

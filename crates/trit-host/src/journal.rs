@@ -5,14 +5,15 @@
 //! [`MutationJournal::report`] 会把它列为 `in_doubt`，供宿主决定重做、回滚或人工
 //! 复核。
 //!
-//! 账本是 append-only JSONL：`<root>/.agent/write-journal.jsonl`。默认不做 `fsync`，
-//! 崩溃可能丢掉最后一行；解析失败的行如果位于末尾会按“崩溃尾部”忽略，中间的坏行
-//! 仍然报错。
+//! 账本是 append-only JSONL：`<root>/.agent/write-journal.jsonl`。每条记录追加后立即
+//! `sync_data`；崩溃仍可能留下半行，解析失败的行如果位于末尾会按“崩溃尾部”忽略，
+//! 中间的坏行仍然报错。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::lease::{LeaseError, OperationLease};
@@ -131,6 +132,8 @@ pub struct MutationJournal {
     root: PathBuf,
     path: PathBuf,
     seq: u64,
+    /// 本实例已分配的 `op_id` 计数；高位带进程身份，见 [`op_id_base`]。
+    op_counter: u64,
 }
 
 impl MutationJournal {
@@ -146,7 +149,12 @@ impl MutationJournal {
         repair_incomplete_tail(&path)?;
         let records = read_records(&path)?;
         let seq = records.last().map_or(0, |record| record.seq);
-        Ok(Self { root, path, seq })
+        Ok(Self {
+            root,
+            path,
+            seq,
+            op_counter: 0,
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -155,6 +163,12 @@ impl MutationJournal {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// 分配一个跨进程不会撞名的 `op_id`。
+    fn next_op_id(&mut self) -> u64 {
+        self.op_counter = self.op_counter.saturating_add(1);
+        op_id_base() | (self.op_counter & u64::from(u32::MAX))
     }
 
     /// 记录一次写操作的开始；返回的 entry 必须传给 `record_finish`。
@@ -175,10 +189,10 @@ impl MutationJournal {
         lease_locks: &[String],
     ) -> Result<JournalEntry, JournalError> {
         self.seq = self.seq.saturating_add(1);
-        let op_id = self.seq;
+        let op_id = self.next_op_id();
         let record = JournalRecord {
             schema: JOURNAL_SCHEMA,
-            seq: op_id,
+            seq: self.seq,
             op_id,
             phase: JournalPhase::Begin,
             tool: request.tool.clone(),
@@ -402,19 +416,39 @@ impl MutationJournal {
                     let mut source = dir.open_with(&backup_rel, &options).map_err(|error| {
                         JournalError::Io(format!("backup {}: {error}", backup_rel.display()))
                     })?;
-                    let mut write = CapOpenOptions::new();
-                    write
-                        .write(true)
-                        .create(true)
-                        .truncate(true)
-                        .follow(FollowSymlinks::No);
-                    let mut target = dir.open_with(&relative, &write).map_err(|error| {
-                        JournalError::Io(format!("restore {}: {error}", entry.path))
-                    })?;
-                    std::io::copy(&mut source, &mut target).map_err(|error| {
-                        JournalError::Io(format!("restore {}: {error}", entry.path))
-                    })?;
-                    Ok(())
+                    // 先写临时文件再 rename：直接 create+truncate 目标时，中途崩溃会留下
+                    // 半截恢复内容，而 pre-image 已被同一路径覆盖，无法重放。
+                    let temporary = Path::new(&relative)
+                        .parent()
+                        .unwrap_or_else(|| Path::new(""))
+                        .join(format!(".{}-{}.trit-restore", record.op_id, name));
+                    // 上一次回滚若在 rename 前崩溃，会留下同名临时文件；先清掉再 create_new，
+                    // 否则这条路径会永久恢复失败。
+                    let _ = dir.remove_file(&temporary);
+                    let written = (|| -> Result<(), JournalError> {
+                        let mut write = CapOpenOptions::new();
+                        write
+                            .write(true)
+                            .create_new(true)
+                            .follow(FollowSymlinks::No);
+                        let mut target = dir.open_with(&temporary, &write).map_err(|error| {
+                            JournalError::Io(format!("restore {}: {error}", entry.path))
+                        })?;
+                        std::io::copy(&mut source, &mut target).map_err(|error| {
+                            JournalError::Io(format!("restore {}: {error}", entry.path))
+                        })?;
+                        target.sync_all().map_err(|error| {
+                            JournalError::Io(format!("restore {}: {error}", entry.path))
+                        })?;
+                        drop(target);
+                        dir.rename(&temporary, &dir, &relative).map_err(|error| {
+                            JournalError::Io(format!("restore {}: {error}", entry.path))
+                        })
+                    })();
+                    if written.is_err() {
+                        let _ = dir.remove_file(&temporary);
+                    }
+                    written
                 })();
                 match restored {
                     Ok(()) => outcome.restored.push(entry.path.clone()),
@@ -545,8 +579,29 @@ impl MutationJournal {
             .open(&self.path)
             .map_err(|error| JournalError::Io(format!("open {}: {error}", self.path.display())))?;
         file.write_all(line.as_bytes())
-            .map_err(|error| JournalError::Io(format!("write {}: {error}", self.path.display())))
+            .map_err(|error| JournalError::Io(format!("write {}: {error}", self.path.display())))?;
+        // 账本是崩溃后对账的唯一依据：记录必须落盘，否则崩溃会静默丢掉一条 begin/finish。
+        file.sync_data()
+            .map_err(|error| JournalError::Io(format!("账本落盘 {}：{error}", self.path.display())))
     }
+}
+
+/// `op_id` 的高位基座：把进程号与进程启动时刻混进高 32 位。
+///
+/// `seq` 是从文件快照读出来的共享计数器：两个进程从同一快照各自 `+1` 会拿到同一个
+/// `op_id`，后写的 `finish` 会把前一个进程崩溃留下的未闭合 `begin` 整个抹掉，连它的
+/// pre-image 备份目录一起删掉（fail-open）。高位带进程身份后，不同进程不会再共用
+/// `op_id`；低 32 位留给进程内自增。
+fn op_id_base() -> u64 {
+    static BASE: OnceLock<u64> = OnceLock::new();
+    *BASE.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0);
+        let mixed = nanos.rotate_left(17) ^ (u64::from(std::process::id()) << 32);
+        (mixed & 0xffff_ffff_0000_0000) | 0x0000_0001_0000_0000
+    })
 }
 
 /// 只读对账：账本不存在时返回空报告，也不创建 `.agent` 目录。
@@ -632,6 +687,14 @@ fn report_records(records: Vec<JournalRecord>) -> Result<JournalReport, JournalE
         report.total += 1;
         match record.phase {
             JournalPhase::Begin => {
+                // 同一个 op_id 出现第二条未闭合 begin：旧实现直接覆盖前一条，等于把别人
+                // 崩溃留下的 in_doubt 记录连同 pre-image 一起抹掉。这里 fail closed。
+                if open.contains_key(&record.op_id) {
+                    return Err(JournalError::Parse(format!(
+                        "重复的未闭合 begin：op_id {}",
+                        record.op_id
+                    )));
+                }
                 open.insert(record.op_id, record);
             }
             JournalPhase::Finish => match open.remove(&record.op_id) {

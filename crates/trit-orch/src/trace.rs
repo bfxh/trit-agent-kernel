@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::digest::{hex, sha256};
 use crate::{
     AdmissionObligation, Attempt, Claim, CompactionDecision, DeliveryReceipt, Effect, Error,
     EvidenceVerdict, HandoffPacket, Ledger, Limits, Plan, Reconcile, Selection, Snapshot, TaskSpec,
@@ -407,20 +408,21 @@ impl TraceEvent {
     }
 
     /// 丢掉完整载荷，但保留事件骨架与对原载荷的哈希承诺。
-    pub fn redacted(&self) -> Self {
+    pub fn redacted(&self) -> Result<Self, Error> {
         let mut event = self.clone();
-        if let Some(payload) = event.payload.take() {
-            event.payload_hash = payload_digest(&payload);
+        if event.payload.is_some() {
+            event.payload_hash = payload_digest(event.payload.as_ref())?;
         }
-        event
+        event.payload = None;
+        Ok(event)
     }
 
     /// 按策略脱敏载荷内容；结构不再可逆时失败关闭，直接丢载荷。
-    pub fn redacted_with(&self, policy: &RedactionPolicy) -> Self {
+    pub fn redacted_with(&self, policy: &RedactionPolicy) -> Result<Self, Error> {
         let Some(payload) = self.payload.as_ref() else {
-            return self.clone();
+            return Ok(self.clone());
         };
-        let payload_hash = payload_digest(payload);
+        let payload_hash = payload_digest(Some(payload))?;
         let mut value = match serde_json::to_value(payload) {
             Ok(value) => value,
             Err(_) => return self.redacted(),
@@ -428,22 +430,49 @@ impl TraceEvent {
         if !redact_value(&mut value, policy) {
             let mut event = self.clone();
             event.payload_hash = payload_hash;
-            return event;
+            return Ok(event);
         }
         match serde_json::from_value::<TracePayload>(value) {
             Ok(redacted) => {
                 let mut event = self.clone();
                 event.payload = Some(redacted);
                 event.payload_hash = payload_hash;
-                event
+                Ok(event)
             }
             Err(_) => {
                 let mut event = self.clone();
                 event.payload = None;
                 event.payload_hash = payload_hash;
-                event
+                Ok(event)
             }
         }
+    }
+
+    /// 把事件钉进哈希链：`prev_hash` 指向链上上一条事件的 `payload_hash`。
+    ///
+    /// 仍有载荷时重算 `payload_hash`；载荷已被压缩掉时保留原承诺（那是压缩前
+    /// 唯一留下的证据，重算会把它抹成 `null` 的摘要）。
+    pub fn seal(&mut self, prev_hash: &str) -> Result<(), Error> {
+        if self.payload.is_some() || self.payload_hash.is_empty() {
+            self.payload_hash = payload_digest(self.payload.as_ref())?;
+        }
+        self.prev_hash = prev_hash.to_owned();
+        Ok(())
+    }
+
+    /// 校验本事件的哈希承诺是否与载荷一致；载荷已压缩掉时无从校验，直接放行。
+    pub fn verify_payload(&self) -> Result<(), Error> {
+        if self.payload.is_none() {
+            return Ok(());
+        }
+        let expected = payload_digest(self.payload.as_ref())?;
+        if expected != self.payload_hash {
+            return Err(Error::TraceMismatch {
+                expected,
+                found: self.payload_hash.clone(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -860,7 +889,8 @@ impl TraceLog {
 
     /// 折叠出最近一次选批回放所需的 `TraceStep`。
     ///
-    /// `plan/snapshot/limits` 缺失时失败关闭；缺失 ledger 视为空台账。
+    /// `plan/snapshot/limits/ledger` 任一缺失都失败关闭：空台账下所有操作
+    /// `may_retry` 为真，回放会把在途或已确认的副作用重新发一遍。
     pub fn latest_step(&self) -> Result<TraceStep, Error> {
         self.step_from_fold(self.fold())
     }
@@ -878,6 +908,9 @@ impl TraceLog {
         let limits = fold.limits.ok_or_else(|| Error::TraceIncomplete {
             missing: "limits".into(),
         })?;
+        let ledger = fold.ledger.ok_or_else(|| Error::TraceIncomplete {
+            missing: "ledger".into(),
+        })?;
         if snapshot.revision != revision {
             return Err(Error::RevisionMismatch {
                 expected: revision,
@@ -889,7 +922,7 @@ impl TraceLog {
             tasks,
             snapshot,
             limits,
-            ledger: fold.ledger.unwrap_or_default(),
+            ledger,
         })
     }
 
@@ -999,14 +1032,15 @@ impl TraceLog {
     }
 }
 
-fn payload_digest(payload: &TracePayload) -> String {
-    let bytes = serde_json::to_vec(payload).unwrap_or_default();
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("fnv1a64:{hash:016x}")
+fn payload_digest(payload: Option<&TracePayload>) -> Result<String, Error> {
+    // 序列化失败必须报错：退化成空字节会让所有 payload 共用同一个摘要，
+    // 哈希承诺就变成了“什么都承诺”。
+    let bytes = serde_json::to_vec(&payload).map_err(|error| Error::TraceParse {
+        path: String::new(),
+        line: 0,
+        message: format!("payload 序列化失败：{error}"),
+    })?;
+    Ok(format!("sha256:{}", hex(&sha256(&bytes))))
 }
 
 fn redact_value(value: &mut serde_json::Value, policy: &RedactionPolicy) -> bool {
@@ -1037,17 +1071,29 @@ fn redact_value(value: &mut serde_json::Value, policy: &RedactionPolicy) -> bool
             }
             changed
         }
-        serde_json::Value::String(text)
-            if policy
-                .sensitive_prefixes
-                .iter()
-                .any(|prefix| text.contains(prefix)) =>
-        {
+        serde_json::Value::String(text) if sensitive_prefix_hit(text, policy) => {
             *text = policy.replacement.clone();
             true
         }
         _ => false,
     }
+}
+
+/// 敏感前缀匹配不区分大小写，并覆盖 `Bearer ` 这类带尾空格前缀的无空格变体。
+///
+/// 区分大小写时 `bearer eyJhbGci...` 这类凭据会原样落盘；只认带空格的形式
+/// 也一样漏。宁可多脱敏：命中范围放宽不会让凭据漏出去。
+fn sensitive_prefix_hit(text: &str, policy: &RedactionPolicy) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    policy.sensitive_prefixes.iter().any(|prefix| {
+        let prefix = prefix.to_ascii_lowercase();
+        if lowered.contains(&prefix) {
+            return true;
+        }
+        prefix
+            .strip_suffix(' ')
+            .is_some_and(|trimmed| !trimmed.is_empty() && lowered.contains(trimmed))
+    })
 }
 
 fn max_option(current: Option<u64>, value: u64) -> Option<u64> {
@@ -1087,7 +1133,12 @@ impl TraceRecorder {
         self.next_seq
     }
 
-    pub fn claim(&mut self, action: ClaimAction, claim: Claim, observed_at: u64) -> TraceEvent {
+    pub fn claim(
+        &mut self,
+        action: ClaimAction,
+        claim: Claim,
+        observed_at: u64,
+    ) -> Result<TraceEvent, Error> {
         let kind = match action {
             ClaimAction::Acquired => TraceEventKind::ClaimAcquired,
             ClaimAction::Renewed => TraceEventKind::ClaimRenewed,
@@ -1107,7 +1158,7 @@ impl TraceRecorder {
         action: ReceiptAction,
         receipt: DeliveryReceipt,
         observed_at: u64,
-    ) -> TraceEvent {
+    ) -> Result<TraceEvent, Error> {
         let kind = match action {
             ReceiptAction::Recorded => TraceEventKind::ReceiptRecorded,
             ReceiptAction::Advanced => TraceEventKind::ReceiptAdvanced,
@@ -1129,7 +1180,7 @@ impl TraceRecorder {
         from: Effect,
         to: Effect,
         observed_at: u64,
-    ) -> TraceEvent {
+    ) -> Result<TraceEvent, Error> {
         self.emit(
             TraceEventKind::EffectReconciled,
             attempt.operation.clone(),
@@ -1149,7 +1200,7 @@ impl TraceRecorder {
         verdict: EvidenceVerdict,
         obligations: Vec<AdmissionObligation>,
         observed_at: u64,
-    ) -> TraceEvent {
+    ) -> Result<TraceEvent, Error> {
         self.emit(
             TraceEventKind::JudgmentDerived,
             subject.to_owned(),
@@ -1167,7 +1218,7 @@ impl TraceRecorder {
         confirmed: bool,
         counts: FinishCounts,
         observed_at: u64,
-    ) -> TraceEvent {
+    ) -> Result<TraceEvent, Error> {
         let kind = if confirmed {
             TraceEventKind::FinishConfirmed
         } else {
@@ -1181,7 +1232,11 @@ impl TraceRecorder {
         )
     }
 
-    pub fn selection(&mut self, selection: &Selection, observed_at: u64) -> TraceEvent {
+    pub fn selection(
+        &mut self,
+        selection: &Selection,
+        observed_at: u64,
+    ) -> Result<TraceEvent, Error> {
         self.emit(
             TraceEventKind::SelectionCaptured,
             format!("selection:{}", selection.revision),
@@ -1193,7 +1248,11 @@ impl TraceRecorder {
         )
     }
 
-    pub fn handoff(&mut self, record: HandoffRecord, observed_at: u64) -> TraceEvent {
+    pub fn handoff(
+        &mut self,
+        record: HandoffRecord,
+        observed_at: u64,
+    ) -> Result<TraceEvent, Error> {
         let correlation = record.packet.id.clone();
         self.emit(
             TraceEventKind::HandoffGated,
@@ -1205,7 +1264,11 @@ impl TraceRecorder {
         )
     }
 
-    pub fn compaction(&mut self, decision: CompactionDecision, observed_at: u64) -> TraceEvent {
+    pub fn compaction(
+        &mut self,
+        decision: CompactionDecision,
+        observed_at: u64,
+    ) -> Result<TraceEvent, Error> {
         self.emit(
             TraceEventKind::CompactionDecided,
             "compaction".into(),
@@ -1214,7 +1277,12 @@ impl TraceRecorder {
         )
     }
 
-    pub fn effect(&mut self, attempt: Attempt, state: Effect, observed_at: u64) -> TraceEvent {
+    pub fn effect(
+        &mut self,
+        attempt: Attempt,
+        state: Effect,
+        observed_at: u64,
+    ) -> Result<TraceEvent, Error> {
         let kind = match state {
             Effect::Prepared => TraceEventKind::EffectPrepared,
             Effect::Sending => TraceEventKind::EffectSending,
@@ -1236,7 +1304,7 @@ impl TraceRecorder {
         outcome: ObligationOutcome,
         obligation: AdmissionObligation,
         observed_at: u64,
-    ) -> TraceEvent {
+    ) -> Result<TraceEvent, Error> {
         let kind = match outcome {
             ObligationOutcome::Scheduled => TraceEventKind::ObligationScheduled,
             ObligationOutcome::Skipped => TraceEventKind::ObligationSkipped,
@@ -1259,7 +1327,13 @@ impl TraceRecorder {
         correlation_id: String,
         payload: TracePayload,
         observed_at: u64,
-    ) -> TraceEvent {
+    ) -> Result<TraceEvent, Error> {
+        // 饱和加法会让 seq 停在 u64::MAX：之后每条事件的 seq 与 id 都相同，
+        // `TraceLog::append` 会把它们当 Duplicate 静默丢掉，录制器就此无声失效。
+        let next = self
+            .next_seq
+            .checked_add(1)
+            .ok_or(Error::TraceSeqOverflow { seq: self.next_seq })?;
         let event = TraceEvent::new(
             self.trace_id.as_str(),
             self.next_seq,
@@ -1269,7 +1343,7 @@ impl TraceRecorder {
         )
         .with_payload(payload)
         .with_actor(self.actor.clone());
-        self.next_seq = self.next_seq.saturating_add(1);
-        event
+        self.next_seq = next;
+        Ok(event)
     }
 }

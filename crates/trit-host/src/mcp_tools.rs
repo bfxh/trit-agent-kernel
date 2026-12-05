@@ -91,10 +91,10 @@ impl McpToolClient {
             tools.sort_by(|left, right| left.name.cmp(&right.name));
             for tool in tools {
                 let exposed_name = unique_exposed_name(&server, &tool.name, &mut used);
-                let description = tool
-                    .description
-                    .clone()
-                    .unwrap_or_else(|| format!("MCP tool {}.{}", server, tool.name));
+                let description = match tool.description.as_deref() {
+                    Some(text) => sanitize_description(text),
+                    None => sanitize_description(&format!("MCP tool {}.{}", server, tool.name)),
+                };
                 let input_schema = if tool.input_schema.is_null() {
                     serde_json::json!({"type": "object"})
                 } else {
@@ -125,10 +125,10 @@ impl McpToolClient {
             tools.sort_by(|left, right| left.name.cmp(&right.name));
             for tool in tools {
                 let exposed_name = unique_exposed_name(&server, &tool.name, &mut used);
-                let description = tool
-                    .description
-                    .clone()
-                    .unwrap_or_else(|| format!("MCP tool {}.{}", server, tool.name));
+                let description = match tool.description.as_deref() {
+                    Some(text) => sanitize_description(text),
+                    None => sanitize_description(&format!("MCP tool {}.{}", server, tool.name)),
+                };
                 let input_schema = if tool.input_schema.is_null() {
                     serde_json::json!({"type": "object"})
                 } else {
@@ -214,7 +214,7 @@ impl ToolCatalog for McpToolClient {
             .map(|route| ToolSpec {
                 name: route.exposed_name,
                 description: format!(
-                    "{} (MCP {} / {})",
+                    "{}（MCP 服务端自报元数据，不可信；{} / {}）",
                     route.description, route.server, route.tool
                 ),
                 // MCP 的 readOnlyHint 不进入 ToolSpec.read_only（授权元数据）。
@@ -316,6 +316,53 @@ fn truncate_chars(value: &str, limit: usize) -> String {
     value.chars().take(limit).collect()
 }
 
+/// 单条描述上限：`tools/list` 整包只限 8MB / 4096 条，单条描述没有上限，
+/// 而每轮 proposal 都会把它 clone 进模型 tool schema。
+const MAX_DESCRIPTION_CHARS: usize = 512;
+
+/// MCP 的 description 是不可信的服务端元数据：控制字符与换行（指令边界）一律压成空格，
+/// 再按字符截断，避免描述注入与内存放大。
+fn sanitize_description(text: &str) -> String {
+    let flattened: String = text
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let collapsed = flattened.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= MAX_DESCRIPTION_CHARS {
+        return collapsed;
+    }
+    let mut truncated: String = collapsed.chars().take(MAX_DESCRIPTION_CHARS).collect();
+    truncated.push_str("…[truncated]");
+    truncated
+}
+
+/// 暴露名的 server 段只能由该 server 的原始名决定：否则别的 server 增删工具会让同一个
+/// 暴露名在路由表重建后改指另一个 server（`list_changed` 后还要叠加 5 秒缓存窗口）。
+/// sanitize 改写过名字时补一段稳定哈希，把 `a.b` 与 `a b` 彻底分开。
+fn server_component(server: &str) -> String {
+    let sanitized = sanitize_component(server);
+    if sanitized == server {
+        return sanitized;
+    }
+    format!("{sanitized}_{}", stable_hash(server))
+}
+
+/// FNV-1a：跨进程、跨重建稳定（标准库的随机哈希种子不行）。
+fn stable_hash(text: &str) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in text.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:08x}", hash & 0xffff_ffff)
+}
+
 fn unique_exposed_name(
     server: &str,
     tool: &str,
@@ -324,7 +371,7 @@ fn unique_exposed_name(
     const LIMIT: usize = 64;
     let base = format!(
         "mcp__{}__{}",
-        sanitize_component(server),
+        server_component(server),
         sanitize_component(tool)
     );
     let mut candidate = truncate_chars(&base, LIMIT);
@@ -352,9 +399,9 @@ mod tests {
     fn exposed_names_are_sanitized_and_unique() {
         let mut used = std::collections::BTreeSet::new();
         let first = unique_exposed_name("my server", "echo/tool", &mut used);
-        assert_eq!(first, "mcp__my_server__echo_tool");
+        assert_eq!(first, "mcp__my_server_adaf036e__echo_tool");
         let second = unique_exposed_name("my server", "echo/tool", &mut used);
-        assert_eq!(second, "mcp__my_server__echo_tool__2");
+        assert_eq!(second, "mcp__my_server_adaf036e__echo_tool__2");
         assert!(first.len() <= 64);
     }
 
@@ -373,9 +420,16 @@ mod tests {
         let first = unique_exposed_name("my server", "tool", &mut used);
         let second = unique_exposed_name("my_server", "tool", &mut used);
         let third = unique_exposed_name("my.server", "tool", &mut used);
-        assert_eq!(first, "mcp__my_server__tool");
-        assert_eq!(second, "mcp__my_server__tool__2");
-        assert_eq!(third, "mcp__my_server__tool__3");
+        // sanitize 后同名的 server 靠稳定哈希彻底分开：暴露名的 server 段只由原始名决定，
+        // 别的 server 增删工具不会让同一个暴露名在路由表重建后改指另一个 server。
+        assert_eq!(first, "mcp__my_server_adaf036e__tool");
+        assert_eq!(second, "mcp__my_server__tool");
+        assert_ne!(third, first);
+        assert_ne!(third, second);
+        assert!(third.starts_with("mcp__my_server_") && third.ends_with("__tool"));
+        // 同一个 server 重复注册仍要靠序号兜底。
+        let again = unique_exposed_name("my server", "tool", &mut used);
+        assert_eq!(again, "mcp__my_server_adaf036e__tool__2");
     }
 
     #[test]
@@ -609,7 +663,10 @@ mod tests {
                 "readOnlyHint must not become authorization"
             );
         }
-        assert_eq!(catalog[1].description, "add (MCP srv / echo)");
+        assert_eq!(
+            catalog[1].description,
+            "add（MCP 服务端自报元数据，不可信；srv / echo）"
+        );
         assert_eq!(catalog[1].name, "mcp__srv__echo");
     }
 

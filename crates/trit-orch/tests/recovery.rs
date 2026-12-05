@@ -64,7 +64,7 @@ fn crash_run(point: CrashPoint, effect_occurs: bool) -> (Recovery, bool) {
     }
 
     ledger.mark_sent(&attempt, 1).unwrap();
-    ledger.record_result(&attempt, true).unwrap();
+    ledger.record_result(&attempt, attempt.fence, true).unwrap();
     if point == CrashPoint::AfterOutcomeInMemory {
         let recovery = store.load().unwrap().recover();
         let _ = std::fs::remove_file(&path);
@@ -120,7 +120,7 @@ fn lost_in_memory_outcome_reconciles_to_confirmed_without_resending() {
     store.save(&ledger).unwrap();
     // 副作用发生、内存里也记了成功，但还没落盘就崩了。
     ledger.mark_sent(&attempt, 1).unwrap();
-    ledger.record_result(&attempt, true).unwrap();
+    ledger.record_result(&attempt, attempt.fence, true).unwrap();
 
     let mut replayed = store.load().unwrap();
     assert_eq!(
@@ -130,7 +130,9 @@ fn lost_in_memory_outcome_reconciles_to_confirmed_without_resending() {
     );
     let stored = replayed.attempt("job").unwrap().clone();
     assert_eq!(
-        replayed.reconcile(&stored, Reconcile::Present).unwrap(),
+        replayed
+            .reconcile(&stored, stored.fence, Reconcile::Present)
+            .unwrap(),
         Effect::Confirmed
     );
     assert!(replayed.recover().done == vec!["job"]);
@@ -152,7 +154,9 @@ fn absent_effect_after_crash_becomes_retryable() {
     let mut replayed = store.load().unwrap();
     let stored = replayed.attempt("job").unwrap().clone();
     assert!(!replayed.may_retry("job"), "ORCH_CRASH_NO_BLIND_RETRY");
-    replayed.reconcile(&stored, Reconcile::Absent).unwrap();
+    replayed
+        .reconcile(&stored, stored.fence, Reconcile::Absent)
+        .unwrap();
     assert!(
         replayed.may_retry("job"),
         "ORCH_CRASH_RETRY_AFTER_RECONCILE"

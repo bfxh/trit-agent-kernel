@@ -259,11 +259,17 @@ impl SessionLog {
                 .map_err(|error| self.io(error))?;
             file.sync_all().map_err(|error| self.io(error))?;
         }
-        match std::fs::rename(&temporary, &self.path) {
-            Ok(()) => {}
-            Err(_) => {
-                let _ = std::fs::remove_file(&self.path);
-                std::fs::rename(&temporary, &self.path).map_err(|error| self.io(error))?;
+        let mut attempt = 0;
+        loop {
+            match std::fs::rename(&temporary, &self.path) {
+                Ok(()) => break,
+                // 目标被占用（杀软/别的进程）时绝不能先删原日志：删掉之后重试仍可能失败，
+                // 会话历史就彻底丢了。rename 本身就是「替换已存在」，退避重试即可。
+                Err(_) if attempt < 2 => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(error) => return Err(self.io(error)),
             }
         }
         self.seq = kept.last().map_or(0, |record| record.seq);
@@ -539,6 +545,8 @@ pub fn resume_turn(records: &[SessionRecord]) -> Result<Option<TurnResume>, Agen
     };
     let mut last_step = 0usize;
     let mut history: Vec<crate::TurnStepRecord> = Vec::new();
+    let mut request_ids: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut outcome_ids: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for record in tail {
         match &record.event {
             SessionEvent::Proposal {
@@ -560,6 +568,15 @@ pub fn resume_turn(records: &[SessionRecord]) -> Result<Option<TurnResume>, Agen
             }
             SessionEvent::ToolRequested { step, request } => {
                 last_step = *step;
+                // 一个 turn 内 call_id 必须唯一：回执按 call_id 认领，复用会让后发的
+                // 请求拿到别人的结果、把结果未知的请求当成已收口。宿主写日志时已经
+                // 用 DuplicateCallId 拦过，这里对读到的日志再 fail closed 一次。
+                if !request_ids.insert(request.call_id.as_str()) {
+                    return Err(AgentError::SessionState(format!(
+                        "turn 内 call_id {} 重复出现，无法按 call_id 认领回执",
+                        request.call_id
+                    )));
+                }
                 resume.requests.push(request.clone());
                 match history.iter_mut().find(|record| record.step == *step) {
                     Some(record) => record.requests.push(request.clone()),
@@ -585,6 +602,12 @@ pub fn resume_turn(records: &[SessionRecord]) -> Result<Option<TurnResume>, Agen
             }
             SessionEvent::ToolCompleted { step, outcome } => {
                 last_step = *step;
+                if !outcome_ids.insert(outcome.call_id.as_str()) {
+                    return Err(AgentError::SessionState(format!(
+                        "turn 内 call_id {} 的回执重复出现",
+                        outcome.call_id
+                    )));
+                }
                 resume
                     .outcomes
                     .entry(outcome.call_id.clone())

@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use trit_orch::{
-    Actor, AppendOutcome, Error, Limits, LogicalTime, Observation, Plan, Resources, Snapshot, Task,
-    TaskSpec, Ternary, TraceEvent, TraceEventKind, TraceLog, TracePayload,
+    Actor, AppendOutcome, Error, Ledger, Limits, LogicalTime, Observation, Plan, Resources,
+    Snapshot, Task, TaskSpec, Ternary, TraceEvent, TraceEventKind, TraceLog, TracePayload,
 };
 
 fn event(trace_id: &str, seq: u64, observed_at: u64) -> TraceEvent {
@@ -173,6 +173,14 @@ fn trace_fold_produces_a_replayable_step() {
         ),
     )
     .unwrap();
+    log.append(
+        TraceEvent::new("t1", 4, TraceEventKind::LedgerCaptured, "ledger", 100).with_payload(
+            TracePayload::Ledger {
+                ledger: Ledger::new(),
+            },
+        ),
+    )
+    .unwrap();
 
     let step = log.latest_step().unwrap();
     assert_eq!(step.revision, 7);
@@ -220,6 +228,14 @@ fn trace_fold_last_state_wins_and_fails_closed_when_inputs_are_missing() {
             .with_payload(TracePayload::Limits { limits }),
     )
     .unwrap();
+    log.append(
+        TraceEvent::new("t1", 5, TraceEventKind::LedgerCaptured, "ledger", 100).with_payload(
+            TracePayload::Ledger {
+                ledger: Ledger::new(),
+            },
+        ),
+    )
+    .unwrap();
 
     let step = log.latest_step().unwrap();
     assert_eq!(step.revision, 7);
@@ -260,6 +276,14 @@ fn trace_fold_rejects_plan_snapshot_revision_mismatch() {
     log.append(
         TraceEvent::new("t1", 3, TraceEventKind::LimitsCaptured, "limits", 100)
             .with_payload(TracePayload::Limits { limits }),
+    )
+    .unwrap();
+    log.append(
+        TraceEvent::new("t1", 4, TraceEventKind::LedgerCaptured, "ledger", 100).with_payload(
+            TracePayload::Ledger {
+                ledger: Ledger::new(),
+            },
+        ),
     )
     .unwrap();
 

@@ -22,7 +22,7 @@ pub use ast::{
     Trigger,
 };
 pub use certificate::{Certificate, RuleEvaluation};
-pub use conflict::{resolve, severity};
+pub use conflict::{all_defer_obligations, resolve, severity};
 pub use eval::{evaluate, evaluate_predicate};
 pub use facts::{FactKey, FactSet, FactValue};
 pub use risk::{DEFAULT_RISK_THRESHOLD_BP, risk_effect, risk_obligations};

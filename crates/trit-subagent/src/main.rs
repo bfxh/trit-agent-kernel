@@ -45,8 +45,21 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    let mut input = Vec::new();
-    std::io::stdin().read_to_end(&mut input)?;
+    // 先读长度前缀、校验上限、再按长度读正文：整条 read_to_end 之后才判
+    // MAX_FRAME_BYTES 等于没有上限，喂 GB 级数据即可 OOM。
+    let mut stdin = std::io::stdin();
+    let mut header = [0u8; 4];
+    stdin.read_exact(&mut header)?;
+    let len = u32::from_be_bytes(header) as usize;
+    if len > trit_orch::MAX_FRAME_BYTES {
+        return Err(fail(format!(
+            "帧 {len} 超过 {}",
+            trit_orch::MAX_FRAME_BYTES
+        )));
+    }
+    let mut input = vec![0u8; 4 + len];
+    input[..4].copy_from_slice(&header);
+    stdin.read_exact(&mut input[4..])?;
     let request: trit_orch::SubagentRequest =
         trit_orch::decode_frame(&mut input)?.ok_or_else(|| fail("no request frame on stdin"))?;
 

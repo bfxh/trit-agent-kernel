@@ -7,9 +7,9 @@
 use std::collections::BTreeMap;
 use std::io::{BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Mutex;
-use std::time::Instant;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
@@ -143,6 +143,8 @@ pub struct WorkspaceConfig {
     /// 无沙箱 shell 使用持久 bash 会话；沙箱模式仍逐条执行。
     pub persistent_shell: bool,
     pub max_search_file_bytes: usize,
+    /// 单条 shell 命令的墙钟上限；超时杀整棵进程树并按存疑回包。
+    pub shell_timeout: Duration,
 }
 
 impl WorkspaceConfig {
@@ -159,6 +161,7 @@ impl WorkspaceConfig {
             max_read_bytes: 8 * 1024 * 1024,
             persistent_shell: true,
             max_search_file_bytes: 1024 * 1024,
+            shell_timeout: Duration::from_secs(120),
         }
     }
 }
@@ -176,6 +179,7 @@ pub struct LocalTools {
     max_read_bytes: usize,
     persistent_shell: bool,
     max_search_file_bytes: usize,
+    shell_timeout: Duration,
     shell_session: Mutex<Option<ShellSession>>,
     browser: Mutex<Option<crate::browser::Browser>>,
     memory: Mutex<MemoryFile>,
@@ -211,14 +215,23 @@ fn persistent_shell_candidates() -> Vec<(PathBuf, Vec<&'static str>)> {
 }
 
 struct ShellSession {
-    child: Child,
+    /// 只为 Drop 时整树收尾而持有：会话被丢弃/超时后不能留下孙进程。
+    _tree: ProcessTree,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    counter: u64,
+    lines: mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    /// 每个 session 一次性的结束标记随机数。
+    ///
+    /// 不能用 pid + 计数器：这两者都能从 shell 里探到，模型打印一行
+    /// `printf '\036__TRIT_SHELL_DONE_<pid>_<n>__0\n'` 就能伪造 exit_code=0
+    /// 并截断全部真实输出。
+    nonce: String,
 }
 
 impl ShellSession {
-    fn spawn(root: &Path) -> Result<Self, AgentError> {
+    fn spawn(root: &Path, max_output_bytes: usize) -> Result<Self, AgentError> {
+        let nonce = random_nonce()?;
+        // 超长单行必须先有界：`read_until` 会把一条没有换行的输出读成无界 Vec。
+        let line_limit = max_output_bytes.saturating_mul(4).max(64 * 1024);
         let mut last_error = None;
         for (program, args) in persistent_shell_candidates() {
             let mut command = Command::new(&program);
@@ -229,25 +242,45 @@ impl ShellSession {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit());
-            match command.spawn() {
-                Ok(mut child) => {
-                    let Some(stdin) = child.stdin.take() else {
-                        let _ = child.kill();
-                        continue;
-                    };
-                    let Some(stdout) = child.stdout.take() else {
-                        let _ = child.kill();
-                        continue;
-                    };
-                    return Ok(Self {
-                        child,
-                        stdin,
-                        stdout: BufReader::new(stdout),
-                        counter: 0,
-                    });
+            let mut tree = match ProcessTree::spawn(&mut command) {
+                Ok(tree) => tree,
+                Err(error) => {
+                    last_error = Some(error);
+                    continue;
                 }
-                Err(error) => last_error = Some(error),
-            }
+            };
+            let Some(stdin) = tree.child_mut().stdin.take() else {
+                tree.kill_tree();
+                continue;
+            };
+            let Some(stdout) = tree.child_mut().stdout.take() else {
+                tree.kill_tree();
+                continue;
+            };
+            let (sender, lines) = mpsc::channel();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let mut line = Vec::new();
+                    match read_line_bounded(&mut reader, &mut line, line_limit) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(error) => {
+                            let _ = sender.send(Err(error));
+                            break;
+                        }
+                    }
+                    if sender.send(Ok(line)).is_err() {
+                        break;
+                    }
+                }
+            });
+            return Ok(Self {
+                _tree: tree,
+                stdin,
+                lines,
+                nonce,
+            });
         }
         Err(AgentError::Tool(format!(
             "persistent shell unavailable: {}",
@@ -257,13 +290,15 @@ impl ShellSession {
         )))
     }
 
-    fn run(&mut self, command: &str, max: usize) -> Result<(Option<i32>, String), AgentError> {
-        self.counter = self.counter.saturating_add(1);
-        let marker = format!(
-            "__TRIT_SHELL_DONE_{}_{}__",
-            std::process::id(),
-            self.counter
-        );
+    /// 跑一条命令；返回（退出码, 输出）。超时或读不出退出码时退出码为 `None`，
+    /// 调用方必须按存疑丢弃整个 session。
+    fn run(
+        &mut self,
+        command: &str,
+        max: usize,
+        timeout: Duration,
+    ) -> Result<(Option<i32>, String), AgentError> {
+        let marker = format!("__TRIT_{}__", self.nonce);
         let wrapped = format!(
             "{{ {command}\n}} 2>&1; __trit_status=$?; printf '\\036{marker}%s\\n' \"$__trit_status\""
         );
@@ -272,22 +307,26 @@ impl ShellSession {
         self.stdin
             .flush()
             .map_err(|error| AgentError::Io(format!("shell flush: {error}")))?;
+        let deadline = Instant::now() + timeout;
         let mut output = String::new();
         let mut truncated = false;
         let mut status = None;
-        loop {
-            let mut line = Vec::new();
-            // 超长单行必须先有界：`read_until` 会把一条没有换行的输出读成
-            // 无界 Vec，宿主可能被 OOM 杀掉。
-            let limit = max.saturating_mul(4).max(64 * 1024);
-            let read = read_line_bounded(&mut self.stdout, &mut line, limit)
-                .map_err(|error| AgentError::Io(format!("shell read: {error}")))?;
-            if read == 0 {
-                break;
-            }
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            let line = match self.lines.recv_timeout(remaining) {
+                Ok(Ok(line)) => line,
+                Ok(Err(error)) => return Err(AgentError::Io(format!("shell read: {error}"))),
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             let text = String::from_utf8_lossy(&line).into_owned();
-            let (body, marker_part) = match text.split_once('\u{1e}') {
-                Some((body, rest)) => (body, Some(rest)),
+            // 只有带本 session nonce 的那一行才算结束标记；其余整行都是命令输出。
+            let (body, done) = match text.split_once('\u{1e}') {
+                Some((body, rest)) => {
+                    match rest.trim_end_matches(['\r', '\n']).strip_prefix(&marker) {
+                        Some(value) => (body, Some(value.to_owned())),
+                        None => (text.as_str(), None),
+                    }
+                }
                 None => (text.as_str(), None),
             };
             if !truncated && !body.is_empty() {
@@ -305,11 +344,8 @@ impl ShellSession {
                     truncated = true;
                 }
             }
-            if let Some(rest) = marker_part {
-                let trimmed = rest.trim_end_matches(['\r', '\n']);
-                if let Some(value) = trimmed.strip_prefix(&marker) {
-                    status = value.trim().parse::<i32>().ok();
-                }
+            if let Some(value) = done {
+                status = value.trim().parse::<i32>().ok();
                 break;
             }
         }
@@ -317,10 +353,219 @@ impl ShellSession {
     }
 }
 
-impl Drop for ShellSession {
-    fn drop(&mut self) {
+/// 进程树守卫：Unix 用独立进程组，Windows 用作业对象。
+///
+/// `Child::kill` 只结束直接子进程；`ping -t`、`pause`、后台任务留下的孙进程会
+/// 继续持有管道并占着 workspace。整棵树一起结束才能真正取消一次 shell 调用。
+pub(crate) struct ProcessTree {
+    child: Child,
+    #[cfg(windows)]
+    job: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl ProcessTree {
+    pub(crate) fn spawn(command: &mut Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // 独立进程组：kill(-pgid) 才能覆盖孙进程。
+            command.process_group(0);
+        }
+        let child = command.spawn()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+            use windows_sys::Win32::System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
+            };
+
+            let job: HANDLE = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if job.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: 纯 C 结构体，零值是该 API 文档要求的初始化方式。
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: job 刚创建；info 在调用期间有效。
+            let configured = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const _,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if configured == 0 {
+                let error = std::io::Error::last_os_error();
+                // SAFETY: job 由 CreateJobObjectW 创建且未被别处关闭。
+                unsafe { CloseHandle(job) };
+                return Err(error);
+            }
+            // SAFETY: 子进程句柄在 Child 存活期间有效。
+            let assigned =
+                unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) };
+            if assigned == 0 {
+                let error = std::io::Error::last_os_error();
+                // SAFETY: 同上。
+                unsafe { CloseHandle(job) };
+                return Err(error);
+            }
+            Ok(Self { child, job })
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self { child })
+        }
+    }
+
+    pub(crate) fn child_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+
+    /// 结束整棵进程树并回收直接子进程。
+    pub(crate) fn kill_tree(&mut self) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+            if !self.job.is_null() {
+                // SAFETY: job 由本结构持有，尚未关闭。
+                unsafe {
+                    TerminateJobObject(self.job, 1);
+                    CloseHandle(self.job);
+                }
+                self.job = std::ptr::null_mut();
+            }
+        }
+        #[cfg(unix)]
+        {
+            let pid = self.child.id() as i32;
+            // SAFETY: 负号指向 spawn 时建立的独立进程组；组内只有本次调用的进程树。
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        self.kill_tree();
+    }
+}
+
+// SAFETY: 作业对象句柄只经 `&mut self` 访问，从不跨线程共享；`Child` 本身是 Send。
+#[cfg(windows)]
+unsafe impl Send for ProcessTree {}
+
+/// 每个 shell session 一次性的 128 位随机标记。
+fn random_nonce() -> Result<String, AgentError> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| AgentError::Tool("随机源不可用：拒绝启动持久 shell".into()))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// 一次带 deadline 的命令执行结果。
+struct CommandRun {
+    status: Option<i32>,
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    timed_out: bool,
+}
+
+/// spawn + 有界回收：超时杀整棵进程树，不留孙进程。
+fn run_with_deadline(command: &mut Command, timeout: Duration) -> Result<CommandRun, AgentError> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut tree =
+        ProcessTree::spawn(command).map_err(|error| AgentError::Io(format!("bash: {error}")))?;
+    let (out_sender, out_receiver) = mpsc::channel::<Vec<u8>>();
+    let (err_sender, err_receiver) = mpsc::channel::<Vec<u8>>();
+    match tree.child_mut().stdout.take() {
+        Some(mut pipe) => {
+            std::thread::spawn(move || {
+                let mut buffer = Vec::new();
+                let _ = pipe.read_to_end(&mut buffer);
+                let _ = out_sender.send(buffer);
+            });
+        }
+        None => {
+            let _ = out_sender.send(Vec::new());
+        }
+    }
+    match tree.child_mut().stderr.take() {
+        Some(mut pipe) => {
+            std::thread::spawn(move || {
+                let mut buffer = Vec::new();
+                let _ = pipe.read_to_end(&mut buffer);
+                let _ = err_sender.send(buffer);
+            });
+        }
+        None => {
+            let _ = err_sender.send(Vec::new());
+        }
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut timed_out = false;
+    for (receiver, slot) in [(&out_receiver, &mut stdout), (&err_receiver, &mut stderr)] {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            timed_out = true;
+            break;
+        };
+        match receiver.recv_timeout(remaining) {
+            Ok(bytes) => *slot = bytes,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                timed_out = true;
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {}
+        }
+    }
+    if timed_out {
+        tree.kill_tree();
+        return Ok(CommandRun {
+            status: None,
+            success: false,
+            stdout,
+            stderr,
+            timed_out: true,
+        });
+    }
+    // 管道已关闭不代表进程已退出（后台任务、守护进程）；带 deadline 回收。
+    loop {
+        match tree.child_mut().try_wait() {
+            Ok(Some(status)) => {
+                return Ok(CommandRun {
+                    status: status.code(),
+                    success: status.success(),
+                    stdout,
+                    stderr,
+                    timed_out: false,
+                });
+            }
+            Ok(None) => {}
+            Err(error) => return Err(AgentError::Io(format!("bash: {error}"))),
+        }
+        if Instant::now() >= deadline {
+            tree.kill_tree();
+            return Ok(CommandRun {
+                status: None,
+                success: false,
+                stdout,
+                stderr,
+                timed_out: true,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -372,10 +617,10 @@ impl LocalTools {
         for component in Path::new(MEMORY_PATH).components() {
             memory_path.push(component.as_os_str());
             if let Ok(metadata) = std::fs::symlink_metadata(&memory_path)
-                && metadata.file_type().is_symlink()
+                && is_reparse_point(&metadata)
             {
                 return Err(AgentError::Tool(format!(
-                    "refusing symlink memory path: {}",
+                    "拒绝符号链接记忆路径：{}",
                     memory_path.display()
                 )));
             }
@@ -394,6 +639,7 @@ impl LocalTools {
             max_read_bytes: config.max_read_bytes,
             persistent_shell: config.persistent_shell,
             max_search_file_bytes: config.max_search_file_bytes,
+            shell_timeout: config.shell_timeout,
             shell_session: Mutex::new(None),
             browser: Mutex::new(None),
             memory: Mutex::new(memory),
@@ -414,12 +660,7 @@ impl LocalTools {
     }
 
     fn reject_symlink(&self, relative: &Path, raw: &str) -> Result<(), AgentError> {
-        let is_symlink = self
-            .dir
-            .symlink_metadata(relative)
-            .map(|metadata| metadata.file_type().is_symlink())
-            .unwrap_or(false);
-        if is_symlink {
+        if self.path_has_reparse(relative) {
             return Err(AgentError::Tool(format!("refusing symlink: {raw}")));
         }
         Ok(())
@@ -431,18 +672,25 @@ impl LocalTools {
         let mut current = PathBuf::new();
         for component in components.iter().take(components.len().saturating_sub(1)) {
             current.push(component.as_os_str());
-            let is_symlink = self
-                .dir
-                .symlink_metadata(&current)
-                .map(|metadata| metadata.file_type().is_symlink())
-                .unwrap_or(false);
-            if is_symlink {
+            if self.path_has_reparse(&current) {
                 return Err(AgentError::Tool(format!(
                     "refusing symlink ancestor: {raw}"
                 )));
             }
         }
         Ok(())
+    }
+
+    /// 相对路径（含最终组件）上是否出现 reparse point。
+    ///
+    /// 只判 `is_symlink()` 不够：Windows junction 的 reparse tag 是
+    /// `IO_REPARSE_TAG_MOUNT_POINT`，`is_symlink()` 为假而 `is_dir()` 为真，
+    /// 内核会正常解析它，于是 `junc/.ssh/id_rsa` 能读穿工作区。
+    fn path_has_reparse(&self, relative: &Path) -> bool {
+        match std::fs::symlink_metadata(self.root.join(relative)) {
+            Ok(metadata) => is_reparse_point(&metadata),
+            Err(_) => false,
+        }
     }
 
     /// 通过 cap-std 写一段字节；截图等非文本产物也走同一套路径/符号链接/硬链接守卫。
@@ -469,7 +717,7 @@ impl LocalTools {
         let metadata = file
             .metadata()
             .map_err(|error| AgentError::Io(format!("stat {raw}: {error}")))?;
-        if metadata.file_type().is_symlink() {
+        if handle_is_reparse(&file)? {
             return Err(AgentError::Tool(format!("refusing symlink: {raw}")));
         }
         if !metadata.is_file() {
@@ -508,7 +756,7 @@ impl LocalTools {
         let metadata = file
             .metadata()
             .map_err(|error| AgentError::Io(format!("stat {raw}: {error}")))?;
-        if metadata.file_type().is_symlink() {
+        if handle_is_reparse(&file)? {
             return Err(AgentError::Tool(format!("refusing symlink: {raw}")));
         }
         if metadata.is_file() && self.forbid_hardlinks && link_count(&file)? > 1 {
@@ -559,6 +807,23 @@ impl LocalTools {
             .as_ref()
             .and_then(|args| args.get(key))
             .and_then(|value| value.as_str())
+    }
+
+    /// 记忆落盘前再查一次 reparse point。
+    ///
+    /// 构造期已经查过一遍，但检查与 `MemoryFile::save` 之间有窗口：沙箱内进程把
+    /// `.agent/memory` 换成 junction，就能让宿主把记忆写到根外。
+    fn memory_path_is_clean(&self) -> bool {
+        let mut current = self.root.clone();
+        for component in Path::new(MEMORY_PATH).components() {
+            current.push(component.as_os_str());
+            if let Ok(metadata) = std::fs::symlink_metadata(&current)
+                && is_reparse_point(&metadata)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     fn memory_add(&self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
@@ -612,6 +877,12 @@ impl LocalTools {
             .lock()
             .map_err(|_| AgentError::Tool("memory store poisoned".into()))?;
         let revision = memory.put(entry)?;
+        if !self.memory_path_is_clean() {
+            return Err(AgentError::Tool(format!(
+                "拒绝符号链接记忆路径：{}",
+                self.root.join(MEMORY_PATH).display()
+            )));
+        }
         memory.save()?;
         let mut outcome = self.memory_outcome(
             request,
@@ -640,6 +911,12 @@ impl LocalTools {
         let Some(revision) = memory.remove(id)? else {
             return Ok(self.memory_outcome(request, false, format!("memory {id} not found")));
         };
+        if !self.memory_path_is_clean() {
+            return Err(AgentError::Tool(format!(
+                "拒绝符号链接记忆路径：{}",
+                self.root.join(MEMORY_PATH).display()
+            )));
+        }
         memory.save()?;
         let mut outcome = self.memory_outcome(
             request,
@@ -742,11 +1019,16 @@ impl LocalTools {
     }
 
     fn read_search_text(&self, relative: &Path) -> Option<String> {
+        // 遍历器只认 `is_symlink()`，junction 会被当普通目录递归进去；先按
+        // reparse point 逐组件复核，命中就整个跳过。
+        if self.path_has_reparse(relative) {
+            return None;
+        }
         let mut options = OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No);
         let file = self.dir.open_with(relative, &options).ok()?;
         let metadata = file.metadata().ok()?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
+        if handle_is_reparse(&file).unwrap_or(true) || !metadata.is_file() {
             return None;
         }
         if self.forbid_hardlinks && link_count(&file).ok()? > 1 {
@@ -1075,6 +1357,9 @@ impl LocalTools {
                 continue;
             };
             if glob_matches(&matcher, relative) {
+                if self.path_has_reparse(relative) {
+                    continue;
+                }
                 paths.push(relative.to_string_lossy().replace('\\', "/"));
                 if paths.len() >= max_results {
                     break;
@@ -1134,7 +1419,7 @@ impl LocalTools {
         let metadata = file
             .metadata()
             .map_err(|error| AgentError::Io(format!("stat {raw}: {error}")))?;
-        if metadata.file_type().is_symlink() {
+        if handle_is_reparse(&file)? {
             return Err(AgentError::Tool(format!("refusing symlink: {raw}")));
         }
         if !metadata.is_file() {
@@ -1185,11 +1470,9 @@ impl LocalTools {
         self.reject_symlink(&to, to_raw)?;
         // 移动的落点同样受语言用途约束（不能把 .py 挪到生产路径）。
         crate::tech_stack::validate_write_path(to_raw).map_err(AgentError::Tool)?;
-        let metadata = self
-            .dir
-            .symlink_metadata(&from)
+        let metadata = std::fs::symlink_metadata(self.root.join(&from))
             .map_err(|error| AgentError::Io(format!("stat {from_raw}: {error}")))?;
-        if metadata.file_type().is_symlink() {
+        if is_reparse_point(&metadata) {
             return Err(AgentError::Tool(format!("refusing symlink: {from_raw}")));
         }
         if !metadata.is_file() {
@@ -1269,11 +1552,12 @@ impl LocalTools {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if guard.is_none() {
-                *guard = ShellSession::spawn(&self.root).ok();
+                *guard = ShellSession::spawn(&self.root, self.max_output_bytes).ok();
             }
+            let timeout = self.shell_timeout;
             let run = guard
                 .as_mut()
-                .map(|session| session.run(command, self.max_output_bytes))
+                .map(|session| session.run(command, self.max_output_bytes, timeout))
                 .transpose()?;
             if let Some((exit_code, output)) = run {
                 let in_doubt = exit_code.is_none();
@@ -1310,22 +1594,28 @@ impl LocalTools {
                 ));
             }
         };
-        let output = process
-            .current_dir(&self.root)
-            .output()
-            .map_err(|error| AgentError::Io(format!("bash: {error}")))?;
-        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        process.current_dir(&self.root);
+        // 没有 deadline 的 `output()` 会被 `ping -t` / `pause` / 读 stdin 的命令
+        // 永久挂死，而且整回合不可取消。
+        let run = run_with_deadline(&mut process, self.shell_timeout)?;
+        let mut text = String::from_utf8_lossy(&run.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&run.stderr));
+        if run.timed_out {
+            text.push_str(&format!(
+                "\n...(命令超时 {} 秒，已结束整棵进程树)",
+                self.shell_timeout.as_secs()
+            ));
+        }
         let assertions = cargo_test_assertions(command, &text);
         Ok(ToolOutcome {
             call_id: request.call_id.clone(),
             tool: request.tool.clone(),
             command: Some(command.to_owned()),
-            passed: output.status.success(),
+            passed: run.success,
             assertions,
-            exit_code: output.status.code(),
+            exit_code: run.status,
             written_paths: Vec::new(),
-            in_doubt: false,
+            in_doubt: run.timed_out,
             output: truncate(text, self.max_output_bytes),
         })
     }
@@ -1426,15 +1716,16 @@ impl ToolExecutor for LocalTools {
         }
         // 写工具：路径冲突（含 move 的源/目标）必须串行，互不冲突的组并行。
         let mut parent: Vec<usize> = (0..requests.len()).collect();
-        let mut owner: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut owner: BTreeMap<String, usize> = BTreeMap::new();
         for (index, request) in requests.iter().enumerate() {
             for path in &request.paths {
-                if let Some(&other) = owner.get(path.as_str()) {
+                let key = path_group_key(path);
+                if let Some(&other) = owner.get(&key) {
                     union(&mut parent, other, index);
                 }
             }
             for path in &request.paths {
-                owner.insert(path.as_str(), index);
+                owner.insert(path_group_key(path), index);
             }
         }
         let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -1719,8 +2010,12 @@ impl LocalTools {
             ));
         }
         let command = std::env::var("TRIT_FLUXDOWN").unwrap_or_else(|_| "fluxdown".into());
-        let output = std::process::Command::new(crate::child_env::resolve_program(&command))
+        let mut process = std::process::Command::new(crate::child_env::resolve_program(&command));
+        // 下载器拿到的必须是白名单环境：宿主全量环境里有 provider key。
+        crate::child_env::sanitize(&mut process);
+        let output = process
             .args(["add", "--local", "--", trimmed])
+            .current_dir(&self.root)
             .output()
             .map_err(|error| {
                 AgentError::Tool(format!(
@@ -1765,6 +2060,30 @@ pub fn is_parallel_tool(tool: &str) -> bool {
 /// 允许进入 `tools_batch` 的工具：只读检索。写工具、bash 与 download 不走批量，
 /// 避免外层只读快路径绕过 claim / lease / journal（download 会产生外部副作用）。
 const BATCH_ALLOWED: &[&str] = &["read_file", "search_code", "glob"];
+
+/// 写工具分组的路径键：必须与实际落盘路径一致。
+///
+/// 按原始字符串分组会让 `src/A.txt` 与 `src/a.txt`（Windows 大小写不敏感）、
+/// `src/a.txt` 与 `src/./a.txt` 落进不同组并行 `set_len(0)` + `write_all`，
+/// 同一份文件的内容就会交错。
+fn path_group_key(raw: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in raw.trim().split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if cfg!(windows) {
+        joined.to_lowercase()
+    } else {
+        joined
+    }
+}
 
 fn find(parent: &mut [usize], mut index: usize) -> usize {
     while parent[index] != index {
@@ -1820,7 +2139,7 @@ fn link_count(file: &cap_std::fs::File) -> Result<u64, AgentError> {
     use cap_fs_ext::MetadataExt;
     let metadata = file
         .metadata()
-        .map_err(|error| AgentError::Io(format!("stat handle: {error}")))?;
+        .map_err(|error| AgentError::Io(format!("读取句柄元数据：{error}")))?;
     Ok(metadata.nlink())
 }
 
@@ -1933,6 +2252,57 @@ fn truncate(mut text: String, max: usize) -> String {
     text.truncate(end);
     text.push_str("...(truncated)");
     text
+}
+
+/// 元数据是否指向 reparse point（符号链接或 Windows junction）。
+///
+/// `FileType::is_symlink()` 在 Windows 上只认 `IO_REPARSE_TAG_SYMLINK`；
+/// junction 的 tag 是 `IO_REPARSE_TAG_MOUNT_POINT`，会被当成普通目录放行。
+pub(crate) fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT
+        metadata.file_attributes() & 0x0400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 已打开句柄是否指向 reparse point；open 之后再复核一次，消除 TOCTOU。
+fn handle_is_reparse(file: &cap_std::fs::File) -> Result<bool, AgentError> {
+    let metadata = file
+        .metadata()
+        .map_err(|error| AgentError::Io(format!("读取句柄元数据：{error}")))?;
+    // 非 Windows 上 reparse point 只可能是符号链接，句柄元数据这一项就判完了。
+    #[cfg(not(windows))]
+    {
+        Ok(metadata.file_type().is_symlink())
+    }
+    #[cfg(windows)]
+    {
+        if metadata.file_type().is_symlink() {
+            return Ok(true);
+        }
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+        if ok == 0 {
+            return Err(AgentError::Io(format!(
+                "reparse check: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(info.dwFileAttributes & 0x0400 != 0)
+    }
 }
 
 #[cfg(test)]

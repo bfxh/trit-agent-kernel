@@ -495,11 +495,12 @@ fn bedrock_parse(body: &str, tools: &[ToolSpec]) -> Result<ProviderResponse, Age
             reasoning.push_str(part);
         }
         if let Some(tool_use) = block.get("toolUse") {
+            // 缺省 id 留空，交给 parse_message 统一分配：自己编的 `call-N` 会和模型显式 id 撞名。
             let id = tool_use
                 .get("toolUseId")
                 .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("call-{}", calls.len()));
+                .unwrap_or_default()
+                .to_owned();
             let name = tool_use
                 .get("name")
                 .and_then(Value::as_str)
@@ -635,12 +636,13 @@ fn responses_parse(body: &str, tools: &[ToolSpec]) -> Result<ProviderResponse, A
                 }
             }
             Some("function_call") => {
+                // 缺省 id 留空，交给 parse_message 统一分配：自己编的 `call-N` 会和模型显式 id 撞名。
                 let id = item
                     .get("call_id")
                     .or_else(|| item.get("id"))
                     .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("call-{}", calls.len()));
+                    .unwrap_or_default()
+                    .to_owned();
                 let name = item
                     .get("name")
                     .and_then(Value::as_str)
@@ -721,7 +723,7 @@ impl ProtocolStream for ResponsesProtocolStream {
                 if let Some(delta) = value.get("delta").and_then(Value::as_str)
                     && !delta.is_empty()
                 {
-                    self.text.push_str(delta);
+                    openai::accumulate_bounded(&mut self.text, delta, "文本")?;
                     out.push(ProviderStreamEvent::TextDelta(delta.to_owned()));
                 }
             }
@@ -729,15 +731,19 @@ impl ProtocolStream for ResponsesProtocolStream {
                 if let Some(delta) = value.get("delta").and_then(Value::as_str)
                     && !delta.is_empty()
                 {
-                    self.reasoning.push_str(delta);
+                    openai::accumulate_bounded(&mut self.reasoning, delta, "推理")?;
                     out.push(ProviderStreamEvent::ReasoningDelta(delta.to_owned()));
                 }
             }
             "response.output_item.added" => {
                 let item = &value["item"];
                 if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                    let index = self.calls.len();
                     let item_id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+                    // 重复的 added 会把同一次调用登记两遍：按 item_id 幂等，重复直接忽略。
+                    if !item_id.is_empty() && self.item_index.contains_key(item_id) {
+                        return Ok(out);
+                    }
+                    let index = self.calls.len();
                     let call = ResponsesCall {
                         id: item
                             .get("call_id")
@@ -779,7 +785,7 @@ impl ProtocolStream for ResponsesProtocolStream {
                     .unwrap_or_default();
                 if let Some(index) = self.item_index.get(item_id).copied() {
                     if let Some(call) = self.calls.get_mut(&index) {
-                        call.arguments.push_str(delta);
+                        openai::accumulate_bounded(&mut call.arguments, delta, "工具参数")?;
                     }
                     if !delta.is_empty() {
                         out.push(ProviderStreamEvent::ToolCallDelta {
@@ -800,10 +806,13 @@ impl ProtocolStream for ResponsesProtocolStream {
                     && let Some(call) = self.calls.get_mut(&index)
                     && let Some(arguments) = value.get("arguments").and_then(Value::as_str)
                 {
-                    call.arguments = arguments.to_owned();
+                    // 整段覆盖同样要过闸：done 里的 arguments 可能比增量累计的更长。
+                    call.arguments.clear();
+                    openai::accumulate_bounded(&mut call.arguments, arguments, "工具参数")?;
                 }
             }
-            "response.completed" => {
+            // incomplete 也是 provider 明确给出的终止：截断的调用参数由下面的 JSON 解析拦。
+            "response.completed" | "response.incomplete" => {
                 self.saw_completed = true;
                 if let Some(usage) = value.pointer("/response/usage").filter(|u| !u.is_null()) {
                     let usage = responses_usage(Some(usage));
@@ -833,10 +842,9 @@ impl ProtocolStream for ResponsesProtocolStream {
     }
 
     fn finish(self: Box<Self>, tools: &[ToolSpec]) -> Result<ProviderResponse, AgentError> {
-        if !self.saw_completed && self.calls.is_empty() && self.text.is_empty() {
-            return Err(AgentError::Provider(
-                "responses stream ended without response.completed".into(),
-            ));
+        // 缺终止事件即 fail closed：被截断的流会把残缺调用照常执行。
+        if !self.saw_completed {
+            return Err(AgentError::Provider("responses 流缺少终止事件".into()));
         }
         let mut calls = Vec::new();
         for (index, call) in self.calls {
@@ -845,11 +853,6 @@ impl ProtocolStream for ResponsesProtocolStream {
                     "responses stream call {index} missing name"
                 )));
             }
-            let id = if call.id.is_empty() {
-                format!("call-{index}")
-            } else {
-                call.id
-            };
             let arguments = if call.arguments.trim().is_empty() {
                 Value::Null
             } else {
@@ -858,7 +861,8 @@ impl ProtocolStream for ResponsesProtocolStream {
                 })?
             };
             calls.push(json!({
-                "id": id,
+                // 缺省 id 留空，交给 parse_message 统一分配：自己编的 `call-N` 会和模型显式 id 撞名。
+                "id": call.id,
                 "type": "function",
                 "function": {"name": call.name, "arguments": arguments}
             }));
@@ -922,10 +926,11 @@ impl ProtocolStream for AnthropicProtocolStream {
                 let block = &value["content_block"];
                 if block.get("type").and_then(Value::as_str) == Some("tool_use") {
                     let tool = ToolBlock {
+                        // 缺省 id 留空，交给 parse_message 统一分配：自己编的常量 id 会撞名。
                         id: block
                             .get("id")
                             .and_then(Value::as_str)
-                            .unwrap_or("toolu-unknown")
+                            .unwrap_or_default()
                             .to_owned(),
                         name: block
                             .get("name")
@@ -936,7 +941,7 @@ impl ProtocolStream for AnthropicProtocolStream {
                     };
                     out.push(ProviderStreamEvent::ToolCallDelta {
                         index,
-                        id: Some(tool.id.clone()),
+                        id: (!tool.id.is_empty()).then(|| tool.id.clone()),
                         name: Some(tool.name.clone()),
                         arguments: String::new(),
                     });
@@ -954,7 +959,7 @@ impl ProtocolStream for AnthropicProtocolStream {
                             .unwrap_or_default()
                             .to_owned();
                         if !text.is_empty() {
-                            self.text.push_str(&text);
+                            openai::accumulate_bounded(&mut self.text, &text, "文本")?;
                             out.push(ProviderStreamEvent::TextDelta(text));
                         }
                     }
@@ -965,7 +970,7 @@ impl ProtocolStream for AnthropicProtocolStream {
                             .unwrap_or_default()
                             .to_owned();
                         if !text.is_empty() {
-                            self.reasoning.push_str(&text);
+                            openai::accumulate_bounded(&mut self.reasoning, &text, "推理")?;
                             out.push(ProviderStreamEvent::ReasoningDelta(text));
                         }
                     }
@@ -976,7 +981,7 @@ impl ProtocolStream for AnthropicProtocolStream {
                             .unwrap_or_default()
                             .to_owned();
                         if let Some(block) = self.blocks.get_mut(&index) {
-                            block.json.push_str(&partial);
+                            openai::accumulate_bounded(&mut block.json, &partial, "工具参数")?;
                         }
                         if !partial.is_empty() {
                             out.push(ProviderStreamEvent::ToolCallDelta {
@@ -1022,14 +1027,9 @@ impl ProtocolStream for AnthropicProtocolStream {
     }
 
     fn finish(self: Box<Self>, tools: &[ToolSpec]) -> Result<ProviderResponse, AgentError> {
-        if !self.saw_stop
-            && self.stop_reason.is_none()
-            && self.blocks.is_empty()
-            && self.text.is_empty()
-        {
-            return Err(AgentError::Provider(
-                "anthropic stream ended without any content".into(),
-            ));
+        // 缺终止事件即 fail closed：被截断的流会把残缺调用照常执行。
+        if !self.saw_stop && self.stop_reason.is_none() {
+            return Err(AgentError::Provider("anthropic 流缺少终止事件".into()));
         }
         let mut calls = Vec::new();
         for (_, block) in self.blocks {
@@ -1102,7 +1102,7 @@ impl ProtocolStream for GeminiProtocolStream {
         for part in parts {
             if let Some(text) = part.get("text").and_then(Value::as_str) {
                 if !text.is_empty() {
-                    self.text.push_str(text);
+                    openai::accumulate_bounded(&mut self.text, text, "文本")?;
                     out.push(ProviderStreamEvent::TextDelta(text.to_owned()));
                 }
                 continue;
@@ -1114,37 +1114,38 @@ impl ProtocolStream for GeminiProtocolStream {
                     .unwrap_or_default()
                     .to_owned();
                 let arguments = call.get("args").cloned().unwrap_or(json!({})).to_string();
-                let id = format!("gemini-call-{}", self.calls.len());
+                // Gemini 不给 call id：留空交给 parse_message 统一分配，避免与模型显式 id 撞名。
                 out.push(ProviderStreamEvent::ToolCallDelta {
                     index: self.calls.len(),
-                    id: Some(id.clone()),
+                    id: None,
                     name: Some(name.clone()),
                     arguments: arguments.clone(),
                 });
-                self.calls.push((id, name, arguments));
+                self.calls.push((String::new(), name, arguments));
             }
         }
-        if value
+        if let Some(reason) = value
             .pointer("/candidates/0/finishReason")
             .and_then(Value::as_str)
-            .is_some()
         {
+            // 安全拦截等非正常终止原因不算完成：按 provider 错误返回，不能当提议执行。
+            if !matches!(reason, "STOP" | "MAX_TOKENS") {
+                return Err(AgentError::Provider(format!(
+                    "gemini 响应被拦截：finishReason={reason}"
+                )));
+            }
             self.saw_finish = true;
             out.push(ProviderStreamEvent::Finish {
-                reason: value
-                    .pointer("/candidates/0/finishReason")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                reason: Some(reason.to_owned()),
             });
         }
         Ok(out)
     }
 
     fn finish(self: Box<Self>, tools: &[ToolSpec]) -> Result<ProviderResponse, AgentError> {
-        if !self.saw_finish && self.calls.is_empty() && self.text.is_empty() {
-            return Err(AgentError::Provider(
-                "gemini stream ended without any content".into(),
-            ));
+        // 缺终止事件即 fail closed：被截断的流会把残缺调用照常执行。
+        if !self.saw_finish {
+            return Err(AgentError::Provider("gemini 流缺少终止事件".into()));
         }
         let calls = self
             .calls
@@ -1450,10 +1451,8 @@ fn anthropic_parse(body: &str, tools: &[ToolSpec]) -> Result<ProviderResponse, A
                 _ => continue,
             }
             {
-                let id = block
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("toolu-unknown");
+                // 缺省 id 留空，交给 parse_message 统一分配：自己编的常量 id 会撞名。
+                let id = block.get("id").and_then(Value::as_str).unwrap_or_default();
                 let name = block.get("name").and_then(Value::as_str).ok_or_else(|| {
                     AgentError::Provider("anthropic tool_use missing name".into())
                 })?;
@@ -1515,9 +1514,18 @@ fn gemini_parse(body: &str, tools: &[ToolSpec]) -> Result<ProviderResponse, Agen
     if let Some(error) = value.get("error") {
         return Err(AgentError::Provider(format!("provider error: {error}")));
     }
+    // 安全拦截等非正常终止原因不算完成：按 provider 错误返回，不能当提议执行。
+    if let Some(reason) = value
+        .pointer("/candidates/0/finishReason")
+        .and_then(Value::as_str)
+        && !matches!(reason, "STOP" | "MAX_TOKENS")
+    {
+        return Err(AgentError::Provider(format!(
+            "gemini 响应被拦截：finishReason={reason}"
+        )));
+    }
     let mut calls = Vec::new();
     let mut text = String::new();
-    let mut index = 0usize;
     if let Some(parts) = value
         .pointer("/candidates/0/content/parts")
         .and_then(Value::as_array)
@@ -1535,11 +1543,11 @@ fn gemini_parse(body: &str, tools: &[ToolSpec]) -> Result<ProviderResponse, Agen
                 .ok_or_else(|| AgentError::Provider("gemini functionCall missing name".into()))?;
             let arguments = call.get("args").cloned().unwrap_or(json!({}));
             calls.push(json!({
-                "id": format!("gemini-call-{index}"),
+                // Gemini 不给 call id：留空交给 parse_message 统一分配，避免与模型显式 id 撞名。
+                "id": "",
                 "type": "function",
                 "function": {"name": name, "arguments": arguments.to_string()}
             }));
-            index += 1;
         }
     }
     let (tool_calls, completion) = openai::parse_message(&json!({ "tool_calls": calls }), tools)?;

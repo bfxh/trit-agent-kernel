@@ -94,7 +94,7 @@ pub enum TaskOutcome {
 
 /// 经验世界模型的分组与先验配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, try_from = "WorldModelConfigWire")]
 pub struct WorldModelConfig {
     /// 一个分组至少要有多少条观测才用自己的均值，否则回退到更粗的分组。
     pub min_samples: u32,
@@ -111,6 +111,60 @@ impl Default for WorldModelConfig {
             prior_alpha: 1,
             prior_beta: 1,
         }
+    }
+}
+
+impl WorldModelConfig {
+    /// 拒绝会让后验计算除零或让“无样本”变成“有结论”的配置。
+    ///
+    /// `min_samples == 0` 时全局分支永远命中，零观测也会进 `prediction`；
+    /// `prior_alpha + prior_beta == 0` 时 `total == 0`，两处除法直接 panic。
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.min_samples == 0 {
+            return Err(Error::WorldModelConfig {
+                message: "min_samples 必须为正：0 会让零样本也出结论".to_owned(),
+            });
+        }
+        if u64::from(self.prior_alpha) + u64::from(self.prior_beta) == 0 {
+            return Err(Error::WorldModelConfig {
+                message: "prior_alpha 与 prior_beta 不能同时为 0：后验归一化会除零".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// 反序列化用的镜像：先按 `default` 收下字段，再过一遍 `validate`。
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct WorldModelConfigWire {
+    min_samples: u32,
+    prior_alpha: u32,
+    prior_beta: u32,
+}
+
+impl Default for WorldModelConfigWire {
+    fn default() -> Self {
+        let config = WorldModelConfig::default();
+        Self {
+            min_samples: config.min_samples,
+            prior_alpha: config.prior_alpha,
+            prior_beta: config.prior_beta,
+        }
+    }
+}
+
+impl TryFrom<WorldModelConfigWire> for WorldModelConfig {
+    type Error = Error;
+
+    fn try_from(wire: WorldModelConfigWire) -> Result<Self, Error> {
+        let config = Self {
+            min_samples: wire.min_samples,
+            prior_alpha: wire.prior_alpha,
+            prior_beta: wire.prior_beta,
+        };
+        config.validate()?;
+        Ok(config)
     }
 }
 
@@ -305,6 +359,7 @@ pub fn estimate_credit(
     config: WorldModelConfig,
     costs: &[StepCost],
 ) -> Result<CounterfactualReport, Error> {
+    config.validate()?;
     let mut model = EmpiricalWorldModel::new(config);
     let mut report = CounterfactualReport {
         spec,
@@ -359,7 +414,8 @@ pub fn estimate_credit(
                 .map(|prediction| expected_value(prediction, spec));
             let credit = match (outcome, expected) {
                 (TaskOutcome::Unobservable, _) => None,
-                (_, Some(expected)) => Some(realized - expected),
+                // 裸减在极端 spec 下会 panic 或回绕：信用值只是排序信号，饱和即可。
+                (_, Some(expected)) => Some(realized.saturating_sub(expected)),
                 (_, None) => None,
             };
             if outcome != TaskOutcome::Unobservable {
@@ -391,8 +447,8 @@ pub fn estimate_credit(
 
         observed_any |= observed > 0;
         let expected_total = (observed > 0 && expected_complete).then_some(expected_bp);
-        let advantage = expected_total.map(|expected| realized_bp - expected);
-        let band = total_var.isqrt() as i64 + spec.band_floor_bp;
+        let advantage = expected_total.map(|expected| realized_bp.saturating_sub(expected));
+        let band = verdict_band_bp(total_var, spec.band_floor_bp);
         let net = advantage.map(|advantage| advantage.saturating_sub(cost_bp));
         let verdict = match (expected_total, net) {
             (Some(_), Some(net)) if net > band => Ternary::True,
@@ -526,9 +582,24 @@ fn expected_value(prediction: &Prediction, spec: ReturnSpec) -> i64 {
     (p.saturating_mul(spec.resolve_bp) - q.saturating_mul(spec.undecided_bp)) / 10_000
 }
 
-/// 方差折算到回报空间（basis point²），用 `u128` 防溢出。
+/// 方差折算到回报空间（basis point²）。逐级饱和：裸乘在 `var_bp2` 很大时会
+/// 直接溢出回绕成一个很小的方差，裁决就会从 Unknown 变成 True/False。
 fn variance_value_bp2(prediction: &Prediction, swing_bp: u128) -> u128 {
-    u128::from(prediction.var_bp2) * swing_bp * swing_bp / 100_000_000u128
+    u128::from(prediction.var_bp2)
+        .saturating_mul(swing_bp)
+        .saturating_mul(swing_bp)
+        / 100_000_000u128
+}
+
+/// 裁决带宽：方差开方加保底带宽，下限钳到 0。
+///
+/// 负的 `band_floor_bp` 会让 `net > band` / `net < -band` 在几乎任何取值下成立，
+/// 把本该 Unknown 的裁决直接推成 True 或 False。
+fn verdict_band_bp(variance: u128, band_floor_bp: i64) -> i64 {
+    i64::try_from(variance.isqrt())
+        .unwrap_or(i64::MAX)
+        .saturating_add(band_floor_bp)
+        .max(0)
 }
 
 fn full_key(task: &TaskSpec) -> String {
@@ -678,6 +749,7 @@ pub fn estimate_actions(
     config: WorldModelConfig,
     policies: &[Box<dyn ShadowPolicy>],
 ) -> Result<ActionReport, Error> {
+    config.validate()?;
     let mut report = ActionReport {
         spec,
         config,
@@ -748,7 +820,7 @@ pub fn estimate_actions(
             if expected_bp.is_some() {
                 expected_any = true;
             }
-            let band_bp = variance.isqrt() as i64 + spec.band_floor_bp;
+            let band_bp = verdict_band_bp(variance, spec.band_floor_bp);
             let delta_bp = match (realized, expected_bp) {
                 (Some(realized), Some(expected)) => Some(realized.saturating_sub(expected)),
                 _ => None,

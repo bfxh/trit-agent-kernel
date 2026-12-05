@@ -1,8 +1,9 @@
 //! 子 agent IPC 契约：帧往返、半包/粘包、上限、引用校验与结局映射。
 
 use trit_orch::{
-    AccessMode, CapsuleEntry, ContextCapsule, DelegationStatus, RemoteEndpoint, SubagentProfile,
-    SubagentRequest, SubagentResponse, Task, TaskSpec, decode_frame, encode_frame, exit_status,
+    AccessMode, CapsuleEntry, ContextCapsule, DelegationStatus, RemoteEndpoint, SubagentIdentity,
+    SubagentProfile, SubagentRequest, SubagentResponse, Task, TaskSpec, decode_frame, encode_frame,
+    exit_status,
 };
 
 fn task(id: &str, epoch: u64) -> TaskSpec {
@@ -65,6 +66,69 @@ fn frames_round_trip() {
     let decoded: Option<SubagentRequest> = decode_frame(&mut buffer).unwrap();
     assert_eq!(decoded.unwrap(), request);
     assert!(buffer.is_empty(), "decoder must consume the frame");
+}
+
+#[test]
+fn identity_round_trips_and_old_frames_stay_compatible() {
+    let identity = SubagentIdentity {
+        agent_id: "0001000200030004".into(),
+        parent_id: Some("0000000000000000".into()),
+        depth: 1,
+        tier: "weak".into(),
+    };
+    identity.validate().unwrap();
+    let identified = request().with_identity(identity.clone());
+    let frame = encode_frame(&identified).unwrap();
+    let mut buffer = frame.clone();
+    let decoded: Option<SubagentRequest> = decode_frame(&mut buffer).unwrap();
+    let decoded = decoded.unwrap();
+    assert_eq!(decoded.identity, Some(identity));
+    assert!(buffer.is_empty());
+
+    // 旧节点帧没有 identity 字段，解码后保持 None。
+    let old = request();
+    assert_eq!(old.identity, None);
+    let old_frame = encode_frame(&old).unwrap();
+    let mut old_buffer = old_frame;
+    let decoded: Option<SubagentRequest> = decode_frame(&mut old_buffer).unwrap();
+    assert_eq!(decoded.unwrap().identity, None);
+}
+
+#[test]
+fn invalid_identity_is_rejected() {
+    let cases = [
+        SubagentIdentity {
+            agent_id: "xyz".into(),
+            parent_id: None,
+            depth: 1,
+            tier: "strong".into(),
+        },
+        SubagentIdentity {
+            agent_id: "0001000200030004".into(),
+            parent_id: Some("bad".into()),
+            depth: 1,
+            tier: "strong".into(),
+        },
+        SubagentIdentity {
+            agent_id: "0001000200030004".into(),
+            parent_id: None,
+            depth: 65,
+            tier: "strong".into(),
+        },
+        SubagentIdentity {
+            agent_id: "0001000200030004".into(),
+            parent_id: None,
+            depth: 1,
+            tier: "unknown".into(),
+        },
+    ];
+    for identity in cases {
+        assert_eq!(
+            identity.validate().unwrap_err().kind(),
+            "subagent_protocol",
+            "{identity:?}"
+        );
+    }
 }
 
 #[test]

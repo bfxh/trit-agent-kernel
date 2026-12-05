@@ -235,13 +235,21 @@ fn shell_session_available() -> bool {
     }
 }
 
-#[cfg(unix)]
+/// 需要一个真 shell；没有就判红。
+///
+/// 以前这里是 `eprintln!` + `return`：拿不到 shell 就静默绿，密钥不外泄这条回归等于没跑。
+/// Windows 侧 `shell_session_available()` 本来就会去找 Git bash，所以这条测试没有理由
+/// 只在 unix 上编译。
+fn require_shell() {
+    assert!(
+        shell_session_available(),
+        "拿不到可用的 shell（TRIT_SHELL 未设且找不到 bash/sh）：这条回归以前是静默 skip 的，等于没测"
+    );
+}
+
 #[test]
 fn shell_does_not_inherit_provider_keys() {
-    if !shell_session_available() {
-        eprintln!("no bash/sh available; skipping shell env test");
-        return;
-    }
+    require_shell();
     const KEY: &str = "TRIT_TEST_PROVIDER_KEY";
     // SAFETY: 测试进程内设置唯一变量名，断言后立即恢复。
     unsafe { std::env::set_var(KEY, "sk-test-should-not-leak") };
@@ -265,10 +273,7 @@ fn shell_does_not_inherit_provider_keys() {
 
 #[test]
 fn persistent_shell_keeps_cwd_and_environment() {
-    if !shell_session_available() {
-        eprintln!("no bash/sh available; skipping persistent shell test");
-        return;
-    }
+    require_shell();
     let root = temp_workspace("persistent-shell");
     let mut tools = make_tools(&root, false, true);
     let setup = tools

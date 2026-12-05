@@ -356,7 +356,9 @@ fn collect_session_files(
             if let Err(error) = collect_session_files(&path, depth + 1, out, warnings) {
                 warnings.push(format!("scan {}: {error}", path.display()));
             }
-        } else if is_session_file(&path) {
+        } else if metadata.is_file() && is_session_file(&path) {
+            // 设备/FIFO 的 len() 是 0，会绕过 MAX_SESSION_BYTES 上限，
+            // 让后面的 fs::read 阻塞或无界读进内存。
             out.push(path);
         }
     }

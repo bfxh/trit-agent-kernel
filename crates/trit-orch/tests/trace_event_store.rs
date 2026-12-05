@@ -70,7 +70,80 @@ fn event_store_roundtrips_payloads_in_order() {
         });
     store.append(&first).unwrap();
     store.append(&second).unwrap();
-    assert_eq!(store.load().unwrap(), vec![first, second]);
+    let loaded = store.load().unwrap();
+    assert_eq!(loaded.len(), 2, "两条事件都要读回来");
+    assert_eq!(loaded[0].payload, first.payload, "载荷必须原样往返");
+    assert_eq!(loaded[1].payload, second.payload, "载荷必须原样往返");
+    assert_eq!(loaded[0].seq, 1);
+    assert_eq!(loaded[1].seq, 2);
+    assert_eq!(loaded[0].prev_hash, "", "首条事件的 prev_hash 是创世空串");
+    assert_eq!(
+        loaded[1].prev_hash, loaded[0].payload_hash,
+        "哈希链必须按落盘顺序串上"
+    );
+    assert!(
+        loaded[0].payload_hash.starts_with("sha256:"),
+        "载荷摘要必须是抗碰撞哈希"
+    );
+}
+
+#[test]
+fn event_store_rejects_tampered_payload_and_broken_chain() {
+    let step = replay_step();
+    let seed = |store: &TraceEventStore| {
+        store
+            .append(
+                &TraceEvent::new("t1", 1, TraceEventKind::PlanPatched, "plan", 100).with_payload(
+                    TracePayload::Plan {
+                        revision: step.revision,
+                        tasks: step.tasks.clone(),
+                    },
+                ),
+            )
+            .unwrap();
+        store
+            .append(
+                &TraceEvent::new("t1", 2, TraceEventKind::LimitsCaptured, "limits", 100)
+                    .with_payload(TracePayload::Limits {
+                        limits: step.limits.clone(),
+                    }),
+            )
+            .unwrap();
+    };
+    let rewrite = |path: &std::path::Path, events: &[TraceEvent]| {
+        let lines: Vec<String> = events
+            .iter()
+            .map(|event| serde_json::to_string(event).unwrap())
+            .collect();
+        std::fs::write(path, lines.join("\n") + "\n").unwrap();
+    };
+
+    // 改掉第一行的载荷内容但保留原摘要：载入必须拒绝。
+    let tampered = temp_path("tamper-payload");
+    let store = TraceEventStore::new(tampered.path());
+    seed(&store);
+    let mut events = store.load().unwrap();
+    events[0].payload = Some(TracePayload::Plan {
+        revision: 999,
+        tasks: Vec::new(),
+    });
+    rewrite(tampered.path(), &events);
+    assert!(
+        matches!(store.load(), Err(Error::TraceParse { line: 1, .. })),
+        "载荷被改必须 fail closed"
+    );
+
+    // 摘要对得上但链断了：中间被塞进或删掉过一行。
+    let broken = temp_path("tamper-chain");
+    let store = TraceEventStore::new(broken.path());
+    seed(&store);
+    let mut events = store.load().unwrap();
+    events[1].prev_hash = "sha256:0000".to_owned();
+    rewrite(broken.path(), &events);
+    assert!(
+        matches!(store.load(), Err(Error::TraceParse { line: 2, .. })),
+        "哈希链断裂必须 fail closed"
+    );
 }
 
 #[test]

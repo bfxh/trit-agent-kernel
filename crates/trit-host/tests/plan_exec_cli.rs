@@ -146,7 +146,7 @@ fn plan_exec_writes_only_inside_profile_roots() {
         &["--allow-write", "--write-journal"],
     );
     assert_eq!(code, Some(0), "{text}");
-    assert!(text.contains("plan: plan@1#"), "缺少计划引用: {text}");
+    assert!(text.contains("计划：plan@1#"), "缺少计划引用: {text}");
     assert_eq!(fs::read_to_string(root.join("src/a.txt")).unwrap(), "hello");
     let journal = root.join(".agent/write-journal.jsonl");
     assert!(journal.is_file(), "plan-exec 没有接上 mutation journal");
@@ -251,7 +251,7 @@ fn plan_exec_skill_tool_whitelist_blocks_unlisted_write_but_keeps_plan_control()
         ],
     );
     assert!(
-        text.contains("plan: plan@1#"),
+        text.contains("计划：plan@1#"),
         "技能把计划阶段拦死了: {text}"
     );
     assert_ne!(code, Some(0), "白名单外的写工具竟被判完成: {text}");
@@ -318,7 +318,7 @@ fn plan_exec_unknown_skill_fails_before_planner_runs() {
     );
     assert_ne!(code, Some(0), "未知技能应失败: {text}");
     assert!(text.contains("ghost"), "错误没点名技能: {text}");
-    assert!(!text.contains("plan: plan@1#"), "计划阶段不该启动: {text}");
+    assert!(!text.contains("计划：plan@1#"), "计划阶段不该启动: {text}");
     assert!(!root.join("src/a.txt").exists(), "技能解析失败仍执行了写入");
 
     let _ = fs::remove_dir_all(&root);

@@ -59,6 +59,8 @@ pub enum DetectorError {
     DuplicateItem(String),
     /// 状态不是三值之一。
     BadStatus(String),
+    /// 回复没有覆盖全部送检条目；漏掉的条目会被整体替换掉，等于静默抑制遗漏提醒。
+    Incomplete { expected: usize, got: usize },
 }
 
 impl std::fmt::Display for DetectorError {
@@ -69,6 +71,12 @@ impl std::fmt::Display for DetectorError {
             Self::UnknownItem(id) => write!(formatter, "unknown item id in verdict: {id}"),
             Self::DuplicateItem(id) => write!(formatter, "duplicate verdict for item: {id}"),
             Self::BadStatus(status) => write!(formatter, "bad attend status: {status}"),
+            Self::Incomplete { expected, got } => {
+                write!(
+                    formatter,
+                    "detector 回复只覆盖了 {got}/{expected} 条送检条目"
+                )
+            }
         }
     }
 }
@@ -181,6 +189,14 @@ pub fn parse_verdicts(
             source_library_id: request.library.id.clone(),
             attend_status,
             reason,
+        });
+    }
+    // 少一条都不行：漏掉的条目会被 record_miss_list 整体替换掉，
+    // 之后 review_plan 不再注入它，遗漏提醒被静默抑制。
+    if verdicts.len() != allowed.len() {
+        return Err(DetectorError::Incomplete {
+            expected: allowed.len(),
+            got: verdicts.len(),
         });
     }
     Ok(verdicts)
@@ -329,8 +345,14 @@ pub fn parse_body(
         .ok_or_else(|| {
             DetectorRunError::Unavailable("response missing choices[0].message.content".into())
         })?;
-    let verdicts = parse_verdicts(content, request, config.max_reason_chars)
-        .map_err(DetectorRunError::Parse)?;
+    // 白名单必须是实际送检的条目：按 max_items / 字符预算裁掉的条目模型根本没见过，
+    // 让它为这些条目背书等于凭空造判定。
+    let sent = DetectorRequest {
+        items: fit_items(request, config),
+        ..request.clone()
+    };
+    let verdicts =
+        parse_verdicts(content, &sent, config.max_reason_chars).map_err(DetectorRunError::Parse)?;
     Ok(DetectorOutcome {
         verdicts,
         usage: response.get("usage").cloned(),
@@ -421,10 +443,10 @@ mod tests {
 
     #[test]
     fn tolerates_code_fence_and_surrounding_prose() {
-        let text = "检测结果如下：\n```json\n[{\"item_id\":\"i2\",\"attend_status\":\"missed\",\"reason\":\"没有提到错误码\"}]\n```\n以上。";
+        let text = "检测结果如下：\n```json\n[{\"item_id\":\"i1\",\"attend_status\":\"attended\",\"reason\":\"保留了 public API\"},{\"item_id\":\"i2\",\"attend_status\":\"missed\",\"reason\":\"没有提到错误码\"}]\n```\n以上。";
         let verdicts = parse_verdicts(text, &request(), 20).unwrap();
-        assert_eq!(verdicts.len(), 1);
-        assert_eq!(verdicts[0].attend_status, AttendStatus::Missed);
+        assert_eq!(verdicts.len(), 2);
+        assert_eq!(verdicts[1].attend_status, AttendStatus::Missed);
     }
 
     #[test]
@@ -481,7 +503,8 @@ mod tests {
     #[test]
     fn reason_is_defaulted_and_truncated_by_chars() {
         let verdicts = parse_verdicts(
-            r#"[{"item_id":"i1","attend_status":"missed","reason":"   "}]"#,
+            r#"[{"item_id":"i1","attend_status":"missed","reason":"   "},
+                {"item_id":"i2","attend_status":"attended","reason":"统一了错误码"}]"#,
             &request(),
             20,
         )
@@ -490,7 +513,10 @@ mod tests {
 
         let long = "一".repeat(30);
         let verdicts = parse_verdicts(
-            &format!(r#"[{{"item_id":"i1","attend_status":"missed","reason":"{long}"}}]"#),
+            &format!(
+                r#"[{{"item_id":"i1","attend_status":"missed","reason":"{long}"}},
+                    {{"item_id":"i2","attend_status":"attended","reason":"统一了错误码"}}]"#
+            ),
             &request(),
             20,
         )

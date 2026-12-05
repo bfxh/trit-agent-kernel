@@ -152,7 +152,13 @@ impl ObligationKind {
 ///
 /// 与 `context::Obligation` 区分：后者是压缩闸门的具体补证动作，
 /// 本类型描述的是准入层“为什么是 Unknown、下一步补什么”。
+///
+/// 反序列化走 [`AdmissionObligationWire`]：`cost` / `owner` / `priority` /
+/// `max_attempts` 缺省时必须按 `kind` 回填。直接 `#[serde(default)]` 会退化成
+/// 结构体默认的全 0 成本——`Escalate` 的 `human` 变 false（不再占人力名额、跳过
+/// `NoHuman` 门），`tokens=0` 让 `try_charge` 恒成功，预算与人工闸门同时失效。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "AdmissionObligationWire")]
 pub struct AdmissionObligation {
     /// 稳定 ID：`kind:task:subject`。旧数据为空时，排期前会自动补齐。
     #[serde(default)]
@@ -161,22 +167,57 @@ pub struct AdmissionObligation {
     pub task: String,
     pub subject: String,
     pub detail: String,
-    #[serde(default)]
     pub cost: ObligationCost,
-    #[serde(default)]
     pub owner: Option<String>,
     /// 绝对逻辑时间；`None` 表示尚未分配 SLA。
-    #[serde(default)]
     pub deadline: Option<u64>,
-    #[serde(default)]
     pub priority: u32,
     /// 同一义务允许尝试的次数；由 `ObligationGuard` 计数。
-    #[serde(default = "default_max_attempts")]
     pub max_attempts: u32,
 }
 
-fn default_max_attempts() -> u32 {
-    3
+#[derive(Deserialize)]
+struct AdmissionObligationWire {
+    #[serde(default)]
+    id: String,
+    kind: ObligationKind,
+    task: String,
+    subject: String,
+    detail: String,
+    #[serde(default)]
+    cost: Option<ObligationCost>,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    deadline: Option<u64>,
+    #[serde(default)]
+    priority: Option<u32>,
+    #[serde(default)]
+    max_attempts: Option<u32>,
+}
+
+impl TryFrom<AdmissionObligationWire> for AdmissionObligation {
+    type Error = String;
+
+    fn try_from(wire: AdmissionObligationWire) -> Result<Self, Self::Error> {
+        let kind = wire.kind;
+        Ok(Self {
+            id: wire.id,
+            kind,
+            task: wire.task,
+            subject: wire.subject,
+            detail: wire.detail,
+            cost: wire.cost.unwrap_or_else(|| kind.default_cost()),
+            owner: wire
+                .owner
+                .or_else(|| kind.default_owner().map(str::to_owned)),
+            deadline: wire.deadline,
+            priority: wire.priority.unwrap_or_else(|| kind.default_priority()),
+            max_attempts: wire
+                .max_attempts
+                .unwrap_or_else(|| kind.default_max_attempts()),
+        })
+    }
 }
 
 impl AdmissionObligation {
@@ -230,7 +271,19 @@ impl AdmissionObligation {
 }
 
 fn canonical_id(kind: ObligationKind, task: &str, subject: &str) -> String {
-    format!("{}:{task}:{subject}", kind.as_str())
+    format!(
+        "{}:{}:{}",
+        kind.as_str(),
+        escape_id_part(task),
+        escape_id_part(subject)
+    )
+}
+
+/// 义务 ID 的分隔符是 `:`；不转义的话 task=`a`/subject=`b:c` 与 task=`a:b`/subject=`c`
+/// 会生成同一个 ID，去重时后者被当成 `Duplicate` 丢掉，补证义务凭空消失、准入可能
+/// 从 Unknown 变 True。不含 `:` 与 `\` 的取值转义后与旧格式逐字节相同。
+fn escape_id_part(value: &str) -> String {
+    value.replace('\\', "\\\\").replace(':', "\\:")
 }
 
 /// 义务的归属与 SLA 策略。只补齐缺失字段，不覆盖显式值。

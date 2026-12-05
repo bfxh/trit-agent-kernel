@@ -8,6 +8,8 @@
 //!
 //! 步骤：创建/复用 AppContainer profile → 给 workspace 授予该 SID 的读写执行 ACE →
 //! 用 `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` 创建子进程 → 转发退出码。
+//! 子进程只拿 `child_env` 白名单环境，程序名走 PATH 解析成绝对路径，并被放进作业对象：
+//! 超时或宿主退出时整棵进程树一起结束。
 //! 任一步失败都返回错误，调用方不得回退到无沙箱命令。
 
 #![cfg(windows)]
@@ -20,7 +22,8 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE, LocalFree,
+    CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    LocalFree, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, REVOKE_ACCESS, SE_FILE_OBJECT,
@@ -30,14 +33,21 @@ use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, FreeSid, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
-    SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    ACL, DACL_SECURITY_INFORMATION, FreeSid, GetSecurityDescriptorControl,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+    SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    UNPROTECTED_DACL_SECURITY_INFORMATION,
+};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList,
     LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION,
-    STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 /// 本 workspace 记录过的 profile 清单（相对路径）。
@@ -46,6 +56,13 @@ const PROFILE_LIST: &str = ".agent/appcontainer-profiles";
 const MAX_PROFILE_LIST_BYTES: u64 = 1024 * 1024;
 /// profile 的默认 TTL（秒）：超过后下次运行自动回收。
 const PROFILE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+/// 沙箱子进程最长运行时间（毫秒）。
+///
+/// 没有超时的话，`pause` / `ping -t` / 交互式读 stdin 会让整个回合永久挂死，
+/// 宿主侧连取消都传不进来。
+const SANDBOX_TIMEOUT_MS: u32 = 120_000;
+/// 超时后等内核收完进程树的上限（毫秒）。
+const SANDBOX_REAP_MS: u32 = 5_000;
 
 /// 在 AppContainer 内运行 `program args`，返回子进程退出码。
 pub fn run(workspace: &Path, program: &str, args: &[String]) -> Result<i32, String> {
@@ -300,6 +317,18 @@ fn update_workspace_ace(workspace: &Path, sid: PSID, mode: i32) -> Result<(), St
     if rc != 0 {
         return Err(format!("GetNamedSecurityInfoW: {rc}"));
     }
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    // SAFETY: descriptor 刚由 GetNamedSecurityInfoW 返回且尚未释放。
+    let has_control =
+        unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } != 0;
+    // 回写时必须显式带上保护标记：只给 DACL_SECURITY_INFORMATION 会把原本
+    // `SE_DACL_PROTECTED` 的 workspace 变成可继承，权限面被悄悄放大。
+    let protection = if has_control && control & SE_DACL_PROTECTED != 0 {
+        PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        UNPROTECTED_DACL_SECURITY_INFORMATION
+    };
     let entry = EXPLICIT_ACCESS_W {
         grfAccessPermissions: GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE,
         grfAccessMode: mode,
@@ -325,7 +354,7 @@ fn update_workspace_ace(workspace: &Path, sid: PSID, mode: i32) -> Result<(), St
         SetNamedSecurityInfoW(
             path_wide.as_ptr() as *mut u16,
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
+            DACL_SECURITY_INFORMATION | protection,
             null_mut(),
             null_mut(),
             new_dacl,
@@ -393,17 +422,59 @@ fn spawn_in_container(
     let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     let mut command_line = build_command_line(program, args);
     let cwd = wide(&plain_path(workspace));
+    // 程序名先在 PATH 里解析成绝对路径：`lpApplicationName = NULL` 时 CreateProcess
+    // 的搜索序包含当前目录，workspace 里放一个 cmd.exe 就能劫持沙箱命令。
+    let resolved = crate::child_env::resolve_program(program);
+    if !resolved.is_absolute() {
+        return Err(format!(
+            "找不到程序 {program}：拒绝走 CreateProcess 默认搜索序"
+        ));
+    }
+    let program_wide: Vec<u16> = resolved
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // 沙箱子进程只拿白名单环境：`lpEnvironment = NULL` 等于继承宿主全量环境（含 provider key）。
+    let environment = sanitized_environment_block();
 
-    // SAFETY: command_line is mutable NUL-terminated UTF-16; info/process are valid.
+    // 作业对象：超时或宿主退出时带走整棵进程树，TerminateProcess 只杀直接子进程。
+    let job: HANDLE = unsafe { CreateJobObjectW(null(), null()) };
+    if job.is_null() {
+        return Err(format!(
+            "CreateJobObjectW failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: 纯 C 结构体，零值是该 API 文档要求的初始化方式。
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: job 刚创建；limits 在调用期间有效。
+    if unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &limits as *const _ as *const _,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    } == 0
+    {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: job 由 CreateJobObjectW 创建且未被别处关闭。
+        unsafe { CloseHandle(job) };
+        return Err(format!("SetInformationJobObject 调用失败：{error}"));
+    }
+
+    // SAFETY: command_line 是可变 NUL 结尾 UTF-16；environment/program_wide 只读且在调用期间有效。
     let ok = unsafe {
         CreateProcessW(
-            null(),
+            program_wide.as_ptr(),
             command_line.as_mut_ptr(),
             null_mut(),
             null_mut(),
             0,
             EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-            null_mut(),
+            environment.as_ptr() as *const _,
             cwd.as_ptr(),
             &info.StartupInfo,
             &mut process,
@@ -412,21 +483,68 @@ fn spawn_in_container(
     // SAFETY: list came from InitializeProcThreadAttributeList.
     unsafe { DeleteProcThreadAttributeList(list) };
     if ok == 0 {
-        return Err(format!(
-            "CreateProcessW failed: {}",
-            std::io::Error::last_os_error()
-        ));
+        let error = std::io::Error::last_os_error();
+        // SAFETY: job 尚未被别处关闭。
+        unsafe { CloseHandle(job) };
+        return Err(format!("CreateProcessW 调用失败：{error}"));
     }
 
-    // SAFETY: handles are valid until closed below.
+    // SAFETY: 进程/线程/作业句柄都由本次调用创建，在下面关闭之前保持有效。
     unsafe {
-        WaitForSingleObject(process.hProcess, INFINITE);
+        if AssignProcessToJobObject(job, process.hProcess) == 0 {
+            let error = std::io::Error::last_os_error();
+            TerminateProcess(process.hProcess, 1);
+            CloseHandle(process.hProcess);
+            CloseHandle(process.hThread);
+            CloseHandle(job);
+            return Err(format!("AssignProcessToJobObject 调用失败：{error}"));
+        }
+        if WaitForSingleObject(process.hProcess, SANDBOX_TIMEOUT_MS) != WAIT_OBJECT_0 {
+            // 超时（或等待失败）：结束整棵进程树，不留孙进程在后台继续跑。
+            TerminateJobObject(job, 1);
+            WaitForSingleObject(process.hProcess, SANDBOX_REAP_MS);
+            CloseHandle(process.hProcess);
+            CloseHandle(process.hThread);
+            CloseHandle(job);
+            return Err(format!(
+                "沙箱命令超时 {SANDBOX_TIMEOUT_MS} 毫秒，已结束整棵进程树"
+            ));
+        }
         let mut code = 0u32;
         GetExitCodeProcess(process.hProcess, &mut code);
         CloseHandle(process.hProcess);
         CloseHandle(process.hThread);
+        // 关作业句柄会带走残留的孙进程（JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE）。
+        CloseHandle(job);
         Ok(code as i32)
     }
+}
+
+/// 复用 `child_env` 白名单构造 `CREATE_UNICODE_ENVIRONMENT` 环境块。
+///
+/// 借一个从不 spawn 的临时 `Command` 走一遍 `child_env::sanitize`，再从 `get_envs()`
+/// 读回结果，白名单因此只有一处定义。
+fn sanitized_environment_block() -> Vec<u16> {
+    let mut probe = std::process::Command::new("trit-appcontainer-env-probe");
+    crate::child_env::sanitize(&mut probe);
+    let mut entries: Vec<(String, Vec<u16>)> = probe
+        .get_envs()
+        .filter_map(|(key, value)| {
+            let value = value?;
+            let mut text = key.to_string_lossy().into_owned();
+            text.push('=');
+            text.push_str(&value.to_string_lossy());
+            Some((key.to_string_lossy().to_uppercase(), wide(&text)))
+        })
+        .collect();
+    // 环境块按名字排序：Windows 约定如此，检索环境变量的 API 依赖有序。
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut block: Vec<u16> = Vec::new();
+    for (_, entry) in entries {
+        block.extend_from_slice(&entry);
+    }
+    block.push(0);
+    block
 }
 
 fn build_command_line(program: &str, args: &[String]) -> Vec<u16> {
@@ -436,15 +554,43 @@ fn build_command_line(program: &str, args: &[String]) -> Vec<u16> {
     wide(&parts.join(" "))
 }
 
+/// 按 `CommandLineToArgvW` / MSVCRT 规则转义一个参数。
+///
+/// 只把 `"` 换成 `\"` 会吃掉闭合引号：`C:\path with\` 会产出 `"C:\path with\"`，
+/// 后面的 token 被重新解析，模型可以把参数偷换成另一个程序。
 fn quote(value: &str) -> String {
-    if value.is_empty() {
-        return "\"\"".to_owned();
-    }
-    if !value.contains([' ', '\t', '"']) {
+    if !value.is_empty() && !value.contains([' ', '\t', '"']) {
         return value.to_owned();
     }
-    let escaped = value.replace('"', "\\\"");
-    format!("\"{escaped}\"")
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    let mut backslashes = 0usize;
+    for ch in value.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                // 引号前的反斜杠必须翻倍，否则 `C:\dir\"` 会被解析成 `C:\dir"`。
+                for _ in 0..backslashes * 2 + 1 {
+                    quoted.push('\\');
+                }
+                quoted.push('"');
+                backslashes = 0;
+            }
+            other => {
+                for _ in 0..backslashes {
+                    quoted.push('\\');
+                }
+                backslashes = 0;
+                quoted.push(other);
+            }
+        }
+    }
+    // 收尾引号前的反斜杠同样要翻倍。
+    for _ in 0..backslashes * 2 {
+        quoted.push('\\');
+    }
+    quoted.push('"');
+    quoted
 }
 
 #[cfg(test)]

@@ -25,10 +25,14 @@ jobs:
         with:
           toolchain: "1.100.0"
 
-      - name: Checkout trit verification anchor (main)
+      - name: Checkout trit verification anchor (pinned commit)
         run: |
           set -euo pipefail
-          git clone --depth 1 --filter=blob:none https://github.com/bfxh/trit.git /tmp/trit
+          # 钉死上游提交：`--depth 1 main` 会浮动，锚点一换等于悄悄换了一套判据。
+          git init /tmp/trit
+          git -C /tmp/trit remote add origin https://github.com/bfxh/trit.git
+          git -C /tmp/trit fetch --depth 1 --filter=blob:none origin 65589a34077da04efc697791250bdb52924f1a40
+          git -C /tmp/trit checkout --detach FETCH_HEAD
 
       - name: Install Verus (pinned + SHA-256)
         run: python3 /tmp/trit/scripts/verify.py --install
@@ -43,5 +47,12 @@ jobs:
           export PATH="$HOME/tools/verus-x86-linux:$HOME/tools/z3-4.16.0-x64-glibc-2.39/bin:$HOME/.cargo/bin:$PATH"
           export RUSTUP_TOOLCHAIN=1.100.0-x86_64-unknown-linux-gnu
           cd /tmp/trit/verus
-          cargo-verus verify
+          cargo-verus verify 2>&1 | tee /tmp/verus-verify.log
+          # 报告取不到或 verified 为 0 一律判红：一条 spec 都没验过的绿不算绿。
+          verified=$(grep -oE '[0-9]+ verified' /tmp/verus-verify.log | tail -n 1 | grep -oE '^[0-9]+' || true)
+          if [ -z "${verified:-}" ] || [ "$verified" -eq 0 ]; then
+            echo "verus 报告里 verified 数取不到或为 0（${verified:-取不到}）：查不到不等于没问题"
+            exit 1
+          fi
+          echo "verus verified=$verified"
           cargo test

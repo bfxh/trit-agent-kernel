@@ -131,6 +131,7 @@ fn apply_reaches_a_real_echo_node() {
         schema: trit_host::SESSION_FLEET_SCHEMA,
         workers: 1,
         tasks: vec![trit_host::FleetTask {
+            path: String::new(),
             id: "task-1".into(),
             task: "do work".into(),
             deps: Vec::new(),
@@ -299,6 +300,7 @@ fn remote_usage_is_priced_into_the_outcome() {
         schema: trit_host::SESSION_FLEET_SCHEMA,
         workers: 1,
         tasks: vec![trit_host::FleetTask {
+            path: String::new(),
             id: "task-1".into(),
             task: "do work".into(),
             deps: Vec::new(),

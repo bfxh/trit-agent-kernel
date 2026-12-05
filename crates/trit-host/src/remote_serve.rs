@@ -54,7 +54,8 @@
 //!     区分“节点失联”与“节点健康但请求超预算”。
 //! 12. **健康探测只读**：`GET /health` 沿用同一 Bearer 鉴权，鉴权通过即回 200 空体；
 //!     不解析任务帧、不读写幂等缓存/账本、不执行任务，供 `remote-plan --probe`
-//!     在重新放行隔离节点前做一次轻量可达性检查。
+//!     在重新放行隔离节点前做一次轻量可达性检查。`GET /agents` 同样只读，返回
+//!     `RemoteAgentTree` 的 JSON 身份快照，供 `agent-run --verify` 核对派发结果。
 //! 13. **请求读取总时限**：请求行 + 头部 + 请求体共享 `request_read_timeout`
 //!     （默认 60s；`--request-read-timeout-ms`，0 关闭）。慢速滴流即使每次
 //!     socket 读取都没超时，也会在总截止点回 `408`，不进入派发/执行阶段。
@@ -64,9 +65,9 @@
 //!     与 Windows 设备名。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -76,11 +77,19 @@ use trit_orch::{
     SubagentResponse, decode_frame, encode_frame,
 };
 
+use crate::AgentId;
 use crate::auth::{AUTH_DIGEST_LEN, authorization_matches, bearer_digest};
 use crate::connection_limit::{ConnectionSlots, DEFAULT_MAX_CONNECTIONS};
 use crate::http_read::{
     DEFAULT_REQUEST_READ_TIMEOUT, DeadlineStream, HeaderReadError, IO_TIMEOUT, MAX_HEADER_BYTES,
     MAX_HEADER_LINE_BYTES, MAX_HEADERS, finish_early_rejection, is_timeout, read_http_line,
+};
+use crate::remote_agent_tree::{
+    AGENT_PAGE_PATH, AGENT_QUOTA_PATH, AGENTS_PATH, AgentJournalEntry, AgentJournalOp,
+    DEFAULT_AGENT_PAGE_LIMIT, MAX_AGENT_PAGE_LIMIT, MAX_REMOTE_AGENT_RECORDS, RemoteAgentPage,
+    RemoteAgentQuota, RemoteAgentRecord, RemoteAgentState, RemoteAgentTree, agent_journal_path,
+    append_agent_journal, load_remote_agent_tree, repair_agent_journal, save_remote_agent_tree,
+    truncate_agent_journal,
 };
 use crate::remote_ledger::{self, Claim};
 use crate::remote_subagent::{
@@ -518,6 +527,19 @@ pub struct RemoteServerConfig {
     /// `Exec` 模式下按任务隔离的 workspace 根：请求的任务 ID 作为子目录，
     /// args 里的 `{workspace}` 会在执行前替换成该目录。
     pub exec_workspace_root: Option<PathBuf>,
+    /// 单工作区模式（`--workspace` 而不是 `--workspace-root`）供 artifact 端点读取的根；
+    /// 该模式没有 per-agent 目录，manifest 会返回整个工作区。
+    pub artifact_workspace: Option<PathBuf>,
+    /// 同时在运行的 agent 上限；和 `MachineDirectory` 的 `max_agents` 对齐。
+    /// 超过后带身份的新帧直接 400，已登记的终态节点不再占用配额。
+    pub max_agents: usize,
+    /// 可选的 agent 身份快照文件；配置后每次登记/终态都原子落盘，重启时恢复。
+    /// 单个服务进程独占写；上次进程遗留的 `running` 会在加载时降为 `aborted`。
+    pub agent_state_path: Option<PathBuf>,
+    /// 终态记录保留上限；`None` 表示只受记录总数上限约束。
+    /// 超出后按 `finished_seq`（完成时间）从早到晚淘汰，仍被引用的父记录跳过；
+    /// 仅影响审计历史，不释放活跃配额。
+    pub terminal_retention: Option<usize>,
     /// 同时在处理的连接上限；超限直接回 503，不再 spawn 线程。
     pub max_connections: usize,
     /// 本地幂等缓存的逻辑字节上限（key + 响应帧）；超限按写入顺序 FIFO 淘汰。
@@ -545,6 +567,10 @@ impl RemoteServerConfig {
             ledger_renew_interval: DEFAULT_LEDGER_RENEW_INTERVAL,
             exec: None,
             exec_workspace_root: None,
+            artifact_workspace: None,
+            max_agents: MAX_REMOTE_AGENT_RECORDS,
+            agent_state_path: None,
+            terminal_retention: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_cache_bytes: DEFAULT_MAX_CACHE_BYTES,
             cache_ttl: Some(DEFAULT_CACHE_TTL),
@@ -584,8 +610,32 @@ impl RemoteServerConfig {
         self
     }
 
+    /// 单工作区模式：artifact 端点直接列这个目录，不做 per-agent 隔离。
+    pub fn with_artifact_workspace(mut self, path: impl Into<PathBuf>) -> Self {
+        self.artifact_workspace = Some(path.into());
+        self
+    }
+
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
         self.max_connections = max_connections.max(1);
+        self
+    }
+
+    /// 设置同时运行的 agent 上限；不能超过记录总数上限。
+    pub fn with_max_agents(mut self, max_agents: usize) -> Self {
+        self.max_agents = max_agents.clamp(1, MAX_REMOTE_AGENT_RECORDS);
+        self
+    }
+
+    /// 设置 agent 身份快照文件；绑定服务时恢复，之后每次登记/终态原子写回。
+    pub fn with_agent_state(mut self, path: impl Into<PathBuf>) -> Self {
+        self.agent_state_path = Some(path.into());
+        self
+    }
+
+    /// 限制保留多少条终态记录；`0` 表示终态立即淘汰。
+    pub fn with_terminal_retention(mut self, limit: usize) -> Self {
+        self.terminal_retention = Some(limit.min(MAX_REMOTE_AGENT_RECORDS));
         self
     }
 
@@ -628,6 +678,7 @@ pub struct RemoteServer {
     cancels: Arc<ActiveCancels>,
     gates: Arc<KeyGates>,
     executions: Arc<AtomicU64>,
+    agents: Arc<AgentStore>,
     slots: Arc<ConnectionSlots>,
 }
 
@@ -709,6 +760,14 @@ impl RemoteServer {
             ));
         }
         let auth = config.token.as_deref().map(bearer_digest);
+        let max_agents = config.max_agents;
+        let terminal_retention = config.terminal_retention;
+        let agent_state_path = config.agent_state_path.clone();
+        let agents = Arc::new(AgentStore::new(
+            max_agents,
+            terminal_retention,
+            agent_state_path,
+        )?);
         let listener = TcpListener::bind(bind_addrs.as_slice())?;
         let slots = ConnectionSlots::new(config.max_connections);
         Ok(Self {
@@ -719,6 +778,7 @@ impl RemoteServer {
             cancels: Arc::default(),
             gates: Arc::default(),
             executions: Arc::default(),
+            agents,
             slots,
         })
     }
@@ -731,6 +791,64 @@ impl RemoteServer {
     /// 未命中缓存、真正进入执行阶段的请求数；用于观测与并发语义测试。
     pub fn executed_requests(&self) -> u64 {
         self.executions.load(Ordering::SeqCst)
+    }
+
+    /// 当前远端注册的 agent 身份快照；按 agent_id 升序。
+    pub fn agent_snapshot(&self) -> Vec<RemoteAgentRecord> {
+        self.agents.snapshot().unwrap_or_default()
+    }
+
+    /// 当前远端 agent 表的一页身份快照。
+    pub fn agent_page(
+        &self,
+        offset: usize,
+        limit: usize,
+        state: Option<RemoteAgentState>,
+    ) -> RemoteAgentPage {
+        self.agents
+            .page(offset, limit, state, None)
+            .unwrap_or(RemoteAgentPage {
+                total: 0,
+                offset,
+                limit,
+                after: None,
+                next_after: None,
+                has_more: false,
+                records: Vec::new(),
+            })
+    }
+
+    /// 游标分页的一页身份快照；`after` 为上一页最后一条 `agent_id`。
+    pub fn agent_page_after(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+        state: Option<RemoteAgentState>,
+    ) -> RemoteAgentPage {
+        self.agents
+            .page(0, limit, state, after)
+            .unwrap_or(RemoteAgentPage {
+                total: 0,
+                offset: 0,
+                limit,
+                after: after.map(str::to_owned),
+                next_after: None,
+                has_more: false,
+                records: Vec::new(),
+            })
+    }
+
+    /// 当前远端 agent 表的记录数与活跃配额。
+    pub fn agent_quota(&self) -> RemoteAgentQuota {
+        self.agents.quota().unwrap_or(RemoteAgentQuota {
+            records: 0,
+            max_records: 0,
+            active: 0,
+            max_active: 0,
+            terminal: 0,
+            terminal_limit: None,
+            terminal_over_limit: 0,
+        })
     }
 
     /// 服务一个连接后返回；测试与单次演示用。
@@ -747,6 +865,7 @@ impl RemoteServer {
             &self.cancels,
             &self.gates,
             &self.executions,
+            &self.agents,
         )
     }
 
@@ -765,6 +884,7 @@ impl RemoteServer {
             let cancels = Arc::clone(&self.cancels);
             let gates = Arc::clone(&self.gates);
             let executions = Arc::clone(&self.executions);
+            let agents = Arc::clone(&self.agents);
             workers.push(std::thread::spawn(move || {
                 let _slot = slot;
                 let _task = crate::background::register("remote-serve-conn");
@@ -776,6 +896,7 @@ impl RemoteServer {
                     &cancels,
                     &gates,
                     &executions,
+                    &agents,
                 );
             }));
         }
@@ -805,6 +926,7 @@ impl RemoteServer {
             let cancels = Arc::clone(&self.cancels);
             let gates = Arc::clone(&self.gates);
             let executions = Arc::clone(&self.executions);
+            let agents = Arc::clone(&self.agents);
             std::thread::spawn(move || {
                 let _slot = slot;
                 let _task = crate::background::register("remote-serve-conn");
@@ -816,13 +938,865 @@ impl RemoteServer {
                     &cancels,
                     &gates,
                     &executions,
+                    &agents,
                 );
             });
         }
     }
 }
 
+/// agent 身份表的持久化写入失败与树规则错误的区分：前者回 500，后者回 400。
+#[derive(Debug)]
+enum AgentStoreError {
+    Tree,
+    Io(std::io::Error),
+}
+
+/// 追加日志积累到该条数或字节数后，把内存树写成新快照并清空日志。
+#[cfg(not(test))]
+const JOURNAL_COMPACT_EVENTS: usize = 4096;
+#[cfg(test)]
+const JOURNAL_COMPACT_EVENTS: usize = 4;
+const JOURNAL_COMPACT_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct AgentJournalState {
+    next_seq: u64,
+    events: usize,
+    bytes: u64,
+}
+
+impl Default for AgentJournalState {
+    fn default() -> Self {
+        Self {
+            next_seq: 1,
+            events: 0,
+            bytes: 0,
+        }
+    }
+}
+
+/// 同一状态文件只允许一个进程写入。锁文件放在快照旁边（`<state>.lock`），
+/// 用 `File::try_lock` 做跨进程独占；锁文件本身不删除，避免“删除锁再重建”的竞态。
+fn lock_agent_state(path: &Path) -> std::io::Result<std::fs::File> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("agents.json");
+    let lock_path = path.with_file_name(format!("{file_name}.lock"));
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    lock_agent_state_file(&file).map_err(|error| {
+        std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            format!("agent 状态 {} 已被另一进程锁定：{error}", path.display()),
+        )
+    })?;
+    Ok(file)
+}
+
+/// 对已打开的锁文件取独占锁；锁随 `File` 关闭自动释放。
+#[cfg(unix)]
+fn lock_agent_state_file(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    // SAFETY: `fd` 由 `file` 持有，`file` 的生命周期长于本次调用。
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "flock：另一进程已持有状态锁",
+        ));
+    }
+    Err(error)
+}
+
+#[cfg(windows)]
+fn lock_agent_state_file(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    // SAFETY: 全零的 OVERLAPPED 是 LockFileEx 文档规定的初始值。
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    let handle = file.as_raw_handle() as HANDLE;
+    // SAFETY: handle 在 `file` 的生命周期内有效；overlapped 由栈持有。
+    let ok = unsafe {
+        LockFileEx(
+            handle,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    // ERROR_LOCK_VIOLATION (33)：另一个句柄已持有该区间。
+    if error.raw_os_error() == Some(33) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "LockFileEx：另一进程已持有状态锁",
+        ));
+    }
+    Err(error)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn lock_agent_state_file(_file: &std::fs::File) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "当前平台未实现 agent 状态加锁",
+    ))
+}
+
+/// 共享身份树 + 可选快照/追加日志。所有变更都在树锁内完成，
+/// 保证日志顺序与内存状态一致。
+#[derive(Debug)]
+struct AgentStore {
+    tree: Mutex<RemoteAgentTree>,
+    state_path: Option<PathBuf>,
+    journal: Mutex<AgentJournalState>,
+    /// 状态文件的独占锁；只用于 RAII，进程退出/Drop 时释放。
+    _state_lock: Option<std::fs::File>,
+}
+
+impl AgentStore {
+    fn new(
+        max_active: usize,
+        terminal_limit: Option<usize>,
+        state_path: Option<PathBuf>,
+    ) -> std::io::Result<Self> {
+        let state_lock = state_path.as_deref().map(lock_agent_state).transpose()?;
+        let (tree, journal) = match state_path.as_deref() {
+            Some(path) => {
+                let loaded = load_remote_agent_tree(
+                    path,
+                    MAX_REMOTE_AGENT_RECORDS,
+                    max_active,
+                    terminal_limit,
+                )?;
+                repair_agent_journal(path)?;
+                let journal_bytes = std::fs::metadata(agent_journal_path(path))
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0);
+                let mut journal = AgentJournalState {
+                    next_seq: loaded.next_seq,
+                    events: loaded.journal_events,
+                    bytes: journal_bytes,
+                };
+                // 没有快照但已有日志，说明上次进程在首次登记前退出；先把日志
+                // 收拢成快照再清空。日志过大时也在启动阶段压缩一次。
+                if !path.exists() || journal.bytes >= JOURNAL_COMPACT_BYTES {
+                    save_remote_agent_tree(path, &loaded.tree, journal.next_seq.saturating_sub(1))?;
+                    truncate_agent_journal(path)?;
+                    journal.events = 0;
+                    journal.bytes = 0;
+                }
+                (loaded.tree, journal)
+            }
+            None => (
+                RemoteAgentTree::new(MAX_REMOTE_AGENT_RECORDS)
+                    .with_active_limit(max_active)
+                    .with_terminal_limit(terminal_limit),
+                AgentJournalState::default(),
+            ),
+        };
+        Ok(Self {
+            tree: Mutex::new(tree),
+            state_path,
+            journal: Mutex::new(journal),
+            _state_lock: state_lock,
+        })
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, RemoteAgentTree>, AgentStoreError> {
+        self.tree
+            .lock()
+            .map_err(|_| AgentStoreError::Io(std::io::Error::other("agent 树锁已毒化")))
+    }
+
+    fn lock_journal(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, AgentJournalState>, AgentStoreError> {
+        self.journal
+            .lock()
+            .map_err(|_| AgentStoreError::Io(std::io::Error::other("agent 日志锁已毒化")))
+    }
+
+    fn maybe_compact(&self, tree: &RemoteAgentTree, journal: &mut AgentJournalState) {
+        let Some(path) = self.state_path.as_deref() else {
+            return;
+        };
+        if journal.events < JOURNAL_COMPACT_EVENTS && journal.bytes < JOURNAL_COMPACT_BYTES {
+            return;
+        }
+        let checkpoint = journal.next_seq.saturating_sub(1);
+        if let Err(error) = save_remote_agent_tree(path, tree, checkpoint) {
+            eprintln!("压缩 agent 状态 {}：{error}", path.display());
+            return;
+        }
+        match truncate_agent_journal(path) {
+            Ok(()) => {
+                journal.events = 0;
+                journal.bytes = 0;
+            }
+            Err(error) => eprintln!("压缩后截断 agent 日志：{error}"),
+        }
+    }
+
+    fn register(
+        &self,
+        identity: &trit_orch::SubagentIdentity,
+        task: &str,
+    ) -> Result<(), AgentStoreError> {
+        let mut tree = self.lock()?;
+        let existed = tree.record(&identity.agent_id).is_some();
+        tree.register(identity, task)
+            .map_err(|_| AgentStoreError::Tree)?;
+        if existed {
+            return Ok(());
+        }
+        let Some(path) = self.state_path.as_deref() else {
+            return Ok(());
+        };
+        let mut journal = self.lock_journal()?;
+        let record = tree.record(&identity.agent_id).cloned().ok_or_else(|| {
+            AgentStoreError::Io(std::io::Error::other("已登记的 agent 在内存树中缺失"))
+        })?;
+        let entry = AgentJournalEntry {
+            seq: journal.next_seq,
+            op: AgentJournalOp::Register { record },
+        };
+        match append_agent_journal(path, &entry) {
+            Ok(bytes) => {
+                journal.next_seq += 1;
+                journal.events += 1;
+                journal.bytes = bytes;
+            }
+            Err(error) => {
+                // 日志没写成，撤销新身份并释放它占的活跃配额。
+                tree.remove(&identity.agent_id);
+                return Err(AgentStoreError::Io(error));
+            }
+        }
+        self.maybe_compact(&tree, &mut journal);
+        Ok(())
+    }
+
+    fn finish(&self, agent_id: &str, state: RemoteAgentState) -> Result<(), AgentStoreError> {
+        let mut tree = self.lock()?;
+        let outcome = tree.finish(agent_id, state);
+        if !outcome.changed {
+            return Ok(());
+        }
+        let Some(path) = self.state_path.as_deref() else {
+            return Ok(());
+        };
+        let mut journal = self.lock_journal()?;
+        let entry = AgentJournalEntry {
+            seq: journal.next_seq,
+            op: AgentJournalOp::Finish {
+                agent_id: agent_id.to_owned(),
+                state,
+                finished_seq: outcome.finished_seq,
+                evicted: outcome.evicted,
+            },
+        };
+        let bytes = append_agent_journal(path, &entry).map_err(AgentStoreError::Io)?;
+        journal.next_seq += 1;
+        journal.events += 1;
+        journal.bytes = bytes;
+        self.maybe_compact(&tree, &mut journal);
+        Ok(())
+    }
+
+    fn snapshot(&self) -> Result<Vec<RemoteAgentRecord>, AgentStoreError> {
+        Ok(self.lock()?.snapshot())
+    }
+
+    fn page(
+        &self,
+        offset: usize,
+        limit: usize,
+        state: Option<RemoteAgentState>,
+        after: Option<&str>,
+    ) -> Result<RemoteAgentPage, AgentStoreError> {
+        let mut tree = self.lock()?;
+        Ok(match after {
+            Some(after) => tree.page_after(Some(after), limit, state),
+            None => tree.page(offset, limit, state),
+        })
+    }
+
+    fn quota(&self) -> Result<RemoteAgentQuota, AgentStoreError> {
+        Ok(self.lock()?.quota())
+    }
+
+    fn record(&self, agent_id: &str) -> Result<Option<RemoteAgentRecord>, AgentStoreError> {
+        Ok(self.lock()?.record(agent_id).cloned())
+    }
+}
+
+/// 把一个已登记身份绑定到请求生命周期：正常结束显式落终态，提前返回/panic
+/// 由 Drop 落 `Aborted`，避免活跃配额永远不释放。
+struct AgentLease<'a> {
+    agents: &'a AgentStore,
+    agent_id: String,
+    finished: bool,
+}
+
+impl<'a> AgentLease<'a> {
+    fn new(agents: &'a AgentStore, agent_id: &str) -> Self {
+        Self {
+            agents,
+            agent_id: agent_id.to_owned(),
+            finished: false,
+        }
+    }
+
+    fn finish(&mut self, state: RemoteAgentState) {
+        if let Err(AgentStoreError::Io(error)) = self.agents.finish(&self.agent_id, state) {
+            eprintln!("远端 agent 状态写入失败：{error}");
+        }
+        self.finished = true;
+    }
+}
+
+impl Drop for AgentLease<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finish(RemoteAgentState::Aborted);
+        }
+    }
+}
+
+struct AgentPageQuery {
+    offset: usize,
+    limit: usize,
+    state: Option<RemoteAgentState>,
+    after: Option<String>,
+}
+
+fn parse_agent_page_query(query: &str) -> Result<AgentPageQuery, &'static str> {
+    let mut offset = 0usize;
+    let mut limit = DEFAULT_AGENT_PAGE_LIMIT;
+    let mut state = None;
+    let mut after = None;
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let Some((name, value)) = pair.split_once('=') else {
+            return Err("agent 分页查询要求 key=value");
+        };
+        match name {
+            "offset" => {
+                offset = value.parse().map_err(|_| "agent 分页 offset 无效")?;
+            }
+            "limit" => {
+                let parsed: usize = value.parse().map_err(|_| "agent 分页 limit 无效")?;
+                if !(1..=MAX_AGENT_PAGE_LIMIT).contains(&parsed) {
+                    return Err("agent 分页 limit 必须在 1..=1000 之间");
+                }
+                limit = parsed;
+            }
+            "state" => {
+                state = Some(match value {
+                    "running" => RemoteAgentState::Running,
+                    "completed" => RemoteAgentState::Completed,
+                    "failed" => RemoteAgentState::Failed,
+                    "aborted" => RemoteAgentState::Aborted,
+                    "deferred" => RemoteAgentState::Deferred,
+                    _ => return Err("未知的 agent 分页 state"),
+                });
+            }
+            "after" => {
+                if AgentId::parse_hex(value).is_err() {
+                    return Err("agent 分页 cursor 无效");
+                }
+                after = Some(value.to_owned());
+            }
+            _ => return Err("未知的 agent 分页查询参数"),
+        }
+    }
+    if after.is_some() && offset != 0 {
+        return Err("agent 分页的 offset 与 after 不能同时出现");
+    }
+    Ok(AgentPageQuery {
+        offset,
+        limit,
+        state,
+        after,
+    })
+}
+
+fn agent_state_for(status: &DelegationStatus) -> RemoteAgentState {
+    match status {
+        DelegationStatus::Completed => RemoteAgentState::Completed,
+        DelegationStatus::Failed { .. } => RemoteAgentState::Failed,
+        DelegationStatus::Aborted => RemoteAgentState::Aborted,
+        DelegationStatus::Deferred => RemoteAgentState::Deferred,
+    }
+}
+
+/// 单次 manifest 最多列出的文件数；防止一个巨大工作区把响应撑爆。
+const MAX_ARTIFACT_FILES: usize = 4096;
+/// 单文件下载上限；超过直接 413，不把大文件读进内存。
+const MAX_ARTIFACT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// manifest 递归深度上限；超出后不再下钻，避免异常目录结构。
+const MAX_ARTIFACT_DEPTH: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentArtifactKind {
+    Workspace,
+    File,
+    Stderr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct AgentWorkspaceFile {
+    path: String,
+    size: u64,
+    modified_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct AgentWorkspaceManifest {
+    agent_id: String,
+    files: Vec<AgentWorkspaceFile>,
+    total_bytes: u64,
+    truncated: bool,
+    /// true 表示单工作区模式，返回的是整个 workspace 而不是 agent 私有目录。
+    shared: bool,
+}
+
+/// 解析 `/agents/<16hex>/workspace`、`/agents/<16hex>/file` 与
+/// `/agents/<16hex>/stderr`。
+fn parse_agent_artifact_path(path: &str) -> Option<(String, AgentArtifactKind)> {
+    let rest = path.strip_prefix("/agents/")?;
+    let (agent_id, tail) = rest.split_once('/')?;
+    if agent_id.len() != 16 || !agent_id.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return None;
+    }
+    let kind = match tail {
+        "workspace" => AgentArtifactKind::Workspace,
+        "file" => AgentArtifactKind::File,
+        "stderr" => AgentArtifactKind::Stderr,
+        _ => return None,
+    };
+    Some((agent_id.to_string(), kind))
+}
+
+fn handle_agent_artifact(
+    stream: &mut TcpStream,
+    config: &RemoteServerConfig,
+    agents: &AgentStore,
+    agent_id: &str,
+    kind: AgentArtifactKind,
+    query: &str,
+    range: Option<&str>,
+) -> std::io::Result<()> {
+    let record = match agents.record(agent_id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return respond(stream, 404, "Not Found", "找不到 agent".as_bytes()),
+        Err(_) => return respond(stream, 500, "Internal Server Error", b""),
+    };
+    let Some(workspace) = agent_workspace(config, &record) else {
+        return respond(stream, 404, "Not Found", "未配置 workspace".as_bytes());
+    };
+    match kind {
+        AgentArtifactKind::Workspace => {
+            let manifest = match collect_workspace_manifest(
+                &workspace,
+                &record.agent_id,
+                config.exec_workspace_root.is_none(),
+            ) {
+                Ok(manifest) => manifest,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return respond(stream, 404, "Not Found", "找不到 workspace".as_bytes());
+                }
+                Err(_) => return respond(stream, 500, "Internal Server Error", b""),
+            };
+            let body = match serde_json::to_vec(&manifest) {
+                Ok(body) => body,
+                Err(_) => return respond(stream, 500, "Internal Server Error", b""),
+            };
+            respond_json(stream, 200, "OK", &body)
+        }
+        AgentArtifactKind::File => {
+            let relative = match parse_artifact_file_query(query) {
+                Ok(relative) => relative,
+                Err(message) => {
+                    return respond(stream, 400, "Bad Request", message.as_bytes());
+                }
+            };
+            let relative = match safe_artifact_relative(&relative) {
+                Some(relative) => relative,
+                None => {
+                    return respond(
+                        stream,
+                        400,
+                        "Bad Request",
+                        "不安全的 artifact 路径".as_bytes(),
+                    );
+                }
+            };
+            let root = match workspace.canonicalize() {
+                Ok(root) => root,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return respond(stream, 404, "Not Found", "找不到 workspace".as_bytes());
+                }
+                Err(_) => return respond(stream, 500, "Internal Server Error", b""),
+            };
+            let target = match workspace.join(&relative).canonicalize() {
+                Ok(target) => target,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return respond(stream, 404, "Not Found", "找不到 artifact".as_bytes());
+                }
+                Err(_) => return respond(stream, 500, "Internal Server Error", b""),
+            };
+            if !target.starts_with(&root) {
+                return respond(
+                    stream,
+                    403,
+                    "Forbidden",
+                    "artifact 逃出 workspace".as_bytes(),
+                );
+            }
+            let metadata = match std::fs::metadata(&target) {
+                Ok(metadata) => metadata,
+                Err(_) => return respond(stream, 404, "Not Found", "找不到 artifact".as_bytes()),
+            };
+            if !metadata.is_file() {
+                return respond(stream, 400, "Bad Request", "artifact 不是文件".as_bytes());
+            }
+            if metadata.len() > MAX_ARTIFACT_FILE_BYTES {
+                return respond(stream, 413, "Payload Too Large", "artifact 过大".as_bytes());
+            }
+            let total = metadata.len();
+            let range = match range {
+                Some(value) => match parse_artifact_range(value, total) {
+                    Ok(range) => range,
+                    Err(()) => return respond(stream, 400, "Bad Request", b"invalid Range"),
+                },
+                None => ArtifactRange::Full,
+            };
+            match range {
+                ArtifactRange::Full => {
+                    let end = total.saturating_sub(1);
+                    respond_file_slice(stream, 200, &target, 0, end, total, false)
+                }
+                ArtifactRange::Partial { start, end } => {
+                    respond_file_slice(stream, 206, &target, start, end, total, true)
+                }
+                ArtifactRange::Unsatisfiable => respond_range_unsatisfiable(stream, total),
+            }
+        }
+        AgentArtifactKind::Stderr => {
+            // 服务端自己知道当前是 per-agent 工作区还是单 `--workspace` 模式，
+            // 主计算机不需要猜日志落在哪个相对路径。
+            let sidecar = if config.exec_workspace_root.is_some() {
+                workspace.join("stderr.log")
+            } else {
+                workspace
+                    .join(".agent-stderr")
+                    .join(format!("{}.log", record.agent_id))
+            };
+            let metadata = match std::fs::symlink_metadata(&sidecar) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return respond(stream, 404, "Not Found", "找不到 stderr".as_bytes());
+                }
+                Err(_) => return respond(stream, 500, "Internal Server Error", b""),
+            };
+            if metadata.file_type().is_symlink() {
+                return respond(stream, 403, "Forbidden", "stderr 是符号链接".as_bytes());
+            }
+            if !metadata.is_file() {
+                return respond(stream, 400, "Bad Request", "stderr 不是文件".as_bytes());
+            }
+            if metadata.len() > MAX_ARTIFACT_FILE_BYTES {
+                return respond(stream, 413, "Payload Too Large", "stderr 过大".as_bytes());
+            }
+            // 单工作区模式的 `.agent-stderr` 也可能是指向工作区外的符号链接；
+            // 规范化后必须仍在 workspace 内，和 file 端点同一套边界。
+            let root = match workspace.canonicalize() {
+                Ok(root) => root,
+                Err(_) => return respond(stream, 500, "Internal Server Error", b""),
+            };
+            let target = match sidecar.canonicalize() {
+                Ok(target) => target,
+                Err(_) => return respond(stream, 404, "Not Found", "找不到 stderr".as_bytes()),
+            };
+            if !target.starts_with(&root) {
+                return respond(stream, 403, "Forbidden", "stderr 逃出 workspace".as_bytes());
+            }
+            let body = match std::fs::read(&target) {
+                Ok(body) => body,
+                Err(_) => return respond(stream, 500, "Internal Server Error", b""),
+            };
+            respond_bytes(stream, 200, "OK", "text/plain; charset=utf-8", &body)
+        }
+    }
+}
+
+/// 根据存档中的 task 和 agent_id 重建工作区目录；没有配置 workspace 根时返回 None。
+fn agent_workspace(config: &RemoteServerConfig, record: &RemoteAgentRecord) -> Option<PathBuf> {
+    if let Some(root) = config.exec_workspace_root.as_deref() {
+        let agent = safe_scope_component(&record.agent_id).ok()?;
+        let task = safe_task_component(&record.task).ok()?;
+        let mut path = root.to_path_buf();
+        path.push(agent);
+        path.push(task);
+        return Some(path);
+    }
+    config.artifact_workspace.clone()
+}
+
+fn collect_workspace_manifest(
+    workspace: &Path,
+    agent_id: &str,
+    shared: bool,
+) -> std::io::Result<AgentWorkspaceManifest> {
+    let mut files = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut truncated = false;
+    collect_workspace_dir(
+        workspace,
+        workspace,
+        0,
+        &mut files,
+        &mut total_bytes,
+        &mut truncated,
+    )?;
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(AgentWorkspaceManifest {
+        agent_id: agent_id.to_string(),
+        files,
+        total_bytes,
+        truncated,
+        shared,
+    })
+}
+
+fn collect_workspace_dir(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    files: &mut Vec<AgentWorkspaceFile>,
+    total_bytes: &mut u64,
+    truncated: &mut bool,
+) -> std::io::Result<()> {
+    if depth > MAX_ARTIFACT_DEPTH || files.len() >= MAX_ARTIFACT_FILES {
+        *truncated = true;
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            collect_workspace_dir(root, &path, depth + 1, files, total_bytes, truncated)?;
+            if *truncated {
+                return Ok(());
+            }
+            continue;
+        }
+        if !metadata.is_file() {
+            continue;
+        }
+        if files.len() >= MAX_ARTIFACT_FILES {
+            *truncated = true;
+            return Ok(());
+        }
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "path escape"))?;
+        let relative = relative
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(value) => Some(value.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        if relative.is_empty() {
+            continue;
+        }
+        let modified_unix_ms = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        *total_bytes = total_bytes.saturating_add(metadata.len());
+        files.push(AgentWorkspaceFile {
+            path: relative,
+            size: metadata.len(),
+            modified_unix_ms,
+        });
+    }
+    Ok(())
+}
+
+fn parse_artifact_file_query(query: &str) -> Result<String, String> {
+    let mut path = None;
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key != "path" {
+            return Err("只接受 path= 参数".into());
+        }
+        let decoded = percent_decode(value).ok_or_else(|| "百分号编码无效".to_string())?;
+        if path.replace(decoded).is_some() {
+            return Err("path= 只能出现一次".into());
+        }
+    }
+    path.ok_or_else(|| "missing path=".into())
+}
+
+fn percent_decode(value: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(value.len());
+    let mut chars = value.bytes();
+    while let Some(byte) = chars.next() {
+        match byte {
+            b'%' => {
+                let first = chars.next()?;
+                let second = chars.next()?;
+                let high = (first as char).to_digit(16)? as u8;
+                let low = (second as char).to_digit(16)? as u8;
+                bytes.push((high << 4) | low);
+            }
+            b'+' => bytes.push(b' '),
+            _ => bytes.push(byte),
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn safe_artifact_relative(value: &str) -> Option<PathBuf> {
+    if value.is_empty() || value.contains('\0') || value.contains('\\') {
+        return None;
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(value) => clean.push(value),
+            _ => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArtifactRange {
+    Full,
+    Partial { start: u64, end: u64 },
+    Unsatisfiable,
+}
+
+/// 只接受单段 `Range: bytes=...`，用于文件端点断点续传。
+///
+/// `bytes=<start>-`、`bytes=<start>-<end>`、`bytes=-<suffix>` 都支持；
+/// 多段、缺单位或非数字按 400 处理，越界按 416 处理。
+fn parse_artifact_range(value: &str, total: u64) -> Result<ArtifactRange, ()> {
+    let spec = value.strip_prefix("bytes=").ok_or(())?;
+    if spec.contains(',') {
+        return Err(());
+    }
+    let (start, end) = spec.split_once('-').ok_or(())?;
+    let start = start.trim();
+    let end = end.trim();
+    if start.is_empty() {
+        let suffix: u64 = end.parse().map_err(|_| ())?;
+        if suffix == 0 || total == 0 {
+            return Ok(ArtifactRange::Unsatisfiable);
+        }
+        let start = total.saturating_sub(suffix);
+        return Ok(ArtifactRange::Partial {
+            start,
+            end: total - 1,
+        });
+    }
+    let start: u64 = start.parse().map_err(|_| ())?;
+    if start >= total {
+        return Ok(ArtifactRange::Unsatisfiable);
+    }
+    let end = if end.is_empty() {
+        total - 1
+    } else {
+        end.parse::<u64>().map_err(|_| ())?.min(total - 1)
+    };
+    if end < start {
+        return Ok(ArtifactRange::Unsatisfiable);
+    }
+    Ok(ArtifactRange::Partial { start, end })
+}
+
+fn respond_file_slice(
+    stream: &mut TcpStream,
+    code: u16,
+    path: &Path,
+    start: u64,
+    end: u64,
+    total: u64,
+    partial: bool,
+) -> std::io::Result<()> {
+    let reason = if partial { "Partial Content" } else { "OK" };
+    let length = if total == 0 {
+        0
+    } else {
+        end.saturating_sub(start).saturating_add(1)
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/octet-stream\r\n\
+         Content-Length: {length}\r\nAccept-Ranges: bytes\r\n"
+    )?;
+    if partial {
+        write!(stream, "Content-Range: bytes {start}-{end}/{total}\r\n")?;
+    }
+    write!(stream, "Connection: close\r\n\r\n")?;
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(start))?;
+    std::io::copy(&mut file.take(length), stream)?;
+    stream.flush()
+}
+
+fn respond_range_unsatisfiable(stream: &mut TcpStream, total: u64) -> std::io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Type: application/octet-stream\r\n\
+         Content-Length: 0\r\nAccept-Ranges: bytes\r\n\
+         Content-Range: bytes */{total}\r\nConnection: close\r\n\r\n"
+    )?;
+    stream.flush()
+}
+
 /// 处理一个连接：解析请求头 → 鉴权 → 读一帧 → 幂等查缓存/执行 → 回一帧 → 关闭。
+#[allow(clippy::too_many_arguments)]
 fn handle(
     mut stream: TcpStream,
     config: &RemoteServerConfig,
@@ -831,6 +1805,7 @@ fn handle(
     cancels: &ActiveCancels,
     gates: &KeyGates,
     executions: &AtomicU64,
+    agents: &AgentStore,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -857,12 +1832,19 @@ fn handle(
     let mut header_bytes = request_line.len();
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
-    if method.is_empty() || path.is_empty() {
+    let target = parts.next().unwrap_or("");
+    if method.is_empty() || target.is_empty() {
         return respond(&mut stream, 400, "Bad Request", b"");
     }
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let is_health = method == "GET" && path == HEALTH_PATH;
-    if method != "POST" && !is_health {
+    let is_agents = method == "GET" && path == AGENTS_PATH;
+    let is_quota = method == "GET" && path == AGENT_QUOTA_PATH;
+    let is_page = method == "GET" && path == AGENT_PAGE_PATH;
+    let artifact = (method == "GET")
+        .then(|| parse_agent_artifact_path(path))
+        .flatten();
+    if method != "POST" && !is_health && !is_agents && !is_quota && !is_page && artifact.is_none() {
         return respond(&mut stream, 405, "Method Not Allowed", b"");
     }
 
@@ -870,6 +1852,7 @@ fn handle(
     let mut authorization: Option<String> = None;
     let mut idempotency: Option<String> = None;
     let mut origin: Option<String> = None;
+    let mut range: Option<String> = None;
     let mut header_count = 0;
     loop {
         let line = match read_http_line(&mut reader, MAX_HEADER_LINE_BYTES) {
@@ -909,6 +1892,7 @@ fn handle(
             "authorization" => authorization = Some(value.to_string()),
             "x-trit-idempotency" => idempotency = Some(value.to_string()),
             "origin" => origin = Some(value.to_string()),
+            "range" => range = Some(value.to_string()),
             _ => {}
         }
     }
@@ -933,6 +1917,68 @@ fn handle(
     if is_health {
         // 只报存活与鉴权通过；不派发任务、不读取/登记幂等状态。
         return respond(&mut stream, 200, "OK", b"");
+    }
+
+    if is_agents {
+        // 只读身份快照；不读任务帧、不执行、不登记幂等状态。
+        let snapshot = match agents.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
+        };
+        let body = match serde_json::to_vec(&snapshot) {
+            Ok(body) => body,
+            Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
+        };
+        return respond_json(&mut stream, 200, "OK", &body);
+    }
+
+    if is_quota {
+        // 只读配额；派发前校验实际 max_agents，不读任务帧。
+        let quota = match agents.quota() {
+            Ok(quota) => quota,
+            Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
+        };
+        let body = match serde_json::to_vec(&quota) {
+            Ok(body) => body,
+            Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
+        };
+        return respond_json(&mut stream, 200, "OK", &body);
+    }
+
+    if is_page {
+        // 分页/过滤只影响传输量，不读任务帧，也不改变身份表。
+        let page_query = match parse_agent_page_query(query) {
+            Ok(page) => page,
+            Err(message) => {
+                return respond(&mut stream, 400, "Bad Request", message.as_bytes());
+            }
+        };
+        let page = match agents.page(
+            page_query.offset,
+            page_query.limit,
+            page_query.state,
+            page_query.after.as_deref(),
+        ) {
+            Ok(page) => page,
+            Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
+        };
+        let body = match serde_json::to_vec(&page) {
+            Ok(body) => body,
+            Err(_) => return respond(&mut stream, 500, "Internal Server Error", b""),
+        };
+        return respond_json(&mut stream, 200, "OK", &body);
+    }
+
+    if let Some((agent_id, kind)) = artifact {
+        return handle_agent_artifact(
+            &mut stream,
+            config,
+            agents,
+            &agent_id,
+            kind,
+            query,
+            range.as_deref(),
+        );
     }
 
     let Some(length) = content_length else {
@@ -969,6 +2015,12 @@ fn handle(
         Ok(Some(request)) => request,
         Ok(None) | Err(_) => return respond(&mut stream, 400, "Bad Request", b""),
     };
+    // 可选身份字段：带了就必须是合法格式；旧节点不带时不影响兼容。
+    if let Some(identity) = request.identity.as_ref()
+        && identity.validate().is_err()
+    {
+        return respond(&mut stream, 400, "Bad Request", b"");
+    }
 
     // 幂等键必须与帧里的 task@epoch 一致；可选 `<scope>|` 前缀用于隔离不同计划。
     let frame_key = format!("{}@{}", request.task, request.epoch);
@@ -980,6 +2032,22 @@ fn handle(
         },
     };
     let dedupe = idempotency.is_some();
+    // 幂等键核对通过后才登记身份：坏键不会在树里留下幽灵节点。
+    let mut agent_lease = if let Some(identity) = request.identity.as_ref() {
+        match agents.register(identity, &request.task) {
+            Ok(()) => {}
+            Err(AgentStoreError::Tree) => {
+                return respond(&mut stream, 400, "Bad Request", b"");
+            }
+            Err(AgentStoreError::Io(error)) => {
+                eprintln!("远端 agent 状态写入失败：{error}");
+                return respond(&mut stream, 500, "Internal Server Error", b"");
+            }
+        }
+        Some(AgentLease::new(agents, &identity.agent_id))
+    } else {
+        None
+    };
     let _cancel_scope = dedupe.then(|| cancels.scope(&key));
     // 即使没有幂等键也保留一个本地取消令牌，执行时限与 Exec 子进程共用它。
     let token = _cancel_scope
@@ -1024,6 +2092,7 @@ fn handle(
     };
     let mut ledger_owned = false;
     let mut ledger_lease: Option<String> = None;
+    let mut ledger_pending_ttl: Option<Duration> = None;
     if dedupe {
         if let Some(endpoint) = config.ledger.as_ref() {
             // 账本是跨机权威：先 claim，再执行；等待期内轮询完成响应与取消。
@@ -1038,14 +2107,15 @@ fn handle(
                         respond_aborted(&mut stream, &request)
                     };
                 }
-                match remote_ledger::claim(endpoint, &key) {
-                    Ok(Claim::New { lease }) => {
+                match remote_ledger::claim_with_ttl(endpoint, &key) {
+                    Ok((Claim::New { lease }, ttl)) => {
                         ledger_owned = true;
                         ledger_lease = Some(lease);
+                        ledger_pending_ttl = ttl;
                         break;
                     }
-                    Ok(Claim::Done(frame)) => return respond(&mut stream, 200, "OK", &frame),
-                    Ok(Claim::Pending) => {
+                    Ok((Claim::Done(frame), _)) => return respond(&mut stream, 200, "OK", &frame),
+                    Ok((Claim::Pending, _)) => {
                         if std::time::Instant::now() >= deadline {
                             return respond(&mut stream, 409, "Conflict", b"");
                         }
@@ -1067,14 +2137,26 @@ fn handle(
     let lease_lost = Arc::new(AtomicBool::new(false));
     let _heartbeat = if ledger_owned {
         match (config.ledger.as_ref(), ledger_lease.as_deref()) {
-            (Some(endpoint), Some(lease)) => start_ledger_heartbeat(
-                endpoint.clone(),
-                key.clone(),
-                lease.to_string(),
-                config.ledger_renew_interval,
-                token.clone(),
-                Arc::clone(&lease_lost),
-            ),
+            (Some(endpoint), Some(lease)) => {
+                // 续租间隔必须明显小于占位 TTL，否则占位过期被别的节点接管后本机要等
+                // 下一个心跳才发现。CLI 上的两个值分属不同进程，本地无从校验，只能
+                // 按账本在 /claim 回传的 TTL 自校正。
+                let renew_interval = match ledger_pending_ttl {
+                    Some(ttl) => config
+                        .ledger_renew_interval
+                        .min(ttl / 2)
+                        .max(Duration::from_millis(50)),
+                    None => config.ledger_renew_interval,
+                };
+                start_ledger_heartbeat(
+                    endpoint.clone(),
+                    key.clone(),
+                    lease.to_string(),
+                    renew_interval,
+                    token.clone(),
+                    Arc::clone(&lease_lost),
+                )
+            }
             _ => None,
         }
     } else {
@@ -1088,30 +2170,37 @@ fn handle(
         token.is_cancelled()
     };
 
-    let (status, content, tokens, model, usage) = if cancelled {
-        (DelegationStatus::Aborted, Vec::new(), 0, None, None)
+    let (status, content, tokens, model, usage, stderr) = if cancelled {
+        (DelegationStatus::Aborted, Vec::new(), 0, None, None, None)
     } else {
         match config.mode {
             RemoteMode::Echo => (
                 DelegationStatus::Completed,
-                format!("remote echo {}@{}", request.task, request.epoch).into_bytes(),
+                format!("远端回显 {}@{}", request.task, request.epoch).into_bytes(),
                 0,
+                None,
                 None,
                 None,
             ),
             RemoteMode::Fail => (
                 DelegationStatus::Failed {
-                    message: "remote echo configured to fail".into(),
+                    message: "远端回显被配置为失败".into(),
                 },
-                format!("remote echo {}@{}", request.task, request.epoch).into_bytes(),
+                format!("远端回显 {}@{}", request.task, request.epoch).into_bytes(),
                 0,
+                None,
                 None,
                 None,
             ),
             RemoteMode::Silent => {
                 if lease_lost.load(Ordering::SeqCst) || timed_out.load(Ordering::SeqCst) {
-                    (DelegationStatus::Aborted, Vec::new(), 0, None, None)
+                    (DelegationStatus::Aborted, Vec::new(), 0, None, None, None)
                 } else {
+                    // Silent 只表示不回响应体，任务本身已成功；先落 Completed，
+                    // 避免 Drop 把正常完成的 agent 误记成 Aborted。
+                    if let Some(lease) = agent_lease.as_mut() {
+                        lease.finish(RemoteAgentState::Completed);
+                    }
                     return respond(&mut stream, 200, "OK", b"");
                 }
             }
@@ -1124,6 +2213,10 @@ fn handle(
                     config.exec_workspace_root.as_deref(),
                     &request.task,
                     scope.as_deref(),
+                    request
+                        .identity
+                        .as_ref()
+                        .map(|identity| identity.agent_id.as_str()),
                 ) {
                     Ok(exec) => {
                         let reply = run_subagent_reply_cancellable(&exec, &request, &token);
@@ -1134,6 +2227,7 @@ fn handle(
                                 reply.result.tokens,
                                 reply.model,
                                 reply.usage,
+                                reply.stderr,
                             ),
                             Err(error) => (
                                 DelegationStatus::Failed {
@@ -1141,6 +2235,7 @@ fn handle(
                                 },
                                 Vec::new(),
                                 0,
+                                None,
                                 None,
                                 None,
                             ),
@@ -1152,6 +2247,7 @@ fn handle(
                         0,
                         None,
                         None,
+                        None,
                     ),
                 }
             }
@@ -1160,11 +2256,22 @@ fn handle(
     let lease_lost_now = lease_lost.load(Ordering::SeqCst);
     let timed_out_now = timed_out.load(Ordering::SeqCst);
     let aborted_now = lease_lost_now || timed_out_now;
-    let (status, content, tokens, model, usage) = if aborted_now {
-        (DelegationStatus::Aborted, Vec::new(), 0, None, None)
+    let (status, content, tokens, model, usage, stderr) = if aborted_now {
+        (DelegationStatus::Aborted, Vec::new(), 0, None, None, None)
     } else {
-        (status, content, tokens, model, usage)
+        (status, content, tokens, model, usage, stderr)
     };
+    if let (Some(stderr), Some(path)) = (
+        stderr.as_deref(),
+        request_log_path(config, &request, scope.as_deref()),
+    ) {
+        // 日志 sidecar 是尽力而为：写失败不影响任务回包，下一次读取会 404。
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, stderr);
+    }
+    let agent_state = agent_state_for(&status);
     let response = SubagentResponse {
         task: request.task.clone(),
         epoch: request.epoch,
@@ -1197,6 +2304,9 @@ fn handle(
             Err(_) => return respond(&mut stream, 503, "Service Unavailable", b""),
         }
     }
+    if let Some(lease) = agent_lease.as_mut() {
+        lease.finish(agent_state);
+    }
     if dedupe
         && !ledger_owned
         && !timed_out_now
@@ -1214,13 +2324,64 @@ fn handle(
     respond(&mut stream, 200, "OK", &frame)
 }
 
+/// 根据可选的 workspace 根、task 和不安全的外部输入重建目录；所有片段都走
+/// 同一套 `safe_task_component` / `safe_scope_component` 校验。
+fn request_workspace_from(
+    root: Option<&Path>,
+    task: &str,
+    scope: Option<&str>,
+    agent_id: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    let Some(root) = root else {
+        return Ok(None);
+    };
+    let component = safe_task_component(task)?;
+    let scope_component = agent_id.or(scope).map(safe_scope_component).transpose()?;
+    let mut path = root.to_path_buf();
+    if let Some(scope) = scope_component.as_deref() {
+        path.push(scope);
+    }
+    path.push(&component);
+    Ok(Some(path))
+}
+
+fn request_log_path(
+    config: &RemoteServerConfig,
+    request: &trit_orch::SubagentRequest,
+    scope: Option<&str>,
+) -> Option<PathBuf> {
+    let identity = request.identity.as_ref();
+    if config.exec_workspace_root.is_some() {
+        return request_workspace_from(
+            config.exec_workspace_root.as_deref(),
+            &request.task,
+            scope,
+            identity.map(|identity| identity.agent_id.as_str()),
+        )
+        .ok()
+        .flatten()
+        .map(|workspace| workspace.join("stderr.log"));
+    }
+    // 单工作区模式没有 per-agent 目录，日志写到隐藏子目录，避免多个 agent 互相覆盖。
+    let agent = safe_scope_component(identity?.agent_id.as_str()).ok()?;
+    Some(
+        config
+            .artifact_workspace
+            .as_ref()?
+            .join(".agent-stderr")
+            .join(format!("{agent}.log")),
+    )
+}
+
 /// 把 `{task}` / `{workspace}` 占位符按请求展开；配了 workspace 根时先建目录。
-/// 有计划作用域时目录为 `<root>/<scope>/<task>`，否则保持 `<root>/<task>`。
+/// 带身份时目录固定为 `<root>/<agent_id>/<task>`（agent 工作区可被 artifact 端点定位）；
+/// 旧请求没有身份时才回退到 `<root>/<scope>/<task>` 或 `<root>/<task>`。
 fn exec_for_request(
     config: &SubagentProcessConfig,
     workspace_root: Option<&Path>,
     task: &str,
     scope: Option<&str>,
+    agent_id: Option<&str>,
 ) -> Result<SubagentProcessConfig, String> {
     let uses_task = config.args.iter().any(|arg| arg.contains("{task}"));
     let uses_workspace = config.args.iter().any(|arg| arg.contains("{workspace}"));
@@ -1228,7 +2389,7 @@ fn exec_for_request(
         return Ok(config.clone());
     }
     let component = safe_task_component(task)?;
-    let scope_component = scope.map(safe_scope_component).transpose()?;
+    let scope_component = agent_id.or(scope).map(safe_scope_component).transpose()?;
     let workspace = workspace_root.map(|root| {
         let mut path = root.to_path_buf();
         if let Some(scope) = scope_component.as_deref() {
@@ -1378,12 +2539,44 @@ fn respond_flagged_aborted(
     stream.flush()
 }
 
+/// 写一个带长度与 `Connection: close` 的 JSON 响应。
+fn respond_json(
+    stream: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
 /// 写一个带长度与 `Connection: close` 的响应。
 fn respond(stream: &mut TcpStream, code: u16, reason: &str, body: &[u8]) -> std::io::Result<()> {
     write!(
         stream,
         "HTTP/1.1 {code} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         crate::remote_subagent::FRAME_CONTENT_TYPE,
+        body.len()
+    )?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn respond_bytes(
+    stream: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
     stream.write_all(body)?;
@@ -1416,6 +2609,121 @@ mod tests {
     }
 
     #[test]
+    fn agent_page_query_defaults_and_parses_filters() {
+        let query = parse_agent_page_query("").unwrap();
+        assert_eq!(query.offset, 0);
+        assert_eq!(query.limit, DEFAULT_AGENT_PAGE_LIMIT);
+        assert!(query.state.is_none());
+        assert!(query.after.is_none());
+
+        let query = parse_agent_page_query("offset=1&limit=7&state=aborted").unwrap();
+        assert_eq!(query.offset, 1);
+        assert_eq!(query.limit, 7);
+        assert_eq!(query.state, Some(RemoteAgentState::Aborted));
+        assert!(query.after.is_none());
+
+        let query =
+            parse_agent_page_query("after=0001000b00000001&limit=7&state=completed").unwrap();
+        assert_eq!(query.offset, 0);
+        assert_eq!(query.limit, 7);
+        assert_eq!(query.state, Some(RemoteAgentState::Completed));
+        assert_eq!(query.after.as_deref(), Some("0001000b00000001"));
+    }
+
+    #[test]
+    fn agent_page_query_rejects_bad_values() {
+        for query in [
+            "limit=0",
+            "limit=1001",
+            "offset=x",
+            "state=unknown",
+            "other=1",
+            "limit",
+            "after=not-hex",
+            "after=0001000b00000001&offset=2",
+        ] {
+            assert!(parse_agent_page_query(query).is_err(), "{query} 必须被拒绝");
+        }
+    }
+
+    #[test]
+    fn agent_state_file_is_single_writer() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "trit-agent-store-lock-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agents.json");
+
+        let first = AgentStore::new(10, None, Some(path.clone())).unwrap();
+        let error = AgentStore::new(10, None, Some(path.clone())).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}");
+
+        drop(first);
+        AgentStore::new(10, None, Some(path)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_store_compacts_journal_into_checkpointed_snapshot() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("trit-agent-store-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agents.json");
+        let store = AgentStore::new(3, None, Some(path.clone())).unwrap();
+        for index in 1..=3 {
+            store
+                .register(
+                    &trit_orch::SubagentIdentity {
+                        agent_id: format!("0001000c0000000{index}"),
+                        parent_id: None,
+                        depth: 1,
+                        tier: "strong".into(),
+                    },
+                    &format!("t{index}"),
+                )
+                .unwrap();
+        }
+        for index in 1..=3 {
+            store
+                .finish(
+                    &format!("0001000c0000000{index}"),
+                    RemoteAgentState::Completed,
+                )
+                .unwrap();
+        }
+        let base: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(base["version"], 1);
+        assert_eq!(base["checkpoint_seq"], 4);
+        assert_eq!(base["records"].as_array().unwrap().len(), 3);
+        drop(store);
+
+        let loaded = load_remote_agent_tree(&path, 10, 2, None).unwrap();
+        assert_eq!(loaded.next_seq, 7);
+        assert_eq!(loaded.tree.len(), 3);
+        assert_eq!(loaded.tree.active_count(), 0);
+        for index in 1..=3 {
+            assert_eq!(
+                loaded
+                    .tree
+                    .record(&format!("0001000c0000000{index}"))
+                    .unwrap()
+                    .state,
+                RemoteAgentState::Completed
+            );
+        }
+    }
+
+    #[test]
     fn task_and_scope_components_reject_control_dirs() {
         for name in [".git", ".GIT", ".agent", "CON", "con.txt", "NUL", "COM1"] {
             assert!(
@@ -1427,5 +2735,39 @@ mod tests {
         assert!(safe_task_component("hooks").is_ok());
         assert!(safe_scope_component(".git").is_err());
         assert!(safe_scope_component("plan-a").is_ok());
+    }
+
+    #[test]
+    fn artifact_range_parses_single_open_suffix_and_clamped_segments() {
+        assert_eq!(
+            parse_artifact_range("bytes=0-", 12),
+            Ok(ArtifactRange::Partial { start: 0, end: 11 })
+        );
+        assert_eq!(
+            parse_artifact_range("bytes=6-", 12),
+            Ok(ArtifactRange::Partial { start: 6, end: 11 })
+        );
+        assert_eq!(
+            parse_artifact_range("bytes=6-99", 12),
+            Ok(ArtifactRange::Partial { start: 6, end: 11 })
+        );
+        assert_eq!(
+            parse_artifact_range("bytes=-4", 12),
+            Ok(ArtifactRange::Partial { start: 8, end: 11 })
+        );
+        assert_eq!(
+            parse_artifact_range("bytes=20-", 12),
+            Ok(ArtifactRange::Unsatisfiable)
+        );
+        assert_eq!(
+            parse_artifact_range("bytes=8-3", 12),
+            Ok(ArtifactRange::Unsatisfiable)
+        );
+        assert!(parse_artifact_range("bytes=0-1,4-5", 12).is_err());
+        assert!(parse_artifact_range("items=0-", 12).is_err());
+        assert_eq!(
+            parse_artifact_range("bytes=0-", 0),
+            Ok(ArtifactRange::Unsatisfiable)
+        );
     }
 }

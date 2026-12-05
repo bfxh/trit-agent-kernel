@@ -21,6 +21,7 @@ fn request(task: &str, epoch: u64) -> SubagentRequest {
             tools: vec!["read_file".into()],
             max_tokens: 1_000,
         },
+        identity: None,
     }
 }
 

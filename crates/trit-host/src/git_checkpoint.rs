@@ -103,6 +103,15 @@ impl GitCheckpointStore {
             }
         }
         let store = Self { dir, root };
+        if !marker.exists() {
+            // 先写 marker 再 `git init`：反过来的话，进程在两者之间被杀会留下「非空但
+            // 没有 marker」的目录，之后每次 `open` 都硬失败，只能人工清目录。
+            let text = serde_json::to_string(&Marker {
+                schema: MARKER_SCHEMA,
+            })
+            .map_err(|error| AgentError::SessionState(format!("checkpoint marker: {error}")))?;
+            write_atomic(&marker, text.as_bytes())?;
+        }
         if !store.dir.join("HEAD").exists() {
             let mut init = Command::new(crate::child_env::resolve_program("git"));
             crate::child_env::sanitize(&mut init);
@@ -134,13 +143,6 @@ impl GitCheckpointStore {
                 .ok_or_else(|| AgentError::Io("checkpoint dir is not utf-8".into()))?,
         ])?;
         store.write_exclude()?;
-        if !marker.exists() {
-            let text = serde_json::to_string(&Marker {
-                schema: MARKER_SCHEMA,
-            })
-            .map_err(|error| AgentError::SessionState(format!("checkpoint marker: {error}")))?;
-            write_atomic(&marker, text.as_bytes())?;
-        }
         Ok(store)
     }
 
@@ -204,6 +206,9 @@ impl GitCheckpointStore {
         self.reject_ignored_collisions(&target_entries)?;
         self.reject_directory_collisions(&target_entries)?;
         let backup = self.git(&["commit-tree", &current_tree, "-m", "trit rewind backup"])?;
+        // backup commit 没有任何 ref 保护：下一轮 `end_turn` 的 `prune` 跑 `gc --prune=now`
+        // 会立刻回收它，之后回滚与 `recover_rewind` 都变成 `bad object`，记录永久 in_doubt。
+        self.git(&["update-ref", &backup_ref(&backup), &backup])?;
         let diff = self.git(&["diff", "--cached", "--name-status", "--no-renames", &target])?;
         let mut report = RewindReport {
             turn,
@@ -232,6 +237,7 @@ impl GitCheckpointStore {
             };
             journal.rollback(op_id, turn, &failures)?;
             if failures.is_empty() {
+                let _ = self.git(&["update-ref", "-d", &backup_ref(&backup)]);
                 return Err(original);
             }
             return Err(AgentError::RewindRollback {
@@ -240,6 +246,7 @@ impl GitCheckpointStore {
             });
         }
         journal.finish(op_id, turn, &report.restored, &report.deleted)?;
+        let _ = self.git(&["update-ref", "-d", &backup_ref(&backup)]);
         Ok(report)
     }
 
@@ -273,6 +280,8 @@ impl GitCheckpointStore {
             };
             journal.recover(doubt.op_id, doubt.turn, "git", &doubt.backup, &failures)?;
             if failures.is_empty() {
+                // 恢复完成，backup commit 不再需要；删掉 ref 让下一轮 gc 回收它。
+                let _ = self.git(&["update-ref", "-d", &backup_ref(&doubt.backup)]);
                 report.recovered += 1;
             } else {
                 report.failed.push(RewindRecoveryFailure {
@@ -707,6 +716,12 @@ pub fn rewind_session_git_with_policy(
 
 fn turn_ref(turn: usize) -> String {
     format!("refs/trit/turn-{turn:08}")
+}
+
+/// 整树 backup commit 的保护 ref；名字取 commit 本身，`recover_rewind` 能从 journal
+/// 记录的 `backup` 字段重算出同一个 ref 名。
+fn backup_ref(commit: &str) -> String {
+    format!("refs/trit/rewind-backup-{commit}")
 }
 
 #[cfg(windows)]

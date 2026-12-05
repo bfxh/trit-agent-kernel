@@ -21,6 +21,12 @@ pub const SESSION_FLEET_SCHEMA: u32 = 1;
 pub struct FleetTask {
     pub id: String,
     pub task: String,
+    /// 扫描到的会话文件路径；执行层按它打开，`id` 只作展示与依赖键。
+    ///
+    /// 空串表示报告里没有路径（手写报告或 `session-advance` 派生的执行日志），
+    /// 执行层回退到按 `id` 推导。
+    #[serde(default)]
+    pub path: String,
     #[serde(default)]
     pub deps: Vec<String>,
     /// 该任务的写根；来自会话 meta 的 project/project_path，缺省时由执行层回退。
@@ -62,6 +68,12 @@ pub fn plan_fleet(
         if item.action != SessionAction::Resume {
             continue;
         }
+        // 同一个 id 的第二个会话不能静默合并：两个任务共用一个 id 会丢掉第二个的
+        // format/project，执行层再按 id 建 Plan 时整轮报重复任务。这里显式点名。
+        if task_ids.contains(&item.session_id) {
+            skipped.push(format!("{}: 会话 id 重复", item.session_id));
+            continue;
+        }
         let Some(entry) = scan
             .sessions
             .iter()
@@ -82,6 +94,7 @@ pub fn plan_fleet(
         tasks.push(FleetTask {
             id: entry.session_id.clone(),
             task,
+            path: entry.path.clone(),
             deps: Vec::new(),
             workspace: entry.project.clone(),
             parent: None,

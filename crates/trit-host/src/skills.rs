@@ -29,6 +29,8 @@ use crate::extensions::{SkillIndex, SkillSpec};
 pub const DEFAULT_MAX_DEPTH: usize = 4;
 /// 默认正文截断长度（字符）。
 pub const DEFAULT_MAX_PROMPT_CHARS: usize = 4096;
+/// 单个 `SKILL.md` 的字节上限；超过直接判失败，避免超大文件把宿主 OOM 掉。
+pub const MAX_SKILL_FILE_BYTES: u64 = 1024 * 1024;
 
 /// 扫描参数。
 #[derive(Debug, Clone)]
@@ -176,6 +178,17 @@ pub fn parse_skill_file(
     path: &Path,
     options: &SkillScanOptions,
 ) -> Result<ParsedSkillFile, String> {
+    // 先看元数据再读：`read_to_string` 没有大小上限，超大 SKILL.md 会直接 OOM。
+    let metadata = fs::symlink_metadata(path).map_err(|error| format!("stat: {error}"))?;
+    if crate::tools::is_reparse_point(&metadata) {
+        return Err("拒绝重解析点（符号链接 / 目录联接）".to_owned());
+    }
+    if metadata.len() > MAX_SKILL_FILE_BYTES {
+        return Err(format!(
+            "文件 {} 字节，超过 {MAX_SKILL_FILE_BYTES} 字节上限",
+            metadata.len()
+        ));
+    }
     let raw = fs::read_to_string(path).map_err(|error| format!("read: {error}"))?;
     let (frontmatter, body) = split_frontmatter(&raw)?;
     let fields = parse_fields(&frontmatter)?;
@@ -258,6 +271,15 @@ fn collect_skill_files(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec
             continue;
         };
         let name = entry.file_name().to_string_lossy().into_owned();
+        // junction 的 `is_symlink()` 为假、`is_dir()` 为真：不拦就会把根外的
+        // SKILL.md 正文当作技能 prompt 注入模型上下文。
+        if entry
+            .metadata()
+            .map(|metadata| crate::tools::is_reparse_point(&metadata))
+            .unwrap_or(true)
+        {
+            continue;
+        }
         if file_type.is_dir() {
             if skip_dir(&name) {
                 continue;

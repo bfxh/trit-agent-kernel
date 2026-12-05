@@ -57,7 +57,15 @@ fn seeded_log(tasks: &[TaskSpec], snapshot: &Snapshot, limits: &Limits) -> Trace
     )
     .unwrap();
     log.append(
-        TraceEvent::new("t1", 3, TraceEventKind::LimitsCaptured, "limits", 100).with_payload(
+        TraceEvent::new("t1", 3, TraceEventKind::LedgerCaptured, "ledger", 100).with_payload(
+            TracePayload::Ledger {
+                ledger: Ledger::new(),
+            },
+        ),
+    )
+    .unwrap();
+    log.append(
+        TraceEvent::new("t1", 4, TraceEventKind::LimitsCaptured, "limits", 100).with_payload(
             TracePayload::Limits {
                 limits: limits.clone(),
             },
@@ -75,7 +83,7 @@ fn state_at_folds_only_events_up_to_the_requested_seq() {
     let mut later = limits.clone();
     later.workers = 99;
     log.append(
-        TraceEvent::new("t1", 4, TraceEventKind::LimitsCaptured, "limits", 100).with_payload(
+        TraceEvent::new("t1", 5, TraceEventKind::LimitsCaptured, "limits", 100).with_payload(
             TracePayload::Limits {
                 limits: later.clone(),
             },
@@ -83,12 +91,48 @@ fn state_at_folds_only_events_up_to_the_requested_seq() {
     )
     .unwrap();
 
-    let at3 = log.step_at(3).unwrap();
-    assert_eq!(at3.limits, limits, "seq 3 时还不知道 seq 4 的修改");
     let at4 = log.step_at(4).unwrap();
-    assert_eq!(at4.limits, later);
-    assert_eq!(log.latest_step().unwrap(), at4);
-    assert_eq!(log.state_at(3).limits, Some(limits));
+    assert_eq!(at4.limits, limits, "seq 4 时还不知道 seq 5 的修改");
+    let at5 = log.step_at(5).unwrap();
+    assert_eq!(at5.limits, later);
+    assert_eq!(log.latest_step().unwrap(), at5);
+    assert_eq!(log.state_at(4).limits, Some(limits.clone()));
+
+    let mut no_ledger = TraceLog::new("t1");
+    no_ledger
+        .append(
+            TraceEvent::new("t1", 1, TraceEventKind::PlanPatched, "plan", 100).with_payload(
+                TracePayload::Plan {
+                    revision: 7,
+                    tasks: tasks.clone(),
+                },
+            ),
+        )
+        .unwrap();
+    no_ledger
+        .append(
+            TraceEvent::new("t1", 2, TraceEventKind::SnapshotCaptured, "snapshot", 100)
+                .with_payload(TracePayload::Snapshot {
+                    snapshot: snapshot.clone(),
+                }),
+        )
+        .unwrap();
+    no_ledger
+        .append(
+            TraceEvent::new("t1", 3, TraceEventKind::LimitsCaptured, "limits", 100).with_payload(
+                TracePayload::Limits {
+                    limits: limits.clone(),
+                },
+            ),
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            no_ledger.latest_step(),
+            Err(Error::TraceIncomplete { missing }) if missing == "ledger"
+        ),
+        "缺台账必须失败关闭：空台账会让回放把在途副作用重发一遍"
+    );
 }
 
 #[test]
@@ -159,8 +203,9 @@ fn replay_report_confirms_matching_selection_and_flags_mismatch_and_missing_inpu
         .unwrap();
 
     let mut good = seeded_log(&tasks, &snapshot, &limits);
-    let mut recorder = TraceRecorder::new("t1", 4);
-    good.append(recorder.selection(&selection, 100)).unwrap();
+    let mut recorder = TraceRecorder::new("t1", 5);
+    good.append(recorder.selection(&selection, 100).unwrap())
+        .unwrap();
     let report = good.replay_selections().unwrap();
     assert_eq!(report.steps, 1);
     assert_eq!(report.agreed, 1);
@@ -168,7 +213,7 @@ fn replay_report_confirms_matching_selection_and_flags_mismatch_and_missing_inpu
 
     let mut bad = seeded_log(&tasks, &snapshot, &limits);
     bad.append(
-        TraceEvent::new("t1", 4, TraceEventKind::SelectionCaptured, "selection", 100).with_payload(
+        TraceEvent::new("t1", 5, TraceEventKind::SelectionCaptured, "selection", 100).with_payload(
             TracePayload::Selection {
                 revision: 7,
                 selected: vec!["wrong".into()],

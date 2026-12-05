@@ -285,7 +285,11 @@ fn ratio_bp(numerator: usize, denominator: usize) -> u32 {
     if denominator == 0 {
         return 0;
     }
-    ((numerator as u128 * 10_000) / denominator as u128) as u32
+    // 分子大于分母时比值会超过 10000，`as u32` 截断后可能回绕成一个很小的数：
+    // 钳到 10000 并用 try_from 兜住超 u32 的情况。
+    u32::try_from((numerator as u128 * 10_000) / denominator as u128)
+        .unwrap_or(u32::MAX)
+        .min(10_000)
 }
 
 fn blocker_kind(reason: &BlockReason) -> &'static str {

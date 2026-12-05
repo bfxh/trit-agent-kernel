@@ -539,6 +539,24 @@ pub struct OpenAiProvider {
 /// 单次 HTTP 响应的读取上限；超过时 fail closed，避免恶意/异常网关拖垮进程。
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// 流式增量的累计上限：与非流式响应硬顶对齐，否则只受单帧上限约束的增量能无限增长。
+pub(crate) const MAX_STREAM_ACCUMULATED_BYTES: usize = 16 * 1024 * 1024;
+
+/// 累计流式增量前先过总字节闸门，超限 fail closed。
+pub(crate) fn accumulate_bounded(
+    target: &mut String,
+    part: &str,
+    what: &str,
+) -> Result<(), AgentError> {
+    if target.len().saturating_add(part.len()) > MAX_STREAM_ACCUMULATED_BYTES {
+        return Err(AgentError::Provider(format!(
+            "{what}累计超过 {MAX_STREAM_ACCUMULATED_BYTES} 字节"
+        )));
+    }
+    target.push_str(part);
+    Ok(())
+}
+
 /// 依次读取多个环境变量，取第一个非空值。
 fn env_first(keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|key| {
@@ -1002,12 +1020,21 @@ pub(crate) fn parse_message(
     let mut tool_calls = Vec::new();
     let mut completion = None;
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        // 模型显式给的 id 先收齐：缺省 id 必须避开它们，否则两条 call_id 相同会让整轮中止。
+        let explicit: std::collections::BTreeSet<&str> = calls
+            .iter()
+            .filter_map(|call| call.get("id").and_then(Value::as_str))
+            .filter(|id| !id.is_empty())
+            .collect();
         for (index, call) in calls.iter().enumerate() {
-            let call_id = call
+            let call_id = match call
                 .get("id")
                 .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("call-{index}"));
+                .filter(|id| !id.is_empty())
+            {
+                Some(id) => id.to_owned(),
+                None => auto_call_id(&explicit, index),
+            };
             let function = call
                 .get("function")
                 .ok_or_else(|| AgentError::Provider("tool call missing function".into()))?;
@@ -1015,6 +1042,14 @@ pub(crate) fn parse_message(
                 .get("name")
                 .and_then(Value::as_str)
                 .ok_or_else(|| AgentError::Provider("tool call missing name".into()))?;
+            // 内置工具也必须在模型侧目录里：宿主没有上下文计划时会把 context_* 剔掉，
+            // 只按名字硬派会让模型绕过目录限制把内容读进 prompt。
+            // complete_subtask 是宿主自己的收尾信号（系统提示无条件要求调用），不读不写不执行，
+            // 技能白名单把它筛掉时仍要能收尾，否则整轮无法结束。
+            let spec = tools.iter().find(|spec| spec.name == name);
+            if spec.is_none() && name != "complete_subtask" {
+                return Err(AgentError::Provider(format!("unknown tool: {name}")));
+            }
             let arguments = function
                 .get("arguments")
                 .map(parse_arguments)
@@ -1077,25 +1112,33 @@ pub(crate) fn parse_message(
                     completion = Some(parse_claim(&arguments, &call_id)?);
                 }
                 other => {
-                    if let Some(spec) = tools.iter().find(|spec| spec.name == other) {
-                        tool_calls.push(ToolRequest {
-                            call_id,
-                            tool: other.to_owned(),
-                            read_only: spec.read_only,
-                            // browser 截图会写盘，目标在 arguments.path 里；放进
-                            // paths 才能让 claim / lease / mutation journal 看到真实落点。
-                            paths: declared_write_paths(other, &arguments),
-                            arguments: Some(arguments),
-                            ..ToolRequest::default()
-                        });
-                    } else {
-                        return Err(AgentError::Provider(format!("unknown tool: {other}")));
-                    }
+                    tool_calls.push(ToolRequest {
+                        call_id,
+                        tool: other.to_owned(),
+                        read_only: spec.is_some_and(|spec| spec.read_only),
+                        // browser 截图会写盘，目标在 arguments.path 里；放进
+                        // paths 才能让 claim / lease / mutation journal 看到真实落点。
+                        paths: declared_write_paths(other, &arguments),
+                        arguments: Some(arguments),
+                        ..ToolRequest::default()
+                    });
                 }
             }
         }
     }
     Ok((tool_calls, completion))
+}
+
+/// 缺省 call_id：避开模型显式给的 id。撞名会让整轮因 `DuplicateCallId` 中止，
+/// 模型只要给第 0 条一个 `call-1`、第 1 条不给 id 就能廉价地打断一轮。
+fn auto_call_id(explicit: &std::collections::BTreeSet<&str>, index: usize) -> String {
+    let mut candidate = format!("auto-{index}");
+    let mut suffix = 0usize;
+    while explicit.contains(candidate.as_str()) {
+        suffix = suffix.saturating_add(1);
+        candidate = format!("auto-{index}-{suffix}");
+    }
+    candidate
 }
 
 /// 从最终请求体生成交付回执：只记录是否出现、指纹与字符数，不回写原文。
@@ -1256,6 +1299,10 @@ fn now_ms() -> Option<u64> {
         .map(|duration| duration.as_millis() as u64)
 }
 
+/// 前缀变化原因来自 provider 响应，会原样进 session 日志与义务详情：条数与单条长度都要设闸。
+const PREFIX_REASONS_MAX_ITEMS: usize = 16;
+const PREFIX_REASON_MAX_CHARS: usize = 256;
+
 pub(crate) fn parse_prefix(value: &Value) -> Option<PrefixSignal> {
     let diagnostics = value.get("cache_diagnostics")?;
     let changed = diagnostics
@@ -1269,7 +1316,8 @@ pub(crate) fn parse_prefix(value: &Value) -> Option<PrefixSignal> {
             reasons
                 .iter()
                 .filter_map(Value::as_str)
-                .map(str::to_owned)
+                .take(PREFIX_REASONS_MAX_ITEMS)
+                .map(|reason| truncate_text(reason, PREFIX_REASON_MAX_CHARS))
                 .collect()
         })
         .unwrap_or_default();
@@ -1780,7 +1828,7 @@ mod tests {
                 {"id": "call-1", "function": {"name": "context_read", "arguments": "{\"handle\":\"C1\",\"offset\":2,\"length\":3}"}}
             ]}}]
         }"#;
-        let response = parse_response(body, &[]).unwrap();
+        let response = parse_response(body, &crate::default_tools()).unwrap();
         assert_eq!(response.tool_calls.len(), 1);
         assert_eq!(response.tool_calls[0].tool, "context_read");
         assert_eq!(response.tool_calls[0].paths, ["C1"]);
@@ -1804,7 +1852,7 @@ mod tests {
             "usage": {"prompt_tokens": 100, "completion_tokens": 5,
                       "prompt_tokens_details": {"cached_tokens": 80}}
         }"#;
-        let response = parse_response(body, &[]).unwrap();
+        let response = parse_response(body, &crate::default_tools()).unwrap();
         assert_eq!(response.tool_calls.len(), 2);
         assert_eq!(response.tool_calls[0].tool, "read_file");
         assert!(response.tool_calls[0].read_only);
@@ -1938,7 +1986,7 @@ mod tests {
                 }}
             ]}}]
         }"#;
-        let response = parse_response(body, &[]).unwrap();
+        let response = parse_response(body, &crate::default_tools()).unwrap();
         assert_eq!(response.tool_calls.len(), 1);
         assert_eq!(response.tool_calls[0].tool, "bash");
         assert!(

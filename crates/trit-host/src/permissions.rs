@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::journal::MutationJournal;
 use crate::lease::OperationLease;
-use crate::{AgentError, ToolExecutor, ToolOutcome, ToolRequest};
+use crate::{AgentError, MEMORY_PATH, ToolExecutor, ToolOutcome, ToolRequest};
 
 /// 带取消令牌的审批等待按此粒度轮询取消标志。
 const APPROVAL_CANCEL_POLL: Duration = Duration::from_millis(50);
@@ -68,17 +68,25 @@ impl PermissionPolicy {
     }
 
     pub fn decide(&self, request: &ToolRequest) -> PermissionDecision {
+        // subject 来自 command 就按命令文本归一，来自 paths 就按路径归一；
+        // 两边必须用同一个口径，否则规则与请求对不上。
+        let is_path = request.command.is_none();
+        let key = if is_path {
+            normalize_path_subject
+        } else {
+            normalize_subject
+        };
         let subject = request
             .command
             .as_deref()
             .or_else(|| request.paths.first().map(String::as_str))
-            .map(normalize_subject);
+            .map(key);
         let matches = |rule: &PermissionRule| {
             tool_matches(&rule.tool, &request.tool)
                 && rule
                     .subject
                     .as_deref()
-                    .is_none_or(|expected| Some(normalize_subject(expected)) == subject)
+                    .is_none_or(|expected| Some(key(expected)) == subject)
         };
         // deny 永远优先于 allow/模式回退。
         for decision in [
@@ -551,7 +559,9 @@ impl WriteClaim {
             let Ok(metadata) = std::fs::symlink_metadata(&current) else {
                 continue;
             };
-            if metadata.file_type().is_symlink()
+            // 必须判 reparse point 而不是 `is_symlink()`：Windows junction 的
+            // `is_symlink()` 为假、`is_dir()` 为真，内核会正常解析它。
+            if crate::tools::is_reparse_point(&metadata)
                 && std::fs::canonicalize(&current)
                     .map(|target| !target.starts_with(&self.root))
                     .unwrap_or(true)
@@ -582,7 +592,7 @@ impl WriteClaim {
             let Ok(metadata) = std::fs::symlink_metadata(&current) else {
                 continue;
             };
-            if !metadata.file_type().is_symlink() {
+            if !crate::tools::is_reparse_point(&metadata) {
                 continue;
             }
             let Ok(target) = std::fs::canonicalize(&current) else {
@@ -597,6 +607,36 @@ impl WriteClaim {
             }
         }
         false
+    }
+
+    /// 只读工具也要过根边界：只读不等于可以读穿 workspace。
+    ///
+    /// 这里收集工具会碰的所有路径（`paths`、`arguments.path`、`tools_batch`
+    /// 的嵌套调用），逐个要求落在根内且不经过指向根外的 reparse point。
+    fn readonly_paths_are_bounded(&self, request: &ToolRequest) -> bool {
+        let mut paths: Vec<&str> = request.paths.iter().map(String::as_str).collect();
+        if let Some(arguments) = request.arguments.as_ref() {
+            if let Some(path) = arguments.get("path").and_then(serde_json::Value::as_str) {
+                paths.push(path);
+            }
+            if let Some(calls) = arguments.get("calls").and_then(serde_json::Value::as_array) {
+                for call in calls {
+                    if let Some(nested) = call.get("paths").and_then(serde_json::Value::as_array) {
+                        paths.extend(nested.iter().filter_map(serde_json::Value::as_str));
+                    }
+                    if let Some(path) = call
+                        .get("arguments")
+                        .and_then(|nested| nested.get("path"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        paths.push(path);
+                    }
+                }
+            }
+        }
+        paths.into_iter().all(|path| {
+            self.path_is_within_root(path) && !self.path_has_symlink_escaping_root(path)
+        })
     }
 
     pub fn allows_request(&self, request: &ToolRequest) -> bool {
@@ -651,7 +691,7 @@ impl WriteClaim {
             return true;
         }
         if request_is_host_read_only(request) {
-            return true;
+            return self.readonly_paths_are_bounded(request);
         }
         match request.tool.as_str() {
             "write_file" => {
@@ -672,8 +712,11 @@ impl WriteClaim {
             // 下载器自己决定落盘路径，claim 看不到；claim 模式下 fail closed。
             "download" => false,
             // 记忆写入只落在宿主固定的 `.agent/memory/memory.json`，不接受模型给路径；
-            // 允许它通过 claim，避免启用 write-claim 时记忆工具整体不可用。
-            "memory_add" | "memory_remove" => true,
+            // 但仍要过根边界与 reparse 检查：memory.json 被换成 junction 就能写穿根。
+            "memory_add" | "memory_remove" => {
+                self.path_is_within_root(MEMORY_PATH)
+                    && !self.path_has_symlink_escaping_root(MEMORY_PATH)
+            }
             // 未知工具可能自带写副作用；没有宿主只读白名单证明就 fail closed。
             _ => false,
         }
@@ -938,6 +981,19 @@ fn normalize_subject(text: &str) -> String {
         .map(|token| token.strip_prefix("./").unwrap_or(token))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// 路径型 subject 的比较键：额外折叠分隔符，Windows 上再折叠大小写。
+///
+/// 路径在 Windows 上大小写不敏感且 `\` 与 `/` 等价；只折叠空白的话，模型把
+/// `src/secret.txt` 写成 `SRC\SECRET.TXT` 就能绕开针对它的 deny 规则。
+fn normalize_path_subject(text: &str) -> String {
+    let folded = normalize_subject(text).replace('\\', "/");
+    if cfg!(windows) {
+        folded.to_lowercase()
+    } else {
+        folded
+    }
 }
 
 /// shell 命令文本是否只由「字面 token + 简单重定向」构成。
