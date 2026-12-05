@@ -1,7 +1,10 @@
 # 本仓 MSRV 见 Cargo.toml 的 workspace.package.rust-version（1.88）。
-# 本地默认 stable；CI 的 test / cross-check / stress 也用 stable，
-# verified-core 为 Verus 固定 1.100.0。升级 MSRV 时三处一起改。
+# 这里钉的是本地和 CI 实际用的工具链。跟 stable 漂移的话，stable 新加一条 lint
+# 就会让一批 PR 一夜之间判红（1.100.1 的 needless_bool 就是这么来的），升级应该
+# 是一个显式动作。CI 的 test / cross-check / stress / bench-compile 从 ci.yml 的
+# RUST_CHANNEL 取同一个版本，升级时两处一起改；verified-core 为 Verus 固定
+# 1.100.0，单独升级。
 [toolchain]
-channel = "stable"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
 profile = "minimal"
