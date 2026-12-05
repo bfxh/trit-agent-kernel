@@ -28,7 +28,7 @@ fn spawn_once(workspace: &Path, extra: &[&str]) -> (Child, BufReader<ChildStdout
         .arg("--once")
         .args(extra)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::inherit());
     let mut child = command.spawn().expect("spawn trit-host serve");
     let stdout = child.stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
@@ -53,7 +53,7 @@ fn spawn_server(workspace: &Path, extra: &[&str]) -> (Child, SocketAddr) {
         .arg("127.0.0.1:0")
         .args(extra)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::inherit());
     let mut child = command.spawn().expect("启动 trit-host serve");
     let stdout = child.stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
@@ -70,15 +70,48 @@ fn spawn_server(workspace: &Path, extra: &[&str]) -> (Child, SocketAddr) {
 
 type ChildStdout = std::process::ChildStdout;
 
+/// 发一次 GET 并读完整响应。
+///
+/// 服务端每条连接一个线程，探测远端时可能把连接重置（Windows 上是 10054，
+/// Linux 上是 104）。对被重置的连接重试几次：本组用例测的是缓存快照的语义，
+/// 不是连接的收尾时序。stderr 走 inherit，真出问题能在 CI 日志里看到。
 fn get(addr: SocketAddr, path: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).unwrap();
+    let mut last = None;
+    for _ in 0..3 {
+        match get_once(addr, path) {
+            Ok(response) => return response,
+            Err(error) => {
+                if !matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) {
+                    panic!("请求 {path} 失败：{error}");
+                }
+                last = Some(error);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+    panic!(
+        "请求 {path} 连续被重置：{}",
+        last.map(|error| error.to_string()).unwrap_or_default()
+    );
+}
+
+fn get_once(addr: SocketAddr, path: &str) -> std::io::Result<(u16, String)> {
+    let mut stream = TcpStream::connect(addr)?;
     write!(
         stream,
         "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
+    )?;
     let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
+    stream.read_to_string(&mut response)?;
+    if response.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "服务端没有返回任何字节",
+        ));
+    }
     let status = response
         .lines()
         .next()
@@ -86,7 +119,7 @@ fn get(addr: SocketAddr, path: &str) -> (u16, String) {
         .and_then(|code| code.parse().ok())
         .unwrap();
     let body = response.split_once("\r\n\r\n").unwrap().1.to_owned();
-    (status, body)
+    Ok((status, body))
 }
 
 #[test]
