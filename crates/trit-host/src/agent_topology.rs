@@ -737,17 +737,25 @@ fn read_available_memory() -> Option<u64> {
             "vm.page_inactive_count",
             "vm.page_speculative_count",
             "vm.page_purgeable_count",
-            "vm.pagesize",
+            "hw.pagesize",
         ])
         .output()
         .ok()?;
-    if !output.status.success() {
-        return None;
+    let text = String::from_utf8(output.stdout).ok()?;
+    let pages = parse_sysctl_pages(&text);
+    if pages.is_none() {
+        // 失败时把 sysctl 的原样输出打到 stderr，便于在 CI 日志里定位是哪个键没读到。
+        eprintln!(
+            "读取 macOS 可用内存失败（exit={}）：{}",
+            output.status,
+            text.trim()
+        );
     }
-    parse_sysctl_pages(&String::from_utf8(output.stdout).ok()?)
+    pages
 }
 
-/// 解析 `sysctl -n` 五行数字输出：前四行是页数，第五行是页大小。
+/// 解析 `sysctl -n` 五行数字输出：前四行是页数，第五行是页大小。页大小取
+/// `hw.pagesize`（Apple Silicon 是 16384，Intel 是 4096）。
 ///
 /// 四类页（free / inactive / speculative / purgeable）不用换出就能交还，
 /// 口径最接近 Linux 的 `MemAvailable`。少一行、多一行或有一行不是数字都返回
