@@ -1,0 +1,80 @@
+{
+  "schema": "trit.agent-claim-policy/v1",
+  "note": "断言「不存在」必须跨全部注册仓库真检索过；检索到就不许登记，登记了也会被 --check 复核判红。本文件是机器契约；人类面说明见 docs/CLAIM-POLICY.md。",
+  "principle": "absence-claims-require-cross-repo-search-receipts",
+  "inventory": "agent-inventory.json",
+  "ledger": "agent-claims.json",
+  "search": {
+    "tool": "git grep -n -I --untracked -E",
+    "kinds": {
+      "symbol": "按词边界匹配标识符（\bNAME\b）",
+      "path": "按仓库相对路径判断文件/目录是否存在",
+      "text": "按字面子串匹配"
+    },
+    "skip_dirs": [
+      "target",
+      "node_modules",
+      "__pycache__"
+    ],
+    "max_matches_per_repo": 20,
+    "fail_closed": true,
+    "fail_closed_reason": "任何一个注册仓库不可检索都判红：查不到不等于没有。"
+  },
+  "rules": {
+    "must_register": "任何面向用户或写进文档的「没有 / 不存在 / 未实现 / 没写 / 缺少」声明",
+    "must_not_register": "已经有检索命中却仍声明不存在（认知错误）",
+    "ledger_entry_requires": [
+      "claim",
+      "subject",
+      "kind",
+      "asserted_by",
+      "asserted_at",
+      "receipt"
+    ],
+    "recheck_on_gate": true,
+    "recheck_reason": "--check 不信任台账里的结论，重新检索一遍；台账只是「谁在什么时候声明过」的记录。"
+  },
+  "enforcement": {
+    "machine_gate": "scripts/claim_scan.py",
+    "contract_test": "crates/trit-host/tests/agent_policy.rs",
+    "human_doc": "docs/CLAIM-POLICY.md",
+    "manifest_binding": "docs/agent-model-manifest.json#claim_policy",
+    "pre_commit": "scripts/pre-commit.sh"
+  },
+  "model_neutrality": {
+    "applies_to": "every current and future model and provider",
+    "model_must_not_bring": [
+      "absence-claim-without-search",
+      "single-repo-blindness",
+      "context-only-memory-as-evidence"
+    ],
+    "adding_a_model_requires": [
+      "provider-adapter",
+      "claim-policy-acknowledgement",
+      "conformance-test"
+    ]
+  },
+  "text_claims": {
+    "absence_markers": [
+      "没有",
+      "不存在",
+      "未实现",
+      "没写",
+      "缺少",
+      "尚未",
+      "未接入",
+      "找不到",
+      "并无",
+      "未接线",
+      "未覆盖"
+    ],
+    "sources": [
+      "AGENTS.md",
+      "docs/*.md",
+      "docs/**/*.md",
+      "*.md"
+    ],
+    "max_subjects": 200,
+    "reason": "文档/报告里的缺席声明最容易变成认知错误：作者只看了手边的仓库。把它们逐条跨仓复核，检索到即判红。"
+  }
+}

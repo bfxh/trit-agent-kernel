@@ -1,0 +1,91 @@
+# git 规范
+
+机器契约：[`docs/agent-git-policy.json`](agent-git-policy.json)（`trit.agent-git-policy/v1`）。
+机器门：[`scripts/git_policy_scan.py`](../scripts/git_policy_scan.py)。
+契约测试：`crates/trit-host/tests/agent_policy.rs`。
+
+**适用范围**：本仓库，以及用户名下的所有仓库——包括将来新建的。
+
+## 一、谁判什么（不要重复判）
+
+策略分叉比漏检更难查：两套实现各改一次，就没人知道哪套是真的。所以先划清边界。
+
+| 规则 | 判定者 |
+|---|---|
+| author / committer 身份、AI 厂商标识、远程地址、CLA/DCO | 全局护栏 `~/bin/copyright-guard` |
+| 推送时机、未推送工作、force-push、worktree 归档 | 全局 `~/AGENTS.md` 第六条 + `check.sh unpushed` |
+| 密钥 | `scripts/secret_scan.py` |
+| 分支命名、提交信息、被跟踪的构建产物 | **本规范** |
+
+本扫描器**刻意不实现**上面三行的任何一条。缺了它不是漏判，是分工。
+
+## 二、机器可判的三条
+
+```bash
+python scripts/git_policy_scan.py --check                        # 人读
+python scripts/git_policy_scan.py --check --json                 # 机器读
+python scripts/git_policy_scan.py --check --range origin/main..HEAD
+python scripts/git_policy_scan.py --check --message-file .git/COMMIT_EDITMSG
+```
+
+### 1. 分支命名
+
+```text
+main / master / develop                      受保护，直接放行
+feat|fix|docs|refactor|test|perf|build|ci|chore|revert / <小写 ASCII 描述>
+```
+
+例：`fix/audit-100`、`feat/peer-link`、`chore/bump-ring`。
+
+一律小写 ASCII：中文分支名在部分工具与 CI 上会编码出错。detached HEAD 允许。
+
+### 2. 提交信息
+
+- 首行非空，**不超过 72 字符**，结尾不加句号或分号。
+- 首行与正文之间空一行。
+- 语言跟随 `docs/agent-language-policy.json` 的 `default_locale`——
+  本规范**不再写一份**「必须中文」，语言策略才是唯一来源。
+- 写**为什么**，不写改了什么：改了什么 diff 已经说了。
+
+### 3. 构建产物不进版本库
+
+目录名单来自 `docs/agent-disk-policy.json#worktree_artifact_dirs`（`target/`、
+`node_modules/`、`.venv/` 等），本规范不另存一份。
+
+理由：产物进版本库会让每次 checkout 都背上几 GB，还会把二进制差异塞进历史，
+之后永远删不干净。
+
+## 三、机器判不了、必须人判的五条
+
+每条都标了判定方式——没有判定者的规则只是建议。标「人工判定」的规则**没有机器门**，
+交付前由标注的人看；全局 `~/AGENTS.md` 第九条要求所有「必须 / 不得」都这样标注。
+
+1. **一个提交只做一件事。** 混在一起的提交没法单独回滚，也没法单独 review。
+   —— 人工判定：评审时看 diff 是否自洽。
+2. **不改写已推送的历史。** 确需改写时推新分支；force-push 必须先由用户确认。
+   —— 人工判定：推送前由用户裁决。
+3. **不得用 `--no-verify` 绕过任何钩子。** 钩子是策略的唯一执行点，绕过它等于把
+   规范降级成建议。—— 人工判定 + 全局护栏（`pre-push` 不受 `--no-verify` 影响）。
+4. **不许把未完成的部分写成「已知边界 / 后续切片」交差。** 这类措辞会让未完成的
+   工作看起来像已完成，下一个会话不会再捡起来。—— 人工判定：评审时看交付说明。
+5. **提交里不得含密钥、令牌、口令。** 进了历史就永远在历史里。
+   —— `scripts/secret_scan.py`（机器门已存在，本规范不重复实现）。
+
+## 四、怎么在别的仓库里用
+
+扫描器与策略文件都是自包含的，不依赖 trit 的任何代码：
+
+```bash
+# 装到任意仓库
+mkdir -p <仓库>/docs
+cp docs/agent-git-policy.json docs/agent-language-policy.json docs/agent-disk-policy.json <仓库>/docs/
+cp scripts/git_policy_scan.py <仓库>/scripts/
+```
+
+仓库没有语言策略文件时，提交信息的语言检查会退化成警告而不是红——查不到不等于
+没问题，但也不该因此拦住一个刚建的仓库。
+
+## 五、与模型无关
+
+这条规范约束**所有现在与将来的模型与 provider**。模型不得自带提交信息风格、
+分支命名习惯或默认分支名——换模型、换 provider、换会话都不改变 git 规范。

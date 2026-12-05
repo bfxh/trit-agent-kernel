@@ -1,0 +1,81 @@
+{
+  "schema": "trit.agent-git-policy/v1",
+  "note": "git 工作流机器契约。适用于智能体自己的项目，也适用于用户名下的所有项目。人类面说明见 docs/GIT-POLICY.md。",
+  "scope": {
+    "applies_to": "本仓库与用户名下所有仓库（含将来新建的）里，由智能体或人产生的分支与提交",
+    "identity_and_vendor_rules": "author / committer 身份、AI 厂商标识、远程地址、CLA/DCO 由全局护栏 ~/bin/copyright-guard 判定。本策略**不重复实现**那套正则——策略分叉比漏检更难查。",
+    "push_and_history_rules": "推送时机、未推送工作、force-push 由全局 ~/AGENTS.md 第六条与 check.sh unpushed 判定，本策略不重复。"
+  },
+  "branch": {
+    "protected": ["main", "master", "develop"],
+    "pattern": "^(feat|fix|docs|refactor|test|perf|build|ci|chore|revert)/[a-z0-9][a-z0-9._/-]*$",
+    "why": "分支名要能被人一眼归类，也要在 git log --oneline 里对齐。中文分支名在部分工具与 CI 上会编码出错，一律用小写 ASCII。",
+    "detached_head_is_allowed": true
+  },
+  "commit_message": {
+    "subject_max_chars": 72,
+    "subject_must_not_end_with": ["。", ".", "；", ";"],
+    "subject_must_not_be_empty": true,
+    "body_separated_by_blank_line": true,
+    "locale_source": "docs/agent-language-policy.json#default_locale",
+    "locale_required": true,
+    "why": "提交信息是唯一会跟着代码活十年的说明文字。写「为什么」而不是「改了什么」——改了什么 diff 已经说了。"
+  },
+  "tracked_artifacts": {
+    "forbidden": true,
+    "dir_list_source": "docs/agent-disk-policy.json#worktree_artifact_dirs",
+    "why": "构建产物进版本库会让每次 checkout 都背上几 GB，还会把二进制差异塞进历史，永远删不干净。"
+  },
+  "manual_rules": [
+    {
+      "id": "one-commit-one-thing",
+      "rule": "一个提交只做一件事。",
+      "why": "混在一起的提交没法单独回滚，也没法单独 review。",
+      "judged_by": "人工（评审时看 diff 是否自洽）"
+    },
+    {
+      "id": "no-rewriting-pushed-history",
+      "rule": "不改写已推送的历史。确需改写时推新分支，force-push 必须先由用户确认。",
+      "why": "别人可能已经基于那个提交工作。",
+      "judged_by": "人工（推送前由用户裁决）"
+    },
+    {
+      "id": "no-verify-forbidden",
+      "rule": "不得用 --no-verify 绕过任何钩子。",
+      "why": "钩子是策略的唯一执行点；绕过它等于把规范降级成建议。",
+      "judged_by": "人工 + 全局护栏（pre-push 不受 --no-verify 影响）"
+    },
+    {
+      "id": "no-known-boundary-handwave",
+      "rule": "不许把未完成的部分写成「已知边界 / 后续切片」交差。",
+      "why": "这类措辞会让未完成的工作看起来像已完成，下一个会话不会再捡起来。",
+      "judged_by": "人工（评审时看交付说明）"
+    },
+    {
+      "id": "no-secret-in-commit",
+      "rule": "提交里不得含密钥、令牌、口令。",
+      "why": "进了历史就永远在历史里。",
+      "judged_by": "scripts/secret_scan.py（已存在，本策略不重复实现）"
+    }
+  ],
+  "enforcement": {
+    "machine_gate": "scripts/git_policy_scan.py",
+    "contract_test": "crates/trit-host/tests/agent_policy.rs",
+    "human_doc": "docs/GIT-POLICY.md",
+    "manifest_binding": "docs/agent-model-manifest.json#git_policy",
+    "pre_commit": "scripts/pre-commit.sh"
+  },
+  "model_neutrality": {
+    "applies_to": "every current and future model and provider",
+    "model_must_not_bring": [
+      "commit-message-style",
+      "branch-naming-convention",
+      "default-branch-name"
+    ],
+    "adding_a_model_requires": [
+      "provider-adapter",
+      "git-policy-acknowledgement",
+      "conformance-test"
+    ]
+  }
+}

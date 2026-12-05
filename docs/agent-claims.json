@@ -1,0 +1,5 @@
+{
+  "schema": "trit.agent-claims/v1",
+  "note": "「不存在」声明台账：用 --assert-absent 登记，--check 会跨全部注册仓库复核。",
+  "claims": []
+}

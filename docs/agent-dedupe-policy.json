@@ -1,0 +1,6692 @@
+{
+  "schema": "trit.agent-dedupe-policy/v1",
+  "note": "同一个问题不写第二处实现。策略分叉比漏检更难查：两处实现会各自漂移，谁也不知道哪份是准的。本文件是机器契约；人类面说明见 docs/DEDUPE-POLICY.md。",
+  "scope": {
+    "applies_to": "仓库内被扫描扩展名覆盖的源码：Rust、Python、shell",
+    "not_applies_to": [
+      "文档与配置（.md/.json/.toml/.yml）：结构化契约天然同构，按重复代码判会全是噪声",
+      "第三方与生成代码（跳过目录已排除）",
+      "测试夹具里的整段样例数据（由 skip_globs 显式排除）"
+    ],
+    "gate_scope": "只拦新增重复；已知重复进 known_duplicates，按「种类 + 文件集合 + 内容指纹」精确匹配。"
+  },
+  "scan": {
+    "extensions": [
+      ".rs",
+      ".py",
+      ".sh"
+    ],
+    "skip_dirs": [
+      ".git",
+      "target",
+      "node_modules",
+      "__pycache__",
+      ".venv",
+      ".agent",
+      "dist",
+      "build"
+    ],
+    "skip_globs": [],
+    "min_block_lines": 12,
+    "min_block_chars": 200,
+    "min_seed_chars": 20,
+    "max_seed_files": 20,
+    "normalize": {
+      "strip_comments": true,
+      "collapse_whitespace": true,
+      "reason": "注释与缩进差异不代表两份实现；只比语义行。"
+    },
+    "fail_closed": true,
+    "fail_closed_reason": "读不到文件或策略一律判红：查不到不等于没问题。"
+  },
+  "constant_patterns": {
+    ".rs": "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?const\\s+([A-Z][A-Z0-9_]*)\\s*:\\s*[^=]+=\\s*(.+?);\\s*$",
+    ".py": "^([A-Z][A-Z0-9_]*)\\s*=\\s*(.+?)\\s*$"
+  },
+  "kinds": {
+    "exact_file": "整文件字节相同",
+    "block": "跨文件或同文件的连续重复代码块（≥ min_block_lines 行且 ≥ min_block_chars 字符）",
+    "constant": "同名常量在两处以上定义；取值不一致时 detail.diverging 为 true"
+  },
+  "known_duplicates": [
+    {
+      "id": "block-89bc2ca5968f-17a41f",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "89bc2ca5968fb06f9b2eb00112a5b68e13d07959da65d6a8bea872de6cddfde6",
+      "files": [
+        "crates/trit-core/benches/search.rs",
+        "crates/trit-core/benches/search_scale.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 515,
+        "left": {
+          "file": "crates/trit-core/benches/search.rs",
+          "start": 64,
+          "end": 82
+        },
+        "right": {
+          "file": "crates/trit-core/benches/search_scale.rs",
+          "start": 58,
+          "end": 76
+        }
+      }
+    },
+    {
+      "id": "block-43997f1b349e-1eab7f",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "43997f1b349e7aa7092c3f70bac897f205d4474fd49ee02e352080c94d3458d4",
+      "files": [
+        "crates/trit-host/benches/protocol_matrix.rs",
+        "crates/trit-host/src/openai.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 263,
+        "left": {
+          "file": "crates/trit-host/benches/protocol_matrix.rs",
+          "start": 36,
+          "end": 49
+        },
+        "right": {
+          "file": "crates/trit-host/src/openai.rs",
+          "start": 1501,
+          "end": 1514
+        }
+      }
+    },
+    {
+      "id": "block-5646a5ae8393-eb2a28",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "5646a5ae8393a132438726ac8a8f39846f30ce3aaaea84980ad3a20111d0819a",
+      "files": [
+        "crates/trit-host/benches/protocol_matrix.rs",
+        "crates/trit-host/tests/protocol.rs"
+      ],
+      "detail": {
+        "lines": 20,
+        "chars": 402,
+        "left": {
+          "file": "crates/trit-host/benches/protocol_matrix.rs",
+          "start": 71,
+          "end": 92
+        },
+        "right": {
+          "file": "crates/trit-host/tests/protocol.rs",
+          "start": 60,
+          "end": 81
+        }
+      }
+    },
+    {
+      "id": "block-64d2ff65f764-eb2a28",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "64d2ff65f76457cf4bc734ccb26c5ddd2c342678939327380fcd35e78afacc9a",
+      "files": [
+        "crates/trit-host/benches/protocol_matrix.rs",
+        "crates/trit-host/tests/protocol.rs"
+      ],
+      "detail": {
+        "lines": 29,
+        "chars": 612,
+        "left": {
+          "file": "crates/trit-host/benches/protocol_matrix.rs",
+          "start": 26,
+          "end": 54
+        },
+        "right": {
+          "file": "crates/trit-host/tests/protocol.rs",
+          "start": 17,
+          "end": 45
+        }
+      }
+    },
+    {
+      "id": "block-288d95811b1b-b876a5",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "288d95811b1b5d28e1898d8cab1e210fc5537ae536949301d97f454484f363f1",
+      "files": [
+        "crates/trit-host/benches/protocol_matrix.rs",
+        "crates/trit-host/tests/protocol_errors.rs"
+      ],
+      "detail": {
+        "lines": 30,
+        "chars": 649,
+        "left": {
+          "file": "crates/trit-host/benches/protocol_matrix.rs",
+          "start": 25,
+          "end": 54
+        },
+        "right": {
+          "file": "crates/trit-host/tests/protocol_errors.rs",
+          "start": 14,
+          "end": 43
+        }
+      }
+    },
+    {
+      "id": "block-5646a5ae8393-b876a5",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "5646a5ae8393a132438726ac8a8f39846f30ce3aaaea84980ad3a20111d0819a",
+      "files": [
+        "crates/trit-host/benches/protocol_matrix.rs",
+        "crates/trit-host/tests/protocol_errors.rs"
+      ],
+      "detail": {
+        "lines": 20,
+        "chars": 402,
+        "left": {
+          "file": "crates/trit-host/benches/protocol_matrix.rs",
+          "start": 71,
+          "end": 92
+        },
+        "right": {
+          "file": "crates/trit-host/tests/protocol_errors.rs",
+          "start": 68,
+          "end": 89
+        }
+      }
+    },
+    {
+      "id": "block-57fee4eccc28-05744e",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "57fee4eccc28355b868008a0b5bbfa757cdf8c7a45fe9caed7606df58ec6b1dc",
+      "files": [
+        "crates/trit-host/benches/runtime_contract.rs",
+        "crates/trit-host/tests/runtime_policy.rs"
+      ],
+      "detail": {
+        "lines": 30,
+        "chars": 564,
+        "left": {
+          "file": "crates/trit-host/benches/runtime_contract.rs",
+          "start": 75,
+          "end": 105
+        },
+        "right": {
+          "file": "crates/trit-host/tests/runtime_policy.rs",
+          "start": 43,
+          "end": 73
+        }
+      }
+    },
+    {
+      "id": "block-bdaaff030483-05744e",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "bdaaff0304830e39629636e00528f5e237445cb34e66add5e00dad8e85898564",
+      "files": [
+        "crates/trit-host/benches/runtime_contract.rs",
+        "crates/trit-host/tests/runtime_policy.rs"
+      ],
+      "detail": {
+        "lines": 33,
+        "chars": 642,
+        "left": {
+          "file": "crates/trit-host/benches/runtime_contract.rs",
+          "start": 108,
+          "end": 140
+        },
+        "right": {
+          "file": "crates/trit-host/tests/runtime_policy.rs",
+          "start": 76,
+          "end": 108
+        }
+      }
+    },
+    {
+      "id": "block-7c181bec7e4a-087957",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "7c181bec7e4a944bc770828812ab5d8cea625a06576f485c518d5df1d737efd3",
+      "files": [
+        "crates/trit-host/benches/runtime_contract.rs",
+        "crates/trit-policy/tests/conflict.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 233,
+        "left": {
+          "file": "crates/trit-host/benches/runtime_contract.rs",
+          "start": 111,
+          "end": 124
+        },
+        "right": {
+          "file": "crates/trit-policy/tests/conflict.rs",
+          "start": 159,
+          "end": 172
+        }
+      }
+    },
+    {
+      "id": "block-a611ebbe11eb-087957",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "a611ebbe11eb058f4df5d5706f57d179a9b91bea8d611f1e7a43042d88f40376",
+      "files": [
+        "crates/trit-host/benches/runtime_contract.rs",
+        "crates/trit-policy/tests/conflict.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 317,
+        "left": {
+          "file": "crates/trit-host/benches/runtime_contract.rs",
+          "start": 81,
+          "end": 97
+        },
+        "right": {
+          "file": "crates/trit-policy/tests/conflict.rs",
+          "start": 28,
+          "end": 44
+        }
+      }
+    },
+    {
+      "id": "block-cb83823f9332-47c51f",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "cb83823f933225bf0d3e83103aa5f869208bbe50da3c8619083ecc6d536b5535",
+      "files": [
+        "crates/trit-host/src/agent_sync.rs",
+        "crates/trit-host/src/remote_serve.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 308,
+        "left": {
+          "file": "crates/trit-host/src/agent_sync.rs",
+          "start": 973,
+          "end": 986
+        },
+        "right": {
+          "file": "crates/trit-host/src/remote_serve.rs",
+          "start": 1692,
+          "end": 1705
+        }
+      }
+    },
+    {
+      "id": "block-0f5a4c67a25a-e4349e",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "0f5a4c67a25a19053985270f47929426fcae64c706716d3df56b10e8f6864c8e",
+      "files": [
+        "crates/trit-host/src/bedrock_stream.rs",
+        "crates/trit-host/src/protocol.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 370,
+        "left": {
+          "file": "crates/trit-host/src/bedrock_stream.rs",
+          "start": 471,
+          "end": 482
+        },
+        "right": {
+          "file": "crates/trit-host/src/protocol.rs",
+          "start": 449,
+          "end": 461
+        }
+      }
+    },
+    {
+      "id": "block-44b365ea0a24-7f949a",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "44b365ea0a24ffef5ada4273f4655f1bb28b03bb21baaa99b6c50667a228c216",
+      "files": [
+        "crates/trit-host/src/bin/trit-host.rs",
+        "crates/trit-host/src/permissions.rs"
+      ],
+      "detail": {
+        "lines": 13,
+        "chars": 326,
+        "left": {
+          "file": "crates/trit-host/src/bin/trit-host.rs",
+          "start": 1346,
+          "end": 1358
+        },
+        "right": {
+          "file": "crates/trit-host/src/permissions.rs",
+          "start": 789,
+          "end": 801
+        }
+      }
+    },
+    {
+      "id": "block-19c402bad72f-91478c",
+      "group": "cross-crate-block",
+      "kind": "block",
+      "fingerprint": "19c402bad72f686a275585d4a6dd71e9fb1ef000973433a98065b8f6a853cb6c",
+      "files": [
+        "crates/trit-host/src/bin/trit-host.rs",
+        "crates/trit-subagent/src/main.rs"
+      ],
+      "detail": {
+        "lines": 47,
+        "chars": 1262,
+        "left": {
+          "file": "crates/trit-host/src/bin/trit-host.rs",
+          "start": 7130,
+          "end": 7177
+        },
+        "right": {
+          "file": "crates/trit-subagent/src/main.rs",
+          "start": 102,
+          "end": 149
+        }
+      }
+    },
+    {
+      "id": "block-465aae995cb9-16aa1b",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "465aae995cb9800b3ba4b57bc2d446f8646d19e6154a6653ddc3b48c25b5e0a2",
+      "files": [
+        "crates/trit-host/src/checkpoint.rs",
+        "crates/trit-host/src/git_checkpoint.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 294,
+        "left": {
+          "file": "crates/trit-host/src/checkpoint.rs",
+          "start": 1247,
+          "end": 1258
+        },
+        "right": {
+          "file": "crates/trit-host/src/git_checkpoint.rs",
+          "start": 688,
+          "end": 699
+        }
+      }
+    },
+    {
+      "id": "block-e166fd880bf6-bb9dc0",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "e166fd880bf65dfcd9a6469f43d0a80c839d5405ef9f14391fb6134442e79c43",
+      "files": [
+        "crates/trit-host/src/checkpoint.rs",
+        "crates/trit-host/src/tools.rs"
+      ],
+      "detail": {
+        "lines": 19,
+        "chars": 332,
+        "left": {
+          "file": "crates/trit-host/src/checkpoint.rs",
+          "start": 1453,
+          "end": 1471
+        },
+        "right": {
+          "file": "crates/trit-host/src/tools.rs",
+          "start": 2200,
+          "end": 2218
+        }
+      }
+    },
+    {
+      "id": "block-d15266940fd5-6f649f",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "d15266940fd5b064e9378bc14ce32c98a9dcfc3167a4d9452bfae829178c4d87",
+      "files": [
+        "crates/trit-host/src/file_lock.rs",
+        "crates/trit-host/src/lease.rs"
+      ],
+      "detail": {
+        "lines": 13,
+        "chars": 447,
+        "left": {
+          "file": "crates/trit-host/src/file_lock.rs",
+          "start": 69,
+          "end": 86
+        },
+        "right": {
+          "file": "crates/trit-host/src/lease.rs",
+          "start": 417,
+          "end": 432
+        }
+      }
+    },
+    {
+      "id": "block-d15266940fd5-0a13b3",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "d15266940fd5b064e9378bc14ce32c98a9dcfc3167a4d9452bfae829178c4d87",
+      "files": [
+        "crates/trit-host/src/file_lock.rs",
+        "crates/trit-host/src/remote_serve.rs"
+      ],
+      "detail": {
+        "lines": 13,
+        "chars": 447,
+        "left": {
+          "file": "crates/trit-host/src/file_lock.rs",
+          "start": 69,
+          "end": 86
+        },
+        "right": {
+          "file": "crates/trit-host/src/remote_serve.rs",
+          "start": 1024,
+          "end": 1039
+        }
+      }
+    },
+    {
+      "id": "block-b48159b452f3-2546f6",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "b48159b452f348fc88ba386a77e8f8fad0ee8340b8d75994bff030db0e0cb5e7",
+      "files": [
+        "crates/trit-host/src/hook_tools.rs",
+        "crates/trit-host/tests/hooks_actions.rs"
+      ],
+      "detail": {
+        "lines": 21,
+        "chars": 466,
+        "left": {
+          "file": "crates/trit-host/src/hook_tools.rs",
+          "start": 203,
+          "end": 225
+        },
+        "right": {
+          "file": "crates/trit-host/tests/hooks_actions.rs",
+          "start": 380,
+          "end": 402
+        }
+      }
+    },
+    {
+      "id": "block-2877b880d1f0-da117a",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "2877b880d1f0415b6e598ddd1ec0815eb9c389af1136ccc2d2bbdcf9411dacab",
+      "files": [
+        "crates/trit-host/src/lease.rs",
+        "crates/trit-host/src/permissions.rs"
+      ],
+      "detail": {
+        "lines": 13,
+        "chars": 241,
+        "left": {
+          "file": "crates/trit-host/src/lease.rs",
+          "start": 509,
+          "end": 521
+        },
+        "right": {
+          "file": "crates/trit-host/src/permissions.rs",
+          "start": 1188,
+          "end": 1200
+        }
+      }
+    },
+    {
+      "id": "block-bf57d5693b49-20ba45",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "bf57d5693b49e33051c2ee0b139b65b7c0dd9b7f1658324b294c2266c1aec588",
+      "files": [
+        "crates/trit-host/src/lease.rs",
+        "crates/trit-host/src/remote_serve.rs"
+      ],
+      "detail": {
+        "lines": 19,
+        "chars": 488,
+        "left": {
+          "file": "crates/trit-host/src/lease.rs",
+          "start": 417,
+          "end": 438
+        },
+        "right": {
+          "file": "crates/trit-host/src/remote_serve.rs",
+          "start": 1024,
+          "end": 1045
+        }
+      }
+    },
+    {
+      "id": "block-26ca364de01e-504e22",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "26ca364de01e5f83646fd6837b97b59e4bb5790a65cba799eed2e1a96e75e949",
+      "files": [
+        "crates/trit-host/src/mcp_http.rs",
+        "crates/trit-host/src/openai.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 476,
+        "left": {
+          "file": "crates/trit-host/src/mcp_http.rs",
+          "start": 296,
+          "end": 309
+        },
+        "right": {
+          "file": "crates/trit-host/src/openai.rs",
+          "start": 2029,
+          "end": 2042
+        }
+      }
+    },
+    {
+      "id": "block-790c65c205b4-29c054",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "790c65c205b48fca7b479dc0174b5bf2150baaaa923466af6a02102faa44fecf",
+      "files": [
+        "crates/trit-host/src/mcp_tools.rs",
+        "crates/trit-host/tests/tools_cli.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 446,
+        "left": {
+          "file": "crates/trit-host/src/mcp_tools.rs",
+          "start": 482,
+          "end": 493
+        },
+        "right": {
+          "file": "crates/trit-host/tests/tools_cli.rs",
+          "start": 38,
+          "end": 49
+        }
+      }
+    },
+    {
+      "id": "block-b2079c592f58-29c054",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "b2079c592f58d5779d2d8c77c4ee60962604553f911c76ed3497b6ece7395c04",
+      "files": [
+        "crates/trit-host/src/mcp_tools.rs",
+        "crates/trit-host/tests/tools_cli.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 284,
+        "left": {
+          "file": "crates/trit-host/src/mcp_tools.rs",
+          "start": 512,
+          "end": 527
+        },
+        "right": {
+          "file": "crates/trit-host/tests/tools_cli.rs",
+          "start": 63,
+          "end": 78
+        }
+      }
+    },
+    {
+      "id": "block-dcc800b0334b-29c054",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "dcc800b0334b8bde3dc508e8ef49e2e1c1ae1331da1885e481e14e0607e9d39f",
+      "files": [
+        "crates/trit-host/src/mcp_tools.rs",
+        "crates/trit-host/tests/tools_cli.rs"
+      ],
+      "detail": {
+        "lines": 51,
+        "chars": 1502,
+        "left": {
+          "file": "crates/trit-host/src/mcp_tools.rs",
+          "start": 530,
+          "end": 580
+        },
+        "right": {
+          "file": "crates/trit-host/tests/tools_cli.rs",
+          "start": 79,
+          "end": 129
+        }
+      }
+    },
+    {
+      "id": "block-b31177798f81-f518ba",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "b31177798f81589c6e967707047ca161e9f16e50e42109e4665bc48a8f0a498c",
+      "files": [
+        "crates/trit-host/src/model_routes.rs",
+        "crates/trit-host/tests/session_fleet_routes.rs"
+      ],
+      "detail": {
+        "lines": 13,
+        "chars": 238,
+        "left": {
+          "file": "crates/trit-host/src/model_routes.rs",
+          "start": 232,
+          "end": 244
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_fleet_routes.rs",
+          "start": 119,
+          "end": 131
+        }
+      }
+    },
+    {
+      "id": "block-43997f1b349e-c35495",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "43997f1b349e7aa7092c3f70bac897f205d4474fd49ee02e352080c94d3458d4",
+      "files": [
+        "crates/trit-host/src/openai.rs",
+        "crates/trit-host/tests/protocol.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 263,
+        "left": {
+          "file": "crates/trit-host/src/openai.rs",
+          "start": 1501,
+          "end": 1514
+        },
+        "right": {
+          "file": "crates/trit-host/tests/protocol.rs",
+          "start": 27,
+          "end": 40
+        }
+      }
+    },
+    {
+      "id": "block-43997f1b349e-c73e5a",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "43997f1b349e7aa7092c3f70bac897f205d4474fd49ee02e352080c94d3458d4",
+      "files": [
+        "crates/trit-host/src/openai.rs",
+        "crates/trit-host/tests/protocol_errors.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 263,
+        "left": {
+          "file": "crates/trit-host/src/openai.rs",
+          "start": 1501,
+          "end": 1514
+        },
+        "right": {
+          "file": "crates/trit-host/tests/protocol_errors.rs",
+          "start": 25,
+          "end": 38
+        }
+      }
+    },
+    {
+      "id": "block-aea8be34bd8b-07cf72",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "aea8be34bd8b382935b8cf19e012a810fadb0b8bfcec748f75a367bfc8dffbab",
+      "files": [
+        "crates/trit-host/src/permissions.rs",
+        "crates/trit-host/src/planner.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 285,
+        "left": {
+          "file": "crates/trit-host/src/permissions.rs",
+          "start": 756,
+          "end": 769
+        },
+        "right": {
+          "file": "crates/trit-host/src/planner.rs",
+          "start": 75,
+          "end": 88
+        }
+      }
+    },
+    {
+      "id": "block-b20ae69e0a4a-c57568",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "b20ae69e0a4a1ca176c8a8cad633c43c34a998e0961857db2a78a101c47c424c",
+      "files": [
+        "crates/trit-host/src/permissions.rs",
+        "crates/trit-host/src/runtime_policy.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 242,
+        "left": {
+          "file": "crates/trit-host/src/permissions.rs",
+          "start": 930,
+          "end": 941
+        },
+        "right": {
+          "file": "crates/trit-host/src/runtime_policy.rs",
+          "start": 139,
+          "end": 150
+        }
+      }
+    },
+    {
+      "id": "block-13edadb53816-7e0cf6",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "13edadb53816c3a1110241fe418300fff5f51cd453b3019b74124f2ae284eb82",
+      "files": [
+        "crates/trit-host/src/provider.rs",
+        "crates/trit-host/tests/context_tools.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 271,
+        "left": {
+          "file": "crates/trit-host/src/provider.rs",
+          "start": 757,
+          "end": 768
+        },
+        "right": {
+          "file": "crates/trit-host/tests/context_tools.rs",
+          "start": 207,
+          "end": 218
+        }
+      }
+    },
+    {
+      "id": "block-180610fbbdab-49e289",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "180610fbbdab6a961a2947307584c9e5f3602519b400b36be328b88cf1ad00f2",
+      "files": [
+        "crates/trit-host/src/remote_ledger.rs",
+        "crates/trit-host/src/remote_serve.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 459,
+        "left": {
+          "file": "crates/trit-host/src/remote_ledger.rs",
+          "start": 491,
+          "end": 504
+        },
+        "right": {
+          "file": "crates/trit-host/src/remote_serve.rs",
+          "start": 1818,
+          "end": 1831
+        }
+      }
+    },
+    {
+      "id": "block-3c241cfebd37-49e289",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "3c241cfebd379cadd873f71c58d4a8e92b5e83140bb58d943fb556e537b2fb08",
+      "files": [
+        "crates/trit-host/src/remote_ledger.rs",
+        "crates/trit-host/src/remote_serve.rs"
+      ],
+      "detail": {
+        "lines": 24,
+        "chars": 588,
+        "left": {
+          "file": "crates/trit-host/src/remote_ledger.rs",
+          "start": 298,
+          "end": 322
+        },
+        "right": {
+          "file": "crates/trit-host/src/remote_serve.rs",
+          "start": 696,
+          "end": 720
+        }
+      }
+    },
+    {
+      "id": "block-6ba9cb1375ab-49e289",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "6ba9cb1375abf744a9ca6443f7b0b0b624b3f982355ef1c957c57db47122a45b",
+      "files": [
+        "crates/trit-host/src/remote_ledger.rs",
+        "crates/trit-host/src/remote_serve.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 343,
+        "left": {
+          "file": "crates/trit-host/src/remote_ledger.rs",
+          "start": 511,
+          "end": 522
+        },
+        "right": {
+          "file": "crates/trit-host/src/remote_serve.rs",
+          "start": 1877,
+          "end": 1888
+        }
+      }
+    },
+    {
+      "id": "block-70c4ddd6cbaf-49e289",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "70c4ddd6cbaff543319d26a3253ab6e3d8b25e3566ac3b69a1e8df2604d95b15",
+      "files": [
+        "crates/trit-host/src/remote_ledger.rs",
+        "crates/trit-host/src/remote_serve.rs"
+      ],
+      "detail": {
+        "lines": 24,
+        "chars": 853,
+        "left": {
+          "file": "crates/trit-host/src/remote_ledger.rs",
+          "start": 450,
+          "end": 474
+        },
+        "right": {
+          "file": "crates/trit-host/src/remote_serve.rs",
+          "start": 1809,
+          "end": 1833
+        }
+      }
+    },
+    {
+      "id": "block-b0ae54cdf0f2-49e289",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "b0ae54cdf0f2eda7e857ec0075af03c58f33df7bb28397aa98f8819022d6ffa1",
+      "files": [
+        "crates/trit-host/src/remote_ledger.rs",
+        "crates/trit-host/src/remote_serve.rs"
+      ],
+      "detail": {
+        "lines": 20,
+        "chars": 704,
+        "left": {
+          "file": "crates/trit-host/src/remote_ledger.rs",
+          "start": 488,
+          "end": 507
+        },
+        "right": {
+          "file": "crates/trit-host/src/remote_serve.rs",
+          "start": 1856,
+          "end": 1875
+        }
+      }
+    },
+    {
+      "id": "block-d33252d1b42f-e18c0d",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "d33252d1b42f10d6c180e0e83bdfba5cd8e2f06422e775e1202d043ccd24d4cb",
+      "files": [
+        "crates/trit-host/src/remote_ledger.rs",
+        "crates/trit-host/src/remote_subagent.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 381,
+        "left": {
+          "file": "crates/trit-host/src/remote_ledger.rs",
+          "start": 1438,
+          "end": 1452
+        },
+        "right": {
+          "file": "crates/trit-host/src/remote_subagent.rs",
+          "start": 47,
+          "end": 61
+        }
+      }
+    },
+    {
+      "id": "block-07f8bdfab737-4ec3bf",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "07f8bdfab7376061b8fad969b746eaa2bf6846d1ed45c9bb93fc8182fa49d8fe",
+      "files": [
+        "crates/trit-host/src/session_fleet.rs",
+        "crates/trit-host/tests/session_fleet_plan.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 295,
+        "left": {
+          "file": "crates/trit-host/src/session_fleet.rs",
+          "start": 363,
+          "end": 376
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_fleet_plan.rs",
+          "start": 264,
+          "end": 277
+        }
+      }
+    },
+    {
+      "id": "block-bf3758345fcc-4ec3bf",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "bf3758345fcc24341f7889eab4be4511c07218c067a01a2d3d9004426f2d8bba",
+      "files": [
+        "crates/trit-host/src/session_fleet.rs",
+        "crates/trit-host/tests/session_fleet_plan.rs"
+      ],
+      "detail": {
+        "lines": 26,
+        "chars": 428,
+        "left": {
+          "file": "crates/trit-host/src/session_fleet.rs",
+          "start": 253,
+          "end": 279
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_fleet_plan.rs",
+          "start": 8,
+          "end": 34
+        }
+      }
+    },
+    {
+      "id": "block-093b736eb6c0-7ce22a",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "093b736eb6c0fb397a4f508b3726f93d770dca9399d3c17da54d73125c3b5bdc",
+      "files": [
+        "crates/trit-host/src/session_tool_turn.rs",
+        "crates/trit-host/tests/session.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 314,
+        "left": {
+          "file": "crates/trit-host/src/session_tool_turn.rs",
+          "start": 195,
+          "end": 209
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session.rs",
+          "start": 577,
+          "end": 591
+        }
+      }
+    },
+    {
+      "id": "block-427a16057e97-7ce22a",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "427a16057e97112b548b7162ce257df35cd8071d587bd5752da7331910d758b4",
+      "files": [
+        "crates/trit-host/src/session_tool_turn.rs",
+        "crates/trit-host/tests/session.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 292,
+        "left": {
+          "file": "crates/trit-host/src/session_tool_turn.rs",
+          "start": 82,
+          "end": 95
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session.rs",
+          "start": 577,
+          "end": 590
+        }
+      }
+    },
+    {
+      "id": "block-6753478df95d-7ce22a",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "6753478df95d2ac8ac9ccfc34c03aa26222bfd8244f938936e278ecbb65584da",
+      "files": [
+        "crates/trit-host/src/session_tool_turn.rs",
+        "crates/trit-host/tests/session.rs"
+      ],
+      "detail": {
+        "lines": 13,
+        "chars": 263,
+        "left": {
+          "file": "crates/trit-host/src/session_tool_turn.rs",
+          "start": 82,
+          "end": 94
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session.rs",
+          "start": 49,
+          "end": 61
+        }
+      }
+    },
+    {
+      "id": "block-427a16057e97-fae07a",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "427a16057e97112b548b7162ce257df35cd8071d587bd5752da7331910d758b4",
+      "files": [
+        "crates/trit-host/src/session_tool_turn.rs",
+        "crates/trit-host/tests/tools.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 292,
+        "left": {
+          "file": "crates/trit-host/src/session_tool_turn.rs",
+          "start": 82,
+          "end": 95
+        },
+        "right": {
+          "file": "crates/trit-host/tests/tools.rs",
+          "start": 303,
+          "end": 316
+        }
+      }
+    },
+    {
+      "id": "block-9be4243ec571-fae07a",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "9be4243ec57123202494cdef724cc9cff6f315f6100bb718a2942c31cba66a8a",
+      "files": [
+        "crates/trit-host/src/session_tool_turn.rs",
+        "crates/trit-host/tests/tools.rs"
+      ],
+      "detail": {
+        "lines": 16,
+        "chars": 319,
+        "left": {
+          "file": "crates/trit-host/src/session_tool_turn.rs",
+          "start": 195,
+          "end": 210
+        },
+        "right": {
+          "file": "crates/trit-host/tests/tools.rs",
+          "start": 303,
+          "end": 318
+        }
+      }
+    },
+    {
+      "id": "block-be5b4b30a9bc-a0f348",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "be5b4b30a9bc80fd57b9ce4b8aba60ff46547e03aa7e06f2d0697b3ed8fcb8d9",
+      "files": [
+        "crates/trit-host/tests/agent_policy.rs",
+        "crates/trit-host/tests/tech_stack_policy.rs"
+      ],
+      "detail": {
+        "lines": 20,
+        "chars": 609,
+        "left": {
+          "file": "crates/trit-host/tests/agent_policy.rs",
+          "start": 11,
+          "end": 34
+        },
+        "right": {
+          "file": "crates/trit-host/tests/tech_stack_policy.rs",
+          "start": 3,
+          "end": 26
+        }
+      }
+    },
+    {
+      "id": "block-55f48b3da0e7-0f4563",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "55f48b3da0e7e3c19c24b12978eca2ee112061b59708449339851e0d4bd0cf99",
+      "files": [
+        "crates/trit-host/tests/checkpoint.rs",
+        "crates/trit-host/tests/git_checkpoint.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 303,
+        "left": {
+          "file": "crates/trit-host/tests/checkpoint.rs",
+          "start": 50,
+          "end": 66
+        },
+        "right": {
+          "file": "crates/trit-host/tests/git_checkpoint.rs",
+          "start": 107,
+          "end": 123
+        }
+      }
+    },
+    {
+      "id": "block-16cf2772a2fb-c2fd12",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "16cf2772a2fb9e6234af79d7387d057dcb027eed14a69f94150edd380af79bc0",
+      "files": [
+        "crates/trit-host/tests/checkpoint.rs",
+        "crates/trit-host/tests/supervisor_cli.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 299,
+        "left": {
+          "file": "crates/trit-host/tests/checkpoint.rs",
+          "start": 50,
+          "end": 64
+        },
+        "right": {
+          "file": "crates/trit-host/tests/supervisor_cli.rs",
+          "start": 102,
+          "end": 116
+        }
+      }
+    },
+    {
+      "id": "block-2bd168af7859-435ec3",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "2bd168af7859e8213037c110c3c695e392fc11f2c923df01117ccc1c1385552a",
+      "files": [
+        "crates/trit-host/tests/context_tools.rs",
+        "crates/trit-host/tests/reasonix_wire.rs"
+      ],
+      "detail": {
+        "lines": 13,
+        "chars": 257,
+        "left": {
+          "file": "crates/trit-host/tests/context_tools.rs",
+          "start": 208,
+          "end": 220
+        },
+        "right": {
+          "file": "crates/trit-host/tests/reasonix_wire.rs",
+          "start": 109,
+          "end": 121
+        }
+      }
+    },
+    {
+      "id": "block-2bd168af7859-5b1216",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "2bd168af7859e8213037c110c3c695e392fc11f2c923df01117ccc1c1385552a",
+      "files": [
+        "crates/trit-host/tests/context_tools.rs",
+        "crates/trit-host/tests/verification.rs"
+      ],
+      "detail": {
+        "lines": 13,
+        "chars": 257,
+        "left": {
+          "file": "crates/trit-host/tests/context_tools.rs",
+          "start": 208,
+          "end": 220
+        },
+        "right": {
+          "file": "crates/trit-host/tests/verification.rs",
+          "start": 39,
+          "end": 51
+        }
+      }
+    },
+    {
+      "id": "block-ea02a1b5212c-07aab6",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "ea02a1b5212c60310e0047995e7857b7e24c1ba010b6b0c09ebc02cfac0fd220",
+      "files": [
+        "crates/trit-host/tests/credit_feed.rs",
+        "crates/trit-orch/tests/counterfactual.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 226,
+        "left": {
+          "file": "crates/trit-host/tests/credit_feed.rs",
+          "start": 31,
+          "end": 44
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/counterfactual.rs",
+          "start": 30,
+          "end": 43
+        }
+      }
+    },
+    {
+      "id": "block-ea02a1b5212c-c38331",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "ea02a1b5212c60310e0047995e7857b7e24c1ba010b6b0c09ebc02cfac0fd220",
+      "files": [
+        "crates/trit-host/tests/credit_feed.rs",
+        "crates/trit-orch/tests/counterfactual_actions.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 226,
+        "left": {
+          "file": "crates/trit-host/tests/credit_feed.rs",
+          "start": 31,
+          "end": 44
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/counterfactual_actions.rs",
+          "start": 32,
+          "end": 45
+        }
+      }
+    },
+    {
+      "id": "block-6be314825ef4-91f8d1",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "6be314825ef4f252be892e405114f7dffb21c86efc3a6b4f1b0a1811998abda5",
+      "files": [
+        "crates/trit-host/tests/diagnostics_cli.rs",
+        "crates/trit-host/tests/session_index_cli.rs"
+      ],
+      "detail": {
+        "lines": 13,
+        "chars": 369,
+        "left": {
+          "file": "crates/trit-host/tests/diagnostics_cli.rs",
+          "start": 4,
+          "end": 18
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_index_cli.rs",
+          "start": 4,
+          "end": 18
+        }
+      }
+    },
+    {
+      "id": "block-4840d8f7012b-82d6a3",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "4840d8f7012b739717ed21638da1a198912a28b467059f2dc3b3840b08070d59",
+      "files": [
+        "crates/trit-host/tests/fleet_runner.rs",
+        "crates/trit-host/tests/session.rs"
+      ],
+      "detail": {
+        "lines": 16,
+        "chars": 206,
+        "left": {
+          "file": "crates/trit-host/tests/fleet_runner.rs",
+          "start": 76,
+          "end": 91
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session.rs",
+          "start": 56,
+          "end": 71
+        }
+      }
+    },
+    {
+      "id": "block-3da7355ee590-3fd65c",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "3da7355ee590e65d5ea16b528138d45a09ef465b5b86e610218de9773f575f50",
+      "files": [
+        "crates/trit-host/tests/gate_chain_cli.rs",
+        "crates/trit-host/tests/journal_cli.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 400,
+        "left": {
+          "file": "crates/trit-host/tests/gate_chain_cli.rs",
+          "start": 60,
+          "end": 77
+        },
+        "right": {
+          "file": "crates/trit-host/tests/journal_cli.rs",
+          "start": 42,
+          "end": 59
+        }
+      }
+    },
+    {
+      "id": "block-fe5122b3fd98-3fd65c",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fe5122b3fd98bd50cf7bbceee02073878efc2a3b76ea9b9f19a05628f22d014a",
+      "files": [
+        "crates/trit-host/tests/gate_chain_cli.rs",
+        "crates/trit-host/tests/journal_cli.rs"
+      ],
+      "detail": {
+        "lines": 13,
+        "chars": 285,
+        "left": {
+          "file": "crates/trit-host/tests/gate_chain_cli.rs",
+          "start": 19,
+          "end": 32
+        },
+        "right": {
+          "file": "crates/trit-host/tests/journal_cli.rs",
+          "start": 17,
+          "end": 30
+        }
+      }
+    },
+    {
+      "id": "block-22be554346bd-6a1f7f",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "22be554346bd8912cd25cf0964fae2ff828a73bb38315ceb647cd6148d8c72e7",
+      "files": [
+        "crates/trit-host/tests/gate_chain_cli.rs",
+        "crates/trit-host/tests/plan_exec_cli.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 252,
+        "left": {
+          "file": "crates/trit-host/tests/gate_chain_cli.rs",
+          "start": 64,
+          "end": 77
+        },
+        "right": {
+          "file": "crates/trit-host/tests/plan_exec_cli.rs",
+          "start": 121,
+          "end": 134
+        }
+      }
+    },
+    {
+      "id": "block-3da7355ee590-23122e",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "3da7355ee590e65d5ea16b528138d45a09ef465b5b86e610218de9773f575f50",
+      "files": [
+        "crates/trit-host/tests/gate_chain_cli.rs",
+        "crates/trit-host/tests/write_claim_cli.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 400,
+        "left": {
+          "file": "crates/trit-host/tests/gate_chain_cli.rs",
+          "start": 60,
+          "end": 77
+        },
+        "right": {
+          "file": "crates/trit-host/tests/write_claim_cli.rs",
+          "start": 55,
+          "end": 72
+        }
+      }
+    },
+    {
+      "id": "block-fe5122b3fd98-23122e",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fe5122b3fd98bd50cf7bbceee02073878efc2a3b76ea9b9f19a05628f22d014a",
+      "files": [
+        "crates/trit-host/tests/gate_chain_cli.rs",
+        "crates/trit-host/tests/write_claim_cli.rs"
+      ],
+      "detail": {
+        "lines": 13,
+        "chars": 285,
+        "left": {
+          "file": "crates/trit-host/tests/gate_chain_cli.rs",
+          "start": 19,
+          "end": 32
+        },
+        "right": {
+          "file": "crates/trit-host/tests/write_claim_cli.rs",
+          "start": 18,
+          "end": 31
+        }
+      }
+    },
+    {
+      "id": "block-16cf2772a2fb-3845f8",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "16cf2772a2fb9e6234af79d7387d057dcb027eed14a69f94150edd380af79bc0",
+      "files": [
+        "crates/trit-host/tests/git_checkpoint.rs",
+        "crates/trit-host/tests/supervisor_cli.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 299,
+        "left": {
+          "file": "crates/trit-host/tests/git_checkpoint.rs",
+          "start": 107,
+          "end": 121
+        },
+        "right": {
+          "file": "crates/trit-host/tests/supervisor_cli.rs",
+          "start": 102,
+          "end": 116
+        }
+      }
+    },
+    {
+      "id": "block-22be554346bd-7418a9",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "22be554346bd8912cd25cf0964fae2ff828a73bb38315ceb647cd6148d8c72e7",
+      "files": [
+        "crates/trit-host/tests/journal_cli.rs",
+        "crates/trit-host/tests/plan_exec_cli.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 252,
+        "left": {
+          "file": "crates/trit-host/tests/journal_cli.rs",
+          "start": 46,
+          "end": 59
+        },
+        "right": {
+          "file": "crates/trit-host/tests/plan_exec_cli.rs",
+          "start": 121,
+          "end": 134
+        }
+      }
+    },
+    {
+      "id": "block-5435901e09e5-b7263f",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "5435901e09e571ffe113cb0959066a1f7d959c02f4b2bc6e2f22384ad0ab8cbb",
+      "files": [
+        "crates/trit-host/tests/journal_cli.rs",
+        "crates/trit-host/tests/write_claim_cli.rs"
+      ],
+      "detail": {
+        "lines": 20,
+        "chars": 441,
+        "left": {
+          "file": "crates/trit-host/tests/journal_cli.rs",
+          "start": 39,
+          "end": 59
+        },
+        "right": {
+          "file": "crates/trit-host/tests/write_claim_cli.rs",
+          "start": 52,
+          "end": 72
+        }
+      }
+    },
+    {
+      "id": "block-e656ad0b4113-b7263f",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "e656ad0b4113dfa4e3eb809575af27e1c3106dfa4d5dbf760bc00d148c94bb3e",
+      "files": [
+        "crates/trit-host/tests/journal_cli.rs",
+        "crates/trit-host/tests/write_claim_cli.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 378,
+        "left": {
+          "file": "crates/trit-host/tests/journal_cli.rs",
+          "start": 17,
+          "end": 33
+        },
+        "right": {
+          "file": "crates/trit-host/tests/write_claim_cli.rs",
+          "start": 18,
+          "end": 34
+        }
+      }
+    },
+    {
+      "id": "block-4cf7d27a52cd-6b3a02",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "4cf7d27a52cd64f95545e8ea48f7156dcef01fba798c488b331febb7d61b80aa",
+      "files": [
+        "crates/trit-host/tests/native_tools.rs",
+        "crates/trit-host/tests/trit_search.rs"
+      ],
+      "detail": {
+        "lines": 16,
+        "chars": 382,
+        "left": {
+          "file": "crates/trit-host/tests/native_tools.rs",
+          "start": 24,
+          "end": 41
+        },
+        "right": {
+          "file": "crates/trit-host/tests/trit_search.rs",
+          "start": 26,
+          "end": 43
+        }
+      }
+    },
+    {
+      "id": "block-5918070b166d-4ed8d2",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "5918070b166d49b3d2e8688d0e06b1282c227f943b62b5f87c9b248fc2d9d605",
+      "files": [
+        "crates/trit-host/tests/plan_exec.rs",
+        "crates/trit-host/tests/plan_protocol.rs"
+      ],
+      "detail": {
+        "lines": 19,
+        "chars": 382,
+        "left": {
+          "file": "crates/trit-host/tests/plan_exec.rs",
+          "start": 9,
+          "end": 27
+        },
+        "right": {
+          "file": "crates/trit-host/tests/plan_protocol.rs",
+          "start": 5,
+          "end": 23
+        }
+      }
+    },
+    {
+      "id": "block-5918070b166d-4955f0",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "5918070b166d49b3d2e8688d0e06b1282c227f943b62b5f87c9b248fc2d9d605",
+      "files": [
+        "crates/trit-host/tests/plan_exec.rs",
+        "crates/trit-host/tests/planner.rs"
+      ],
+      "detail": {
+        "lines": 19,
+        "chars": 382,
+        "left": {
+          "file": "crates/trit-host/tests/plan_exec.rs",
+          "start": 9,
+          "end": 27
+        },
+        "right": {
+          "file": "crates/trit-host/tests/planner.rs",
+          "start": 19,
+          "end": 37
+        }
+      }
+    },
+    {
+      "id": "block-22be554346bd-ebc6fd",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "22be554346bd8912cd25cf0964fae2ff828a73bb38315ceb647cd6148d8c72e7",
+      "files": [
+        "crates/trit-host/tests/plan_exec_cli.rs",
+        "crates/trit-host/tests/write_claim_cli.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 252,
+        "left": {
+          "file": "crates/trit-host/tests/plan_exec_cli.rs",
+          "start": 121,
+          "end": 134
+        },
+        "right": {
+          "file": "crates/trit-host/tests/write_claim_cli.rs",
+          "start": 59,
+          "end": 72
+        }
+      }
+    },
+    {
+      "id": "block-5918070b166d-76bc1d",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "5918070b166d49b3d2e8688d0e06b1282c227f943b62b5f87c9b248fc2d9d605",
+      "files": [
+        "crates/trit-host/tests/plan_protocol.rs",
+        "crates/trit-host/tests/planner.rs"
+      ],
+      "detail": {
+        "lines": 19,
+        "chars": 382,
+        "left": {
+          "file": "crates/trit-host/tests/plan_protocol.rs",
+          "start": 5,
+          "end": 23
+        },
+        "right": {
+          "file": "crates/trit-host/tests/planner.rs",
+          "start": 19,
+          "end": 37
+        }
+      }
+    },
+    {
+      "id": "block-5646a5ae8393-399eff",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "5646a5ae8393a132438726ac8a8f39846f30ce3aaaea84980ad3a20111d0819a",
+      "files": [
+        "crates/trit-host/tests/protocol.rs",
+        "crates/trit-host/tests/protocol_errors.rs"
+      ],
+      "detail": {
+        "lines": 20,
+        "chars": 402,
+        "left": {
+          "file": "crates/trit-host/tests/protocol.rs",
+          "start": 60,
+          "end": 81
+        },
+        "right": {
+          "file": "crates/trit-host/tests/protocol_errors.rs",
+          "start": 68,
+          "end": 89
+        }
+      }
+    },
+    {
+      "id": "block-64d2ff65f764-399eff",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "64d2ff65f76457cf4bc734ccb26c5ddd2c342678939327380fcd35e78afacc9a",
+      "files": [
+        "crates/trit-host/tests/protocol.rs",
+        "crates/trit-host/tests/protocol_errors.rs"
+      ],
+      "detail": {
+        "lines": 29,
+        "chars": 612,
+        "left": {
+          "file": "crates/trit-host/tests/protocol.rs",
+          "start": 17,
+          "end": 45
+        },
+        "right": {
+          "file": "crates/trit-host/tests/protocol_errors.rs",
+          "start": 15,
+          "end": 43
+        }
+      }
+    },
+    {
+      "id": "block-2bd168af7859-23364f",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "2bd168af7859e8213037c110c3c695e392fc11f2c923df01117ccc1c1385552a",
+      "files": [
+        "crates/trit-host/tests/reasonix_wire.rs",
+        "crates/trit-host/tests/verification.rs"
+      ],
+      "detail": {
+        "lines": 13,
+        "chars": 257,
+        "left": {
+          "file": "crates/trit-host/tests/reasonix_wire.rs",
+          "start": 109,
+          "end": 121
+        },
+        "right": {
+          "file": "crates/trit-host/tests/verification.rs",
+          "start": 39,
+          "end": 51
+        }
+      }
+    },
+    {
+      "id": "block-1cb5ed2ade74-1ce408",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "1cb5ed2ade7434e24a2ae066d9306a39be400586fd357d0d1917363f3bc6ddd7",
+      "files": [
+        "crates/trit-host/tests/remote_exec.rs",
+        "crates/trit-host/tests/remote_exec_protocol.rs"
+      ],
+      "detail": {
+        "lines": 36,
+        "chars": 695,
+        "left": {
+          "file": "crates/trit-host/tests/remote_exec.rs",
+          "start": 51,
+          "end": 88
+        },
+        "right": {
+          "file": "crates/trit-host/tests/remote_exec_protocol.rs",
+          "start": 43,
+          "end": 80
+        }
+      }
+    },
+    {
+      "id": "block-d4c6ae5a5e16-1ce408",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "d4c6ae5a5e16b700d798ed756d767da96919bbd3a9e4cdd96da2cf67a3b2433c",
+      "files": [
+        "crates/trit-host/tests/remote_exec.rs",
+        "crates/trit-host/tests/remote_exec_protocol.rs"
+      ],
+      "detail": {
+        "lines": 23,
+        "chars": 469,
+        "left": {
+          "file": "crates/trit-host/tests/remote_exec.rs",
+          "start": 20,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-host/tests/remote_exec_protocol.rs",
+          "start": 19,
+          "end": 42
+        }
+      }
+    },
+    {
+      "id": "block-b7f26be4ee93-a404cd",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "b7f26be4ee93a08d99f2c7ed6a01d27c8b55b0a661039a1a0a5e2c68dcf9424d",
+      "files": [
+        "crates/trit-host/tests/remote_exec.rs",
+        "crates/trit-host/tests/stderr_sidecar.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 294,
+        "left": {
+          "file": "crates/trit-host/tests/remote_exec.rs",
+          "start": 20,
+          "end": 32
+        },
+        "right": {
+          "file": "crates/trit-host/tests/stderr_sidecar.rs",
+          "start": 23,
+          "end": 36
+        }
+      }
+    },
+    {
+      "id": "block-b7f26be4ee93-261418",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "b7f26be4ee93a08d99f2c7ed6a01d27c8b55b0a661039a1a0a5e2c68dcf9424d",
+      "files": [
+        "crates/trit-host/tests/remote_exec.rs",
+        "crates/trit-host/tests/subagent_stderr.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 294,
+        "left": {
+          "file": "crates/trit-host/tests/remote_exec.rs",
+          "start": 20,
+          "end": 32
+        },
+        "right": {
+          "file": "crates/trit-host/tests/subagent_stderr.rs",
+          "start": 18,
+          "end": 30
+        }
+      }
+    },
+    {
+      "id": "block-83eae364748e-b8d09a",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "83eae364748e2e776fb0215b9908aaa46651c9a83869be90a348c113c536cec6",
+      "files": [
+        "crates/trit-host/tests/remote_exec.rs",
+        "crates/trit-subagent/tests/e2e.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 342,
+        "left": {
+          "file": "crates/trit-host/tests/remote_exec.rs",
+          "start": 34,
+          "end": 55
+        },
+        "right": {
+          "file": "crates/trit-subagent/tests/e2e.rs",
+          "start": 62,
+          "end": 83
+        }
+      }
+    },
+    {
+      "id": "block-b7f26be4ee93-8c527b",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "b7f26be4ee93a08d99f2c7ed6a01d27c8b55b0a661039a1a0a5e2c68dcf9424d",
+      "files": [
+        "crates/trit-host/tests/remote_exec_protocol.rs",
+        "crates/trit-host/tests/stderr_sidecar.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 294,
+        "left": {
+          "file": "crates/trit-host/tests/remote_exec_protocol.rs",
+          "start": 19,
+          "end": 31
+        },
+        "right": {
+          "file": "crates/trit-host/tests/stderr_sidecar.rs",
+          "start": 23,
+          "end": 36
+        }
+      }
+    },
+    {
+      "id": "block-b7f26be4ee93-875330",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "b7f26be4ee93a08d99f2c7ed6a01d27c8b55b0a661039a1a0a5e2c68dcf9424d",
+      "files": [
+        "crates/trit-host/tests/remote_exec_protocol.rs",
+        "crates/trit-host/tests/subagent_stderr.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 294,
+        "left": {
+          "file": "crates/trit-host/tests/remote_exec_protocol.rs",
+          "start": 19,
+          "end": 31
+        },
+        "right": {
+          "file": "crates/trit-host/tests/subagent_stderr.rs",
+          "start": 18,
+          "end": 30
+        }
+      }
+    },
+    {
+      "id": "block-d4eafe5b191a-5e95b1",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "d4eafe5b191ab361f0e49f2f9de7150eb5a0f38e60efb37fe75e7b0859051b3b",
+      "files": [
+        "crates/trit-host/tests/remote_fleet.rs",
+        "crates/trit-host/tests/remote_ledger.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 221,
+        "left": {
+          "file": "crates/trit-host/tests/remote_fleet.rs",
+          "start": 124,
+          "end": 136
+        },
+        "right": {
+          "file": "crates/trit-host/tests/remote_ledger.rs",
+          "start": 36,
+          "end": 48
+        }
+      }
+    },
+    {
+      "id": "block-c48bce71b8d0-81eaae",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "c48bce71b8d0ea30398d5267f47cba18cefd5fb308f6ea090fa0d585deb2c4e9",
+      "files": [
+        "crates/trit-host/tests/remote_fleet.rs",
+        "crates/trit-host/tests/remote_plan_cli.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 422,
+        "left": {
+          "file": "crates/trit-host/tests/remote_fleet.rs",
+          "start": 55,
+          "end": 68
+        },
+        "right": {
+          "file": "crates/trit-host/tests/remote_plan_cli.rs",
+          "start": 25,
+          "end": 38
+        }
+      }
+    },
+    {
+      "id": "block-82450861df9c-524606",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "82450861df9cf82f3a2b141d3b937b4446b0741a6c12f5dc1cd3855e6e866d66",
+      "files": [
+        "crates/trit-host/tests/remote_fleet.rs",
+        "crates/trit-host/tests/remote_subagent.rs"
+      ],
+      "detail": {
+        "lines": 25,
+        "chars": 757,
+        "left": {
+          "file": "crates/trit-host/tests/remote_fleet.rs",
+          "start": 552,
+          "end": 576
+        },
+        "right": {
+          "file": "crates/trit-host/tests/remote_subagent.rs",
+          "start": 607,
+          "end": 631
+        }
+      }
+    },
+    {
+      "id": "block-bed1df1a9970-524606",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "bed1df1a9970fbe5a97adef96b45f96fc016cf25b5e1d81c49ae18e3fe4f4a74",
+      "files": [
+        "crates/trit-host/tests/remote_fleet.rs",
+        "crates/trit-host/tests/remote_subagent.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 330,
+        "left": {
+          "file": "crates/trit-host/tests/remote_fleet.rs",
+          "start": 558,
+          "end": 569
+        },
+        "right": {
+          "file": "crates/trit-host/tests/remote_subagent.rs",
+          "start": 132,
+          "end": 143
+        }
+      }
+    },
+    {
+      "id": "block-c48bce71b8d0-524606",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "c48bce71b8d0ea30398d5267f47cba18cefd5fb308f6ea090fa0d585deb2c4e9",
+      "files": [
+        "crates/trit-host/tests/remote_fleet.rs",
+        "crates/trit-host/tests/remote_subagent.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 422,
+        "left": {
+          "file": "crates/trit-host/tests/remote_fleet.rs",
+          "start": 55,
+          "end": 68
+        },
+        "right": {
+          "file": "crates/trit-host/tests/remote_subagent.rs",
+          "start": 166,
+          "end": 179
+        }
+      }
+    },
+    {
+      "id": "block-c48bce71b8d0-5b4bd0",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "c48bce71b8d0ea30398d5267f47cba18cefd5fb308f6ea090fa0d585deb2c4e9",
+      "files": [
+        "crates/trit-host/tests/remote_plan_cli.rs",
+        "crates/trit-host/tests/remote_subagent.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 422,
+        "left": {
+          "file": "crates/trit-host/tests/remote_plan_cli.rs",
+          "start": 25,
+          "end": 38
+        },
+        "right": {
+          "file": "crates/trit-host/tests/remote_subagent.rs",
+          "start": 166,
+          "end": 179
+        }
+      }
+    },
+    {
+      "id": "block-7339fd8f312c-a0cc9c",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "7339fd8f312c6169ea9b1ffb22ec4f48fc323f842c647606d7512039d81d8e7a",
+      "files": [
+        "crates/trit-host/tests/remote_subagent.rs",
+        "crates/trit-host/tests/subagent_process.rs"
+      ],
+      "detail": {
+        "lines": 16,
+        "chars": 294,
+        "left": {
+          "file": "crates/trit-host/tests/remote_subagent.rs",
+          "start": 39,
+          "end": 54
+        },
+        "right": {
+          "file": "crates/trit-host/tests/subagent_process.rs",
+          "start": 22,
+          "end": 37
+        }
+      }
+    },
+    {
+      "id": "block-7c181bec7e4a-b14d15",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "7c181bec7e4a944bc770828812ab5d8cea625a06576f485c518d5df1d737efd3",
+      "files": [
+        "crates/trit-host/tests/runtime_policy.rs",
+        "crates/trit-policy/tests/conflict.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 233,
+        "left": {
+          "file": "crates/trit-host/tests/runtime_policy.rs",
+          "start": 79,
+          "end": 92
+        },
+        "right": {
+          "file": "crates/trit-policy/tests/conflict.rs",
+          "start": 159,
+          "end": 172
+        }
+      }
+    },
+    {
+      "id": "block-a611ebbe11eb-b14d15",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "a611ebbe11eb058f4df5d5706f57d179a9b91bea8d611f1e7a43042d88f40376",
+      "files": [
+        "crates/trit-host/tests/runtime_policy.rs",
+        "crates/trit-policy/tests/conflict.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 317,
+        "left": {
+          "file": "crates/trit-host/tests/runtime_policy.rs",
+          "start": 49,
+          "end": 65
+        },
+        "right": {
+          "file": "crates/trit-policy/tests/conflict.rs",
+          "start": 28,
+          "end": 44
+        }
+      }
+    },
+    {
+      "id": "block-093b736eb6c0-4baa2f",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "093b736eb6c0fb397a4f508b3726f93d770dca9399d3c17da54d73125c3b5bdc",
+      "files": [
+        "crates/trit-host/tests/session.rs",
+        "crates/trit-host/tests/tools.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 314,
+        "left": {
+          "file": "crates/trit-host/tests/session.rs",
+          "start": 577,
+          "end": 591
+        },
+        "right": {
+          "file": "crates/trit-host/tests/tools.rs",
+          "start": 303,
+          "end": 317
+        }
+      }
+    },
+    {
+      "id": "block-ee6a95122530-4baa2f",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "ee6a9512253006e7107e3f13b2f8454d99abb0b9e93b4a26f81853617372f8fc",
+      "files": [
+        "crates/trit-host/tests/session.rs",
+        "crates/trit-host/tests/tools.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 339,
+        "left": {
+          "file": "crates/trit-host/tests/session.rs",
+          "start": 48,
+          "end": 61
+        },
+        "right": {
+          "file": "crates/trit-host/tests/tools.rs",
+          "start": 302,
+          "end": 315
+        }
+      }
+    },
+    {
+      "id": "block-deabc1845a49-c73775",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "deabc1845a4953a28aeb2afb7477a7c429b099cc2d34c89245ac198e71151fc4",
+      "files": [
+        "crates/trit-host/tests/session_advance_cli.rs",
+        "crates/trit-host/tests/session_auto_cli.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 309,
+        "left": {
+          "file": "crates/trit-host/tests/session_advance_cli.rs",
+          "start": 17,
+          "end": 32
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_auto_cli.rs",
+          "start": 17,
+          "end": 32
+        }
+      }
+    },
+    {
+      "id": "block-deabc1845a49-761953",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "deabc1845a4953a28aeb2afb7477a7c429b099cc2d34c89245ac198e71151fc4",
+      "files": [
+        "crates/trit-host/tests/session_advance_cli.rs",
+        "crates/trit-host/tests/session_fleet_cli.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 309,
+        "left": {
+          "file": "crates/trit-host/tests/session_advance_cli.rs",
+          "start": 17,
+          "end": 32
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_fleet_cli.rs",
+          "start": 17,
+          "end": 32
+        }
+      }
+    },
+    {
+      "id": "block-1f52dd397245-be513c",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "1f52dd397245b3a8b12fca7f39f5506044eb000602cd1b9d4e219660348c562e",
+      "files": [
+        "crates/trit-host/tests/session_advance_cli.rs",
+        "crates/trit-host/tests/session_fleet_remote_cli.rs"
+      ],
+      "detail": {
+        "lines": 37,
+        "chars": 928,
+        "left": {
+          "file": "crates/trit-host/tests/session_advance_cli.rs",
+          "start": 119,
+          "end": 159
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_fleet_remote_cli.rs",
+          "start": 85,
+          "end": 125
+        }
+      }
+    },
+    {
+      "id": "block-deabc1845a49-9c98d3",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "deabc1845a4953a28aeb2afb7477a7c429b099cc2d34c89245ac198e71151fc4",
+      "files": [
+        "crates/trit-host/tests/session_advance_cli.rs",
+        "crates/trit-host/tests/session_fleet_run_cli.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 309,
+        "left": {
+          "file": "crates/trit-host/tests/session_advance_cli.rs",
+          "start": 17,
+          "end": 32
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_fleet_run_cli.rs",
+          "start": 17,
+          "end": 32
+        }
+      }
+    },
+    {
+      "id": "block-2fcc823392ae-400087",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "2fcc823392ae98c4a8eec2522ec9e4e4b68a805972a6d430b4d21e38729d6835",
+      "files": [
+        "crates/trit-host/tests/session_auto_cli.rs",
+        "crates/trit-host/tests/session_callback_cli.rs"
+      ],
+      "detail": {
+        "lines": 16,
+        "chars": 306,
+        "left": {
+          "file": "crates/trit-host/tests/session_auto_cli.rs",
+          "start": 53,
+          "end": 68
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_callback_cli.rs",
+          "start": 43,
+          "end": 58
+        }
+      }
+    },
+    {
+      "id": "block-ee08b6869bfc-400087",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "ee08b6869bfc764691f7ba3e2cfad167666ee8251fc54c16e14c59640b19b00a",
+      "files": [
+        "crates/trit-host/tests/session_auto_cli.rs",
+        "crates/trit-host/tests/session_callback_cli.rs"
+      ],
+      "detail": {
+        "lines": 16,
+        "chars": 340,
+        "left": {
+          "file": "crates/trit-host/tests/session_auto_cli.rs",
+          "start": 35,
+          "end": 51
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_callback_cli.rs",
+          "start": 25,
+          "end": 41
+        }
+      }
+    },
+    {
+      "id": "block-1161ad4b688e-a6bb1e",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "1161ad4b688ed56aa190c9701e37bbbbe130f3ce2f20964f6325f2f6c7e43692",
+      "files": [
+        "crates/trit-host/tests/session_auto_cli.rs",
+        "crates/trit-host/tests/session_callback_verify_cli.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 260,
+        "left": {
+          "file": "crates/trit-host/tests/session_auto_cli.rs",
+          "start": 35,
+          "end": 48
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_callback_verify_cli.rs",
+          "start": 25,
+          "end": 38
+        }
+      }
+    },
+    {
+      "id": "block-d546472fe5d1-a6bb1e",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "d546472fe5d1f06d8c594ea8d08be4be964cf90a27436ddd8cec004364192b65",
+      "files": [
+        "crates/trit-host/tests/session_auto_cli.rs",
+        "crates/trit-host/tests/session_callback_verify_cli.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 256,
+        "left": {
+          "file": "crates/trit-host/tests/session_auto_cli.rs",
+          "start": 57,
+          "end": 68
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_callback_verify_cli.rs",
+          "start": 56,
+          "end": 67
+        }
+      }
+    },
+    {
+      "id": "block-2fcc823392ae-715b3b",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "2fcc823392ae98c4a8eec2522ec9e4e4b68a805972a6d430b4d21e38729d6835",
+      "files": [
+        "crates/trit-host/tests/session_auto_cli.rs",
+        "crates/trit-host/tests/session_dispatch_cli.rs"
+      ],
+      "detail": {
+        "lines": 16,
+        "chars": 306,
+        "left": {
+          "file": "crates/trit-host/tests/session_auto_cli.rs",
+          "start": 53,
+          "end": 68
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_dispatch_cli.rs",
+          "start": 38,
+          "end": 53
+        }
+      }
+    },
+    {
+      "id": "block-2fcc823392ae-a04984",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "2fcc823392ae98c4a8eec2522ec9e4e4b68a805972a6d430b4d21e38729d6835",
+      "files": [
+        "crates/trit-host/tests/session_auto_cli.rs",
+        "crates/trit-host/tests/session_fleet_cli.rs"
+      ],
+      "detail": {
+        "lines": 16,
+        "chars": 306,
+        "left": {
+          "file": "crates/trit-host/tests/session_auto_cli.rs",
+          "start": 53,
+          "end": 68
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_fleet_cli.rs",
+          "start": 37,
+          "end": 52
+        }
+      }
+    },
+    {
+      "id": "block-deabc1845a49-a04984",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "deabc1845a4953a28aeb2afb7477a7c429b099cc2d34c89245ac198e71151fc4",
+      "files": [
+        "crates/trit-host/tests/session_auto_cli.rs",
+        "crates/trit-host/tests/session_fleet_cli.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 309,
+        "left": {
+          "file": "crates/trit-host/tests/session_auto_cli.rs",
+          "start": 17,
+          "end": 32
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_fleet_cli.rs",
+          "start": 17,
+          "end": 32
+        }
+      }
+    },
+    {
+      "id": "block-deabc1845a49-c0b779",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "deabc1845a4953a28aeb2afb7477a7c429b099cc2d34c89245ac198e71151fc4",
+      "files": [
+        "crates/trit-host/tests/session_auto_cli.rs",
+        "crates/trit-host/tests/session_fleet_run_cli.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 309,
+        "left": {
+          "file": "crates/trit-host/tests/session_auto_cli.rs",
+          "start": 17,
+          "end": 32
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_fleet_run_cli.rs",
+          "start": 17,
+          "end": 32
+        }
+      }
+    },
+    {
+      "id": "block-1161ad4b688e-45ffaf",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "1161ad4b688ed56aa190c9701e37bbbbe130f3ce2f20964f6325f2f6c7e43692",
+      "files": [
+        "crates/trit-host/tests/session_auto_cli.rs",
+        "crates/trit-host/tests/session_verify_cli.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 260,
+        "left": {
+          "file": "crates/trit-host/tests/session_auto_cli.rs",
+          "start": 35,
+          "end": 48
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_verify_cli.rs",
+          "start": 25,
+          "end": 38
+        }
+      }
+    },
+    {
+      "id": "block-d546472fe5d1-45ffaf",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "d546472fe5d1f06d8c594ea8d08be4be964cf90a27436ddd8cec004364192b65",
+      "files": [
+        "crates/trit-host/tests/session_auto_cli.rs",
+        "crates/trit-host/tests/session_verify_cli.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 256,
+        "left": {
+          "file": "crates/trit-host/tests/session_auto_cli.rs",
+          "start": 57,
+          "end": 68
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_verify_cli.rs",
+          "start": 42,
+          "end": 53
+        }
+      }
+    },
+    {
+      "id": "block-a9530043e668-794bf4",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "a9530043e6683a5330e1a1914603558f9e4779c8392f0ce60356937fa09ffc5e",
+      "files": [
+        "crates/trit-host/tests/session_callback_cli.rs",
+        "crates/trit-host/tests/session_callback_verify_cli.rs"
+      ],
+      "detail": {
+        "lines": 21,
+        "chars": 404,
+        "left": {
+          "file": "crates/trit-host/tests/session_callback_cli.rs",
+          "start": 17,
+          "end": 38
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_callback_verify_cli.rs",
+          "start": 17,
+          "end": 38
+        }
+      }
+    },
+    {
+      "id": "block-d546472fe5d1-794bf4",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "d546472fe5d1f06d8c594ea8d08be4be964cf90a27436ddd8cec004364192b65",
+      "files": [
+        "crates/trit-host/tests/session_callback_cli.rs",
+        "crates/trit-host/tests/session_callback_verify_cli.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 256,
+        "left": {
+          "file": "crates/trit-host/tests/session_callback_cli.rs",
+          "start": 47,
+          "end": 58
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_callback_verify_cli.rs",
+          "start": 56,
+          "end": 67
+        }
+      }
+    },
+    {
+      "id": "block-2fcc823392ae-7da298",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "2fcc823392ae98c4a8eec2522ec9e4e4b68a805972a6d430b4d21e38729d6835",
+      "files": [
+        "crates/trit-host/tests/session_callback_cli.rs",
+        "crates/trit-host/tests/session_dispatch_cli.rs"
+      ],
+      "detail": {
+        "lines": 16,
+        "chars": 306,
+        "left": {
+          "file": "crates/trit-host/tests/session_callback_cli.rs",
+          "start": 43,
+          "end": 58
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_dispatch_cli.rs",
+          "start": 38,
+          "end": 53
+        }
+      }
+    },
+    {
+      "id": "block-2fcc823392ae-c73769",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "2fcc823392ae98c4a8eec2522ec9e4e4b68a805972a6d430b4d21e38729d6835",
+      "files": [
+        "crates/trit-host/tests/session_callback_cli.rs",
+        "crates/trit-host/tests/session_fleet_cli.rs"
+      ],
+      "detail": {
+        "lines": 16,
+        "chars": 306,
+        "left": {
+          "file": "crates/trit-host/tests/session_callback_cli.rs",
+          "start": 43,
+          "end": 58
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_fleet_cli.rs",
+          "start": 37,
+          "end": 52
+        }
+      }
+    },
+    {
+      "id": "block-a9530043e668-c7fcdb",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "a9530043e6683a5330e1a1914603558f9e4779c8392f0ce60356937fa09ffc5e",
+      "files": [
+        "crates/trit-host/tests/session_callback_cli.rs",
+        "crates/trit-host/tests/session_verify_cli.rs"
+      ],
+      "detail": {
+        "lines": 21,
+        "chars": 404,
+        "left": {
+          "file": "crates/trit-host/tests/session_callback_cli.rs",
+          "start": 17,
+          "end": 38
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_verify_cli.rs",
+          "start": 17,
+          "end": 38
+        }
+      }
+    },
+    {
+      "id": "block-d546472fe5d1-c7fcdb",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "d546472fe5d1f06d8c594ea8d08be4be964cf90a27436ddd8cec004364192b65",
+      "files": [
+        "crates/trit-host/tests/session_callback_cli.rs",
+        "crates/trit-host/tests/session_verify_cli.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 256,
+        "left": {
+          "file": "crates/trit-host/tests/session_callback_cli.rs",
+          "start": 47,
+          "end": 58
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_verify_cli.rs",
+          "start": 42,
+          "end": 53
+        }
+      }
+    },
+    {
+      "id": "block-d546472fe5d1-1f5a64",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "d546472fe5d1f06d8c594ea8d08be4be964cf90a27436ddd8cec004364192b65",
+      "files": [
+        "crates/trit-host/tests/session_callback_verify_cli.rs",
+        "crates/trit-host/tests/session_dispatch_cli.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 256,
+        "left": {
+          "file": "crates/trit-host/tests/session_callback_verify_cli.rs",
+          "start": 56,
+          "end": 67
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_dispatch_cli.rs",
+          "start": 42,
+          "end": 53
+        }
+      }
+    },
+    {
+      "id": "block-d546472fe5d1-43b389",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "d546472fe5d1f06d8c594ea8d08be4be964cf90a27436ddd8cec004364192b65",
+      "files": [
+        "crates/trit-host/tests/session_callback_verify_cli.rs",
+        "crates/trit-host/tests/session_fleet_cli.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 256,
+        "left": {
+          "file": "crates/trit-host/tests/session_callback_verify_cli.rs",
+          "start": 56,
+          "end": 67
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_fleet_cli.rs",
+          "start": 41,
+          "end": 52
+        }
+      }
+    },
+    {
+      "id": "block-5a9236c222d4-6e6a7f",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "5a9236c222d46d686285a8d7db11c013673cab7d269d8debbb616d6f3c717a24",
+      "files": [
+        "crates/trit-host/tests/session_callback_verify_cli.rs",
+        "crates/trit-host/tests/session_verify_cli.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 409,
+        "left": {
+          "file": "crates/trit-host/tests/session_callback_verify_cli.rs",
+          "start": 52,
+          "end": 67
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_verify_cli.rs",
+          "start": 38,
+          "end": 53
+        }
+      }
+    },
+    {
+      "id": "block-5e2e69974201-6e6a7f",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "5e2e6997420111be7e4710f3a57c8a2b1dca0dd204a50171482438e9fc0b81cb",
+      "files": [
+        "crates/trit-host/tests/session_callback_verify_cli.rs",
+        "crates/trit-host/tests/session_verify_cli.rs"
+      ],
+      "detail": {
+        "lines": 33,
+        "chars": 767,
+        "left": {
+          "file": "crates/trit-host/tests/session_callback_verify_cli.rs",
+          "start": 3,
+          "end": 38
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_verify_cli.rs",
+          "start": 3,
+          "end": 38
+        }
+      }
+    },
+    {
+      "id": "block-2fcc823392ae-e6612f",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "2fcc823392ae98c4a8eec2522ec9e4e4b68a805972a6d430b4d21e38729d6835",
+      "files": [
+        "crates/trit-host/tests/session_dispatch_cli.rs",
+        "crates/trit-host/tests/session_fleet_cli.rs"
+      ],
+      "detail": {
+        "lines": 16,
+        "chars": 306,
+        "left": {
+          "file": "crates/trit-host/tests/session_dispatch_cli.rs",
+          "start": 38,
+          "end": 53
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_fleet_cli.rs",
+          "start": 37,
+          "end": 52
+        }
+      }
+    },
+    {
+      "id": "block-d546472fe5d1-fc8663",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "d546472fe5d1f06d8c594ea8d08be4be964cf90a27436ddd8cec004364192b65",
+      "files": [
+        "crates/trit-host/tests/session_dispatch_cli.rs",
+        "crates/trit-host/tests/session_verify_cli.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 256,
+        "left": {
+          "file": "crates/trit-host/tests/session_dispatch_cli.rs",
+          "start": 42,
+          "end": 53
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_verify_cli.rs",
+          "start": 42,
+          "end": 53
+        }
+      }
+    },
+    {
+      "id": "block-deabc1845a49-8103c6",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "deabc1845a4953a28aeb2afb7477a7c429b099cc2d34c89245ac198e71151fc4",
+      "files": [
+        "crates/trit-host/tests/session_fleet_cli.rs",
+        "crates/trit-host/tests/session_fleet_run_cli.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 309,
+        "left": {
+          "file": "crates/trit-host/tests/session_fleet_cli.rs",
+          "start": 17,
+          "end": 32
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_fleet_run_cli.rs",
+          "start": 17,
+          "end": 32
+        }
+      }
+    },
+    {
+      "id": "block-d546472fe5d1-699e54",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "d546472fe5d1f06d8c594ea8d08be4be964cf90a27436ddd8cec004364192b65",
+      "files": [
+        "crates/trit-host/tests/session_fleet_cli.rs",
+        "crates/trit-host/tests/session_verify_cli.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 256,
+        "left": {
+          "file": "crates/trit-host/tests/session_fleet_cli.rs",
+          "start": 41,
+          "end": 52
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_verify_cli.rs",
+          "start": 42,
+          "end": 53
+        }
+      }
+    },
+    {
+      "id": "block-5ce6f44df803-52fd8e",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "5ce6f44df8034fe622eb336e69bbf2797afedf8a3322c1735657f4a7fbbfb70a",
+      "files": [
+        "crates/trit-host/tests/session_plan_cli.rs",
+        "crates/trit-host/tests/session_scan_cli.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 266,
+        "left": {
+          "file": "crates/trit-host/tests/session_plan_cli.rs",
+          "start": 17,
+          "end": 29
+        },
+        "right": {
+          "file": "crates/trit-host/tests/session_scan_cli.rs",
+          "start": 18,
+          "end": 30
+        }
+      }
+    },
+    {
+      "id": "block-4fbc0017f463-32589e",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "4fbc0017f463de1272e165c45a1e2940e43e2b31585788dd799cca7cd82855ea",
+      "files": [
+        "crates/trit-host/tests/stderr_sidecar.rs",
+        "crates/trit-host/tests/subagent_stderr.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 343,
+        "left": {
+          "file": "crates/trit-host/tests/stderr_sidecar.rs",
+          "start": 38,
+          "end": 59
+        },
+        "right": {
+          "file": "crates/trit-host/tests/subagent_stderr.rs",
+          "start": 32,
+          "end": 53
+        }
+      }
+    },
+    {
+      "id": "block-b7f26be4ee93-32589e",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "b7f26be4ee93a08d99f2c7ed6a01d27c8b55b0a661039a1a0a5e2c68dcf9424d",
+      "files": [
+        "crates/trit-host/tests/stderr_sidecar.rs",
+        "crates/trit-host/tests/subagent_stderr.rs"
+      ],
+      "detail": {
+        "lines": 12,
+        "chars": 294,
+        "left": {
+          "file": "crates/trit-host/tests/stderr_sidecar.rs",
+          "start": 23,
+          "end": 36
+        },
+        "right": {
+          "file": "crates/trit-host/tests/subagent_stderr.rs",
+          "start": 18,
+          "end": 30
+        }
+      }
+    },
+    {
+      "id": "block-3c465e601cd4-b0190c",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "3c465e601cd45879b75207594afc9e0ab82506465925324e1adc849e2178b7de",
+      "files": [
+        "crates/trit-host/tests/subagent_run.rs",
+        "crates/trit-subagent/tests/e2e.rs"
+      ],
+      "detail": {
+        "lines": 38,
+        "chars": 736,
+        "left": {
+          "file": "crates/trit-host/tests/subagent_run.rs",
+          "start": 20,
+          "end": 59
+        },
+        "right": {
+          "file": "crates/trit-subagent/tests/e2e.rs",
+          "start": 14,
+          "end": 53
+        }
+      }
+    },
+    {
+      "id": "block-d247347cd00b-b0190c",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "d247347cd00bb25f2d97cdc223bb56518014c2f420ac5ef3cefbb751ad6a34f6",
+      "files": [
+        "crates/trit-host/tests/subagent_run.rs",
+        "crates/trit-subagent/tests/e2e.rs"
+      ],
+      "detail": {
+        "lines": 13,
+        "chars": 216,
+        "left": {
+          "file": "crates/trit-host/tests/subagent_run.rs",
+          "start": 100,
+          "end": 112
+        },
+        "right": {
+          "file": "crates/trit-subagent/tests/e2e.rs",
+          "start": 20,
+          "end": 32
+        }
+      }
+    },
+    {
+      "id": "block-1445c7e7b81d-28e0ed",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "1445c7e7b81dfbde1dae9d58dd082342ad588048ea00549c0802f7847ccf3bf0",
+      "files": [
+        "crates/trit-orch/src/flip_rates.rs",
+        "crates/trit-orch/src/risk.rs"
+      ],
+      "detail": {
+        "lines": 20,
+        "chars": 389,
+        "left": {
+          "file": "crates/trit-orch/src/flip_rates.rs",
+          "start": 36,
+          "end": 60
+        },
+        "right": {
+          "file": "crates/trit-orch/src/risk.rs",
+          "start": 80,
+          "end": 104
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-675020",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/src/tests.rs",
+        "crates/trit-orch/tests/adherence.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/src/tests.rs",
+          "start": 28,
+          "end": 45
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/adherence.rs",
+          "start": 28,
+          "end": 45
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-1a5b37",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/src/tests.rs",
+        "crates/trit-orch/tests/brief.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/src/tests.rs",
+          "start": 28,
+          "end": 45
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/brief.rs",
+          "start": 22,
+          "end": 39
+        }
+      }
+    },
+    {
+      "id": "block-99645da4d6f1-52e342",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "99645da4d6f161c1f2f4585a33c953669fd045d2b67eaf354c5db95226e2819a",
+      "files": [
+        "crates/trit-orch/src/tests.rs",
+        "crates/trit-orch/tests/claims_selection.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 291,
+        "left": {
+          "file": "crates/trit-orch/src/tests.rs",
+          "start": 22,
+          "end": 45
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/claims_selection.rs",
+          "start": 18,
+          "end": 41
+        }
+      }
+    },
+    {
+      "id": "block-0de93d2230d8-78c714",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "0de93d2230d8ca2aefb7fd4307f7edb5f64857ab7ddf57743e8f1f754cdb2584",
+      "files": [
+        "crates/trit-orch/src/tests.rs",
+        "crates/trit-orch/tests/core.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 230,
+        "left": {
+          "file": "crates/trit-orch/src/tests.rs",
+          "start": 13,
+          "end": 29
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/core.rs",
+          "start": 18,
+          "end": 34
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-31e641",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/src/tests.rs",
+        "crates/trit-orch/tests/durable.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/src/tests.rs",
+          "start": 28,
+          "end": 45
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/durable.rs",
+          "start": 26,
+          "end": 43
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-82d67e",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/src/tests.rs",
+        "crates/trit-orch/tests/effect_spec.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/src/tests.rs",
+          "start": 28,
+          "end": 45
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/effect_spec.rs",
+          "start": 26,
+          "end": 43
+        }
+      }
+    },
+    {
+      "id": "block-99645da4d6f1-5f7e49",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "99645da4d6f161c1f2f4585a33c953669fd045d2b67eaf354c5db95226e2819a",
+      "files": [
+        "crates/trit-orch/src/tests.rs",
+        "crates/trit-orch/tests/evidence_rails.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 291,
+        "left": {
+          "file": "crates/trit-orch/src/tests.rs",
+          "start": 22,
+          "end": 45
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/evidence_rails.rs",
+          "start": 27,
+          "end": 50
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-bde7c7",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/src/tests.rs",
+        "crates/trit-orch/tests/evidence_writeback.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/src/tests.rs",
+          "start": 28,
+          "end": 45
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/evidence_writeback.rs",
+          "start": 26,
+          "end": 43
+        }
+      }
+    },
+    {
+      "id": "block-097ae9d4b21b-443875",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "097ae9d4b21b6e8cf1259e42ef9b3e0f20c0dea3a62c88f80c0073deb529e2c3",
+      "files": [
+        "crates/trit-orch/src/tests.rs",
+        "crates/trit-orch/tests/execution_budget.rs"
+      ],
+      "detail": {
+        "lines": 20,
+        "chars": 258,
+        "left": {
+          "file": "crates/trit-orch/src/tests.rs",
+          "start": 22,
+          "end": 42
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/execution_budget.rs",
+          "start": 19,
+          "end": 39
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-44d986",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/src/tests.rs",
+        "crates/trit-orch/tests/guidance.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/src/tests.rs",
+          "start": 28,
+          "end": 45
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/guidance.rs",
+          "start": 27,
+          "end": 44
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-4d4918",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/src/tests.rs",
+        "crates/trit-orch/tests/obligation_plan.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/src/tests.rs",
+          "start": 28,
+          "end": 45
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligation_plan.rs",
+          "start": 25,
+          "end": 42
+        }
+      }
+    },
+    {
+      "id": "block-c07fd19c6022-4d4676",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "c07fd19c6022161da1a7b2235187647c92d8f49b2ed25ad68bf8eee40b0638b3",
+      "files": [
+        "crates/trit-orch/src/tests.rs",
+        "crates/trit-orch/tests/obligations.rs"
+      ],
+      "detail": {
+        "lines": 30,
+        "chars": 420,
+        "left": {
+          "file": "crates/trit-orch/src/tests.rs",
+          "start": 13,
+          "end": 45
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligations.rs",
+          "start": 19,
+          "end": 51
+        }
+      }
+    },
+    {
+      "id": "block-2c0f43c8fcb8-8d9e0a",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "2c0f43c8fcb828b642c0cc97ad93c265ad1e43dbea835b8107c1747362104b52",
+      "files": [
+        "crates/trit-orch/src/tests.rs",
+        "crates/trit-orch/tests/patch.rs"
+      ],
+      "detail": {
+        "lines": 19,
+        "chars": 241,
+        "left": {
+          "file": "crates/trit-orch/src/tests.rs",
+          "start": 26,
+          "end": 45
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/patch.rs",
+          "start": 31,
+          "end": 50
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-b62b74",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/src/tests.rs",
+        "crates/trit-orch/tests/tick.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/src/tests.rs",
+          "start": 28,
+          "end": 45
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/tick.rs",
+          "start": 32,
+          "end": 49
+        }
+      }
+    },
+    {
+      "id": "block-097ae9d4b21b-2cc147",
+      "group": "src-test-mirror",
+      "kind": "block",
+      "fingerprint": "097ae9d4b21b6e8cf1259e42ef9b3e0f20c0dea3a62c88f80c0073deb529e2c3",
+      "files": [
+        "crates/trit-orch/src/tests.rs",
+        "crates/trit-orch/tests/undecided_mass.rs"
+      ],
+      "detail": {
+        "lines": 20,
+        "chars": 258,
+        "left": {
+          "file": "crates/trit-orch/src/tests.rs",
+          "start": 22,
+          "end": 42
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/undecided_mass.rs",
+          "start": 18,
+          "end": 38
+        }
+      }
+    },
+    {
+      "id": "block-ea37cc968920-63e3d3",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "ea37cc968920303d78277a7a838a22571b36884078bed035b925f336cabafcb0",
+      "files": [
+        "crates/trit-orch/tests/adherence.rs",
+        "crates/trit-orch/tests/brief.rs"
+      ],
+      "detail": {
+        "lines": 28,
+        "chars": 393,
+        "left": {
+          "file": "crates/trit-orch/tests/adherence.rs",
+          "start": 21,
+          "end": 50
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/brief.rs",
+          "start": 15,
+          "end": 44
+        }
+      }
+    },
+    {
+      "id": "block-cc36b88373f5-159d3e",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "cc36b88373f56b92d38bb40308f55e65c66efb34406431b39fd4058a71a37117",
+      "files": [
+        "crates/trit-orch/tests/adherence.rs",
+        "crates/trit-orch/tests/claims_selection.rs"
+      ],
+      "detail": {
+        "lines": 19,
+        "chars": 265,
+        "left": {
+          "file": "crates/trit-orch/tests/adherence.rs",
+          "start": 28,
+          "end": 47
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/claims_selection.rs",
+          "start": 24,
+          "end": 43
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-2bff98",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/tests/adherence.rs",
+        "crates/trit-orch/tests/durable.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/tests/adherence.rs",
+          "start": 28,
+          "end": 45
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/durable.rs",
+          "start": 26,
+          "end": 43
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-ab1c95",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/tests/adherence.rs",
+        "crates/trit-orch/tests/effect_spec.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/tests/adherence.rs",
+          "start": 28,
+          "end": 45
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/effect_spec.rs",
+          "start": 26,
+          "end": 43
+        }
+      }
+    },
+    {
+      "id": "block-511efd3784c5-e54d64",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "511efd3784c56cb92ed40a27fa696c44659df270203565a803c571ea287cbae4",
+      "files": [
+        "crates/trit-orch/tests/adherence.rs",
+        "crates/trit-orch/tests/evidence_rails.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 285,
+        "left": {
+          "file": "crates/trit-orch/tests/adherence.rs",
+          "start": 28,
+          "end": 50
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/evidence_rails.rs",
+          "start": 33,
+          "end": 55
+        }
+      }
+    },
+    {
+      "id": "block-ea37cc968920-a6106c",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "ea37cc968920303d78277a7a838a22571b36884078bed035b925f336cabafcb0",
+      "files": [
+        "crates/trit-orch/tests/adherence.rs",
+        "crates/trit-orch/tests/evidence_writeback.rs"
+      ],
+      "detail": {
+        "lines": 28,
+        "chars": 393,
+        "left": {
+          "file": "crates/trit-orch/tests/adherence.rs",
+          "start": 21,
+          "end": 50
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/evidence_writeback.rs",
+          "start": 19,
+          "end": 48
+        }
+      }
+    },
+    {
+      "id": "block-2d225b8398f9-92cf95",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "2d225b8398f94ad0e6496b601fcdc90152c2d634b504d5a004516d9200edd9cb",
+      "files": [
+        "crates/trit-orch/tests/adherence.rs",
+        "crates/trit-orch/tests/guidance.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 268,
+        "left": {
+          "file": "crates/trit-orch/tests/adherence.rs",
+          "start": 6,
+          "end": 23
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/guidance.rs",
+          "start": 5,
+          "end": 22
+        }
+      }
+    },
+    {
+      "id": "block-940b1e180a84-92cf95",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "940b1e180a847ccff32d0bd2bd57aecd6307d8ecd59d0a2bca2c0dec4917cc26",
+      "files": [
+        "crates/trit-orch/tests/adherence.rs",
+        "crates/trit-orch/tests/guidance.rs"
+      ],
+      "detail": {
+        "lines": 25,
+        "chars": 421,
+        "left": {
+          "file": "crates/trit-orch/tests/adherence.rs",
+          "start": 28,
+          "end": 54
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/guidance.rs",
+          "start": 27,
+          "end": 53
+        }
+      }
+    },
+    {
+      "id": "block-4aa67ac9cd07-a961ab",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "4aa67ac9cd073fd892fb048bf14637387a524ac5ed95b7409ad65ebd7bca618a",
+      "files": [
+        "crates/trit-orch/tests/adherence.rs",
+        "crates/trit-orch/tests/obligation_plan.rs"
+      ],
+      "detail": {
+        "lines": 24,
+        "chars": 306,
+        "left": {
+          "file": "crates/trit-orch/tests/adherence.rs",
+          "start": 26,
+          "end": 50
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligation_plan.rs",
+          "start": 23,
+          "end": 47
+        }
+      }
+    },
+    {
+      "id": "block-511efd3784c5-796940",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "511efd3784c56cb92ed40a27fa696c44659df270203565a803c571ea287cbae4",
+      "files": [
+        "crates/trit-orch/tests/adherence.rs",
+        "crates/trit-orch/tests/obligations.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 285,
+        "left": {
+          "file": "crates/trit-orch/tests/adherence.rs",
+          "start": 28,
+          "end": 50
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligations.rs",
+          "start": 34,
+          "end": 56
+        }
+      }
+    },
+    {
+      "id": "block-2f9150443263-629210",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "2f9150443263c7566ca9e9523861096eb800739c753be63143ed4f59a9534db5",
+      "files": [
+        "crates/trit-orch/tests/adherence.rs",
+        "crates/trit-orch/tests/patch.rs"
+      ],
+      "detail": {
+        "lines": 18,
+        "chars": 229,
+        "left": {
+          "file": "crates/trit-orch/tests/adherence.rs",
+          "start": 28,
+          "end": 46
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/patch.rs",
+          "start": 33,
+          "end": 51
+        }
+      }
+    },
+    {
+      "id": "block-935cc4dd07d1-b96527",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "935cc4dd07d141b8a0486fe2eedf2a22d48dafa8e6afa9494c1b6b48e20a5eeb",
+      "files": [
+        "crates/trit-orch/tests/adherence.rs",
+        "crates/trit-orch/tests/tick.rs"
+      ],
+      "detail": {
+        "lines": 42,
+        "chars": 636,
+        "left": {
+          "file": "crates/trit-orch/tests/adherence.rs",
+          "start": 6,
+          "end": 50
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/tick.rs",
+          "start": 10,
+          "end": 54
+        }
+      }
+    },
+    {
+      "id": "block-cc36b88373f5-112ad5",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "cc36b88373f56b92d38bb40308f55e65c66efb34406431b39fd4058a71a37117",
+      "files": [
+        "crates/trit-orch/tests/brief.rs",
+        "crates/trit-orch/tests/claims_selection.rs"
+      ],
+      "detail": {
+        "lines": 19,
+        "chars": 265,
+        "left": {
+          "file": "crates/trit-orch/tests/brief.rs",
+          "start": 22,
+          "end": 41
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/claims_selection.rs",
+          "start": 24,
+          "end": 43
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-0abfad",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/tests/brief.rs",
+        "crates/trit-orch/tests/durable.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/tests/brief.rs",
+          "start": 22,
+          "end": 39
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/durable.rs",
+          "start": 26,
+          "end": 43
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-b89d2d",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/tests/brief.rs",
+        "crates/trit-orch/tests/effect_spec.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/tests/brief.rs",
+          "start": 22,
+          "end": 39
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/effect_spec.rs",
+          "start": 26,
+          "end": 43
+        }
+      }
+    },
+    {
+      "id": "block-511efd3784c5-c74f95",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "511efd3784c56cb92ed40a27fa696c44659df270203565a803c571ea287cbae4",
+      "files": [
+        "crates/trit-orch/tests/brief.rs",
+        "crates/trit-orch/tests/evidence_rails.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 285,
+        "left": {
+          "file": "crates/trit-orch/tests/brief.rs",
+          "start": 22,
+          "end": 44
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/evidence_rails.rs",
+          "start": 33,
+          "end": 55
+        }
+      }
+    },
+    {
+      "id": "block-ea37cc968920-501043",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "ea37cc968920303d78277a7a838a22571b36884078bed035b925f336cabafcb0",
+      "files": [
+        "crates/trit-orch/tests/brief.rs",
+        "crates/trit-orch/tests/evidence_writeback.rs"
+      ],
+      "detail": {
+        "lines": 28,
+        "chars": 393,
+        "left": {
+          "file": "crates/trit-orch/tests/brief.rs",
+          "start": 15,
+          "end": 44
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/evidence_writeback.rs",
+          "start": 19,
+          "end": 48
+        }
+      }
+    },
+    {
+      "id": "block-511efd3784c5-edb079",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "511efd3784c56cb92ed40a27fa696c44659df270203565a803c571ea287cbae4",
+      "files": [
+        "crates/trit-orch/tests/brief.rs",
+        "crates/trit-orch/tests/guidance.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 285,
+        "left": {
+          "file": "crates/trit-orch/tests/brief.rs",
+          "start": 22,
+          "end": 44
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/guidance.rs",
+          "start": 27,
+          "end": 49
+        }
+      }
+    },
+    {
+      "id": "block-4aa67ac9cd07-13547f",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "4aa67ac9cd073fd892fb048bf14637387a524ac5ed95b7409ad65ebd7bca618a",
+      "files": [
+        "crates/trit-orch/tests/brief.rs",
+        "crates/trit-orch/tests/obligation_plan.rs"
+      ],
+      "detail": {
+        "lines": 24,
+        "chars": 306,
+        "left": {
+          "file": "crates/trit-orch/tests/brief.rs",
+          "start": 20,
+          "end": 44
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligation_plan.rs",
+          "start": 23,
+          "end": 47
+        }
+      }
+    },
+    {
+      "id": "block-511efd3784c5-80e633",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "511efd3784c56cb92ed40a27fa696c44659df270203565a803c571ea287cbae4",
+      "files": [
+        "crates/trit-orch/tests/brief.rs",
+        "crates/trit-orch/tests/obligations.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 285,
+        "left": {
+          "file": "crates/trit-orch/tests/brief.rs",
+          "start": 22,
+          "end": 44
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligations.rs",
+          "start": 34,
+          "end": 56
+        }
+      }
+    },
+    {
+      "id": "block-2f9150443263-3038a2",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "2f9150443263c7566ca9e9523861096eb800739c753be63143ed4f59a9534db5",
+      "files": [
+        "crates/trit-orch/tests/brief.rs",
+        "crates/trit-orch/tests/patch.rs"
+      ],
+      "detail": {
+        "lines": 18,
+        "chars": 229,
+        "left": {
+          "file": "crates/trit-orch/tests/brief.rs",
+          "start": 22,
+          "end": 40
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/patch.rs",
+          "start": 33,
+          "end": 51
+        }
+      }
+    },
+    {
+      "id": "block-ea37cc968920-e709b6",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "ea37cc968920303d78277a7a838a22571b36884078bed035b925f336cabafcb0",
+      "files": [
+        "crates/trit-orch/tests/brief.rs",
+        "crates/trit-orch/tests/tick.rs"
+      ],
+      "detail": {
+        "lines": 28,
+        "chars": 393,
+        "left": {
+          "file": "crates/trit-orch/tests/brief.rs",
+          "start": 15,
+          "end": 44
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/tick.rs",
+          "start": 25,
+          "end": 54
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-010327",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/tests/claims_selection.rs",
+        "crates/trit-orch/tests/durable.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/tests/claims_selection.rs",
+          "start": 24,
+          "end": 41
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/durable.rs",
+          "start": 26,
+          "end": 43
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-fc4630",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/tests/claims_selection.rs",
+        "crates/trit-orch/tests/effect_spec.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/tests/claims_selection.rs",
+          "start": 24,
+          "end": 41
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/effect_spec.rs",
+          "start": 26,
+          "end": 43
+        }
+      }
+    },
+    {
+      "id": "block-456a9f4bdc1d-666b21",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "456a9f4bdc1ddbef45f0144afeda15e81c81903e9c19de7bee8bb5223c8e7a6b",
+      "files": [
+        "crates/trit-orch/tests/claims_selection.rs",
+        "crates/trit-orch/tests/evidence_rails.rs"
+      ],
+      "detail": {
+        "lines": 24,
+        "chars": 339,
+        "left": {
+          "file": "crates/trit-orch/tests/claims_selection.rs",
+          "start": 18,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/evidence_rails.rs",
+          "start": 27,
+          "end": 52
+        }
+      }
+    },
+    {
+      "id": "block-c37a271f78dd-cde09e",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "c37a271f78dd8e49cf490f2cc31fcc8f6e279b0509aa732d2bb5f43aa7d2720c",
+      "files": [
+        "crates/trit-orch/tests/claims_selection.rs",
+        "crates/trit-orch/tests/evidence_writeback.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 209,
+        "left": {
+          "file": "crates/trit-orch/tests/claims_selection.rs",
+          "start": 4,
+          "end": 19
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/evidence_writeback.rs",
+          "start": 6,
+          "end": 21
+        }
+      }
+    },
+    {
+      "id": "block-cc36b88373f5-cde09e",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "cc36b88373f56b92d38bb40308f55e65c66efb34406431b39fd4058a71a37117",
+      "files": [
+        "crates/trit-orch/tests/claims_selection.rs",
+        "crates/trit-orch/tests/evidence_writeback.rs"
+      ],
+      "detail": {
+        "lines": 19,
+        "chars": 265,
+        "left": {
+          "file": "crates/trit-orch/tests/claims_selection.rs",
+          "start": 24,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/evidence_writeback.rs",
+          "start": 26,
+          "end": 45
+        }
+      }
+    },
+    {
+      "id": "block-83f419d26d5b-799dee",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "83f419d26d5b8fce4efdd1c73f143075ea1e38db14381f470ca6cf2f5195eed8",
+      "files": [
+        "crates/trit-orch/tests/claims_selection.rs",
+        "crates/trit-orch/tests/execution_budget.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 290,
+        "left": {
+          "file": "crates/trit-orch/tests/claims_selection.rs",
+          "start": 16,
+          "end": 38
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/execution_budget.rs",
+          "start": 17,
+          "end": 39
+        }
+      }
+    },
+    {
+      "id": "block-cc36b88373f5-7c99b2",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "cc36b88373f56b92d38bb40308f55e65c66efb34406431b39fd4058a71a37117",
+      "files": [
+        "crates/trit-orch/tests/claims_selection.rs",
+        "crates/trit-orch/tests/guidance.rs"
+      ],
+      "detail": {
+        "lines": 19,
+        "chars": 265,
+        "left": {
+          "file": "crates/trit-orch/tests/claims_selection.rs",
+          "start": 24,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/guidance.rs",
+          "start": 27,
+          "end": 46
+        }
+      }
+    },
+    {
+      "id": "block-cc36b88373f5-33c8cc",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "cc36b88373f56b92d38bb40308f55e65c66efb34406431b39fd4058a71a37117",
+      "files": [
+        "crates/trit-orch/tests/claims_selection.rs",
+        "crates/trit-orch/tests/obligation_plan.rs"
+      ],
+      "detail": {
+        "lines": 19,
+        "chars": 265,
+        "left": {
+          "file": "crates/trit-orch/tests/claims_selection.rs",
+          "start": 24,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligation_plan.rs",
+          "start": 25,
+          "end": 44
+        }
+      }
+    },
+    {
+      "id": "block-456a9f4bdc1d-10d318",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "456a9f4bdc1ddbef45f0144afeda15e81c81903e9c19de7bee8bb5223c8e7a6b",
+      "files": [
+        "crates/trit-orch/tests/claims_selection.rs",
+        "crates/trit-orch/tests/obligations.rs"
+      ],
+      "detail": {
+        "lines": 24,
+        "chars": 339,
+        "left": {
+          "file": "crates/trit-orch/tests/claims_selection.rs",
+          "start": 18,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligations.rs",
+          "start": 28,
+          "end": 53
+        }
+      }
+    },
+    {
+      "id": "block-11c013e88182-b82e5f",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "11c013e881828b8e65d8b0e3be343fd8299bb4b07c33108dc3008438ff318d51",
+      "files": [
+        "crates/trit-orch/tests/claims_selection.rs",
+        "crates/trit-orch/tests/patch.rs"
+      ],
+      "detail": {
+        "lines": 20,
+        "chars": 253,
+        "left": {
+          "file": "crates/trit-orch/tests/claims_selection.rs",
+          "start": 22,
+          "end": 42
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/patch.rs",
+          "start": 31,
+          "end": 51
+        }
+      }
+    },
+    {
+      "id": "block-cc36b88373f5-51e2ac",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "cc36b88373f56b92d38bb40308f55e65c66efb34406431b39fd4058a71a37117",
+      "files": [
+        "crates/trit-orch/tests/claims_selection.rs",
+        "crates/trit-orch/tests/tick.rs"
+      ],
+      "detail": {
+        "lines": 19,
+        "chars": 265,
+        "left": {
+          "file": "crates/trit-orch/tests/claims_selection.rs",
+          "start": 24,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/tick.rs",
+          "start": 32,
+          "end": 51
+        }
+      }
+    },
+    {
+      "id": "block-e707c5210cca-eb5ff4",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "e707c5210ccae30bb3eee52896b6d9dbfe6e668722ced7ab94077389855cb37b",
+      "files": [
+        "crates/trit-orch/tests/claims_selection.rs",
+        "crates/trit-orch/tests/undecided_mass.rs"
+      ],
+      "detail": {
+        "lines": 33,
+        "chars": 464,
+        "left": {
+          "file": "crates/trit-orch/tests/claims_selection.rs",
+          "start": 4,
+          "end": 38
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/undecided_mass.rs",
+          "start": 4,
+          "end": 38
+        }
+      }
+    },
+    {
+      "id": "block-2ce21845a292-e7b9a5",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "2ce21845a292eef7c49b292ec4169c83d718c599fe57083e53f63077ae48c96f",
+      "files": [
+        "crates/trit-orch/tests/cli.rs",
+        "crates/trit-orch/tests/cli_support/mod.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 484,
+        "left": {
+          "file": "crates/trit-orch/tests/cli.rs",
+          "start": 7,
+          "end": 23
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/cli_support/mod.rs",
+          "start": 7,
+          "end": 23
+        }
+      }
+    },
+    {
+      "id": "block-5c67697a64af-274365",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "5c67697a64af67a2091e47a180bf345ce1e52dbcd4fb67093fb596cd4ffa2744",
+      "files": [
+        "crates/trit-orch/tests/core.rs",
+        "crates/trit-orch/tests/obligations.rs"
+      ],
+      "detail": {
+        "lines": 26,
+        "chars": 427,
+        "left": {
+          "file": "crates/trit-orch/tests/core.rs",
+          "start": 6,
+          "end": 34
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligations.rs",
+          "start": 7,
+          "end": 35
+        }
+      }
+    },
+    {
+      "id": "block-0b705f90bdde-0335a5",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "0b705f90bddecea214a8c14ea692752aefed1a20f62b96504e4b5dd129880151",
+      "files": [
+        "crates/trit-orch/tests/counterfactual.rs",
+        "crates/trit-orch/tests/counterfactual_actions.rs"
+      ],
+      "detail": {
+        "lines": 26,
+        "chars": 415,
+        "left": {
+          "file": "crates/trit-orch/tests/counterfactual.rs",
+          "start": 22,
+          "end": 48
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/counterfactual_actions.rs",
+          "start": 24,
+          "end": 50
+        }
+      }
+    },
+    {
+      "id": "block-7c002225ec97-0335a5",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "7c002225ec97995cb4ebed33e8be8377bc577a3733a78ea13b4a5a95c04ab1cf",
+      "files": [
+        "crates/trit-orch/tests/counterfactual.rs",
+        "crates/trit-orch/tests/counterfactual_actions.rs"
+      ],
+      "detail": {
+        "lines": 19,
+        "chars": 592,
+        "left": {
+          "file": "crates/trit-orch/tests/counterfactual.rs",
+          "start": 54,
+          "end": 74
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/counterfactual_actions.rs",
+          "start": 56,
+          "end": 76
+        }
+      }
+    },
+    {
+      "id": "block-22c70a6f2683-9bc088",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "22c70a6f26839a9e1045877cb2b09572049f17ad1d8ad2aa7377056a30c21764",
+      "files": [
+        "crates/trit-orch/tests/counterfactual_actions.rs",
+        "crates/trit-orch/tests/counterfactual_cli.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 348,
+        "left": {
+          "file": "crates/trit-orch/tests/counterfactual_actions.rs",
+          "start": 330,
+          "end": 346
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/counterfactual_cli.rs",
+          "start": 9,
+          "end": 25
+        }
+      }
+    },
+    {
+      "id": "block-fa8bb1e1d8f6-dc3103",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fa8bb1e1d8f6d629fa165b22270e4801999284a9f8fc574b49cc5f5e82c21bea",
+      "files": [
+        "crates/trit-orch/tests/delivery.rs",
+        "crates/trit-orch/tests/delivery_check.rs"
+      ],
+      "detail": {
+        "lines": 27,
+        "chars": 592,
+        "left": {
+          "file": "crates/trit-orch/tests/delivery.rs",
+          "start": 14,
+          "end": 42
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/delivery_check.rs",
+          "start": 15,
+          "end": 43
+        }
+      }
+    },
+    {
+      "id": "block-fbf59cf80485-bea82a",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fbf59cf8048594f10cd863fa7b23426732f9b4e8b604172ee87b7649c67c0e41",
+      "files": [
+        "crates/trit-orch/tests/durable.rs",
+        "crates/trit-orch/tests/effect_spec.rs"
+      ],
+      "detail": {
+        "lines": 31,
+        "chars": 440,
+        "left": {
+          "file": "crates/trit-orch/tests/durable.rs",
+          "start": 16,
+          "end": 48
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/effect_spec.rs",
+          "start": 16,
+          "end": 48
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-c86d99",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/tests/durable.rs",
+        "crates/trit-orch/tests/evidence_rails.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/tests/durable.rs",
+          "start": 26,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/evidence_rails.rs",
+          "start": 33,
+          "end": 50
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-98b9d1",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/tests/durable.rs",
+        "crates/trit-orch/tests/evidence_writeback.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/tests/durable.rs",
+          "start": 26,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/evidence_writeback.rs",
+          "start": 26,
+          "end": 43
+        }
+      }
+    },
+    {
+      "id": "block-5afd90fca6e5-64ea4e",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "5afd90fca6e50707a35e46a5d3f920aa7a6523d37769d7eeb64c1792601389a7",
+      "files": [
+        "crates/trit-orch/tests/durable.rs",
+        "crates/trit-orch/tests/guidance.rs"
+      ],
+      "detail": {
+        "lines": 23,
+        "chars": 313,
+        "left": {
+          "file": "crates/trit-orch/tests/durable.rs",
+          "start": 19,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/guidance.rs",
+          "start": 20,
+          "end": 44
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-d8a2cb",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/tests/durable.rs",
+        "crates/trit-orch/tests/obligation_plan.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/tests/durable.rs",
+          "start": 26,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligation_plan.rs",
+          "start": 25,
+          "end": 42
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-0435e5",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/tests/durable.rs",
+        "crates/trit-orch/tests/obligations.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/tests/durable.rs",
+          "start": 26,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligations.rs",
+          "start": 34,
+          "end": 51
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-fef0ac",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/tests/durable.rs",
+        "crates/trit-orch/tests/patch.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/tests/durable.rs",
+          "start": 26,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/patch.rs",
+          "start": 33,
+          "end": 50
+        }
+      }
+    },
+    {
+      "id": "block-0302db219d87-82d593",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "0302db219d87ceacfa850ef2e4ca69866de5af838c716d8930695694c3f8987e",
+      "files": [
+        "crates/trit-orch/tests/durable.rs",
+        "crates/trit-orch/tests/progress.rs"
+      ],
+      "detail": {
+        "lines": 33,
+        "chars": 460,
+        "left": {
+          "file": "crates/trit-orch/tests/durable.rs",
+          "start": 6,
+          "end": 40
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/progress.rs",
+          "start": 6,
+          "end": 40
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-a29bee",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/tests/durable.rs",
+        "crates/trit-orch/tests/tick.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/tests/durable.rs",
+          "start": 26,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/tick.rs",
+          "start": 32,
+          "end": 49
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-1a572b",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/tests/effect_spec.rs",
+        "crates/trit-orch/tests/evidence_rails.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/tests/effect_spec.rs",
+          "start": 26,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/evidence_rails.rs",
+          "start": 33,
+          "end": 50
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-bd6d3a",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/tests/effect_spec.rs",
+        "crates/trit-orch/tests/evidence_writeback.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/tests/effect_spec.rs",
+          "start": 26,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/evidence_writeback.rs",
+          "start": 26,
+          "end": 43
+        }
+      }
+    },
+    {
+      "id": "block-5afd90fca6e5-da38f4",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "5afd90fca6e50707a35e46a5d3f920aa7a6523d37769d7eeb64c1792601389a7",
+      "files": [
+        "crates/trit-orch/tests/effect_spec.rs",
+        "crates/trit-orch/tests/guidance.rs"
+      ],
+      "detail": {
+        "lines": 23,
+        "chars": 313,
+        "left": {
+          "file": "crates/trit-orch/tests/effect_spec.rs",
+          "start": 19,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/guidance.rs",
+          "start": 20,
+          "end": 44
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-691ee6",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/tests/effect_spec.rs",
+        "crates/trit-orch/tests/obligation_plan.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/tests/effect_spec.rs",
+          "start": 26,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligation_plan.rs",
+          "start": 25,
+          "end": 42
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-c404c1",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/tests/effect_spec.rs",
+        "crates/trit-orch/tests/obligations.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/tests/effect_spec.rs",
+          "start": 26,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligations.rs",
+          "start": 34,
+          "end": 51
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-a84ff5",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/tests/effect_spec.rs",
+        "crates/trit-orch/tests/patch.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/tests/effect_spec.rs",
+          "start": 26,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/patch.rs",
+          "start": 33,
+          "end": 50
+        }
+      }
+    },
+    {
+      "id": "block-cbf0431d4ce4-6f47d2",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "cbf0431d4ce40923ed97f4716515767a55fb25ed7197ea3a8f882b5e62be6b8f",
+      "files": [
+        "crates/trit-orch/tests/effect_spec.rs",
+        "crates/trit-orch/tests/progress.rs"
+      ],
+      "detail": {
+        "lines": 24,
+        "chars": 343,
+        "left": {
+          "file": "crates/trit-orch/tests/effect_spec.rs",
+          "start": 16,
+          "end": 40
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/progress.rs",
+          "start": 16,
+          "end": 40
+        }
+      }
+    },
+    {
+      "id": "block-fe59d7aa3ce2-293858",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "fe59d7aa3ce22dc9236ed184bfd81f00acce8fba9ab6d2f43e1ccd3d163c2028",
+      "files": [
+        "crates/trit-orch/tests/effect_spec.rs",
+        "crates/trit-orch/tests/tick.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/tests/effect_spec.rs",
+          "start": 26,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/tick.rs",
+          "start": 32,
+          "end": 49
+        }
+      }
+    },
+    {
+      "id": "block-511efd3784c5-ba9a0d",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "511efd3784c56cb92ed40a27fa696c44659df270203565a803c571ea287cbae4",
+      "files": [
+        "crates/trit-orch/tests/evidence_rails.rs",
+        "crates/trit-orch/tests/evidence_writeback.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 285,
+        "left": {
+          "file": "crates/trit-orch/tests/evidence_rails.rs",
+          "start": 33,
+          "end": 55
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/evidence_writeback.rs",
+          "start": 26,
+          "end": 48
+        }
+      }
+    },
+    {
+      "id": "block-097ae9d4b21b-d504cc",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "097ae9d4b21b6e8cf1259e42ef9b3e0f20c0dea3a62c88f80c0073deb529e2c3",
+      "files": [
+        "crates/trit-orch/tests/evidence_rails.rs",
+        "crates/trit-orch/tests/execution_budget.rs"
+      ],
+      "detail": {
+        "lines": 20,
+        "chars": 258,
+        "left": {
+          "file": "crates/trit-orch/tests/evidence_rails.rs",
+          "start": 27,
+          "end": 47
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/execution_budget.rs",
+          "start": 19,
+          "end": 39
+        }
+      }
+    },
+    {
+      "id": "block-511efd3784c5-c6d046",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "511efd3784c56cb92ed40a27fa696c44659df270203565a803c571ea287cbae4",
+      "files": [
+        "crates/trit-orch/tests/evidence_rails.rs",
+        "crates/trit-orch/tests/guidance.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 285,
+        "left": {
+          "file": "crates/trit-orch/tests/evidence_rails.rs",
+          "start": 33,
+          "end": 55
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/guidance.rs",
+          "start": 27,
+          "end": 49
+        }
+      }
+    },
+    {
+      "id": "block-511efd3784c5-d910e6",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "511efd3784c56cb92ed40a27fa696c44659df270203565a803c571ea287cbae4",
+      "files": [
+        "crates/trit-orch/tests/evidence_rails.rs",
+        "crates/trit-orch/tests/obligation_plan.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 285,
+        "left": {
+          "file": "crates/trit-orch/tests/evidence_rails.rs",
+          "start": 33,
+          "end": 55
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligation_plan.rs",
+          "start": 25,
+          "end": 47
+        }
+      }
+    },
+    {
+      "id": "block-672f5db5ac06-d910e6",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "672f5db5ac06c1f0b9d5e871a6dfbdeca59da034f79530483ca8cf0362143748",
+      "files": [
+        "crates/trit-orch/tests/evidence_rails.rs",
+        "crates/trit-orch/tests/obligation_plan.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 220,
+        "left": {
+          "file": "crates/trit-orch/tests/evidence_rails.rs",
+          "start": 5,
+          "end": 20
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligation_plan.rs",
+          "start": 5,
+          "end": 20
+        }
+      }
+    },
+    {
+      "id": "block-36c175eb5597-6e9d7f",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "36c175eb55974de4f4040e3da24ac999dc1c617d82f66b868ed23fadb2d82819",
+      "files": [
+        "crates/trit-orch/tests/evidence_rails.rs",
+        "crates/trit-orch/tests/obligations.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 269,
+        "left": {
+          "file": "crates/trit-orch/tests/evidence_rails.rs",
+          "start": 123,
+          "end": 136
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligations.rs",
+          "start": 279,
+          "end": 292
+        }
+      }
+    },
+    {
+      "id": "block-83519ad6460d-6e9d7f",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "83519ad6460d5f6931dc46a43625b4e06aef44c1f416324ced5bbf204109d892",
+      "files": [
+        "crates/trit-orch/tests/evidence_rails.rs",
+        "crates/trit-orch/tests/obligations.rs"
+      ],
+      "detail": {
+        "lines": 27,
+        "chars": 359,
+        "left": {
+          "file": "crates/trit-orch/tests/evidence_rails.rs",
+          "start": 27,
+          "end": 55
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligations.rs",
+          "start": 28,
+          "end": 56
+        }
+      }
+    },
+    {
+      "id": "block-11c013e88182-f11b33",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "11c013e881828b8e65d8b0e3be343fd8299bb4b07c33108dc3008438ff318d51",
+      "files": [
+        "crates/trit-orch/tests/evidence_rails.rs",
+        "crates/trit-orch/tests/patch.rs"
+      ],
+      "detail": {
+        "lines": 20,
+        "chars": 253,
+        "left": {
+          "file": "crates/trit-orch/tests/evidence_rails.rs",
+          "start": 31,
+          "end": 51
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/patch.rs",
+          "start": 31,
+          "end": 51
+        }
+      }
+    },
+    {
+      "id": "block-672f5db5ac06-f11b33",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "672f5db5ac06c1f0b9d5e871a6dfbdeca59da034f79530483ca8cf0362143748",
+      "files": [
+        "crates/trit-orch/tests/evidence_rails.rs",
+        "crates/trit-orch/tests/patch.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 220,
+        "left": {
+          "file": "crates/trit-orch/tests/evidence_rails.rs",
+          "start": 5,
+          "end": 20
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/patch.rs",
+          "start": 6,
+          "end": 21
+        }
+      }
+    },
+    {
+      "id": "block-511efd3784c5-7fb7e7",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "511efd3784c56cb92ed40a27fa696c44659df270203565a803c571ea287cbae4",
+      "files": [
+        "crates/trit-orch/tests/evidence_rails.rs",
+        "crates/trit-orch/tests/tick.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 285,
+        "left": {
+          "file": "crates/trit-orch/tests/evidence_rails.rs",
+          "start": 33,
+          "end": 55
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/tick.rs",
+          "start": 32,
+          "end": 54
+        }
+      }
+    },
+    {
+      "id": "block-097ae9d4b21b-9852cb",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "097ae9d4b21b6e8cf1259e42ef9b3e0f20c0dea3a62c88f80c0073deb529e2c3",
+      "files": [
+        "crates/trit-orch/tests/evidence_rails.rs",
+        "crates/trit-orch/tests/undecided_mass.rs"
+      ],
+      "detail": {
+        "lines": 20,
+        "chars": 258,
+        "left": {
+          "file": "crates/trit-orch/tests/evidence_rails.rs",
+          "start": 27,
+          "end": 47
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/undecided_mass.rs",
+          "start": 18,
+          "end": 38
+        }
+      }
+    },
+    {
+      "id": "block-511efd3784c5-d507e9",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "511efd3784c56cb92ed40a27fa696c44659df270203565a803c571ea287cbae4",
+      "files": [
+        "crates/trit-orch/tests/evidence_writeback.rs",
+        "crates/trit-orch/tests/guidance.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 285,
+        "left": {
+          "file": "crates/trit-orch/tests/evidence_writeback.rs",
+          "start": 26,
+          "end": 48
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/guidance.rs",
+          "start": 27,
+          "end": 49
+        }
+      }
+    },
+    {
+      "id": "block-4aa67ac9cd07-98e6b3",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "4aa67ac9cd073fd892fb048bf14637387a524ac5ed95b7409ad65ebd7bca618a",
+      "files": [
+        "crates/trit-orch/tests/evidence_writeback.rs",
+        "crates/trit-orch/tests/obligation_plan.rs"
+      ],
+      "detail": {
+        "lines": 24,
+        "chars": 306,
+        "left": {
+          "file": "crates/trit-orch/tests/evidence_writeback.rs",
+          "start": 24,
+          "end": 48
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligation_plan.rs",
+          "start": 23,
+          "end": 47
+        }
+      }
+    },
+    {
+      "id": "block-511efd3784c5-1dbe59",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "511efd3784c56cb92ed40a27fa696c44659df270203565a803c571ea287cbae4",
+      "files": [
+        "crates/trit-orch/tests/evidence_writeback.rs",
+        "crates/trit-orch/tests/obligations.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 285,
+        "left": {
+          "file": "crates/trit-orch/tests/evidence_writeback.rs",
+          "start": 26,
+          "end": 48
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligations.rs",
+          "start": 34,
+          "end": 56
+        }
+      }
+    },
+    {
+      "id": "block-2f9150443263-17a725",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "2f9150443263c7566ca9e9523861096eb800739c753be63143ed4f59a9534db5",
+      "files": [
+        "crates/trit-orch/tests/evidence_writeback.rs",
+        "crates/trit-orch/tests/patch.rs"
+      ],
+      "detail": {
+        "lines": 18,
+        "chars": 229,
+        "left": {
+          "file": "crates/trit-orch/tests/evidence_writeback.rs",
+          "start": 26,
+          "end": 44
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/patch.rs",
+          "start": 33,
+          "end": 51
+        }
+      }
+    },
+    {
+      "id": "block-ea37cc968920-042877",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "ea37cc968920303d78277a7a838a22571b36884078bed035b925f336cabafcb0",
+      "files": [
+        "crates/trit-orch/tests/evidence_writeback.rs",
+        "crates/trit-orch/tests/tick.rs"
+      ],
+      "detail": {
+        "lines": 28,
+        "chars": 393,
+        "left": {
+          "file": "crates/trit-orch/tests/evidence_writeback.rs",
+          "start": 19,
+          "end": 48
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/tick.rs",
+          "start": 25,
+          "end": 54
+        }
+      }
+    },
+    {
+      "id": "block-c37a271f78dd-394015",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "c37a271f78dd8e49cf490f2cc31fcc8f6e279b0509aa732d2bb5f43aa7d2720c",
+      "files": [
+        "crates/trit-orch/tests/evidence_writeback.rs",
+        "crates/trit-orch/tests/undecided_mass.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 209,
+        "left": {
+          "file": "crates/trit-orch/tests/evidence_writeback.rs",
+          "start": 6,
+          "end": 21
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/undecided_mass.rs",
+          "start": 4,
+          "end": 19
+        }
+      }
+    },
+    {
+      "id": "block-097ae9d4b21b-b5cbd4",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "097ae9d4b21b6e8cf1259e42ef9b3e0f20c0dea3a62c88f80c0073deb529e2c3",
+      "files": [
+        "crates/trit-orch/tests/execution_budget.rs",
+        "crates/trit-orch/tests/obligations.rs"
+      ],
+      "detail": {
+        "lines": 20,
+        "chars": 258,
+        "left": {
+          "file": "crates/trit-orch/tests/execution_budget.rs",
+          "start": 19,
+          "end": 39
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligations.rs",
+          "start": 28,
+          "end": 48
+        }
+      }
+    },
+    {
+      "id": "block-c88cd9632015-a8b501",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "c88cd96320157cff69ed16a038dca94b0370521a7c88200629fe19caf00dd8b5",
+      "files": [
+        "crates/trit-orch/tests/execution_budget.rs",
+        "crates/trit-orch/tests/patch.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 208,
+        "left": {
+          "file": "crates/trit-orch/tests/execution_budget.rs",
+          "start": 23,
+          "end": 39
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/patch.rs",
+          "start": 31,
+          "end": 47
+        }
+      }
+    },
+    {
+      "id": "block-ae867fa0ccad-5eacde",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "ae867fa0ccad5026a4c4a32281f58d41afe30d2dff1167162bcb6b87b3e4a2a6",
+      "files": [
+        "crates/trit-orch/tests/execution_budget.rs",
+        "crates/trit-orch/tests/selection_pressure.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 215,
+        "left": {
+          "file": "crates/trit-orch/tests/execution_budget.rs",
+          "start": 12,
+          "end": 26
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/selection_pressure.rs",
+          "start": 12,
+          "end": 26
+        }
+      }
+    },
+    {
+      "id": "block-83f419d26d5b-1ba2d8",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "83f419d26d5b8fce4efdd1c73f143075ea1e38db14381f470ca6cf2f5195eed8",
+      "files": [
+        "crates/trit-orch/tests/execution_budget.rs",
+        "crates/trit-orch/tests/undecided_mass.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 290,
+        "left": {
+          "file": "crates/trit-orch/tests/execution_budget.rs",
+          "start": 17,
+          "end": 39
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/undecided_mass.rs",
+          "start": 16,
+          "end": 38
+        }
+      }
+    },
+    {
+      "id": "block-9fd71d9c7f01-b7594c",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "9fd71d9c7f012a38368f769c4e7b5de74af829220cbe20fad7f1df720477eda2",
+      "files": [
+        "crates/trit-orch/tests/fleet.rs",
+        "crates/trit-orch/tests/plan_handoff.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 255,
+        "left": {
+          "file": "crates/trit-orch/tests/fleet.rs",
+          "start": 17,
+          "end": 34
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/plan_handoff.rs",
+          "start": 9,
+          "end": 26
+        }
+      }
+    },
+    {
+      "id": "block-511efd3784c5-a46c1f",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "511efd3784c56cb92ed40a27fa696c44659df270203565a803c571ea287cbae4",
+      "files": [
+        "crates/trit-orch/tests/guidance.rs",
+        "crates/trit-orch/tests/obligation_plan.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 285,
+        "left": {
+          "file": "crates/trit-orch/tests/guidance.rs",
+          "start": 27,
+          "end": 49
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligation_plan.rs",
+          "start": 25,
+          "end": 47
+        }
+      }
+    },
+    {
+      "id": "block-511efd3784c5-ec5b5e",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "511efd3784c56cb92ed40a27fa696c44659df270203565a803c571ea287cbae4",
+      "files": [
+        "crates/trit-orch/tests/guidance.rs",
+        "crates/trit-orch/tests/obligations.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 285,
+        "left": {
+          "file": "crates/trit-orch/tests/guidance.rs",
+          "start": 27,
+          "end": 49
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligations.rs",
+          "start": 34,
+          "end": 56
+        }
+      }
+    },
+    {
+      "id": "block-2f9150443263-11b9cd",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "2f9150443263c7566ca9e9523861096eb800739c753be63143ed4f59a9534db5",
+      "files": [
+        "crates/trit-orch/tests/guidance.rs",
+        "crates/trit-orch/tests/patch.rs"
+      ],
+      "detail": {
+        "lines": 18,
+        "chars": 229,
+        "left": {
+          "file": "crates/trit-orch/tests/guidance.rs",
+          "start": 27,
+          "end": 45
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/patch.rs",
+          "start": 33,
+          "end": 51
+        }
+      }
+    },
+    {
+      "id": "block-60d833e819d1-41d458",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "60d833e819d117cfebc32e298fbdd637592c7ece550052715d32cb2a50fa9c5b",
+      "files": [
+        "crates/trit-orch/tests/guidance.rs",
+        "crates/trit-orch/tests/progress.rs"
+      ],
+      "detail": {
+        "lines": 21,
+        "chars": 280,
+        "left": {
+          "file": "crates/trit-orch/tests/guidance.rs",
+          "start": 20,
+          "end": 41
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/progress.rs",
+          "start": 19,
+          "end": 40
+        }
+      }
+    },
+    {
+      "id": "block-2d225b8398f9-203edd",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "2d225b8398f94ad0e6496b601fcdc90152c2d634b504d5a004516d9200edd9cb",
+      "files": [
+        "crates/trit-orch/tests/guidance.rs",
+        "crates/trit-orch/tests/tick.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 268,
+        "left": {
+          "file": "crates/trit-orch/tests/guidance.rs",
+          "start": 5,
+          "end": 22
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/tick.rs",
+          "start": 10,
+          "end": 27
+        }
+      }
+    },
+    {
+      "id": "block-511efd3784c5-203edd",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "511efd3784c56cb92ed40a27fa696c44659df270203565a803c571ea287cbae4",
+      "files": [
+        "crates/trit-orch/tests/guidance.rs",
+        "crates/trit-orch/tests/tick.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 285,
+        "left": {
+          "file": "crates/trit-orch/tests/guidance.rs",
+          "start": 27,
+          "end": 49
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/tick.rs",
+          "start": 32,
+          "end": 54
+        }
+      }
+    },
+    {
+      "id": "block-d65ca93384f1-d866d5",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "d65ca93384f1abc46794b59ce6f4b0a6cf6b5f9422fdb66a6eca529f039edda8",
+      "files": [
+        "crates/trit-orch/tests/metrics.rs",
+        "crates/trit-orch/tests/tick.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 327,
+        "left": {
+          "file": "crates/trit-orch/tests/metrics.rs",
+          "start": 66,
+          "end": 81
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/tick.rs",
+          "start": 64,
+          "end": 79
+        }
+      }
+    },
+    {
+      "id": "block-511efd3784c5-4745ce",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "511efd3784c56cb92ed40a27fa696c44659df270203565a803c571ea287cbae4",
+      "files": [
+        "crates/trit-orch/tests/obligation_plan.rs",
+        "crates/trit-orch/tests/obligations.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 285,
+        "left": {
+          "file": "crates/trit-orch/tests/obligation_plan.rs",
+          "start": 25,
+          "end": 47
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/obligations.rs",
+          "start": 34,
+          "end": 56
+        }
+      }
+    },
+    {
+      "id": "block-2f9150443263-54e732",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "2f9150443263c7566ca9e9523861096eb800739c753be63143ed4f59a9534db5",
+      "files": [
+        "crates/trit-orch/tests/obligation_plan.rs",
+        "crates/trit-orch/tests/patch.rs"
+      ],
+      "detail": {
+        "lines": 18,
+        "chars": 229,
+        "left": {
+          "file": "crates/trit-orch/tests/obligation_plan.rs",
+          "start": 25,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/patch.rs",
+          "start": 33,
+          "end": 51
+        }
+      }
+    },
+    {
+      "id": "block-672f5db5ac06-54e732",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "672f5db5ac06c1f0b9d5e871a6dfbdeca59da034f79530483ca8cf0362143748",
+      "files": [
+        "crates/trit-orch/tests/obligation_plan.rs",
+        "crates/trit-orch/tests/patch.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 220,
+        "left": {
+          "file": "crates/trit-orch/tests/obligation_plan.rs",
+          "start": 5,
+          "end": 20
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/patch.rs",
+          "start": 6,
+          "end": 21
+        }
+      }
+    },
+    {
+      "id": "block-4aa67ac9cd07-13cbbe",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "4aa67ac9cd073fd892fb048bf14637387a524ac5ed95b7409ad65ebd7bca618a",
+      "files": [
+        "crates/trit-orch/tests/obligation_plan.rs",
+        "crates/trit-orch/tests/tick.rs"
+      ],
+      "detail": {
+        "lines": 24,
+        "chars": 306,
+        "left": {
+          "file": "crates/trit-orch/tests/obligation_plan.rs",
+          "start": 23,
+          "end": 47
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/tick.rs",
+          "start": 30,
+          "end": 54
+        }
+      }
+    },
+    {
+      "id": "block-11c013e88182-38b1d9",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "11c013e881828b8e65d8b0e3be343fd8299bb4b07c33108dc3008438ff318d51",
+      "files": [
+        "crates/trit-orch/tests/obligations.rs",
+        "crates/trit-orch/tests/patch.rs"
+      ],
+      "detail": {
+        "lines": 20,
+        "chars": 253,
+        "left": {
+          "file": "crates/trit-orch/tests/obligations.rs",
+          "start": 32,
+          "end": 52
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/patch.rs",
+          "start": 31,
+          "end": 51
+        }
+      }
+    },
+    {
+      "id": "block-511efd3784c5-6203ae",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "511efd3784c56cb92ed40a27fa696c44659df270203565a803c571ea287cbae4",
+      "files": [
+        "crates/trit-orch/tests/obligations.rs",
+        "crates/trit-orch/tests/tick.rs"
+      ],
+      "detail": {
+        "lines": 22,
+        "chars": 285,
+        "left": {
+          "file": "crates/trit-orch/tests/obligations.rs",
+          "start": 34,
+          "end": 56
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/tick.rs",
+          "start": 32,
+          "end": 54
+        }
+      }
+    },
+    {
+      "id": "block-7b7beb906150-352497",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "7b7beb90615066eecbb033c94fd3891a84c44e5f54dcdd6d08b5ea3450a1b62d",
+      "files": [
+        "crates/trit-orch/tests/obligations.rs",
+        "crates/trit-orch/tests/trace_coordination.rs"
+      ],
+      "detail": {
+        "lines": 13,
+        "chars": 319,
+        "left": {
+          "file": "crates/trit-orch/tests/obligations.rs",
+          "start": 338,
+          "end": 350
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/trace_coordination.rs",
+          "start": 32,
+          "end": 44
+        }
+      }
+    },
+    {
+      "id": "block-7b7beb906150-cd278c",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "7b7beb90615066eecbb033c94fd3891a84c44e5f54dcdd6d08b5ea3450a1b62d",
+      "files": [
+        "crates/trit-orch/tests/obligations.rs",
+        "crates/trit-orch/tests/trace_invariants.rs"
+      ],
+      "detail": {
+        "lines": 13,
+        "chars": 319,
+        "left": {
+          "file": "crates/trit-orch/tests/obligations.rs",
+          "start": 338,
+          "end": 350
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/trace_invariants.rs",
+          "start": 19,
+          "end": 31
+        }
+      }
+    },
+    {
+      "id": "block-097ae9d4b21b-fc2fdb",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "097ae9d4b21b6e8cf1259e42ef9b3e0f20c0dea3a62c88f80c0073deb529e2c3",
+      "files": [
+        "crates/trit-orch/tests/obligations.rs",
+        "crates/trit-orch/tests/undecided_mass.rs"
+      ],
+      "detail": {
+        "lines": 20,
+        "chars": 258,
+        "left": {
+          "file": "crates/trit-orch/tests/obligations.rs",
+          "start": 28,
+          "end": 48
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/undecided_mass.rs",
+          "start": 18,
+          "end": 38
+        }
+      }
+    },
+    {
+      "id": "block-2f9150443263-d2dc4d",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "2f9150443263c7566ca9e9523861096eb800739c753be63143ed4f59a9534db5",
+      "files": [
+        "crates/trit-orch/tests/patch.rs",
+        "crates/trit-orch/tests/tick.rs"
+      ],
+      "detail": {
+        "lines": 18,
+        "chars": 229,
+        "left": {
+          "file": "crates/trit-orch/tests/patch.rs",
+          "start": 33,
+          "end": 51
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/tick.rs",
+          "start": 32,
+          "end": 50
+        }
+      }
+    },
+    {
+      "id": "block-c88cd9632015-ac4910",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "c88cd96320157cff69ed16a038dca94b0370521a7c88200629fe19caf00dd8b5",
+      "files": [
+        "crates/trit-orch/tests/patch.rs",
+        "crates/trit-orch/tests/undecided_mass.rs"
+      ],
+      "detail": {
+        "lines": 17,
+        "chars": 208,
+        "left": {
+          "file": "crates/trit-orch/tests/patch.rs",
+          "start": 31,
+          "end": 47
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/undecided_mass.rs",
+          "start": 22,
+          "end": 38
+        }
+      }
+    },
+    {
+      "id": "block-07f5bdcde8bc-bf1f00",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "07f5bdcde8bcc2d762d3ebca72c4a2f9833550696d07e075b1ef108e342391cd",
+      "files": [
+        "crates/trit-orch/tests/shadow.rs",
+        "crates/trit-orch/tests/shadow_learn.rs"
+      ],
+      "detail": {
+        "lines": 54,
+        "chars": 968,
+        "left": {
+          "file": "crates/trit-orch/tests/shadow.rs",
+          "start": 6,
+          "end": 61
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/shadow_learn.rs",
+          "start": 8,
+          "end": 63
+        }
+      }
+    },
+    {
+      "id": "block-cdde213de2eb-9e9246",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "cdde213de2eb366edb78a29ce75b8f7e7a5d653855d99c98699681d564ae773a",
+      "files": [
+        "crates/trit-orch/tests/shadow.rs",
+        "crates/trit-orch/tests/shadow_learn_credit.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/tests/shadow.rs",
+          "start": 6,
+          "end": 21
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/shadow_learn_credit.rs",
+          "start": 12,
+          "end": 27
+        }
+      }
+    },
+    {
+      "id": "block-cdde213de2eb-ed885d",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "cdde213de2eb366edb78a29ce75b8f7e7a5d653855d99c98699681d564ae773a",
+      "files": [
+        "crates/trit-orch/tests/shadow_learn.rs",
+        "crates/trit-orch/tests/shadow_learn_credit.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 217,
+        "left": {
+          "file": "crates/trit-orch/tests/shadow_learn.rs",
+          "start": 8,
+          "end": 23
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/shadow_learn_credit.rs",
+          "start": 12,
+          "end": 27
+        }
+      }
+    },
+    {
+      "id": "block-6f62976b9bae-67a70a",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "6f62976b9bae793ec88f683e0742a32d58ae422fa900d469c77ba191c3f530f0",
+      "files": [
+        "crates/trit-orch/tests/trace_coordination.rs",
+        "crates/trit-orch/tests/trace_invariants.rs"
+      ],
+      "detail": {
+        "lines": 19,
+        "chars": 375,
+        "left": {
+          "file": "crates/trit-orch/tests/trace_coordination.rs",
+          "start": 28,
+          "end": 47
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/trace_invariants.rs",
+          "start": 15,
+          "end": 34
+        }
+      }
+    },
+    {
+      "id": "block-7ac520a1c1c4-0fd286",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "7ac520a1c1c4bb8478bd7787317f19429027bdfa7f84a95f6d441f34bbcd159f",
+      "files": [
+        "crates/trit-orch/tests/trace_event_store.rs",
+        "crates/trit-orch/tests/trace_replay.rs"
+      ],
+      "detail": {
+        "lines": 28,
+        "chars": 465,
+        "left": {
+          "file": "crates/trit-orch/tests/trace_event_store.rs",
+          "start": 14,
+          "end": 41
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/trace_replay.rs",
+          "start": 9,
+          "end": 36
+        }
+      }
+    },
+    {
+      "id": "block-7ac520a1c1c4-021de0",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "7ac520a1c1c4bb8478bd7787317f19429027bdfa7f84a95f6d441f34bbcd159f",
+      "files": [
+        "crates/trit-orch/tests/trace_event_store.rs",
+        "crates/trit-orch/tests/trace_time.rs"
+      ],
+      "detail": {
+        "lines": 28,
+        "chars": 465,
+        "left": {
+          "file": "crates/trit-orch/tests/trace_event_store.rs",
+          "start": 14,
+          "end": 41
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/trace_time.rs",
+          "start": 116,
+          "end": 143
+        }
+      }
+    },
+    {
+      "id": "block-02e36d4ac993-e0927d",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "02e36d4ac993376e84189d04e549ddb7d5346695622c17c2901d488b6c69cf76",
+      "files": [
+        "crates/trit-orch/tests/trace_replay.rs",
+        "crates/trit-orch/tests/trace_time.rs"
+      ],
+      "detail": {
+        "lines": 31,
+        "chars": 551,
+        "left": {
+          "file": "crates/trit-orch/tests/trace_replay.rs",
+          "start": 8,
+          "end": 38
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/trace_time.rs",
+          "start": 115,
+          "end": 145
+        }
+      }
+    },
+    {
+      "id": "block-c2905e22ec2c-e0927d",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "c2905e22ec2cedd10bcf1423bbd00fdf1b931143e4c454dcb617c6ae6f7f2522",
+      "files": [
+        "crates/trit-orch/tests/trace_replay.rs",
+        "crates/trit-orch/tests/trace_time.rs"
+      ],
+      "detail": {
+        "lines": 13,
+        "chars": 204,
+        "left": {
+          "file": "crates/trit-orch/tests/trace_replay.rs",
+          "start": 47,
+          "end": 59
+        },
+        "right": {
+          "file": "crates/trit-orch/tests/trace_time.rs",
+          "start": 156,
+          "end": 168
+        }
+      }
+    },
+    {
+      "id": "block-18d56deef1dd-e8042c",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "18d56deef1ddb03ed806fd43b2c8a00d30bd0a2a5fdfb9f833be2fdd03436666",
+      "files": [
+        "crates/trit-schedule/src/lib.rs",
+        "crates/trit-schedule/src/resumable.rs"
+      ],
+      "detail": {
+        "lines": 13,
+        "chars": 321,
+        "left": {
+          "file": "crates/trit-schedule/src/lib.rs",
+          "start": 237,
+          "end": 251
+        },
+        "right": {
+          "file": "crates/trit-schedule/src/resumable.rs",
+          "start": 171,
+          "end": 184
+        }
+      }
+    },
+    {
+      "id": "block-85e0ef47064b-e8042c",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "85e0ef47064b15370c4a5c7f07d6ee98e814a21675d1b9a9b89746d64dd3e0b7",
+      "files": [
+        "crates/trit-schedule/src/lib.rs",
+        "crates/trit-schedule/src/resumable.rs"
+      ],
+      "detail": {
+        "lines": 33,
+        "chars": 929,
+        "left": {
+          "file": "crates/trit-schedule/src/lib.rs",
+          "start": 256,
+          "end": 289
+        },
+        "right": {
+          "file": "crates/trit-schedule/src/resumable.rs",
+          "start": 206,
+          "end": 238
+        }
+      }
+    },
+    {
+      "id": "block-18d56deef1dd-fa5480",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "18d56deef1ddb03ed806fd43b2c8a00d30bd0a2a5fdfb9f833be2fdd03436666",
+      "files": [
+        "crates/trit-schedule/src/lib.rs",
+        "crates/trit-schedule/src/resumable_threaded.rs"
+      ],
+      "detail": {
+        "lines": 13,
+        "chars": 321,
+        "left": {
+          "file": "crates/trit-schedule/src/lib.rs",
+          "start": 237,
+          "end": 251
+        },
+        "right": {
+          "file": "crates/trit-schedule/src/resumable_threaded.rs",
+          "start": 82,
+          "end": 94
+        }
+      }
+    },
+    {
+      "id": "block-85e0ef47064b-fa5480",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "85e0ef47064b15370c4a5c7f07d6ee98e814a21675d1b9a9b89746d64dd3e0b7",
+      "files": [
+        "crates/trit-schedule/src/lib.rs",
+        "crates/trit-schedule/src/resumable_threaded.rs"
+      ],
+      "detail": {
+        "lines": 33,
+        "chars": 929,
+        "left": {
+          "file": "crates/trit-schedule/src/lib.rs",
+          "start": 256,
+          "end": 289
+        },
+        "right": {
+          "file": "crates/trit-schedule/src/resumable_threaded.rs",
+          "start": 115,
+          "end": 149
+        }
+      }
+    },
+    {
+      "id": "block-15223271bd3a-0d5688",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "15223271bd3a8a3da03e962fd891de462b0e349baa324b83b57501528e2833a2",
+      "files": [
+        "crates/trit-schedule/src/lib.rs",
+        "crates/trit-schedule/src/runtime/execute.rs"
+      ],
+      "detail": {
+        "lines": 16,
+        "chars": 430,
+        "left": {
+          "file": "crates/trit-schedule/src/lib.rs",
+          "start": 237,
+          "end": 255
+        },
+        "right": {
+          "file": "crates/trit-schedule/src/runtime/execute.rs",
+          "start": 91,
+          "end": 107
+        }
+      }
+    },
+    {
+      "id": "block-c3bfde65a451-0d5688",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "c3bfde65a4518b5754c72090b03a33be013b6457cb04e4046df4a22fdff31e2d",
+      "files": [
+        "crates/trit-schedule/src/lib.rs",
+        "crates/trit-schedule/src/runtime/execute.rs"
+      ],
+      "detail": {
+        "lines": 36,
+        "chars": 1013,
+        "left": {
+          "file": "crates/trit-schedule/src/lib.rs",
+          "start": 256,
+          "end": 292
+        },
+        "right": {
+          "file": "crates/trit-schedule/src/runtime/execute.rs",
+          "start": 126,
+          "end": 161
+        }
+      }
+    },
+    {
+      "id": "block-74c9db13d789-afee8d",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "74c9db13d7893584910dbb24c3c32c6be9ad5679da2d20218c27dde295720ae2",
+      "files": [
+        "crates/trit-schedule/src/resumable.rs",
+        "crates/trit-schedule/src/resumable_threaded.rs"
+      ],
+      "detail": {
+        "lines": 114,
+        "chars": 3267,
+        "left": {
+          "file": "crates/trit-schedule/src/resumable.rs",
+          "start": 141,
+          "end": 258
+        },
+        "right": {
+          "file": "crates/trit-schedule/src/resumable_threaded.rs",
+          "start": 53,
+          "end": 168
+        }
+      }
+    },
+    {
+      "id": "block-0ff0929ad00f-74b79b",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "0ff0929ad00f31409abbf1b71b8620fc5515d8acece1966ab582355dcf0018db",
+      "files": [
+        "crates/trit-schedule/src/resumable.rs",
+        "crates/trit-schedule/src/runtime/execute.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 327,
+        "left": {
+          "file": "crates/trit-schedule/src/resumable.rs",
+          "start": 240,
+          "end": 255
+        },
+        "right": {
+          "file": "crates/trit-schedule/src/runtime/execute.rs",
+          "start": 160,
+          "end": 176
+        }
+      }
+    },
+    {
+      "id": "block-d715f057763a-74b79b",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "d715f057763a4f498659d9b13f864ce3b16e87592e9126302f22c317a894ce7d",
+      "files": [
+        "crates/trit-schedule/src/resumable.rs",
+        "crates/trit-schedule/src/runtime/execute.rs"
+      ],
+      "detail": {
+        "lines": 16,
+        "chars": 370,
+        "left": {
+          "file": "crates/trit-schedule/src/resumable.rs",
+          "start": 168,
+          "end": 184
+        },
+        "right": {
+          "file": "crates/trit-schedule/src/runtime/execute.rs",
+          "start": 88,
+          "end": 104
+        }
+      }
+    },
+    {
+      "id": "block-e34c0cb4159b-74b79b",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "e34c0cb4159bf44432f02fb510440a99489b9b791fe99e3e25fe5ec3fef37eb0",
+      "files": [
+        "crates/trit-schedule/src/resumable.rs",
+        "crates/trit-schedule/src/runtime/execute.rs"
+      ],
+      "detail": {
+        "lines": 38,
+        "chars": 949,
+        "left": {
+          "file": "crates/trit-schedule/src/resumable.rs",
+          "start": 200,
+          "end": 238
+        },
+        "right": {
+          "file": "crates/trit-schedule/src/runtime/execute.rs",
+          "start": 120,
+          "end": 158
+        }
+      }
+    },
+    {
+      "id": "block-0ff0929ad00f-b864d0",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "0ff0929ad00f31409abbf1b71b8620fc5515d8acece1966ab582355dcf0018db",
+      "files": [
+        "crates/trit-schedule/src/resumable_threaded.rs",
+        "crates/trit-schedule/src/runtime/execute.rs"
+      ],
+      "detail": {
+        "lines": 15,
+        "chars": 327,
+        "left": {
+          "file": "crates/trit-schedule/src/resumable_threaded.rs",
+          "start": 151,
+          "end": 165
+        },
+        "right": {
+          "file": "crates/trit-schedule/src/runtime/execute.rs",
+          "start": 160,
+          "end": 176
+        }
+      }
+    },
+    {
+      "id": "block-d715f057763a-b864d0",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "d715f057763a4f498659d9b13f864ce3b16e87592e9126302f22c317a894ce7d",
+      "files": [
+        "crates/trit-schedule/src/resumable_threaded.rs",
+        "crates/trit-schedule/src/runtime/execute.rs"
+      ],
+      "detail": {
+        "lines": 16,
+        "chars": 370,
+        "left": {
+          "file": "crates/trit-schedule/src/resumable_threaded.rs",
+          "start": 79,
+          "end": 94
+        },
+        "right": {
+          "file": "crates/trit-schedule/src/runtime/execute.rs",
+          "start": 88,
+          "end": 104
+        }
+      }
+    },
+    {
+      "id": "block-e34c0cb4159b-b864d0",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "e34c0cb4159bf44432f02fb510440a99489b9b791fe99e3e25fe5ec3fef37eb0",
+      "files": [
+        "crates/trit-schedule/src/resumable_threaded.rs",
+        "crates/trit-schedule/src/runtime/execute.rs"
+      ],
+      "detail": {
+        "lines": 38,
+        "chars": 949,
+        "left": {
+          "file": "crates/trit-schedule/src/resumable_threaded.rs",
+          "start": 110,
+          "end": 149
+        },
+        "right": {
+          "file": "crates/trit-schedule/src/runtime/execute.rs",
+          "start": 120,
+          "end": 158
+        }
+      }
+    },
+    {
+      "id": "block-efab34d06fd7-b864d0",
+      "group": "same-crate-block",
+      "kind": "block",
+      "fingerprint": "efab34d06fd721a1452daf77c0ad4f8ca08cc380d29cec00bd8f204e9e58e35d",
+      "files": [
+        "crates/trit-schedule/src/resumable_threaded.rs",
+        "crates/trit-schedule/src/runtime/execute.rs"
+      ],
+      "detail": {
+        "lines": 14,
+        "chars": 391,
+        "left": {
+          "file": "crates/trit-schedule/src/resumable_threaded.rs",
+          "start": 235,
+          "end": 248
+        },
+        "right": {
+          "file": "crates/trit-schedule/src/runtime/execute.rs",
+          "start": 247,
+          "end": 261
+        }
+      }
+    },
+    {
+      "id": "constant-ea61d4f273ee-f4e11a",
+      "group": "constant-divergence",
+      "kind": "constant",
+      "fingerprint": "ea61d4f273eed906245b82ba3795c87e222c40479382679650f9643f50af472d",
+      "files": [
+        "crates/trit-core/src/algebra.rs",
+        "crates/trit-core/src/tristate.rs",
+        "crates/trit-core/src/value.rs"
+      ],
+      "detail": {
+        "name": "ALL",
+        "values": {
+          "crates/trit-core/src/algebra.rs": "[Self::Kleene, Self::Lukasiewicz, Self::Bochvar]",
+          "crates/trit-core/src/tristate.rs": "[Self::Low, Self::High, Self::HighZ]",
+          "crates/trit-core/src/value.rs": "[Self::False, Self::Unknown, Self::True]"
+        },
+        "diverging": true
+      }
+    },
+    {
+      "id": "constant-18dbf6b9a7b1-a6f198",
+      "group": "constant-divergence",
+      "kind": "constant",
+      "fingerprint": "18dbf6b9a7b11930e4d026316bd12374f66246ac82db85d7d078b2429dd79342",
+      "files": [
+        "crates/trit-host/src/peer_link.rs",
+        "scripts/secret_scan.py"
+      ],
+      "detail": {
+        "name": "CHUNK_BYTES",
+        "values": {
+          "crates/trit-host/src/peer_link.rs": "64 * 1024",
+          "scripts/secret_scan.py": "1 << 20"
+        },
+        "diverging": true
+      }
+    },
+    {
+      "id": "constant-c13c255ea093-1ffcf3",
+      "group": "constant-copy",
+      "kind": "constant",
+      "fingerprint": "c13c255ea093889dd1847456b476c9003d983822a071cebf3938d11920d7ef83",
+      "files": [
+        "scripts/git_policy_scan.py",
+        "scripts/language_policy_scan.py"
+      ],
+      "detail": {
+        "name": "CJK",
+        "values": {
+          "scripts/git_policy_scan.py": "re.compile(r\"[\\u4e00-\\u9fff]\")",
+          "scripts/language_policy_scan.py": "re.compile(r\"[\\u4e00-\\u9fff]\")"
+        },
+        "diverging": false
+      }
+    },
+    {
+      "id": "constant-2d99dad48db6-9fa238",
+      "group": "constant-divergence",
+      "kind": "constant",
+      "fingerprint": "2d99dad48db62621259e2637f1f02709e1c0e6cb8f7d000ecc93059e4b10a717",
+      "files": [
+        "crates/trit-host/src/connection_limit.rs",
+        "crates/trit-host/src/session_api.rs"
+      ],
+      "detail": {
+        "name": "DEFAULT_MAX_CONNECTIONS",
+        "values": {
+          "crates/trit-host/src/connection_limit.rs": "64",
+          "crates/trit-host/src/session_api.rs": "128"
+        },
+        "diverging": true
+      }
+    },
+    {
+      "id": "constant-7e162b7251e4-730970",
+      "group": "constant-divergence",
+      "kind": "constant",
+      "fingerprint": "7e162b7251e4247fe4269b865bd77063bc8dab30af0dfb48942e821cdc817c4d",
+      "files": [
+        "crates/trit-host/src/session_detector.rs",
+        "crates/trit-host/src/skills.rs"
+      ],
+      "detail": {
+        "name": "DEFAULT_MAX_PROMPT_CHARS",
+        "values": {
+          "crates/trit-host/src/session_detector.rs": "8000",
+          "crates/trit-host/src/skills.rs": "4096"
+        },
+        "diverging": true
+      }
+    },
+    {
+      "id": "constant-0fdfe2adc281-1d6f34",
+      "group": "constant-divergence",
+      "kind": "constant",
+      "fingerprint": "0fdfe2adc2812bd81f043452e31b2bd70363598245b6f5e043d2b85212d8bb4c",
+      "files": [
+        "crates/trit-orch/src/orch_metrics.rs",
+        "crates/trit-schedule/src/runtime/types.rs"
+      ],
+      "detail": {
+        "name": "DEFAULT_PROMETHEUS_PREFIX",
+        "values": {
+          "crates/trit-orch/src/orch_metrics.rs": "\"trit_orch\"",
+          "crates/trit-schedule/src/runtime/types.rs": "\"trit_schedule\""
+        },
+        "diverging": true
+      }
+    },
+    {
+      "id": "constant-08333590c109-21371c",
+      "group": "constant-copy",
+      "kind": "constant",
+      "fingerprint": "08333590c1092273542f0f9edacf1980bd51a4d78e560fc13408d4f6a6ad4e66",
+      "files": [
+        "crates/trit-host/src/cost.rs",
+        "crates/trit-host/src/settings.rs"
+      ],
+      "detail": {
+        "name": "DEFAULT_USD_CNY",
+        "values": {
+          "crates/trit-host/src/cost.rs": "7.2",
+          "crates/trit-host/src/settings.rs": "7.2"
+        },
+        "diverging": false
+      }
+    },
+    {
+      "id": "constant-eb37866a3f46-b7249b",
+      "group": "constant-copy",
+      "kind": "constant",
+      "fingerprint": "eb37866a3f460f0aebe3953905f95dc96a04c68127f1de511565dad5f539fd78",
+      "files": [
+        "crates/trit-host/benches/session_scan.rs",
+        "crates/trit-host/benches/tools_batch.rs"
+      ],
+      "detail": {
+        "name": "FILES",
+        "values": {
+          "crates/trit-host/benches/session_scan.rs": "200",
+          "crates/trit-host/benches/tools_batch.rs": "200"
+        },
+        "diverging": false
+      }
+    },
+    {
+      "id": "constant-f171e7ab3866-ac742f",
+      "group": "constant-divergence",
+      "kind": "constant",
+      "fingerprint": "f171e7ab3866378f6bb7dcff2223be91348fa81cfc7a1c67221dd22b53af4cec",
+      "files": [
+        "crates/trit-host/src/child_env.rs",
+        "crates/trit-host/tests/tools.rs"
+      ],
+      "detail": {
+        "name": "KEY",
+        "values": {
+          "crates/trit-host/src/child_env.rs": "\"TRIT_CHILD_ENV_PROBE_SECRET\"",
+          "crates/trit-host/tests/tools.rs": "\"TRIT_TEST_PROVIDER_KEY\""
+        },
+        "diverging": true
+      }
+    },
+    {
+      "id": "constant-52ce5908cb17-43bf4f",
+      "group": "constant-divergence",
+      "kind": "constant",
+      "fingerprint": "52ce5908cb17fbdd9f3d0b5ee887c56dc2e963fb32bbeeec63895a8cf0467488",
+      "files": [
+        "crates/trit-host/src/context.rs",
+        "crates/trit-host/src/git_checkpoint.rs"
+      ],
+      "detail": {
+        "name": "MARKER",
+        "values": {
+          "crates/trit-host/src/context.rs": "\"...(truncated)\"",
+          "crates/trit-host/src/git_checkpoint.rs": "\"trit-checkpoint.json\""
+        },
+        "diverging": true
+      }
+    },
+    {
+      "id": "constant-5179b484a6f1-88e76a",
+      "group": "constant-divergence",
+      "kind": "constant",
+      "fingerprint": "5179b484a6f1f0419b1e71ed43b2d5517253b5f90f41a6d74ac091d9a1b84ec7",
+      "files": [
+        "crates/trit-host/src/mcp_http.rs",
+        "crates/trit-host/src/session_api.rs"
+      ],
+      "detail": {
+        "name": "MAX_BODY_BYTES",
+        "values": {
+          "crates/trit-host/src/mcp_http.rs": "8 * 1024 * 1024",
+          "crates/trit-host/src/session_api.rs": "256 * 1024"
+        },
+        "diverging": true
+      }
+    },
+    {
+      "id": "constant-6eeb08c4cc89-fbc8f7",
+      "group": "constant-copy",
+      "kind": "constant",
+      "fingerprint": "6eeb08c4cc893a749abf1a4cd713b1a24298440de1812056e70b41d83f34cee0",
+      "files": [
+        "crates/trit-host/src/session_callback.rs",
+        "crates/trit-host/src/session_verify.rs"
+      ],
+      "detail": {
+        "name": "MAX_DELEGATIONS_BYTES",
+        "values": {
+          "crates/trit-host/src/session_callback.rs": "8 * 1024 * 1024",
+          "crates/trit-host/src/session_verify.rs": "8 * 1024 * 1024"
+        },
+        "diverging": false
+      }
+    },
+    {
+      "id": "constant-ae3576edd84e-ff6f37",
+      "group": "constant-divergence",
+      "kind": "constant",
+      "fingerprint": "ae3576edd84e966c5963925d5898855a421c563d1d7f5662e5977790ca8890c1",
+      "files": [
+        "crates/trit-core/src/parser.rs",
+        "crates/trit-host/src/session_scan.rs",
+        "crates/trit-policy/src/ast.rs"
+      ],
+      "detail": {
+        "name": "MAX_DEPTH",
+        "values": {
+          "crates/trit-core/src/parser.rs": "256",
+          "crates/trit-host/src/session_scan.rs": "4",
+          "crates/trit-policy/src/ast.rs": "32"
+        },
+        "diverging": true
+      }
+    },
+    {
+      "id": "constant-8d0917975b81-e8d40a",
+      "group": "constant-divergence",
+      "kind": "constant",
+      "fingerprint": "8d0917975b819a2ac44ea64cd64d3aa3004843fe716c8baa88d20fda826c6e8d",
+      "files": [
+        "crates/trit-host/src/bedrock_stream.rs",
+        "crates/trit-orch/src/subagent.rs"
+      ],
+      "detail": {
+        "name": "MAX_FRAME_BYTES",
+        "values": {
+          "crates/trit-host/src/bedrock_stream.rs": "16 * 1024 * 1024",
+          "crates/trit-orch/src/subagent.rs": "8 * 1024 * 1024"
+        },
+        "diverging": true
+      }
+    },
+    {
+      "id": "constant-b0e1fd60162d-0edee4",
+      "group": "constant-copy",
+      "kind": "constant",
+      "fingerprint": "b0e1fd60162d260c7bf6c666ffb4f582408d81a88ff3aecd739df82b4312b571",
+      "files": [
+        "crates/trit-host/src/bedrock_stream.rs",
+        "crates/trit-host/src/http_read.rs"
+      ],
+      "detail": {
+        "name": "MAX_HEADER_BYTES",
+        "values": {
+          "crates/trit-host/src/bedrock_stream.rs": "64 * 1024",
+          "crates/trit-host/src/http_read.rs": "64 * 1024"
+        },
+        "diverging": false
+      }
+    },
+    {
+      "id": "constant-c9ae71d749c8-90ab55",
+      "group": "constant-divergence",
+      "kind": "constant",
+      "fingerprint": "c9ae71d749c835a8f1411c56ad7052f337c178e2ad80f043f339d6d20eaf9c60",
+      "files": [
+        "crates/trit-host/src/openai.rs",
+        "crates/trit-host/src/remote_subagent.rs"
+      ],
+      "detail": {
+        "name": "MAX_RESPONSE_BYTES",
+        "values": {
+          "crates/trit-host/src/openai.rs": "16 * 1024 * 1024",
+          "crates/trit-host/src/remote_subagent.rs": "MAX_FRAME_BYTES + 4"
+        },
+        "diverging": true
+      }
+    },
+    {
+      "id": "constant-6900b276d12d-2d737b",
+      "group": "constant-divergence",
+      "kind": "constant",
+      "fingerprint": "6900b276d12d813befbc9791deb5d791a4d3100b569ca65a9af808d33328e4ba",
+      "files": [
+        "crates/trit-orch/src/delivery.rs",
+        "crates/trit-policy/src/ast.rs"
+      ],
+      "detail": {
+        "name": "MAX_TEXT",
+        "values": {
+          "crates/trit-orch/src/delivery.rs": "2000",
+          "crates/trit-policy/src/ast.rs": "2048"
+        },
+        "diverging": true
+      }
+    },
+    {
+      "id": "constant-5714d766586b-06c642",
+      "group": "constant-divergence",
+      "kind": "constant",
+      "fingerprint": "5714d766586bb9bd7cc752e4141f9cd532cb0b2b245cc168afa4647f5936dc15",
+      "files": [
+        "scripts/dedupe_scan.py",
+        "scripts/disk_policy_scan.py",
+        "scripts/git_policy_scan.py"
+      ],
+      "detail": {
+        "name": "POLICY_REL",
+        "values": {
+          "scripts/dedupe_scan.py": "\"docs/agent-dedupe-policy.json\"",
+          "scripts/disk_policy_scan.py": "\"docs/agent-disk-policy.json\"",
+          "scripts/git_policy_scan.py": "\"docs/agent-git-policy.json\""
+        },
+        "diverging": true
+      }
+    },
+    {
+      "id": "constant-8420a0220812-bf1564",
+      "group": "constant-divergence",
+      "kind": "constant",
+      "fingerprint": "8420a022081252badfce861b218dae523ab982bcf4c34043c8f416aeca9854a8",
+      "files": [
+        "crates/trit-policy/src/lib.rs",
+        "scripts/dedupe_scan.py",
+        "scripts/disk_policy_scan.py",
+        "scripts/git_policy_scan.py"
+      ],
+      "detail": {
+        "name": "POLICY_SCHEMA",
+        "values": {
+          "crates/trit-policy/src/lib.rs": "\"trit.policy/1\"",
+          "scripts/dedupe_scan.py": "\"trit.agent-dedupe-policy/v1\"",
+          "scripts/disk_policy_scan.py": "\"trit.agent-disk-policy/v1\"",
+          "scripts/git_policy_scan.py": "\"trit.agent-git-policy/v1\""
+        },
+        "diverging": true
+      }
+    },
+    {
+      "id": "constant-b5a58006d538-70446f",
+      "group": "constant-divergence",
+      "kind": "constant",
+      "fingerprint": "b5a58006d5382447c346690ab98e1ad5da5472de0811eb0a2978b8d55437dd94",
+      "files": [
+        "crates/trit-core/benches/search.rs",
+        "crates/trit-core/benches/search_scale.rs",
+        "crates/trit-host/benches/permission_matrix.rs",
+        "crates/trit-host/benches/protocol_matrix.rs",
+        "crates/trit-host/benches/search_compare.rs",
+        "crates/trit-host/benches/session_scan.rs",
+        "crates/trit-host/benches/tech_stack_matrix.rs",
+        "crates/trit-host/benches/tools_batch.rs"
+      ],
+      "detail": {
+        "name": "ROUNDS",
+        "values": {
+          "crates/trit-core/benches/search.rs": "5",
+          "crates/trit-core/benches/search_scale.rs": "3",
+          "crates/trit-host/benches/permission_matrix.rs": "5",
+          "crates/trit-host/benches/protocol_matrix.rs": "5",
+          "crates/trit-host/benches/search_compare.rs": "5",
+          "crates/trit-host/benches/session_scan.rs": "5",
+          "crates/trit-host/benches/tech_stack_matrix.rs": "5",
+          "crates/trit-host/benches/tools_batch.rs": "5"
+        },
+        "diverging": true
+      }
+    },
+    {
+      "id": "constant-38690aeed57d-d999e6",
+      "group": "constant-copy",
+      "kind": "constant",
+      "fingerprint": "38690aeed57d843ce4e4dc3c54ede55ac77b9f90814ba67d17f069e1f7d2a7f5",
+      "files": [
+        "crates/trit-host/examples/chat_eval.rs",
+        "crates/trit-host/tests/chat_eval_scenarios.rs"
+      ],
+      "detail": {
+        "name": "SCENARIO_SCHEMA",
+        "values": {
+          "crates/trit-host/examples/chat_eval.rs": "\"trit.chat-eval-scenarios/1\"",
+          "crates/trit-host/tests/chat_eval_scenarios.rs": "\"trit.chat-eval-scenarios/1\""
+        },
+        "diverging": false
+      }
+    },
+    {
+      "id": "constant-0f89d48dc951-798ab4",
+      "group": "constant-divergence",
+      "kind": "constant",
+      "fingerprint": "0f89d48dc951586035ca7b0059604b1f4222927610f596e01e8a905f9bd80b93",
+      "files": [
+        "crates/trit-host/src/context_window.rs",
+        "crates/trit-orch/src/gate_chain.rs",
+        "crates/trit-orch/src/repo.rs"
+      ],
+      "detail": {
+        "name": "SCHEMA",
+        "values": {
+          "crates/trit-host/src/context_window.rs": "\"context-window/1\"",
+          "crates/trit-orch/src/gate_chain.rs": "\"gate-chain/1\"",
+          "crates/trit-orch/src/repo.rs": "\"repo-identity/1\""
+        },
+        "diverging": true
+      }
+    },
+    {
+      "id": "constant-568ae8dec95c-61f4f6",
+      "group": "constant-copy",
+      "kind": "constant",
+      "fingerprint": "568ae8dec95c34e620cab10b00f5770bdd709f7d927ce313cf8710f2e6d1bd78",
+      "files": [
+        "crates/trit-core/benches/search.rs",
+        "crates/trit-host/benches/search_compare.rs"
+      ],
+      "detail": {
+        "name": "TARGET_BYTES",
+        "values": {
+          "crates/trit-core/benches/search.rs": "8 * 1024 * 1024",
+          "crates/trit-host/benches/search_compare.rs": "8 * 1024 * 1024"
+        },
+        "diverging": false
+      }
+    }
+  ],
+  "enforcement": {
+    "machine_gate": "scripts/dedupe_scan.py",
+    "contract_test": "crates/trit-host/tests/agent_policy.rs",
+    "human_doc": "docs/DEDUPE-POLICY.md",
+    "manifest_binding": "docs/agent-model-manifest.json#dedupe_policy",
+    "pre_commit": "scripts/pre-commit.sh"
+  },
+  "model_neutrality": {
+    "applies_to": "every current and future model and provider",
+    "model_must_not_bring": [
+      "duplicate-helper",
+      "second-implementation-of-an-existing-policy",
+      "copy-paste-refactor"
+    ],
+    "adding_a_model_requires": [
+      "provider-adapter",
+      "dedupe-policy-acknowledgement",
+      "conformance-test"
+    ]
+  },
+  "baseline_groups": {
+    "test-bench-boilerplate": {
+      "reason": "未审：测试/基准之间的样例装配高度同构，可能是刻意各写一份，也可能是复制粘贴。",
+      "judged_by": "unreviewed",
+      "remediation": "抽公共 fixture 模块；确认必须独立后逐条签字。"
+    },
+    "src-test-mirror": {
+      "reason": "未审：源码与测试/基准之间存在同构片段，可能是契约镜像，也可能是复制。",
+      "judged_by": "unreviewed",
+      "remediation": "确认是契约镜像则保留并签字；否则抽公共辅助。"
+    },
+    "same-crate-block": {
+      "reason": "未审：同一 crate 内重复实现，典型是历史演进留下的第二份。",
+      "judged_by": "unreviewed",
+      "remediation": "合并成单一实现；确需两份则改名区分语义并签字。"
+    },
+    "cross-crate-block": {
+      "reason": "未审：跨 crate 重复实现，可能是有意的层间隔离，也可能是该下沉到 trit-core 的公共件。",
+      "judged_by": "unreviewed",
+      "remediation": "能下沉就下沉到 trit-core；确需隔离则签字。"
+    },
+    "constant-copy": {
+      "reason": "未审：同名同值常量在多处定义，改一处不会改另一处。",
+      "judged_by": "unreviewed",
+      "remediation": "收敛到单一来源；确需各自定义则改名。"
+    },
+    "constant-divergence": {
+      "reason": "未审：同名常量取值不一致，是最危险的一类——两处口径已经分叉。",
+      "judged_by": "unreviewed",
+      "remediation": "先确认哪个口径是对的，再决定收敛还是改名。"
+    },
+    "exact-file-copy": {
+      "reason": "未审：整文件字节相同。",
+      "judged_by": "unreviewed",
+      "remediation": "删掉一份或抽公共模块。"
+    }
+  }
+}
