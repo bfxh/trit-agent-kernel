@@ -589,10 +589,22 @@ fn monitor_reloads_nodes_and_holds_single_instance_lock() {
         serde_json::to_string(&[node("b", format!("{}/run", second_server.base))]).unwrap(),
     )
     .unwrap();
-    let mut next = String::new();
-    reader.read_line(&mut next).unwrap();
-    let second: serde_json::Value = serde_json::from_str(next.trim()).unwrap();
-    assert_eq!(second["readmitted"], 1, "下一个节点应被热加载并探测");
+    // 热加载要看的是「写完节点表之后的那一轮」，但写入可能落在某一轮已经开始之后，
+    // 所以不能假定下一行就是它：读有限轮，直到出现探测到 b 的那一轮。
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let second = loop {
+        assert!(
+            Instant::now() < deadline,
+            "热加载一直没有等到探测到 b 的那一轮"
+        );
+        let mut next = String::new();
+        let read = reader.read_line(&mut next).unwrap();
+        assert!(read > 0, "monitor 提前退出，没有输出热加载轮次");
+        let round: serde_json::Value = serde_json::from_str(next.trim()).unwrap();
+        if round["readmitted"].as_u64() == Some(1) {
+            break round;
+        }
+    };
     assert_eq!(second["events"][0]["node"], "b");
     assert!(
         read_health(&health)
