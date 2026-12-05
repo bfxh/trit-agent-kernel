@@ -711,7 +711,7 @@ fn read_available_memory() -> Option<u64> {
         let Some(rest) = line.strip_prefix("MemAvailable:") else {
             continue;
         };
-        let value = rest.trim().split_whitespace().next()?.parse::<u64>().ok()?;
+        let value = rest.split_whitespace().next()?.parse::<u64>().ok()?;
         return value.checked_mul(1024);
     }
     None

@@ -2279,11 +2279,16 @@ fn handle_is_reparse(file: &cap_std::fs::File) -> Result<bool, AgentError> {
     let metadata = file
         .metadata()
         .map_err(|error| AgentError::Io(format!("读取句柄元数据：{error}")))?;
-    if metadata.file_type().is_symlink() {
-        return Ok(true);
+    // 非 Windows 上 reparse point 只可能是符号链接，句柄元数据这一项就判完了。
+    #[cfg(not(windows))]
+    {
+        Ok(metadata.file_type().is_symlink())
     }
     #[cfg(windows)]
     {
+        if metadata.file_type().is_symlink() {
+            return Ok(true);
+        }
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -2297,10 +2302,6 @@ fn handle_is_reparse(file: &cap_std::fs::File) -> Result<bool, AgentError> {
             )));
         }
         Ok(info.dwFileAttributes & 0x0400 != 0)
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(false)
     }
 }
 
