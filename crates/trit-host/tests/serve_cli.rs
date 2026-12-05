@@ -65,6 +65,13 @@ fn spawn_server(workspace: &Path, extra: &[&str]) -> (Child, SocketAddr) {
         .unwrap_or_else(|| panic!("意外的首行：{line:?}"))
         .parse()
         .unwrap();
+    // 继续把剩下的 stdout 读掉。只读首行就把管道关掉的话，服务端打印后面几行
+    // 启动信息时会 EPIPE，println! 直接 panic 掉主线程、进程退出，客户端只能
+    // 看到「连接重置」——这才是那几个偶发失败的根因。
+    std::thread::spawn(move || {
+        let mut sink = String::new();
+        let _ = reader.read_to_string(&mut sink);
+    });
     (child, addr)
 }
 
