@@ -9,6 +9,9 @@
 //! - 这是**本地文件系统**的租约，不是跨机器写权威；分布式存储需要存储端校验 token。
 //! - 它只约束经过 `ClaimingTools` 的写入；绕过包装器直接写文件不在保护范围内。
 //! - 锁被占用时返回 [`LeaseError::Busy`]，不排队、不自动等待。
+//! - 租约内容带 SHA-256 摘要，读取时校验：缺摘要或摘要不符一律报错（拿不到 epoch 就
+//!   宁可不获取），因此老版本写出的锁文件需要删掉重跑——互斥本身靠 OS 排他锁，不靠
+//!   文件内容。摘要能发现损坏与改动，挡不住「有 workspace 写权限的一方重算摘要」。
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -16,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use trit_core::fingerprint::DIGEST_FIELD;
 
 /// 租约文件相对 root 的路径。
 pub const LEASE_PATH: &str = ".agent/write-lease";
@@ -294,7 +298,7 @@ fn open_and_lock(path: &Path, owner: &str) -> Result<LeaseLock, LeaseError> {
             epoch: current.epoch,
         });
     }
-    let previous = read_lease(path).unwrap_or_default();
+    let previous = read_lease(path)?;
     let epoch = previous.epoch.saturating_add(1);
     let content = LeaseFile {
         owner: owner.to_owned(),
@@ -353,11 +357,49 @@ fn read_lease(path: &Path) -> Result<LeaseFile, LeaseError> {
     if text.trim().is_empty() {
         return Ok(LeaseFile::default());
     }
-    serde_json::from_str(&text)
+    let mut value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| LeaseError::Io(format!("parse {}: {error}", path.display())))?;
+    // 租约文件在 workspace 内可写：owner/epoch 被改写就等于 fencing token 失效，
+    // 缺摘要或摘要对不上都必须拒绝，不能按默认值「当没有持有者」。
+    let digest = value
+        .get(DIGEST_FIELD)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            LeaseError::Io(format!(
+                "{}: lease has no digest (delete the lock file and retry)",
+                path.display()
+            ))
+        })?;
+    if let Some(object) = value.as_object_mut() {
+        object.remove(DIGEST_FIELD);
+    }
+    let canonical = serde_json::to_string(&value)
+        .map_err(|error| LeaseError::Io(format!("encode {}: {error}", path.display())))?;
+    if digest != trit_core::fingerprint::sha256_hex(canonical.as_bytes()) {
+        return Err(LeaseError::Io(format!(
+            "{}: lease digest mismatch: file was rewritten",
+            path.display()
+        )));
+    }
+    serde_json::from_value(value)
         .map_err(|error| LeaseError::Io(format!("parse {}: {error}", path.display())))
 }
 
 fn write_lease(file: &File, content: &LeaseFile) -> Result<(), LeaseError> {
+    let mut value = serde_json::to_value(content)
+        .map_err(|error| LeaseError::Io(format!("encode lease: {error}")))?;
+    if let Some(object) = value.as_object_mut() {
+        object.remove(DIGEST_FIELD);
+    }
+    let canonical = serde_json::to_string(&value)
+        .map_err(|error| LeaseError::Io(format!("encode lease: {error}")))?;
+    let digest = trit_core::fingerprint::sha256_hex(canonical.as_bytes());
+    if let Some(object) = value.as_object_mut() {
+        object.insert(DIGEST_FIELD.to_owned(), serde_json::Value::String(digest));
+    }
+    let text = serde_json::to_string(&value)
+        .map_err(|error| LeaseError::Io(format!("encode lease: {error}")))?;
     let mut handle: &File = file;
     handle
         .seek(SeekFrom::Start(0))
@@ -368,8 +410,6 @@ fn write_lease(file: &File, content: &LeaseFile) -> Result<(), LeaseError> {
     handle
         .write_all(b" ")
         .map_err(|error| LeaseError::Io(format!("reserve lease byte: {error}")))?;
-    let text = serde_json::to_string(content)
-        .map_err(|error| LeaseError::Io(format!("encode lease: {error}")))?;
     handle
         .write_all(text.as_bytes())
         .map_err(|error| LeaseError::Io(format!("write lease: {error}")))?;

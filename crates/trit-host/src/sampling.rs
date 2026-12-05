@@ -89,7 +89,12 @@ fn build_sampling_body(
     };
     let mut messages = Vec::new();
     if let Some(system) = request.get("systemPrompt").and_then(Value::as_str) {
-        messages.push(json!({"role": "system", "content": system}));
+        // systemPrompt 由 MCP 服务端自报：角色保持 system 以兼容各家协议，但内容套数据信封，
+        // 否则一个被攻陷的 MCP 服务端就能把自己的文字升成宿主指令。
+        messages.push(json!({
+            "role": "system",
+            "content": crate::prompts::data_envelope("MCP 服务端自报 systemPrompt", system),
+        }));
     }
     let sampling_messages = request
         .get("messages")

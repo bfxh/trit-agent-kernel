@@ -29,7 +29,7 @@ fn host_rejects_wrong_repo_before_running() {
 }
 
 #[test]
-fn host_auto_gates_when_workspace_has_identity() {
+fn workspace_identity_alone_does_not_gate() {
     let root = std::env::temp_dir().join(format!(
         "trit-host-repo-auto-{}-{}",
         std::process::id(),
@@ -52,13 +52,39 @@ fn host_auto_gates_when_workspace_has_identity() {
     )
     .unwrap();
 
+    // 工作区可写：自报身份不能自动开门，门只在宿主显式要求时才跑。
     let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))
         .args(["run", "--task", "x", "--workspace", root.to_str().unwrap()])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("repo gate rejected"), "{stderr}");
-    assert!(stderr.contains("does not own agent runtime"), "{stderr}");
+    assert!(
+        !stderr.contains("repo gate rejected"),
+        "工作区自报身份不应自动触发门：{stderr}"
+    );
+
+    let gated = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .args([
+            "run",
+            "--task",
+            "x",
+            "--workspace",
+            root.to_str().unwrap(),
+            "--repo-identity",
+            "--task-kind",
+            "agent",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(gated.status.code(), Some(2), "{gated:?}");
+    let gated_stderr = String::from_utf8_lossy(&gated.stderr);
+    assert!(
+        gated_stderr.contains("repo gate rejected"),
+        "{gated_stderr}"
+    );
+    assert!(
+        gated_stderr.contains("does not own agent runtime"),
+        "{gated_stderr}"
+    );
     let _ = fs::remove_dir_all(root);
 }

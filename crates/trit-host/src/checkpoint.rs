@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -814,7 +814,7 @@ impl RewindJournal {
 fn repair_rewind_tail(path: &Path) -> Result<(), AgentError> {
     // 账本路径被换成符号链接时，下面的写入会截断链接目标（任意文件）。
     if std::fs::symlink_metadata(path)
-        .map(|metadata| metadata.file_type().is_symlink())
+        .map(|metadata| crate::tools::is_reparse_point(&metadata))
         .unwrap_or(false)
     {
         return Err(AgentError::Io(format!(
@@ -1108,7 +1108,7 @@ impl CheckpointRecorder {
                 return Err(AgentError::Io(format!("checkpoint stat {raw}: {error}")));
             }
         };
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
+        if crate::tools::is_reparse_point(&metadata) || !metadata.is_file() {
             return Ok(());
         }
         if metadata.len() > MAX_CHECKPOINT_FILE_BYTES {
@@ -1312,7 +1312,7 @@ fn capture_current(dir: &Dir, relative: &Path, raw: &str) -> Result<Option<Vec<u
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(AgentError::Io(format!("rewind stat {raw}: {error}"))),
     };
-    if metadata.file_type().is_symlink() {
+    if crate::tools::is_reparse_point(&metadata) {
         return Err(AgentError::Tool(format!("rewind refuses symlink: {raw}")));
     }
     if !metadata.is_file() {
@@ -1347,7 +1347,7 @@ pub(crate) fn check_ancestors(dir: &Dir, relative: &Path, raw: &str) -> Result<(
     for component in parent.components() {
         current.push(component);
         match dir.symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+            Ok(metadata) if crate::tools::is_reparse_point(&metadata) => {
                 return Err(AgentError::Tool(format!("refuses symlink in path: {raw}")));
             }
             Ok(metadata) if !metadata.is_dir() => {
@@ -1378,7 +1378,7 @@ fn ensure_parents(
     for component in parent.components() {
         current.push(component);
         match dir.symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+            Ok(metadata) if crate::tools::is_reparse_point(&metadata) => {
                 return Err(AgentError::Tool(format!("refuses symlink in path: {raw}")));
             }
             Ok(metadata) if !metadata.is_dir() => {
@@ -1450,24 +1450,7 @@ fn rollback(
 }
 
 pub(crate) fn normalize_relative(path: &Path) -> Option<PathBuf> {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => out.push(part),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    return None;
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    if out.as_os_str().is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    crate::tools::normalize_relative(path)
 }
 
 #[cfg(test)]

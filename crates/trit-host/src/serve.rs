@@ -23,6 +23,9 @@ pub struct ServeConfig {
     pub auth_token: Option<String>,
     /// 允许的跨源 origin（完整 `scheme://host:port`）。
     pub allowed_origins: Vec<String>,
+    /// 显式放弃鉴权。loopback 只挡远程，挡不住本机其他用户与本机任意进程；
+    /// 没有 token 时必须由操作员显式打开这个开关，否则配置校验直接拒绝。
+    pub allow_unauthenticated: bool,
 }
 
 /// 从请求里摘出的关键头。
@@ -119,7 +122,7 @@ impl Route {
 }
 
 impl ServeConfig {
-    /// 配置校验：只允许 loopback；token 不得空白。
+    /// 配置校验：只允许 loopback；token 不得空白；没有 token 必须显式放弃鉴权。
     pub fn validate(&self) -> Result<(), ServeError> {
         if !self.bind.ip().is_loopback() {
             return Err(ServeError::forbidden(format!(
@@ -133,6 +136,11 @@ impl ServeConfig {
             .is_some_and(|token| token.trim().is_empty())
         {
             return Err(ServeError::forbidden("鉴权 token 为空"));
+        }
+        if self.auth_token.is_none() && !self.allow_unauthenticated {
+            return Err(ServeError::forbidden(
+                "serve 必须配置 bearer token；确实不需要鉴权时显式打开 allow_unauthenticated",
+            ));
         }
         Ok(())
     }
@@ -333,13 +341,12 @@ fn bearer_matches(header: &str, token: &str) -> bool {
         && constant_time_eq(value.trim().as_bytes(), token.as_bytes())
 }
 
-/// 长度先比、内容逐字节异或；不因提前返回泄露前缀信息。
+/// 两侧先各自取 SHA-256 再逐字节异或：比较长度固定，不因提前返回泄露 token 长度。
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
+    let left = trit_core::fingerprint::sha256_hex(left);
+    let right = trit_core::fingerprint::sha256_hex(right);
     let mut diff = 0u8;
-    for (left, right) in left.iter().zip(right) {
+    for (left, right) in left.as_bytes().iter().zip(right.as_bytes()) {
         diff |= left ^ right;
     }
     diff == 0

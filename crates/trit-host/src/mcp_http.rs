@@ -34,6 +34,8 @@ pub struct HttpMcpSpec {
     /// 工具列表缓存时间；服务端工具变更后最多等这么久。
     #[serde(default = "default_tools_ttl_secs")]
     pub tools_ttl_secs: u64,
+    /// 显式允许连到私网 / 链路本地 / 元数据地址的 https 端点；默认拒绝。
+    pub allow_private_network: bool,
 }
 
 impl Default for HttpMcpSpec {
@@ -44,6 +46,7 @@ impl Default for HttpMcpSpec {
             headers: Vec::new(),
             timeout_secs: default_timeout_secs(),
             tools_ttl_secs: default_tools_ttl_secs(),
+            allow_private_network: false,
         }
     }
 }
@@ -95,7 +98,7 @@ impl HttpMcpClient {
 
     /// 发现工具；成功后缓存 TTL 时间，失败不缓存。
     pub fn tools(&self) -> Result<Vec<McpTool>, AgentError> {
-        validate_http_mcp_url(&self.spec.url)?;
+        validate_http_mcp_url(&self.spec)?;
         let now = Instant::now();
         {
             let cache = self
@@ -137,7 +140,7 @@ impl HttpMcpClient {
     }
 
     pub fn call(&self, tool: &str, arguments: Value) -> Result<Value, AgentError> {
-        validate_http_mcp_url(&self.spec.url)?;
+        validate_http_mcp_url(&self.spec)?;
         self.initialize()?;
         let result = self.rpc("tools/call", json!({"name": tool, "arguments": arguments}))?;
         if result.get("isError").and_then(Value::as_bool) == Some(true) {
@@ -253,33 +256,47 @@ fn collect_sse_data(text: &str) -> Result<String, AgentError> {
 ///
 /// 配置里的 `headers` 可能带 `Authorization`；明文发往非 loopback 等于把凭据
 /// 交给网络上的任意中间人。
-fn validate_http_mcp_url(url: &str) -> Result<(), AgentError> {
-    let trimmed = url.trim();
+///
+/// https 同样要过 SSRF 闸门：调用会带上宿主配的凭据，端点地址一旦落在内网或元数据
+/// 服务上就是拿宿主当跳板。loopback 显式放行（本地 MCP 服务是常见用法），其余主机
+/// 必须是公网地址：字面私网/链路本地/元数据地址直接拒，域名解析进这些段也拒，解析
+/// 失败按 fail closed。确实要连私网端点时由操作员显式打开 `allow_private_network`。
+fn validate_http_mcp_url(spec: &HttpMcpSpec) -> Result<(), AgentError> {
+    let trimmed = spec.url.trim();
     if trimmed.is_empty() {
         return Err(AgentError::Tool("HTTP MCP url is empty".into()));
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://") {
+    let https = lower.starts_with("https://");
+    if !https && !lower.starts_with("http://") {
+        return Err(AgentError::Tool(format!(
+            "HTTP MCP url must use https (or loopback http): {trimmed}"
+        )));
+    }
+    let host = crate::browser::navigation_host(&lower).unwrap_or_default();
+    if host.is_empty() {
+        return Err(AgentError::Tool(format!(
+            "HTTP MCP url has no host: {trimmed}"
+        )));
+    }
+    if matches!(host, "127.0.0.1" | "localhost" | "::1") {
         return Ok(());
     }
-    if let Some(rest) = lower.strip_prefix("http://") {
-        let authority = rest.split(['/', '?']).next().unwrap_or("");
-        let host_port = authority.rsplit('@').next().unwrap_or(authority);
-        let host = if let Some(rest) = host_port.strip_prefix('[') {
-            rest.split(']').next().unwrap_or("")
-        } else {
-            host_port.split(':').next().unwrap_or("")
-        };
-        if matches!(host, "127.0.0.1" | "localhost" | "::1") {
-            return Ok(());
-        }
+    if !https {
         return Err(AgentError::Tool(format!(
             "plaintext http MCP url is only allowed on loopback: {trimmed}"
         )));
     }
-    Err(AgentError::Tool(format!(
-        "HTTP MCP url must use https (or loopback http): {trimmed}"
-    )))
+    if spec.allow_private_network {
+        return Ok(());
+    }
+    if crate::browser::is_blocked_navigation_host(host) || crate::browser::resolves_to_blocked(host)
+    {
+        return Err(AgentError::Tool(format!(
+            "https MCP url points at a loopback, private, link-local or metadata address: {trimmed}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -346,6 +363,7 @@ mod tests {
     fn discovers_and_calls_tools() {
         let (port, handle) = mock_server();
         let client = HttpMcpClient::new(HttpMcpSpec {
+            allow_private_network: false,
             name: "mock".into(),
             url: format!("http://127.0.0.1:{port}/mcp"),
             headers: Vec::new(),

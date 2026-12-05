@@ -57,10 +57,11 @@ trit-host run --task "..." --workspace . \
   --repo-expected bfxh/trit-agent-kernel --task-kind agent ...
 ```
 
-如果 workspace 根已经存在 `.agent/repo.json`，不传 `--repo-identity` 也会自动过门；
-`--repo-identity` 用于没有 identity 的目录强制 fail-closed。identity 缺失、坏 JSON、
-`schema` 不对、`repo` 与 `--repo-expected` 不一致，或 `task-kind=agent` 但
-`owns_agent_runtime=false`，都会在读取脚本 / 建 session / 调模型之前退出 2。
+运行时不再隐式发现身份文件：workspace 可写，一份被放进来的 `.agent/repo.json` 能让
+`run` 在没人要求检查的情况下自己过门。`--repo-identity`（强制 fail-closed）或
+`--repo-expected <owner/repo>`（按期望值比对）至少给一个才会过门；两个都不给就跳过这道门。
+identity 缺失、坏 JSON、`schema` 不对、`repo` 与 `--repo-expected` 不一致，或
+`task-kind=agent` 但 `owns_agent_runtime=false`，都会在读取脚本 / 建 session / 调模型之前退出 2。
 包装器应把 `--repo-expected` 和 `--task-kind` 作为固定参数，不要交给模型自己决定是否检查。
 
 ## `bfxh/trit` 的对应身份

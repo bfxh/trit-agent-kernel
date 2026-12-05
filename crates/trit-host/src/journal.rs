@@ -8,6 +8,13 @@
 //! 账本是 append-only JSONL：`<root>/.agent/write-journal.jsonl`。每条记录追加后立即
 //! `sync_data`；崩溃仍可能留下半行，解析失败的行如果位于末尾会按“崩溃尾部”忽略，
 //! 中间的坏行仍然报错。
+//!
+//! 自 schema 2 起每条记录带 `digest`：写入时对「去掉 `digest` 后的规范化 JSON」取
+//! SHA-256，读取与尾部修复都重新校验，缺失或不匹配一律 fail-closed（记录可被改写，
+//! 不能当对账依据）。摘要只能发现损坏与改动，不能防「有 workspace 写权限的一方重算
+//! 摘要」——那需要把信任根移出 workspace，见审计 F3。防线另有两条：模型写不到
+//! `.agent/`（`tools::is_reserved_relative`），以及 eval 侧拿 session 记录做的交叉对账
+//! （`agent_eval::journal_contradiction`）。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -24,9 +31,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::check_ancestors;
 use crate::{ToolOutcome, ToolRequest};
+use trit_core::fingerprint::DIGEST_FIELD;
 
-/// 账本 schema。
-pub const JOURNAL_SCHEMA: u32 = 1;
+/// 账本 schema。v2 起每条记录必须带 `digest`（见 [`seal_line`]）；v1 记录无法校验，
+/// 按 fail-closed 拒绝读取。
+pub const JOURNAL_SCHEMA: u32 = 2;
 /// 账本相对 root 的路径。
 pub const JOURNAL_PATH: &str = ".agent/write-journal.jsonl";
 /// journal 读取上限；超过时 fail closed，避免回滚时把巨型文件读进内存。
@@ -512,7 +521,7 @@ impl MutationJournal {
                     continue;
                 }
             };
-            if !metadata.is_file() || metadata.file_type().is_symlink() {
+            if !metadata.is_file() || crate::tools::is_reparse_point(&metadata) {
                 entries.push(BackupEntry {
                     path: relative,
                     existed: true,
@@ -570,8 +579,9 @@ impl MutationJournal {
     }
 
     fn append(&self, record: &JournalRecord) -> Result<(), JournalError> {
-        let mut line = serde_json::to_string(record)
+        let encoded = serde_json::to_string(record)
             .map_err(|error| JournalError::Io(format!("encode journal: {error}")))?;
+        let mut line = seal_line(&encoded)?;
         line.push('\n');
         let mut file = OpenOptions::new()
             .create(true)
@@ -583,6 +593,49 @@ impl MutationJournal {
         // 账本是崩溃后对账的唯一依据：记录必须落盘，否则崩溃会静默丢掉一条 begin/finish。
         file.sync_data()
             .map_err(|error| JournalError::Io(format!("账本落盘 {}：{error}", self.path.display())))
+    }
+}
+
+/// 给一条已编码的记录行加上完整性摘要（`digest` 字段）。
+///
+/// 账本只有 [`MutationJournal`] 一个写入口；这个函数只供回放、迁移与测试构造记录行用。
+pub fn seal_line(line: &str) -> Result<String, JournalError> {
+    let mut value: serde_json::Value = serde_json::from_str(line)
+        .map_err(|error| JournalError::Parse(format!("encode journal: {error}")))?;
+    let canonical = {
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| JournalError::Parse("journal record is not a JSON object".into()))?;
+        object.remove(DIGEST_FIELD);
+        serde_json::to_string(&value)
+            .map_err(|error| JournalError::Parse(format!("encode journal: {error}")))?
+    };
+    let digest = trit_core::fingerprint::sha256_hex(canonical.as_bytes());
+    if let Some(object) = value.as_object_mut() {
+        object.insert(DIGEST_FIELD.to_owned(), serde_json::Value::String(digest));
+    }
+    serde_json::to_string(&value)
+        .map_err(|error| JournalError::Parse(format!("encode journal: {error}")))
+}
+
+/// 校验记录行的摘要；缺失或不匹配都按「记录被改写」拒绝。
+fn verify_line_digest(line: &str) -> Result<(), String> {
+    let mut value: serde_json::Value =
+        serde_json::from_str(line).map_err(|error| error.to_string())?;
+    let digest = {
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| "记录不是 JSON object".to_owned())?;
+        object
+            .remove(DIGEST_FIELD)
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .ok_or_else(|| "缺少 digest 字段：记录无法校验".to_owned())?
+    };
+    let canonical = serde_json::to_string(&value).map_err(|error| error.to_string())?;
+    if digest == trit_core::fingerprint::sha256_hex(canonical.as_bytes()) {
+        Ok(())
+    } else {
+        Err("digest 不匹配：记录被改写".to_owned())
     }
 }
 
@@ -610,6 +663,14 @@ fn op_id_base() -> u64 {
 pub fn inspect(root: impl AsRef<Path>) -> Result<JournalReport, JournalError> {
     let path = root.as_ref().join(JOURNAL_PATH);
     report_records(read_records(&path)?)
+}
+
+/// 只读取全部账本记录：账本不存在时返回空列表，也不创建 `.agent` 目录。
+///
+/// 归因要按 `op_id` / `call_id` 把写操作对回 session 里的工具步，`inspect` 的
+/// 聚合计数不够用。
+pub fn records(root: impl AsRef<Path>) -> Result<Vec<JournalRecord>, JournalError> {
+    read_records(&root.as_ref().join(JOURNAL_PATH))
 }
 
 /// 安全回滚 `in_doubt` 记录：需要租约锁时先取锁；仍被他人持有的记录进 `blocked`。
@@ -804,13 +865,13 @@ fn truncate(text: &str, limit: usize) -> String {
 /// fail closed，不能被静默截断。尾段本身能解析时只补一个换行（记录已
 /// 写完，只差换行落盘）；否则截掉这段未提交的写入。
 fn repair_incomplete_tail(path: &Path) -> Result<(), JournalError> {
-    // 账本路径被换成符号链接时，下面的写入会截断链接目标（任意文件）。
+    // 账本路径被换成符号链接或 junction 时，下面的写入会截断链接目标（任意文件）。
     if std::fs::symlink_metadata(path)
-        .map(|metadata| metadata.file_type().is_symlink())
+        .map(|metadata| crate::tools::is_reparse_point(&metadata))
         .unwrap_or(false)
     {
         return Err(JournalError::Io(format!(
-            "refusing symlink journal {}",
+            "refusing symlink or junction journal {}",
             path.display()
         )));
     }
@@ -833,8 +894,12 @@ fn repair_incomplete_tail(path: &Path) -> Result<(), JournalError> {
         .map_or(0, |index| index + 1);
     let complete = std::str::from_utf8(&bytes[tail_start..])
         .ok()
-        .and_then(|text| serde_json::from_str::<JournalRecord>(text.trim()).ok())
-        .is_some_and(|record| record.schema == JOURNAL_SCHEMA);
+        .map(str::trim)
+        .is_some_and(|text| {
+            serde_json::from_str::<JournalRecord>(text)
+                .is_ok_and(|record| record.schema == JOURNAL_SCHEMA)
+                && verify_line_digest(text).is_ok()
+        });
     if complete {
         let mut file = OpenOptions::new()
             .append(true)
@@ -889,6 +954,14 @@ fn read_records(path: &Path) -> Result<Vec<JournalRecord>, JournalError> {
                         index + 1,
                         record.schema,
                         JOURNAL_SCHEMA
+                    )));
+                }
+                // 摘要缺失或不匹配是「被改写」，不是崩溃残尾：尾行也不容忍。
+                if let Err(reason) = verify_line_digest(line) {
+                    return Err(JournalError::Parse(format!(
+                        "{}:{}: {reason}",
+                        path.display(),
+                        index + 1
                     )));
                 }
                 records.push(record);
@@ -959,6 +1032,50 @@ mod tests {
         assert!(error.to_string().contains("symlink"), "{error}");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tampered_record_is_rejected() {
+        let root = root("tamper");
+        let mut journal = MutationJournal::open(&root).unwrap();
+        let entry = journal.record_begin(&request(), None).unwrap();
+        journal.record_finish(entry, &outcome(true)).unwrap();
+        let path = journal.path().to_path_buf();
+        drop(journal);
+
+        // 把 begin 的 passed 改成 true：内容自洽，但摘要对不上。
+        let text = std::fs::read_to_string(&path).unwrap();
+        let tampered = text.replacen("\"passed\":false", "\"passed\":true", 1);
+        assert_ne!(tampered, text, "fixture must contain a passed:false field");
+        std::fs::write(&path, tampered).unwrap();
+        let error = MutationJournal::open(&root).unwrap_err().to_string();
+        assert!(error.contains("digest"), "{error}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn record_without_digest_is_rejected() {
+        let root = root("nodigest");
+        std::fs::create_dir_all(root.join(".agent")).unwrap();
+        std::fs::write(
+            root.join(JOURNAL_PATH),
+            "{\"schema\":2,\"seq\":1,\"op_id\":1,\"phase\":\"begin\",\"tool\":\"write_file\",\"at\":1}\n",
+        )
+        .unwrap();
+        let error = MutationJournal::open(&root).unwrap_err().to_string();
+        assert!(error.contains("digest"), "{error}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sealed_line_round_trips_and_detects_edits() {
+        let raw = "{\"schema\":2,\"seq\":1,\"op_id\":1,\"phase\":\"begin\",\"tool\":\"write_file\",\"at\":1}";
+        let sealed = seal_line(raw).unwrap();
+        assert!(verify_line_digest(&sealed).is_ok());
+        let edited = sealed.replace("write_file", "bash");
+        assert!(verify_line_digest(&edited).is_err());
+        // 幂等：重复加封不改语义。
+        assert_eq!(seal_line(&sealed).unwrap(), sealed);
     }
 
     #[test]

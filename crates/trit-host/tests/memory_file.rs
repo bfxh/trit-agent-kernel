@@ -6,7 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use trit_host::{AgentError, MEMORY_PATH, MEMORY_SCHEMA, MemoryEntry, MemoryFile, Sensitivity};
+use trit_host::{
+    AgentError, MEMORY_PATH, MEMORY_SCHEMA, MemoryEntry, MemoryFile, Sensitivity, snapshot_digest,
+};
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -27,6 +29,19 @@ fn entry(id: &str, text: &str) -> MemoryEntry {
     }
 }
 
+/// 带正确摘要的快照 JSON；摘要覆盖 `revision` + `entries`。
+fn snapshot(revision: u64, entries: serde_json::Value) -> String {
+    let entries: Vec<MemoryEntry> = serde_json::from_value(entries).unwrap();
+    let digest = snapshot_digest(revision, &entries).unwrap();
+    serde_json::json!({
+        "schema": MEMORY_SCHEMA,
+        "revision": revision,
+        "entries": entries,
+        "digest": digest,
+    })
+    .to_string()
+}
+
 fn cleanup(path: &Path) {
     let _ = fs::remove_file(path);
     let _ = fs::remove_file(path.with_extension("archive.jsonl"));
@@ -34,7 +49,7 @@ fn cleanup(path: &Path) {
 
 #[test]
 fn constants_match_documented_contract() {
-    assert_eq!(MEMORY_SCHEMA, "trit.memory/1");
+    assert_eq!(MEMORY_SCHEMA, "trit.memory/2");
     assert_eq!(MEMORY_PATH, ".agent/memory/memory.json");
 }
 
@@ -78,8 +93,10 @@ fn duplicate_ids_inside_snapshot_fail_closed() {
     let path = temp_path("dupids");
     fs::write(
         &path,
-        r#"{"schema":"trit.memory/1","revision":2,
-            "entries":[{"id":"a","text":"one"},{"id":"a","text":"two"}]}"#,
+        snapshot(
+            2,
+            serde_json::json!([{"id":"a","text":"one"},{"id":"a","text":"two"}]),
+        ),
     )
     .unwrap();
     let error = MemoryFile::load(&path).unwrap_err();
@@ -89,20 +106,20 @@ fn duplicate_ids_inside_snapshot_fail_closed() {
 
 #[test]
 fn snapshot_with_blank_id_or_text_fails_closed() {
-    for (tag, body, needle) in [
+    for (tag, entries, needle) in [
         (
             "blankid",
-            r#"{"schema":"trit.memory/1","entries":[{"id":" ","text":"x"}]}"#,
+            serde_json::json!([{"id":" ","text":"x"}]),
             "memory id is blank",
         ),
         (
             "blanktext",
-            r#"{"schema":"trit.memory/1","entries":[{"id":"a","text":"  "}]}"#,
+            serde_json::json!([{"id":"a","text":"  "}]),
             "blank text",
         ),
     ] {
         let path = temp_path(tag);
-        fs::write(&path, body).unwrap();
+        fs::write(&path, snapshot(0, entries)).unwrap();
         let error = MemoryFile::load(&path).unwrap_err();
         assert!(error.to_string().contains(needle), "{tag}: {error}");
         cleanup(&path);
@@ -310,13 +327,13 @@ fn legacy_entry_without_optional_fields_loads() {
     let path = temp_path("legacy");
     fs::write(
         &path,
-        r#"{"schema":"trit.memory/1","revision":1,
-            "entries":[{"id":"a","text":"plain"}]}"#,
+        snapshot(1, serde_json::json!([{"id":"a","text":"plain"}])),
     )
     .unwrap();
     let file = MemoryFile::load(&path).unwrap();
     assert_eq!(file.len(), 1);
-    assert_eq!(file.get("a").unwrap().sensitivity, Sensitivity::Public);
+    // 缺 sensitivity 的条目按 Secret 处理：工作区快照可写，缺字段不能变成放行。
+    assert_eq!(file.get("a").unwrap().sensitivity, Sensitivity::Secret);
     assert!(file.get("a").unwrap().tags.is_empty());
     cleanup(&path);
 }
@@ -326,7 +343,7 @@ fn revision_defaults_to_zero_when_absent() {
     let path = temp_path("norev");
     fs::write(
         &path,
-        r#"{"schema":"trit.memory/1","entries":[{"id":"a","text":"x"}]}"#,
+        snapshot(0, serde_json::json!([{"id":"a","text":"x"}])),
     )
     .unwrap();
     let mut file = MemoryFile::load(&path).unwrap();

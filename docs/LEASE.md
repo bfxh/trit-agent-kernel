@@ -23,11 +23,14 @@ claim 只证明“这个任务声明了这些路径”，不证明“现在没�
 ## 2. fencing token
 
 ```json
-{"owner":"host-a","epoch":3,"acquired_at":1760000000,"released":false}
+{"owner":"host-a","epoch":3,"acquired_at":1760000000,"released":false,"digest":"…"}
 ```
 
 - 每次成功获取都把 `epoch + 1` 写回文件；`OperationLease::epoch()` 返回本次 token。
 - `check()` 读取文件并比较 `owner`/`epoch`：不匹配或 `released=true` 即失效。
+- `digest` 是去掉 `digest` 后的规范化 JSON 的 sha256，写入时算、读取时复算；缺字段或不符即报错，
+  拿不到可校验的租约内容时 `acquire` 直接失败（互斥本身靠 OS 排他锁，老版本写出的锁文件需要删掉重跑）。
+  摘要能发现损坏与改动，挡不住「有 workspace 写权限的一方重算摘要」。
 - `ClaimingTools::with_lease` 在**每个非只读调用前**调用 `check()`；失效则返回
   `blocked: write lease is no longer valid`，不执行内部工具。
 
@@ -85,9 +88,12 @@ trit-host run --task "..." --workspace . \
 `--write-journal` 在 `<workspace>/.agent/write-journal.jsonl` 追加 `begin` / `finish`：
 
 ```json
-{"schema":1,"seq":1,"op_id":1,"phase":"begin","tool":"write_file","call_id":"w1","paths":["src/a.py"],"lease_epoch":1,"at":1760000000}
-{"schema":1,"seq":2,"op_id":1,"phase":"finish","tool":"write_file","call_id":"w1","paths":["src/a.py"],"passed":true,"in_doubt":false,"output":"ok","at":1760000001}
+{"schema":2,"seq":1,"op_id":1,"phase":"begin","tool":"write_file","call_id":"w1","paths":["src/a.py"],"lease_epoch":1,"at":1760000000,"digest":"…"}
+{"schema":2,"seq":2,"op_id":1,"phase":"finish","tool":"write_file","call_id":"w1","paths":["src/a.py"],"passed":true,"in_doubt":false,"output":"ok","at":1760000001,"digest":"…"}
 ```
+
+- 自 schema 2 起每条记录带 `digest`（去掉 `digest` 后的规范化 JSON 的 sha256），读取与尾部修复都复算；
+  缺失或不匹配一律拒绝，尾行也不例外。schema 1 的老账本无法校验，需要人工归档后重开（见 `docs/JSONL-COMPAT.md`）。
 
 - 进程在 `begin` 与 `finish` 之间崩溃 → 对账报告把这些操作列为 `in_doubt`。
 - `trit-host journal-status --workspace <dir>` 输出 `total / completed / failed /
@@ -107,7 +113,8 @@ trit-host journal-status --workspace . --rollback
 
 - 操作前存在的文件 → 用备份恢复；操作前不存在 → 删除新建文件；
 - 超限 / 无法归一化 → 记入 `skipped`，不静默当成成功；
-- **符号链接边界**：备份与回滚都先逐段拒绝符号链接祖先；最终路径本身是符号链接时
+- **符号链接边界**：备份与回滚都先逐段拒绝符号链接与 Windows junction 祖先（`is_symlink()` 认不出
+  junction，靠 `FILE_ATTRIBUTE_REPARSE_POINT` 判定）；最终路径本身是符号链接或 junction 时
   备份记 `skipped`，回滚拒绝写入。备份文件名只接受单段普通文件名，journal 不能做
   路径跳转；
 - 回滚会追加一条 `rollback` 记录闭合该 `begin`；有 `failed` / `skipped` 时退出 `1`；

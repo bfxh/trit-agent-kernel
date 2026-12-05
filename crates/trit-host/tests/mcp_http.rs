@@ -71,6 +71,7 @@ impl MockMcp {
 
     fn client(&self, name: &str, headers: Vec<(String, String)>) -> HttpMcpClient {
         HttpMcpClient::new(HttpMcpSpec {
+            allow_private_network: false,
             name: name.to_owned(),
             url: self.url(),
             headers,
@@ -226,6 +227,7 @@ fn plaintext_http_is_rejected_off_loopback() {
         "http://user:pass@example.com/mcp",
     ] {
         let client = HttpMcpClient::new(HttpMcpSpec {
+            allow_private_network: false,
             name: "bad".into(),
             url: url.into(),
             headers: Vec::new(),
@@ -249,6 +251,7 @@ fn non_http_schemes_and_empty_urls_are_rejected() {
         ("file:///tmp/mcp", "must use https"),
     ] {
         let client = HttpMcpClient::new(HttpMcpSpec {
+            allow_private_network: false,
             name: "bad".into(),
             url: url.into(),
             headers: Vec::new(),
@@ -273,6 +276,7 @@ fn loopback_variants_are_accepted_before_connecting() {
         "http://[::1]:1/mcp",
     ] {
         let client = HttpMcpClient::new(HttpMcpSpec {
+            allow_private_network: false,
             name: "loop".into(),
             url: url.into(),
             headers: Vec::new(),
@@ -288,8 +292,47 @@ fn loopback_variants_are_accepted_before_connecting() {
 }
 
 #[test]
+fn https_to_private_and_metadata_addresses_is_rejected_unless_opted_in() {
+    for url in [
+        "https://169.254.169.254/mcp",
+        "https://10.0.0.1/mcp",
+        "https://metadata.google.internal/mcp",
+    ] {
+        let client = HttpMcpClient::new(HttpMcpSpec {
+            name: "ssrf".into(),
+            url: url.into(),
+            headers: Vec::new(),
+            timeout_secs: 1,
+            tools_ttl_secs: 1,
+            allow_private_network: false,
+        });
+        let error = client.tools().unwrap_err();
+        assert!(
+            matches!(error, AgentError::Tool(ref message) if message.contains("private, link-local or metadata")),
+            "{url}: {error}"
+        );
+    }
+
+    // 显式打开后不再被 URL 策略拦：这里只断言错误不是策略拒绝。
+    let client = HttpMcpClient::new(HttpMcpSpec {
+        name: "ssrf".into(),
+        url: "https://10.0.0.1/mcp".into(),
+        headers: Vec::new(),
+        timeout_secs: 1,
+        tools_ttl_secs: 1,
+        allow_private_network: true,
+    });
+    let error = client.tools().unwrap_err();
+    assert!(
+        !matches!(error, AgentError::Tool(ref message) if message.contains("private, link-local or metadata")),
+        "{error}"
+    );
+}
+
+#[test]
 fn https_is_allowed_and_fails_only_in_transport() {
     let client = HttpMcpClient::new(HttpMcpSpec {
+        allow_private_network: false,
         name: "tls".into(),
         url: "https://127.0.0.1:1/mcp".into(),
         headers: Vec::new(),

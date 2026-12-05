@@ -425,7 +425,7 @@ pub fn scaffold(
         });
     }
     if let Ok(metadata) = fs::symlink_metadata(&full)
-        && metadata.file_type().is_symlink()
+        && crate::repo::is_reparse_point(&metadata)
     {
         return Err(Error::AlignmentScaffold {
             reason: format!("manifest 不能是符号链接：{normalized}"),

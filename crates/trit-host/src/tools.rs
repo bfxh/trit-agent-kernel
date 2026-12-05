@@ -126,6 +126,18 @@ fn append_shell(args: &mut Vec<String>, command: &str) {
     args.push(command.to_owned());
 }
 
+/// 宿主自留区：模型不可写。
+///
+/// `.agent/` 放写账本、租约、对齐清单与设置——账本被改就等于归因失效；
+/// `.git/` 里的配置（filter / diff 驱动、fsmonitor、hooksPath）会被 git 当成
+/// 外部命令执行。任一路径组件命中即拒绝，并按大小写不敏感匹配，避免靠改名绕过。
+pub fn is_reserved_relative(raw: &str) -> bool {
+    raw.replace('\\', "/")
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .any(|part| part.eq_ignore_ascii_case(".agent") || part.eq_ignore_ascii_case(".git"))
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkspaceConfig {
     pub root: PathBuf,
@@ -145,6 +157,10 @@ pub struct WorkspaceConfig {
     pub max_search_file_bytes: usize,
     /// 单条 shell 命令的墙钟上限；超时杀整棵进程树并按存疑回包。
     pub shell_timeout: Duration,
+    /// 是否允许模型读到 `sensitivity=secret` 的记忆条目；默认 false。
+    ///
+    /// 这必须是宿主判定：模型自报的 `allow_secret` 参数等于让被审计方自己开门。
+    pub allow_secret_memory: bool,
 }
 
 impl WorkspaceConfig {
@@ -162,6 +178,7 @@ impl WorkspaceConfig {
             persistent_shell: true,
             max_search_file_bytes: 1024 * 1024,
             shell_timeout: Duration::from_secs(120),
+            allow_secret_memory: false,
         }
     }
 }
@@ -180,6 +197,7 @@ pub struct LocalTools {
     persistent_shell: bool,
     max_search_file_bytes: usize,
     shell_timeout: Duration,
+    allow_secret_memory: bool,
     shell_session: Mutex<Option<ShellSession>>,
     browser: Mutex<Option<crate::browser::Browser>>,
     memory: Mutex<MemoryFile>,
@@ -472,16 +490,19 @@ fn random_nonce() -> Result<String, AgentError> {
 }
 
 /// 一次带 deadline 的命令执行结果。
-struct CommandRun {
-    status: Option<i32>,
-    success: bool,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    timed_out: bool,
+pub(crate) struct CommandRun {
+    pub(crate) status: Option<i32>,
+    pub(crate) success: bool,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) timed_out: bool,
 }
 
 /// spawn + 有界回收：超时杀整棵进程树，不留孙进程。
-fn run_with_deadline(command: &mut Command, timeout: Duration) -> Result<CommandRun, AgentError> {
+pub(crate) fn run_with_deadline(
+    command: &mut Command,
+    timeout: Duration,
+) -> Result<CommandRun, AgentError> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut tree =
         ProcessTree::spawn(command).map_err(|error| AgentError::Io(format!("bash: {error}")))?;
@@ -640,6 +661,7 @@ impl LocalTools {
             persistent_shell: config.persistent_shell,
             max_search_file_bytes: config.max_search_file_bytes,
             shell_timeout: config.shell_timeout,
+            allow_secret_memory: config.allow_secret_memory,
             shell_session: Mutex::new(None),
             browser: Mutex::new(None),
             memory: Mutex::new(memory),
@@ -653,7 +675,7 @@ impl LocalTools {
         let relative = normalize_relative(Path::new(raw))
             .ok_or_else(|| AgentError::Tool(format!("path escapes workspace: {raw}")))?;
         let joined = self.root.join(&relative);
-        if self.forbid.iter().any(|path| joined.starts_with(path)) {
+        if self.forbid.iter().any(|path| starts_with_ci(&joined, path)) {
             return Err(AgentError::Tool(format!("path is forbidden: {raw}")));
         }
         Ok(relative)
@@ -662,6 +684,17 @@ impl LocalTools {
     fn reject_symlink(&self, relative: &Path, raw: &str) -> Result<(), AgentError> {
         if self.path_has_reparse(relative) {
             return Err(AgentError::Tool(format!("refusing symlink: {raw}")));
+        }
+        Ok(())
+    }
+
+    /// 宿主自留区（`.agent/`、`.git/`）一律拒绝写入。
+    fn reject_reserved(&self, relative: &Path, raw: &str) -> Result<(), AgentError> {
+        if is_reserved_relative(&relative.to_string_lossy()) {
+            return Err(AgentError::ToolDenied {
+                tool: "write".into(),
+                reason: format!("路径 {raw} 属于宿主自留区（.agent/ 与 .git/），模型不可写"),
+            });
         }
         Ok(())
     }
@@ -695,6 +728,7 @@ impl LocalTools {
 
     /// 通过 cap-std 写一段字节；截图等非文本产物也走同一套路径/符号链接/硬链接守卫。
     fn write_bytes_safe(&self, relative: &Path, raw: &str, bytes: &[u8]) -> Result<(), AgentError> {
+        self.reject_reserved(relative, raw)?;
         self.reject_symlink_ancestors(relative, raw)?;
         self.reject_symlink(relative, raw)?;
         if let Some(parent) = relative.parent()
@@ -942,12 +976,14 @@ impl LocalTools {
             .and_then(|value| value.as_u64())
             .unwrap_or(10)
             .clamp(1, 100) as usize;
-        let allow_secret = request
+        // secret 门只认宿主：模型自报的 `allow_secret` 不作数，但要把它要过门这件事写进回执。
+        let requested_secret = request
             .arguments
             .as_ref()
             .and_then(|args| args.get("allow_secret"))
             .and_then(|value| value.as_bool())
             .unwrap_or(false);
+        let allow_secret = self.allow_secret_memory;
         let memory = self
             .memory
             .lock()
@@ -956,6 +992,8 @@ impl LocalTools {
         let report = serde_json::json!({
             "query": query,
             "count": hits.len(),
+            "allow_secret": allow_secret,
+            "secret_requested_but_denied": requested_secret && !allow_secret,
             "hits": hits
                 .iter()
                 .map(|hit| serde_json::json!({
@@ -971,12 +1009,13 @@ impl LocalTools {
     }
 
     fn memory_list(&self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
-        let allow_secret = request
+        let requested_secret = request
             .arguments
             .as_ref()
             .and_then(|args| args.get("allow_secret"))
             .and_then(|value| value.as_bool())
             .unwrap_or(false);
+        let allow_secret = self.allow_secret_memory;
         let memory = self
             .memory
             .lock()
@@ -993,7 +1032,12 @@ impl LocalTools {
                 })
             })
             .collect();
-        let report = serde_json::json!({"count": entries.len(), "entries": entries});
+        let report = serde_json::json!({
+            "count": entries.len(),
+            "allow_secret": allow_secret,
+            "secret_requested_but_denied": requested_secret && !allow_secret,
+            "entries": entries,
+        });
         Ok(self.memory_outcome(request, true, report.to_string()))
     }
 
@@ -1015,7 +1059,7 @@ impl LocalTools {
         let absolute = normalize_absolute(path);
         self.forbid
             .iter()
-            .any(|forbidden| absolute.starts_with(forbidden))
+            .any(|forbidden| starts_with_ci(&absolute, forbidden))
     }
 
     fn read_search_text(&self, relative: &Path) -> Option<String> {
@@ -1394,6 +1438,7 @@ impl LocalTools {
         }
         let raw = self.first_path(request)?;
         let relative = self.resolve_relative(raw)?;
+        self.reject_reserved(&relative, raw)?;
         self.reject_symlink_ancestors(&relative, raw)?;
         self.reject_symlink(&relative, raw)?;
         // 语言用途硬约束：test-only 语言（默认 Python）只能写测试路径。
@@ -1462,6 +1507,9 @@ impl LocalTools {
         let to_raw = &request.paths[1];
         let from = self.resolve_relative(from_raw)?;
         let to = self.resolve_relative(to_raw)?;
+        // 两端都要拒自留区：把文件挪进 `.agent/` 等于改账本，挪进 `.git/` 等于改仓库配置。
+        self.reject_reserved(&from, from_raw)?;
+        self.reject_reserved(&to, to_raw)?;
         // 两端都要做祖先检查：跨设备回退不走 cap-std 的 rename，目标父目录若是
         // 符号链接会把文件写到 workspace 外。
         self.reject_symlink_ancestors(&from, from_raw)?;
@@ -2193,7 +2241,15 @@ fn link_count(_file: &cap_std::fs::File) -> Result<u64, AgentError> {
     Ok(1)
 }
 
-fn normalize_relative(path: &Path) -> Option<PathBuf> {
+pub(crate) fn normalize_relative(path: &Path) -> Option<PathBuf> {
+    // NTFS 备用数据流：`foo.txt:stream` 的 `Component::Normal` 里带 `:`，落盘时是同一文件的
+    // 另一条流。合法 Windows 文件名不含 `:`（盘符走 `Component::Prefix` 分支）。
+    if path.components().any(|component| match component {
+        Component::Normal(part) => part.as_encoded_bytes().contains(&b':'),
+        _ => false,
+    }) {
+        return None;
+    }
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -2212,6 +2268,48 @@ fn normalize_relative(path: &Path) -> Option<PathBuf> {
     } else {
         Some(out)
     }
+}
+
+/// 路径前缀比较：Windows 上按组件做 ASCII 大小写无关比较。
+///
+/// NTFS 大小写不敏感，`Secret/x` 与 `secret/x` 是同一个目录；`Path::starts_with`
+/// 逐字节比较，会让 forbid 列表与 claim 范围被大小写绕过。只用 `eq_ignore_ascii_case`，
+/// 不做 Unicode 折叠（折叠会改字节长度，还可能把非 ASCII 映射到 ASCII）。
+pub(crate) fn starts_with_ci(path: &Path, prefix: &Path) -> bool {
+    if !cfg!(windows) {
+        return path.starts_with(prefix);
+    }
+    let mut rest = path.components();
+    prefix.components().all(|expected| {
+        rest.next().is_some_and(|actual| {
+            actual
+                .as_os_str()
+                .as_encoded_bytes()
+                .eq_ignore_ascii_case(expected.as_os_str().as_encoded_bytes())
+        })
+    })
+}
+
+/// `strip_prefix` 的大小写无关版本（只在 Windows 上折叠 ASCII 大小写）。
+pub(crate) fn strip_prefix_ci(path: &Path, prefix: &Path) -> Option<PathBuf> {
+    if let Ok(rest) = path.strip_prefix(prefix) {
+        return Some(rest.to_path_buf());
+    }
+    if !cfg!(windows) {
+        return None;
+    }
+    let mut rest = path.components();
+    for expected in prefix.components() {
+        let actual = rest.next()?;
+        if !actual
+            .as_os_str()
+            .as_encoded_bytes()
+            .eq_ignore_ascii_case(expected.as_os_str().as_encoded_bytes())
+        {
+            return None;
+        }
+    }
+    Some(rest.collect())
 }
 
 fn normalize_absolute(path: &Path) -> PathBuf {
@@ -2281,24 +2379,64 @@ fn truncate(mut text: String, max: usize) -> String {
     text
 }
 
+/// 判定所需的两个事实：是不是符号链接、文件属性位。
+///
+/// std 与 cap-std 各有一套互不相通的 `Metadata`，只能分别取值；
+/// 判定规则本身只写在 [`is_reparse_point`] 一处。
+pub trait ReparseMetadata {
+    fn is_symlink(&self) -> bool;
+    fn attribute_bits(&self) -> u32;
+}
+
+impl ReparseMetadata for std::fs::Metadata {
+    fn is_symlink(&self) -> bool {
+        self.file_type().is_symlink()
+    }
+    fn attribute_bits(&self) -> u32 {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            self.file_attributes()
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
+    }
+}
+
+impl ReparseMetadata for cap_fs_ext::Metadata {
+    fn is_symlink(&self) -> bool {
+        self.file_type().is_symlink()
+    }
+    fn attribute_bits(&self) -> u32 {
+        #[cfg(windows)]
+        {
+            use cap_fs_ext::OsMetadataExt;
+            self.file_attributes()
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
+    }
+}
+
+impl<T: ReparseMetadata + ?Sized> ReparseMetadata for &T {
+    fn is_symlink(&self) -> bool {
+        (**self).is_symlink()
+    }
+    fn attribute_bits(&self) -> u32 {
+        (**self).attribute_bits()
+    }
+}
+
 /// 元数据是否指向 reparse point（符号链接或 Windows junction）。
 ///
 /// `FileType::is_symlink()` 在 Windows 上只认 `IO_REPARSE_TAG_SYMLINK`；
 /// junction 的 tag 是 `IO_REPARSE_TAG_MOUNT_POINT`，会被当成普通目录放行。
-pub(crate) fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        // FILE_ATTRIBUTE_REPARSE_POINT
-        metadata.file_attributes() & 0x0400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+pub fn is_reparse_point(metadata: &impl ReparseMetadata) -> bool {
+    metadata.is_symlink() || metadata.attribute_bits() & 0x0400 != 0
 }
 
 /// 已打开句柄是否指向 reparse point；open 之后再复核一次，消除 TOCTOU。
@@ -2345,6 +2483,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn reserved_paths_are_matched_case_insensitively_at_any_depth() {
+        assert!(is_reserved_relative(".agent/write-journal.jsonl"));
+        assert!(is_reserved_relative(".AGENT/write-journal.jsonl"));
+        assert!(is_reserved_relative(".git/config"));
+        assert!(is_reserved_relative("src/../.Git/config"));
+        assert!(is_reserved_relative("./.agent\\lease"));
+        assert!(!is_reserved_relative(".gitignore"));
+        assert!(!is_reserved_relative("src/agent/a.txt"));
+        assert!(!is_reserved_relative(""));
+    }
+
+    #[test]
+    fn write_file_and_move_path_refuse_reserved_paths() {
+        let root = temp("reserved");
+        let mut config = WorkspaceConfig::new(&root);
+        config.allow_write = true;
+        let tools = LocalTools::new(config).unwrap();
+        std::fs::write(root.join("a.txt"), "x").unwrap();
+
+        let write = tools.write_file(&ToolRequest::write(
+            "w1",
+            "write_file",
+            ".agent/write-journal.jsonl",
+            "forged",
+        ));
+        assert!(write.is_err(), "写 .agent/ 必须被拒");
+        assert!(!root.join(".agent/write-journal.jsonl").exists());
+
+        let into_git = tools.move_path(&ToolRequest::move_path("m1", "a.txt", ".git/config"));
+        assert!(into_git.is_err(), "挪进 .git/ 必须被拒");
+        let out_of_agent = tools.move_path(&ToolRequest::move_path("m2", "a.txt", "src/b.txt"));
+        assert!(out_of_agent.is_ok());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

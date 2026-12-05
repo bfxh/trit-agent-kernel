@@ -51,6 +51,7 @@ fn explicit_skills_expand_dependencies_and_union_tools() {
         vec!["base", "coder"]
     );
     assert_eq!(plan.tools, vec!["read_file", "write_file"]);
+    assert!(!plan.unrestricted, "显式工具名单不是通配");
     assert!(!plan.read_only, "a writable skill must downgrade the plan");
     assert!(plan.prompt_suffix().contains("base prompt"));
     assert!(plan.prompt_suffix().contains("coder prompt"));
@@ -110,6 +111,10 @@ fn missing_tools_declaration_fails_closed_and_star_opts_in() {
         plan.tools.is_empty(),
         "`tools: [\"*\"]` 才表示放开全部工具，实际：{:?}",
         plan.tools
+    );
+    assert!(
+        plan.unrestricted,
+        "空 tools 必须能区分「技能要了完整工具面」与「没有加载技能」"
     );
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&root2);

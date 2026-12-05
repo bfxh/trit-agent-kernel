@@ -85,7 +85,7 @@ fn add_search_list_and_reload() {
 }
 
 #[test]
-fn secret_is_hidden_without_explicit_allow() {
+fn secret_is_hidden_unless_the_host_allows_it() {
     let root = temp_root("secret");
     let mut tools = LocalTools::new(WorkspaceConfig {
         root: root.clone(),
@@ -110,6 +110,7 @@ fn secret_is_hidden_without_explicit_allow() {
     let report: serde_json::Value = serde_json::from_str(&search.output).unwrap();
     assert_eq!(report["count"], 0, "{}", search.output);
 
+    // 模型自报 allow_secret 不作数：门在宿主手里，这次要门必须留在回执里。
     let search = tools
         .execute(&request(
             "memory_search",
@@ -118,7 +119,51 @@ fn secret_is_hidden_without_explicit_allow() {
         ))
         .unwrap();
     let report: serde_json::Value = serde_json::from_str(&search.output).unwrap();
+    assert_eq!(report["count"], 0, "{}", search.output);
+    assert_eq!(report["allow_secret"], false, "{}", search.output);
+    assert_eq!(
+        report["secret_requested_but_denied"], true,
+        "{}",
+        search.output
+    );
+
+    let list = tools
+        .execute(&request(
+            "memory_list",
+            "l1",
+            serde_json::json!({"allow_secret": true}),
+        ))
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_str(&list.output).unwrap();
+    assert_eq!(report["count"], 0, "{}", list.output);
+    assert_eq!(
+        report["secret_requested_but_denied"], true,
+        "{}",
+        list.output
+    );
+
+    let mut permissive = LocalTools::new(WorkspaceConfig {
+        root: root.clone(),
+        allow_write: true,
+        allow_secret_memory: true,
+        ..WorkspaceConfig::new(&root)
+    })
+    .unwrap();
+    let search = permissive
+        .execute(&request(
+            "memory_search",
+            "s3",
+            serde_json::json!({"query": "deployment"}),
+        ))
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_str(&search.output).unwrap();
     assert_eq!(report["count"], 1, "{}", search.output);
+    assert_eq!(report["allow_secret"], true, "{}", search.output);
+    assert_eq!(
+        report["secret_requested_but_denied"], false,
+        "{}",
+        search.output
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 

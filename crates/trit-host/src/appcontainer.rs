@@ -23,7 +23,7 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    LocalFree, WAIT_OBJECT_0,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, REVOKE_ACCESS, SE_FILE_OBJECT,
@@ -35,18 +35,23 @@ use windows_sys::Win32::Security::Isolation::{
 use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, FreeSid, GetSecurityDescriptorControl,
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
-    SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
     UNPROTECTED_DACL_SECURITY_INFORMATION,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject, TerminateJobObject,
 };
+use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
     STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
@@ -63,9 +68,68 @@ const PROFILE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 const SANDBOX_TIMEOUT_MS: u32 = 120_000;
 /// 超时后等内核收完进程树的上限（毫秒）。
 const SANDBOX_REAP_MS: u32 = 5_000;
+/// 捕获模式下每路输出的保留上限（字节）。
+///
+/// 远程操控要把子进程输出回传给对端，不设上限的话对端一条 `dir /s` 就能让宿主
+/// 把内存吃光。超出部分继续读但丢弃，并在返回值里显式标记截断——静默截断会让
+/// 对端把残缺输出当完整结果用。
+const SANDBOX_OUTPUT_MAX_BYTES: usize = 256 * 1024;
+
+/// 沙箱子进程一次运行的输出。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedRun {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// 任一路输出超过 `SANDBOX_OUTPUT_MAX_BYTES` 被丢弃。
+    pub truncated: bool,
+}
 
 /// 在 AppContainer 内运行 `program args`，返回子进程退出码。
 pub fn run(workspace: &Path, program: &str, args: &[String]) -> Result<i32, String> {
+    Ok(spawn(workspace, program, args, Stdio::Inherit)?.code)
+}
+
+/// 在 AppContainer 内运行 `program args`，并把 stdout/stderr 收回来。
+///
+/// 与 [`run`] 的隔离强度完全一致，区别只在标准流：子进程拿到的是三根管道，
+/// 而不是宿主的控制台句柄。远程操控必须走这条路——否则对端发出的命令会把输出
+/// 写到本机终端上，对端自己什么都看不到。
+pub fn run_captured(
+    workspace: &Path,
+    program: &str,
+    args: &[String],
+) -> Result<CapturedRun, String> {
+    let spawned = spawn(workspace, program, args, Stdio::Capture)?;
+    Ok(CapturedRun {
+        code: spawned.code,
+        stdout: spawned.stdout,
+        stderr: spawned.stderr,
+        truncated: spawned.truncated,
+    })
+}
+
+/// 子进程的标准流来源。
+enum Stdio {
+    /// 继承宿主句柄（`appcontainer-run` 的既有行为）。
+    Inherit,
+    /// 换成管道，输出收回宿主。
+    Capture,
+}
+
+struct Spawned {
+    code: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    truncated: bool,
+}
+
+fn spawn(
+    workspace: &Path,
+    program: &str,
+    args: &[String],
+    stdio: Stdio,
+) -> Result<Spawned, String> {
     let workspace = std::fs::canonicalize(workspace)
         .map_err(|error| format!("workspace {}: {error}", workspace.display()))?;
     let _ = prune_expired(&workspace, PROFILE_TTL_SECS);
@@ -74,7 +138,7 @@ pub fn run(workspace: &Path, program: &str, args: &[String]) -> Result<i32, Stri
     remember_profile(&workspace, &name)?;
     let result = (|| {
         grant_workspace(&workspace, sid)?;
-        spawn_in_container(&workspace, program, args, sid)
+        spawn_in_container(&workspace, program, args, sid, stdio)
     })();
     // SAFETY: sid came from CreateAppContainerProfile / DeriveAppContainerSidFromAppContainerName.
     unsafe { FreeSid(sid) };
@@ -155,7 +219,7 @@ fn read_profiles(workspace: &Path) -> Result<Vec<(String, u64)>, String> {
     let path = workspace.join(PROFILE_LIST);
     // 清单落在可写 workspace 里：符号链接会让 prune 去撤销/删除别处的 profile。
     if std::fs::symlink_metadata(&path)
-        .map(|metadata| metadata.file_type().is_symlink())
+        .map(|metadata| crate::tools::is_reparse_point(&metadata))
         .unwrap_or(false)
     {
         return Err(format!("profile list is a symlink: {}", path.display()));
@@ -377,17 +441,20 @@ fn spawn_in_container(
     program: &str,
     args: &[String],
     sid: PSID,
-) -> Result<i32, String> {
+    stdio: Stdio,
+) -> Result<Spawned, String> {
+    let capturing = matches!(stdio, Stdio::Capture);
+    let attribute_count = if capturing { 2 } else { 1 };
     let mut size = 0usize;
     // SAFETY: first call is expected to fail and report the needed size.
-    unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size) };
+    unsafe { InitializeProcThreadAttributeList(null_mut(), attribute_count, 0, &mut size) };
     if size == 0 {
         return Err("InitializeProcThreadAttributeList: no size".into());
     }
     let mut buffer = vec![0u8; size];
     let list = buffer.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
     // SAFETY: buffer is at least `size` bytes and properly aligned enough for the API.
-    if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) } == 0 {
+    if unsafe { InitializeProcThreadAttributeList(list, attribute_count, 0, &mut size) } == 0 {
         return Err("InitializeProcThreadAttributeList failed".into());
     }
     let capabilities = SECURITY_CAPABILITIES {
@@ -414,10 +481,49 @@ fn spawn_in_container(
         return Err("UpdateProcThreadAttribute failed".into());
     }
 
+    // 捕获模式的三根管道；`OwnedHandles` 保证任何早退路径都会把它们关掉。
+    let mut owned = OwnedHandles::new();
+    if capturing {
+        owned.0[STDIN] = null_input()?;
+        let (read, write) = create_pipe()?;
+        owned.0[STDOUT_READ] = read;
+        owned.0[STDOUT_WRITE] = write;
+        let (read, write) = create_pipe()?;
+        owned.0[STDERR_READ] = read;
+        owned.0[STDERR_WRITE] = write;
+        let inheritable = [owned.0[STDIN], owned.0[STDOUT_WRITE], owned.0[STDERR_WRITE]];
+        // 只让这三根句柄被继承：bInheritHandles 一开，宿主进程里其它可继承句柄
+        // （包括对端连接用的 socket）会一并落进沙箱子进程，等于把宿主的能力送出去。
+        // SAFETY: 三个句柄都有效且带继承位；数组在调用期间有效。
+        let listed = unsafe {
+            UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                inheritable.as_ptr() as *const _,
+                std::mem::size_of::<HANDLE>() * inheritable.len(),
+                null_mut(),
+                null(),
+            )
+        };
+        if listed == 0 {
+            let error = std::io::Error::last_os_error();
+            // SAFETY: list came from InitializeProcThreadAttributeList.
+            unsafe { DeleteProcThreadAttributeList(list) };
+            return Err(format!("白名单继承句柄失败：{error}"));
+        }
+    }
+
     // SAFETY: STARTUPINFOEXW is a plain C struct; zero is the documented init.
     let mut info: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     info.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
     info.lpAttributeList = list;
+    if capturing {
+        info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        info.StartupInfo.hStdInput = owned.0[STDIN];
+        info.StartupInfo.hStdOutput = owned.0[STDOUT_WRITE];
+        info.StartupInfo.hStdError = owned.0[STDERR_WRITE];
+    }
     // SAFETY: PROCESS_INFORMATION is a plain C struct.
     let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     let mut command_line = build_command_line(program, args);
@@ -472,7 +578,7 @@ fn spawn_in_container(
             command_line.as_mut_ptr(),
             null_mut(),
             null_mut(),
-            0,
+            if capturing { 1 } else { 0 },
             EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
             environment.as_ptr() as *const _,
             cwd.as_ptr(),
@@ -488,6 +594,21 @@ fn spawn_in_container(
         unsafe { CloseHandle(job) };
         return Err(format!("CreateProcessW 调用失败：{error}"));
     }
+
+    // 父进程不再需要子进程侧的三根句柄：留着的话读端永远等不到 EOF。
+    owned.release(STDIN);
+    owned.release(STDOUT_WRITE);
+    owned.release(STDERR_WRITE);
+    // 读端必须与等待并行：管道缓冲只有几 KB，子进程写满后会在 WaitForSingleObject
+    // 之前就阻塞住，宿主与子进程互相等死。
+    let stdout_reader = capturing.then(|| {
+        let handle = SendHandle(owned.take(STDOUT_READ));
+        std::thread::spawn(move || read_capped(handle, SANDBOX_OUTPUT_MAX_BYTES))
+    });
+    let stderr_reader = capturing.then(|| {
+        let handle = SendHandle(owned.take(STDERR_READ));
+        std::thread::spawn(move || read_capped(handle, SANDBOX_OUTPUT_MAX_BYTES))
+    });
 
     // SAFETY: 进程/线程/作业句柄都由本次调用创建，在下面关闭之前保持有效。
     unsafe {
@@ -514,10 +635,166 @@ fn spawn_in_container(
         GetExitCodeProcess(process.hProcess, &mut code);
         CloseHandle(process.hProcess);
         CloseHandle(process.hThread);
-        // 关作业句柄会带走残留的孙进程（JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE）。
+        // 关作业句柄会带走残留的孙进程（JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE），
+        // 它们的写端随之关闭，读线程才能拿到 EOF。
         CloseHandle(job);
-        Ok(code as i32)
+        let (stdout, stderr, truncated) = match (stdout_reader, stderr_reader) {
+            (Some(out), Some(err)) => {
+                let (out_bytes, out_truncated) = out
+                    .join()
+                    .map_err(|_| "读沙箱 stdout 的线程崩了".to_owned())?;
+                let (err_bytes, err_truncated) = err
+                    .join()
+                    .map_err(|_| "读沙箱 stderr 的线程崩了".to_owned())?;
+                (out_bytes, err_bytes, out_truncated || err_truncated)
+            }
+            _ => (Vec::new(), Vec::new(), false),
+        };
+        Ok(Spawned {
+            code: code as i32,
+            stdout,
+            stderr,
+            truncated,
+        })
     }
+}
+
+const STDIN: usize = 0;
+const STDOUT_READ: usize = 1;
+const STDOUT_WRITE: usize = 2;
+const STDERR_READ: usize = 3;
+const STDERR_WRITE: usize = 4;
+
+/// 捕获模式用到的五个句柄；离开作用域时全部关闭，除非已被 `take`/`release` 摘走。
+struct OwnedHandles([HANDLE; 5]);
+
+impl OwnedHandles {
+    fn new() -> Self {
+        Self([null_mut(); 5])
+    }
+
+    /// 把句柄的所有权交给调用方，守卫不再关它。
+    fn take(&mut self, index: usize) -> HANDLE {
+        std::mem::replace(&mut self.0[index], null_mut())
+    }
+
+    fn release(&mut self, index: usize) {
+        let handle = self.take(index);
+        if !handle.is_null() {
+            // SAFETY: 该句柄由本结构体独占持有，且尚未被关闭。
+            unsafe { CloseHandle(handle) };
+        }
+    }
+}
+
+impl Drop for OwnedHandles {
+    fn drop(&mut self) {
+        for index in 0..self.0.len() {
+            self.release(index);
+        }
+    }
+}
+
+/// 建一根管道：写端可继承（交给子进程），读端留在宿主且不可继承。
+fn create_pipe() -> Result<(HANDLE, HANDLE), String> {
+    let mut read: HANDLE = null_mut();
+    let mut write: HANDLE = null_mut();
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    };
+    // SAFETY: 两个输出指针指向本函数的栈变量；attributes 在调用期间有效。
+    let ok = unsafe { CreatePipe(&mut read, &mut write, &attributes, 0) };
+    if ok == 0 {
+        return Err(format!(
+            "CreatePipe 失败：{}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // 读端绝不能被继承：沙箱子进程拿到它就能自己读走宿主的管道。
+    // SAFETY: read 刚由 CreatePipe 返回且未被别处关闭。
+    if unsafe { SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: 两个句柄都由本次调用创建。
+        unsafe {
+            CloseHandle(read);
+            CloseHandle(write);
+        }
+        return Err(format!("SetHandleInformation 失败：{error}"));
+    }
+    Ok((read, write))
+}
+
+/// 沙箱子进程的标准输入接到 `NUL`：对端发来的命令一律立刻读到 EOF，
+/// 而不是卡在等本机终端输入上。
+fn null_input() -> Result<HANDLE, String> {
+    let path = wide("NUL");
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    };
+    // SAFETY: path 是 NUL 结尾的 UTF-16；attributes 在调用期间有效。
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &attributes,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "打开 NUL 失败：{}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(handle)
+}
+
+/// 跨线程传递句柄用；`HANDLE` 是裸指针，默认不实现 `Send`。
+struct SendHandle(HANDLE);
+
+// SAFETY: 句柄在创建它的进程内全局有效；跨线程只做 ReadFile 与最终一次 CloseHandle，
+// 且句柄所有权在移交线程后不再被别处使用。
+unsafe impl Send for SendHandle {}
+
+/// 读到 EOF 为止，保留前 `cap` 字节，其余丢弃但继续读（不读会让子进程卡在满管上）。
+fn read_capped(handle: SendHandle, cap: usize) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut buffer = [0u8; 8192];
+    loop {
+        let mut read = 0u32;
+        // SAFETY: handle 有效；buffer 可写，长度如实传入；本函数不使用重叠 IO。
+        let ok = unsafe {
+            ReadFile(
+                handle.0,
+                buffer.as_mut_ptr() as *mut _,
+                buffer.len() as u32,
+                &mut read,
+                null_mut(),
+            )
+        };
+        if ok == 0 || read == 0 {
+            break;
+        }
+        let chunk = &buffer[..read as usize];
+        let room = cap.saturating_sub(out.len());
+        if chunk.len() > room {
+            out.extend_from_slice(&chunk[..room]);
+            truncated = true;
+        } else {
+            out.extend_from_slice(chunk);
+        }
+    }
+    // SAFETY: 句柄由本函数独占，且由 CreatePipe 创建。
+    unsafe { CloseHandle(handle.0) };
+    (out, truncated)
 }
 
 /// 复用 `child_env` 白名单构造 `CREATE_UNICODE_ENVIRONMENT` 环境块。
@@ -552,6 +829,17 @@ fn build_command_line(program: &str, args: &[String]) -> Vec<u16> {
     parts.push(quote(program));
     parts.extend(args.iter().map(|arg| quote(arg)));
     wide(&parts.join(" "))
+}
+
+/// 与实际拼给 `CreateProcessW` 的命令行逐字一致的预览文本。
+///
+/// 远程操控的批准通知要展示「到底会跑什么」，自己再拼一份展示用字符串迟早和
+/// 真实命令行分叉，人批准的就不是跑的那条。
+pub fn command_line_preview(program: &str, args: &[String]) -> String {
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(quote(program));
+    parts.extend(args.iter().map(|arg| quote(arg)));
+    parts.join(" ")
 }
 
 /// 按 `CommandLineToArgvW` / MSVCRT 规则转义一个参数。
@@ -697,6 +985,58 @@ mod tests {
         let root = workspace("empty");
         assert_eq!(prune(&root).unwrap(), 0);
         assert!(!root.join(PROFILE_LIST).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn captured_run_returns_output_and_exit_code() {
+        let root = workspace("capture");
+        let captured = run_captured(&root, "cmd", &["/C".into(), "echo hello".into()]).unwrap();
+        assert_eq!(captured.code, 0, "{captured:?}");
+        assert!(
+            String::from_utf8_lossy(&captured.stdout).contains("hello"),
+            "{captured:?}"
+        );
+        assert!(!captured.truncated, "{captured:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn captured_run_keeps_the_same_confinement() {
+        let root = workspace("capture-outside");
+        let escape = format!(
+            "C:\\Windows\\Temp\\trit-ac-capture-{}.txt",
+            std::process::id()
+        );
+        let _ = std::fs::remove_file(&escape);
+        let captured =
+            run_captured(&root, "cmd", &["/C".into(), format!("echo x > {escape}")]).unwrap();
+        assert!(
+            !Path::new(&escape).exists(),
+            "捕获模式把沙箱写穿了：{captured:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn captured_run_reports_truncation_instead_of_dropping_it_silently() {
+        let root = workspace("capture-truncate");
+        std::fs::write(root.join("big.txt"), vec![b'a'; 1024 * 1024]).unwrap();
+        let captured = run_captured(&root, "cmd", &["/C".into(), "type big.txt".into()]).unwrap();
+        assert_eq!(captured.code, 0, "{captured:?}");
+        assert!(captured.truncated, "超限输出没有被标记截断：{captured:?}");
+        assert_eq!(captured.stdout.len(), SANDBOX_OUTPUT_MAX_BYTES);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn captured_run_drains_output_larger_than_the_pipe_buffer() {
+        // 管道缓冲远小于 1 MiB：读端不与等待并行的话，这里会直接卡到超时。
+        let root = workspace("capture-drain");
+        std::fs::write(root.join("big.txt"), vec![b'b'; 1024 * 1024]).unwrap();
+        let captured = run_captured(&root, "cmd", &["/C".into(), "type big.txt".into()]).unwrap();
+        assert_eq!(captured.code, 0, "{captured:?}");
+        assert_eq!(captured.stdout.len(), SANDBOX_OUTPUT_MAX_BYTES);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

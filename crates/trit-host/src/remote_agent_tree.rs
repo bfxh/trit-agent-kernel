@@ -989,7 +989,7 @@ pub(crate) fn agent_journal_path(path: &Path) -> std::path::PathBuf {
 
 fn reject_symlink(path: &Path) -> std::io::Result<()> {
     if let Ok(metadata) = std::fs::symlink_metadata(path)
-        && metadata.file_type().is_symlink()
+        && crate::tools::is_reparse_point(&metadata)
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -1043,7 +1043,7 @@ fn read_agent_state_file(
     terminal_limit: Option<usize>,
 ) -> std::io::Result<(RemoteAgentTree, u64)> {
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
+        Ok(metadata) if crate::tools::is_reparse_point(&metadata) => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!("拒绝符号链接的 agent 状态文件 {}", path.display()),

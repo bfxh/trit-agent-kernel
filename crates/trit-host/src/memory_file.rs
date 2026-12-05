@@ -3,8 +3,9 @@
 //! `MemoryStore` 本身只做内存索引与 BM25 打分（无 I/O）；这一层负责把它落盘：
 //!
 //! 契约：
-//! - 主文件是**版本化快照** `{"schema":"trit.memory/1","revision":N,"entries":[...]}`，
+//! - 主文件是**版本化快照** `{"schema":"trit.memory/2","revision":N,"entries":[...],"digest":"…"}`，
 //!   未知 schema 版本一律 fail-closed，未知字段容忍（向前兼容读取）；
+//!   `digest` 是 `revision` + `entries` 的 sha256，缺失或不符即视为被改写；
 //! - 每次变更 `revision + 1`；更新 / 删除的旧值先追加到 `<path>.archive.jsonl`，
 //!   归档是审计记录，只追加不重写；
 //! - 主文件用同目录临时文件 + rename 原子替换，崩溃最多丢最后一次未落盘变更，
@@ -23,7 +24,7 @@ use crate::AgentError;
 use crate::memory::{MemoryEntry, MemoryHit, MemoryStore};
 
 /// 主文件 schema 标识；版本变化必须改这里并写迁移说明。
-pub const MEMORY_SCHEMA: &str = "trit.memory/1";
+pub const MEMORY_SCHEMA: &str = "trit.memory/2";
 
 /// 默认记忆文件（相对 workspace）。
 pub const MEMORY_PATH: &str = ".agent/memory/memory.json";
@@ -35,6 +36,38 @@ struct MemorySnapshot {
     revision: u64,
     #[serde(default)]
     entries: Vec<MemoryEntry>,
+    /// `revision` + `entries` 的 sha256；缺失或不符视为被改写。
+    digest: String,
+}
+
+/// 快照摘要：覆盖 `revision` 与全部条目。
+pub fn snapshot_digest(revision: u64, entries: &[MemoryEntry]) -> Result<String, AgentError> {
+    let body = serde_json::to_vec(entries).map_err(|error| AgentError::Memory {
+        message: format!("serialize memory entries: {error}"),
+    })?;
+    let mut payload = Vec::with_capacity(body.len() + 8);
+    payload.extend_from_slice(&revision.to_le_bytes());
+    payload.extend_from_slice(&body);
+    Ok(trit_core::fingerprint::sha256_hex(&payload))
+}
+
+/// 归档行摘要：覆盖 `op` / `revision` / `at_ms` / `entry`。
+fn archive_digest(
+    op: &str,
+    revision: u64,
+    at_ms: u64,
+    entry: &MemoryEntry,
+) -> Result<String, AgentError> {
+    let body = serde_json::to_vec(entry).map_err(|error| AgentError::Memory {
+        message: format!("serialize memory entry: {error}"),
+    })?;
+    let mut payload = Vec::with_capacity(body.len() + op.len() + 17);
+    payload.extend_from_slice(op.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(&revision.to_le_bytes());
+    payload.extend_from_slice(&at_ms.to_le_bytes());
+    payload.extend_from_slice(&body);
+    Ok(trit_core::fingerprint::sha256_hex(&payload))
 }
 
 /// 归档行：`update` / `remove` 前的旧值。
@@ -45,6 +78,8 @@ struct ArchiveRecord {
     revision: u64,
     at_ms: u64,
     entry: MemoryEntry,
+    /// 其余字段的 sha256；读回时复算，不符即视为被改写。
+    digest: String,
 }
 
 /// 带持久化的记忆库。
@@ -86,6 +121,15 @@ impl MemoryFile {
                     "memory schema {} is not {}: {}",
                     snapshot.schema,
                     MEMORY_SCHEMA,
+                    file.path.display()
+                ),
+            });
+        }
+        let expected = snapshot_digest(snapshot.revision, &snapshot.entries)?;
+        if snapshot.digest != expected {
+            return Err(AgentError::Memory {
+                message: format!(
+                    "memory {} digest mismatch: file was rewritten",
                     file.path.display()
                 ),
             });
@@ -142,6 +186,7 @@ impl MemoryFile {
                 revision: self.revision,
                 at_ms: now_ms(),
                 entry: old,
+                digest: String::new(),
             });
         }
         Ok(self.revision)
@@ -159,6 +204,7 @@ impl MemoryFile {
             revision: self.revision,
             at_ms: now_ms(),
             entry: old,
+            digest: String::new(),
         });
         Ok(Some(self.revision))
     }
@@ -178,7 +224,7 @@ impl MemoryFile {
             // `memory_path_is_clean` 只逐组件复核到 memory.json，不覆盖归档文件，
             // 所以这里必须自己拒一次。
             if fs::symlink_metadata(&archive)
-                .map(|metadata| metadata.file_type().is_symlink())
+                .map(|metadata| crate::tools::is_reparse_point(&metadata))
                 .unwrap_or(false)
             {
                 return Err(AgentError::Memory {
@@ -193,7 +239,10 @@ impl MemoryFile {
                     message: format!("open {}: {error}", archive.display()),
                 })?;
             for record in &self.pending {
-                let line = serde_json::to_string(record).map_err(|error| AgentError::Memory {
+                let mut record = record.clone();
+                record.digest =
+                    archive_digest(&record.op, record.revision, record.at_ms, &record.entry)?;
+                let line = serde_json::to_string(&record).map_err(|error| AgentError::Memory {
                     message: format!("serialize archive: {error}"),
                 })?;
                 writeln!(file, "{line}").map_err(|error| AgentError::Memory {
@@ -206,10 +255,13 @@ impl MemoryFile {
             self.pending.clear();
         }
 
+        let entries: Vec<MemoryEntry> = self.store.iter().cloned().collect();
+        let digest = snapshot_digest(self.revision, &entries)?;
         let snapshot = MemorySnapshot {
             schema: MEMORY_SCHEMA.to_owned(),
             revision: self.revision,
-            entries: self.store.iter().cloned().collect(),
+            entries,
+            digest,
         };
         let body = serde_json::to_string_pretty(&snapshot).map_err(|error| AgentError::Memory {
             message: format!("serialize memory: {error}"),
@@ -254,7 +306,25 @@ impl MemoryFile {
         let raw = fs::read_to_string(&archive).map_err(|error| AgentError::Memory {
             message: format!("read {}: {error}", archive.display()),
         })?;
-        Ok(raw.lines().filter(|line| !line.trim().is_empty()).count())
+        let mut count = 0usize;
+        for line in raw.lines().filter(|line| !line.trim().is_empty()) {
+            let record: ArchiveRecord =
+                serde_json::from_str(line).map_err(|error| AgentError::Memory {
+                    message: format!("parse archive {}: {error}", archive.display()),
+                })?;
+            let expected =
+                archive_digest(&record.op, record.revision, record.at_ms, &record.entry)?;
+            if record.digest != expected {
+                return Err(AgentError::Memory {
+                    message: format!(
+                        "archive {} digest mismatch: file was rewritten",
+                        archive.display()
+                    ),
+                });
+            }
+            count += 1;
+        }
+        Ok(count)
     }
 }
 
@@ -346,20 +416,29 @@ mod tests {
         let path = temp_path("schema");
         fs::write(
             &path,
-            r#"{"schema":"trit.memory/9","revision":1,"entries":[]}"#,
+            r#"{"schema":"trit.memory/9","revision":1,"entries":[],"digest":"x"}"#,
         )
         .unwrap();
         let error = MemoryFile::load(&path).unwrap_err();
         assert!(error.to_string().contains("trit.memory/9"), "{error}");
         let _ = fs::remove_file(&path);
 
-        fs::write(
-            &path,
-            r#"{"schema":"trit.memory/1","revision":3,
-                "unknown_future_field":true,
-                "entries":[{"id":"a","text":"t","custom":1}]}"#,
-        )
-        .unwrap();
+        let entries = vec![MemoryEntry {
+            id: "a".to_owned(),
+            text: "t".to_owned(),
+            tags: Vec::new(),
+            sensitivity: Sensitivity::Secret,
+        }];
+        let digest = snapshot_digest(3, &entries).unwrap();
+        let mut body = serde_json::json!({
+            "schema": MEMORY_SCHEMA,
+            "revision": 3,
+            "entries": entries,
+            "digest": digest,
+        });
+        body["unknown_future_field"] = serde_json::json!(true);
+        body["entries"][0]["custom"] = serde_json::json!(1);
+        fs::write(&path, body.to_string()).unwrap();
         let file = MemoryFile::load(&path).unwrap();
         assert_eq!(file.revision(), 3);
         assert_eq!(file.len(), 1);

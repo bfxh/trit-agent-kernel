@@ -136,13 +136,17 @@ fn corrupt_schema_is_rejected_with_reason() {
     let workspace = temp_workspace("schema");
     let path = memory_file(&workspace);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, r#"{"schema":"trit.memory/0","entries":[]}"#).unwrap();
+    std::fs::write(
+        &path,
+        r#"{"schema":"trit.memory/0","entries":[],"digest":"x"}"#,
+    )
+    .unwrap();
 
     let (ok, _, stderr) = run(&workspace, &["list"]);
     assert!(!ok, "未知 schema 必须 fail-closed");
     assert!(stderr.contains("trit.memory/0"), "{stderr}");
     assert!(
-        stderr.contains("trit.memory/1"),
+        stderr.contains("trit.memory/2"),
         "报错应指出期望 schema: {stderr}"
     );
     let _ = std::fs::remove_dir_all(&workspace);

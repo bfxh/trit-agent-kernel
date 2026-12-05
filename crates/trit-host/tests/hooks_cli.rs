@@ -1,35 +1,13 @@
 //! `trit-host hooks` 进程级回归：加载、求值、deny 退出码与配置期失败关闭。
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+mod cli_support;
 
-fn temp_file(tag: &str, content: &str) -> PathBuf {
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "trit-hooks-cli-{tag}-{}-{:?}.json",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    std::fs::write(&path, content).unwrap();
-    path
-}
+use std::path::Path;
 
-fn run(file: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_trit-host"))
-        .arg("hooks")
-        .arg("--file")
-        .arg(file)
-        .args(args)
-        .output()
-        .expect("spawn trit-host hooks")
-}
+use cli_support::{run_subcommand, stderr, stdout, temp_file};
 
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
+fn run(file: &Path, args: &[&str]) -> std::process::Output {
+    run_subcommand("hooks", file, args)
 }
 
 #[test]
@@ -230,4 +208,66 @@ fn deny_on_a_turn_event_is_rejected_at_load_time() {
         "{}",
         stderr(&output)
     );
+}
+
+#[test]
+fn command_actions_are_rejected_without_the_opt_in_flag() {
+    let file = temp_file(
+        "command-gate",
+        r#"[{"name":"lint","event":"post_tool","action":"run: cargo fmt --check"}]"#,
+    );
+    let output = run(&file, &["--event", "post_tool", "--tool", "write_file"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("--allow-hook-commands"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn command_actions_run_with_the_opt_in_flag() {
+    let file = temp_file(
+        "command-ok",
+        r#"[{"name":"help","event":"post_tool","action":"run: trit-host --help"}]"#,
+    );
+    let output = run(
+        &file,
+        &[
+            "--event",
+            "post_tool",
+            "--tool",
+            "write_file",
+            "--allow-hook-commands",
+            "--json",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(report["commands"][0]["hook"], "help");
+    assert_eq!(report["commands"][0]["argv"][0], "trit-host");
+    assert!(report["denial"].is_null());
+}
+
+#[test]
+fn failing_command_action_denies_pre_tool() {
+    let file = temp_file(
+        "command-deny",
+        r#"[{"name":"guard","event":"pre_tool","action":"run: trit-host-no-such-program-xyz"}]"#,
+    );
+    let output = run(
+        &file,
+        &[
+            "--event",
+            "pre_tool",
+            "--tool",
+            "write_file",
+            "--allow-hook-commands",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["denial"]["hook"], "guard");
 }

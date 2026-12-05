@@ -547,25 +547,24 @@ fn build_default_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "memory_search".into(),
-            description: "用 BM25 检索持久记忆。sensitivity=secret 的条目默认不返回，除非显式传 allow_secret=true。".into(),
+            description: "用 BM25 检索持久记忆。sensitivity=secret 的条目永远不返回给模型：是否放行由宿主决定（--allow-secret-memory），传 allow_secret=true 不起作用，只会在回执里记下这次要门。".into(),
             read_only: true,
             input_schema: Some(serde_json::json!({
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
-                    "limit": {"type": "integer"},
-                    "allow_secret": {"type": "boolean"}
+                    "limit": {"type": "integer"}
                 },
                 "required": ["query"]
             })),
         },
         ToolSpec {
             name: "memory_list".into(),
-            description: "列出持久记忆条目。sensitivity=secret 的条目默认不返回，除非显式传 allow_secret=true。".into(),
+            description: "列出持久记忆条目。sensitivity=secret 的条目永远不返回给模型：是否放行由宿主决定（--allow-secret-memory），传 allow_secret=true 不起作用，只会在回执里记下这次要门。".into(),
             read_only: true,
             input_schema: Some(serde_json::json!({
                 "type": "object",
-                "properties": {"allow_secret": {"type": "boolean"}}
+                "properties": {}
             })),
         },
         ToolSpec {

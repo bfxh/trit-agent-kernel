@@ -25,6 +25,10 @@ MCP 服务端返回的 `annotations.readOnlyHint` 是**对端自报**，不可�
 时恒为 `false`。因此 MCP 工具默认按可写处理，必须经过 `PermissionGate` /
 `WriteClaim`；需要只读能力时由宿主显式配置工具名。
 
+写许可同理由宿主给：`McpToolExecutor` 默认拒绝执行任何 `mcp__*` 调用——服务端会写到哪里，
+宿主从工具名与参数都证明不了。`with_write_consent(true)`（CLI 上就是 `--allow-write`）才放行；
+没给许可时回执是 `passed=false` 的失败结果，服务端收不到任何调用。
+
 ## shell 与 claim
 
 `ClaimingTools::allows_request` 对 `bash` 走文本判据（在 `read_only` 快路径之前）：
@@ -41,13 +45,27 @@ claim 模式下的 shell 不是通用执行通道。没有 claim 时，shell 仍
 `download` 由外部下载器决定落盘路径，claim 无法静态校验，因此在 claim 模式下
 直接 fail-closed；没有 claim 时它不写 mutation journal，宿主需要自行审计下载产物。
 
+## 路径守卫（Windows 语义）
+
+工作区可写，所以路径判定按「被写的一方能改路径」来做：
+
+- **reparse point**：`FileType::is_symlink()` 在 Windows 上只认 `IO_REPARSE_TAG_SYMLINK`，
+  junction 的 tag 是 `IO_REPARSE_TAG_MOUNT_POINT`，会被当成普通目录放行。判定统一走
+  `tools::is_reparse_point`（`is_symlink()` 或 `FILE_ATTRIBUTE_REPARSE_POINT`），
+  读写、checkpoint、journal、会话快照、设置、记忆路径、peer 信任库等入口共用这一处规则。
+- **备用数据流**：`foo.txt:stream` 的 `Component::Normal` 里带 `:`，落盘时是同一文件的另一条流；
+  `normalize_relative` 见到就拒绝（合法 Windows 文件名不含 `:`，盘符走 `Component::Prefix`）。
+- **大小写**：NTFS 大小写不敏感，`Path::starts_with` 逐字节比较会让 forbid 列表与 claim 范围
+  被大小写绕过。`tools::starts_with_ci` / `strip_prefix_ci` 按组件做 ASCII 大小写无关比较
+  （不做 Unicode 折叠）。
+
 ## 快照与回滚
 
-- checkpoint 快照先逐段拒绝符号链接祖先，再以 cap-std `Dir` + `FollowSymlinks::No`
-  读取；最终路径是符号链接时跳过。单文件上限 8 MiB，超限 fail-closed，不会把大文件
+- checkpoint 快照先逐段拒绝符号链接与 junction 祖先，再以 cap-std `Dir` + `FollowSymlinks::No`
+  读取；最终路径是符号链接或 junction 时跳过。单文件上限 8 MiB，超限 fail-closed，不会把大文件
   静默记成“不存在”。
 - mutation journal 的备份与回滚同样走 cap-std；路径与备份文件名都只接受单段归一化
-  名称，回滚拒绝符号链接父目录。
+  名称，回滚拒绝符号链接与 junction 父目录。
 
 ## 子进程环境
 
@@ -66,4 +84,7 @@ claim 模式下的 shell 不是通用执行通道。没有 claim 时，shell 仍
 
 ## 已知待补
 
-- git journal 的 `backup` 字段与控制面文件完整性校验（审计第 6 项）。
+- git journal 的 `backup` 字段还没有完整性校验。
+- 控制面文件（write journal、租约、会话库快照、记忆快照与归档）现在都带 SHA-256 摘要，
+  缺失或不符即拒绝读取；但摘要是**无密钥**的，能发现损坏与改动，挡不住有 workspace 写权限的一方
+  重算摘要。把信任根移出 workspace（宿主持有的密钥或外部锚点）仍是未做的结构项。

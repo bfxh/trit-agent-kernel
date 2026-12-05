@@ -84,7 +84,7 @@ schema：`trit.policy/1`。
 | `trigger` | `pre_tool` / `post_tool` / `turn_start` / `turn_end` / `admit` / `complete`；P3 只接 `pre_tool` |
 | `when` | K3 谓词；缺事实返回 `Unknown`，不返回 `False` |
 | `on_true` | 谓词为 `True` 时的效果；必填 |
-| `on_false` | 谓词为 `False` 时的效果；缺省 `Allow` |
+| `on_false` | 谓词为 `False` 时的效果；**必填**，缺字段在解析期失败关闭（曾默认 `Allow`，等于让只写 `on_true` 的规则静默放行其余一切） |
 | `on_unknown` | 谓词为 `Unknown` 时的效果；缺省 `Defer`，且至少一条义务 |
 
 ### 3.2 效果

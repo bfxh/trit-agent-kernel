@@ -78,7 +78,10 @@ impl AgentSnapshotCache {
     }
 }
 
-/// `/api/chat` 的每会话滑窗限流；`limit == 0` 表示关闭。
+/// `/api/chat` 的滑窗限流；`limit == 0` 表示关闭。
+///
+/// key 是对端 IP：session_id 由客户端自报，单靠它等于让对端自己换 key 绕限流；
+/// 端口每次连接都变，不能进 key。同一来源换 session_id 仍然撞在同一把闸门上。
 struct ChatRateLimiter {
     limit: usize,
     window: Duration,
@@ -94,19 +97,19 @@ impl ChatRateLimiter {
         }
     }
 
-    fn allow(&mut self, session_id: &str) -> bool {
+    fn allow(&mut self, key: &str) -> bool {
         if self.limit == 0 {
             return true;
         }
         let now = Instant::now();
-        if !self.hits.contains_key(session_id) && self.hits.len() >= MAX_TRACKED_SESSIONS {
+        if !self.hits.contains_key(key) && self.hits.len() >= MAX_TRACKED_SESSIONS {
             self.evict_expired(now);
             if self.hits.len() >= MAX_TRACKED_SESSIONS {
-                // 表满说明对端在刷不同的 session_id 绕限流：拒绝，不无界增长。
+                // 表满说明对端在刷不同的 key 绕限流：拒绝，不无界增长。
                 return false;
             }
         }
-        let queue = self.hits.entry(session_id.to_string()).or_default();
+        let queue = self.hits.entry(key.to_string()).or_default();
         while let Some(front) = queue.front() {
             if now.saturating_duration_since(*front) >= self.window {
                 queue.pop_front();
@@ -876,12 +879,23 @@ fn dispatch(
                     origin,
                 );
             }
+            // 拿不到对端地址就无法把限流落到真实来源上：拒绝，不按自报 session_id 放行。
+            let Ok(peer) = stream.peer_addr() else {
+                return respond_error(
+                    stream,
+                    403,
+                    "forbidden",
+                    "无法确定对端地址，拒绝计入限流",
+                    origin,
+                );
+            };
+            let rate_key = peer.ip().to_string();
             if !rate
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .allow(session_id)
+                .allow(&rate_key)
             {
-                return respond_error(stream, 429, "rate_limited", "该会话的对话请求过多", origin);
+                return respond_error(stream, 429, "rate_limited", "该来源的对话请求过多", origin);
             }
 
             // 同会话串行：闸门覆盖「落用户消息 → 调模型 → 落回复」，锁序固定 闸门 → hub。
@@ -1501,6 +1515,7 @@ mod tests {
             bind: "127.0.0.1:0".parse().unwrap(),
             auth_token: None,
             allowed_origins: Vec::new(),
+            allow_unauthenticated: true,
         }
     }
 
@@ -2133,6 +2148,14 @@ mod tests {
             json!({ "session_id": "s1", "content": "对齐 schema" }),
         );
         assert_eq!(code, 429);
+        assert_eq!(value["code"], "rate_limited");
+        // 换 session_id 绕不过去：限流按对端 IP 计。
+        let (code, value) = post(
+            addr,
+            "/api/chat",
+            json!({ "session_id": "s2", "content": "对齐 schema" }),
+        );
+        assert_eq!(code, 429, "{value}");
         assert_eq!(value["code"], "rate_limited");
         assert_eq!(
             driver.calls.load(std::sync::atomic::Ordering::SeqCst),

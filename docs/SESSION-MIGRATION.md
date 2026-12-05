@@ -123,6 +123,8 @@ preserve_superseded  // 是否保留旧摘要
   重新取工具列表，list_changed 后新增/删除工具无需重启即可生效；删除后的旧名字
   fail closed，调用失败转 failed receipt、超时标 in_doubt；
   服务端发起的 `roots/list` 与 `sampling/createMessage` 由独立 dispatcher 应答；
+  每条连接有一份采样预算（60 秒 20 次），超出即回 JSON-RPC `-32000`
+  `sampling rate limit exceeded`，避免失控或恶意的 MCP 服务端把模型额度刷空；
   roots 是共享可变状态，`set_roots` 更新后发送 `notifications/roots/list_changed`；
   `logging/setLevel` 可设置并记住期望级别，重连后自动重新应用；
 - 服务端通知（tools/prompts/resources `list_changed`、`resources/updated`、日志）
@@ -159,6 +161,16 @@ CLI 通过 `--supervisor-config <json>` 接入：
 
 `resource_read_concurrency` 只限制 `sampling/createMessage` 预取资源正文时的并发线程数，
 不限制资源数量或正文长度；单个读取仍受 `mcp_timeout_ms` 约束。
+
+MCP 工具的写许可：`McpToolExecutor` 默认拒绝执行任何 `mcp__*` 调用——服务端会写到哪里，
+宿主从工具名与参数都证明不了（`readOnlyHint` 只是声明）。宿主显式给写许可
+（`with_write_consent(true)`，CLI 上就是 `--allow-write`）才放行；未给许可时工具回执是
+`passed=false` 的失败结果，服务端收不到任何调用。
+
+HTTP MCP 的目标地址：明文 `http` 只允许 loopback；`https` 目标在建立连接前过一遍与
+`browser.rs` 同一套 SSRF 判定——字面量或 DNS 解析到 loopback / 私有 / 链路本地 / metadata
+地址即拒绝，解析失败同样拒绝（fail-closed）。确实需要连内网时由 spec 上的
+`allow_private_network: true` 显式打开。
 
 CLI 在运行前用已有 session log + cache ledger 构造恢复包，运行结束后从新日志重建并
 `refresh_recovery`。运行中崩溃会使用最近一次快照，宿主可自行在关键点刷新。
@@ -198,6 +210,6 @@ cargo test -p trit-host --test mcp_http
 cargo test -p trit-host --test tools_cli
 ```
 
-- `mcp_http`（18 项）：URL 策略矩阵（非 loopback 明文 http / 非 http scheme / 空 URL 拒绝，`localhost`、`127.0.0.1`、`[::1]` 放行后才进传输层）；JSON 与 SSE 两种响应形态（取最后一条 `data:`）；JSON-RPC error 与 `isError` 判应用层失败，HTTP 5xx / 传输失败 / 响应 id 不符判结果不明；工具列表缓存与 `refresh`、`initialize` 只发一次、请求头（Authorization / Content-Type / Accept）逐字透传、列表超 4096 条截断。
-- `mcp_tools`（16 项）：`mcp__<server>__<tool>` 命名清洗（空格/斜杠/中文/空串）、跨 server 同名冲突加 `__N`、64 字符截断仍唯一；`readOnlyHint` 只进 `declared_read_only`，绝不进 `ToolSpec.read_only`；缺省描述与空 schema 回退；路由缓存与 `invalidate`；未知工具 fail closed；`summarize` 拼接 text 内容、空内容回退 JSON、8000 字符截断；`McpToolExecutor` 只接管 `mcp__` 前缀、非 MCP 请求原样转发内层、应用层失败 `passed=false`、传输失败 `in_doubt=true`、`begin_turn`/`end_turn` 透传。
+- `mcp_http`（19 项）：URL 策略矩阵（非 loopback 明文 http / 非 http scheme / 空 URL 拒绝，`localhost`、`127.0.0.1`、`[::1]` 放行后才进传输层；`https` 指向 loopback / 私有 / 链路本地 / metadata 地址或解析失败时拒绝，`allow_private_network` 显式放行）；JSON 与 SSE 两种响应形态（取最后一条 `data:`）；JSON-RPC error 与 `isError` 判应用层失败，HTTP 5xx / 传输失败 / 响应 id 不符判结果不明；工具列表缓存与 `refresh`、`initialize` 只发一次、请求头（Authorization / Content-Type / Accept）逐字透传、列表超 4096 条截断。
+- `mcp_tools`（17 项）：`mcp__<server>__<tool>` 命名清洗（空格/斜杠/中文/空串）、跨 server 同名冲突加 `__N`、64 字符截断仍唯一；`readOnlyHint` 只进 `declared_read_only`，绝不进 `ToolSpec.read_only`；缺省描述与空 schema 回退；路由缓存与 `invalidate`；未知工具 fail closed；`summarize` 拼接 text 内容、空内容回退 JSON、8000 字符截断；`McpToolExecutor` 只接管 `mcp__` 前缀、非 MCP 请求原样转发内层、应用层失败 `passed=false`、传输失败 `in_doubt=true`、`begin_turn`/`end_turn` 透传；没有宿主写许可时 `mcp__*` 调用直接失败且服务端收不到任何调用。
 - `tools_cli`（5 项）：内置目录始终可用；`--mcp-config` 指向 HTTP MCP 时输出路由的 `exposed_name` / `declared_read_only` / 描述，且不改变内置目录；空配置输出空数组；坏 JSON 与非 `--mcp-config` 参数 fail closed。

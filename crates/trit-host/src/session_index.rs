@@ -186,7 +186,7 @@ impl SessionIndex {
     fn connection(&self) -> Result<Connection, AgentError> {
         // SQLite 打开路径会跟随符号链接；投影被换成链接时拒绝，避免读写别处。
         if std::fs::symlink_metadata(&self.path)
-            .map(|metadata| metadata.file_type().is_symlink())
+            .map(|metadata| crate::tools::is_reparse_point(&metadata))
             .unwrap_or(false)
         {
             return Err(self.error("projection is a symlink"));

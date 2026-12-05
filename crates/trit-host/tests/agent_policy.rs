@@ -33,28 +33,54 @@ fn strings(value: &serde_json::Value, what: &str) -> Vec<String> {
         .collect()
 }
 
-/// 跑语言策略门脚本；`python3` / `python` 都没有就判红（查不到不等于没问题）。
-fn run_language_gate(root: &std::path::Path, args: &[&str]) -> std::process::Output {
-    let script = repo_root().join("scripts/language_policy_scan.py");
-    assert!(
-        script.is_file(),
-        "语言策略门脚本必须存在：{}",
-        script.display()
-    );
+/// 跑一个门脚本；`python3` / `python` 都没有就判红（查不到不等于没问题）。
+///
+/// `unset` 里的环境变量在子进程里被清掉：夹具要的是「只判我声明的那一处」，
+/// 否则宿主机上真实存在的 `CARGO_TARGET_DIR` 会把反证的因果搅浑。
+fn run_gate(
+    script_rel: &str,
+    root: &std::path::Path,
+    args: &[&str],
+    unset: &[String],
+) -> std::process::Output {
+    let script = repo_root().join(script_rel);
+    assert!(script.is_file(), "门脚本必须存在：{}", script.display());
     let mut missing = Vec::new();
     for interpreter in ["python3", "python"] {
-        match std::process::Command::new(interpreter)
-            .arg(&script)
-            .arg("--root")
-            .arg(root)
-            .args(args)
-            .output()
-        {
+        let mut command = std::process::Command::new(interpreter);
+        command.arg(&script).arg("--root").arg(root).args(args);
+        for name in unset {
+            command.env_remove(name);
+        }
+        match command.output() {
             Ok(output) => return output,
             Err(error) => missing.push(format!("{interpreter}: {error}")),
         }
     }
-    panic!("找不到 python3 / python，语言策略门跑不起来：{missing:?}");
+    panic!("找不到 python3 / python，门跑不起来：{missing:?}");
+}
+
+fn run_language_gate(root: &std::path::Path, args: &[&str]) -> std::process::Output {
+    run_gate("scripts/language_policy_scan.py", root, args, &[])
+}
+
+/// 门必须吐 ASCII JSON；解析不了就等于门没接上。
+fn gate_report(output: &std::process::Output) -> serde_json::Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "门必须输出 JSON（{error}）：{}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })
+}
+
+fn problems_of(report: &serde_json::Value) -> Vec<String> {
+    report["problems"]
+        .as_array()
+        .unwrap_or_else(|| panic!("problems 必须是数组：{report}"))
+        .iter()
+        .filter_map(|item| item.as_str().map(str::to_owned))
+        .collect()
 }
 
 #[test]
@@ -407,4 +433,1396 @@ fn language_policy_baseline_may_only_tighten() {
     let report: serde_json::Value =
         serde_json::from_slice(&green.stdout).expect("绿也必须输出 JSON");
     assert_eq!(report["ok"], true, "还原紧基线后应转绿：{report}");
+}
+
+// --------------------------------------------------------------------------- 磁盘落点
+
+#[test]
+fn disk_policy_is_well_formed() {
+    let policy = json("docs/agent-disk-policy.json");
+    assert_eq!(policy["schema"], "trit.agent-disk-policy/v1");
+
+    let forbidden = policy["forbidden_placements"]
+        .as_array()
+        .expect("forbidden_placements 必须是数组");
+    for id in ["system-volume", "rotational-disk"] {
+        let entry = forbidden
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap_or_else(|| panic!("禁令必须包含 {id}"));
+        assert!(
+            entry["why"]
+                .as_str()
+                .is_some_and(|why| !why.trim().is_empty()),
+            "{id} 必须写明为什么禁：光有禁令没有理由，模型无从向用户解释"
+        );
+    }
+
+    // 探测不出盘型、探测本身失败都必须判红：保护措施失效导致敞开，比漏检更危险。
+    assert_eq!(policy["probe"]["unknown_media_is_red"], true);
+    assert_eq!(policy["probe"]["fail_closed"], true);
+
+    let envs = policy["env_placements"]
+        .as_array()
+        .expect("env_placements 必须是数组");
+    assert!(!envs.is_empty(), "一个落点都不管等于没有策略");
+    for item in envs {
+        for key in ["name", "kind", "default_when_unset"] {
+            assert!(item.get(key).is_some(), "env_placements 条目缺少 {key}");
+        }
+    }
+
+    // 源码树豁免必须带理由，否则豁免就是白送的后门。
+    assert_eq!(policy["scope"]["source_checkout_exempt"], true);
+    assert!(
+        policy["scope"]["source_checkout_reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.trim().is_empty()),
+        "豁免必须写明理由"
+    );
+
+    assert_eq!(
+        policy["enforcement"]["contract_test"],
+        "crates/trit-host/tests/agent_policy.rs"
+    );
+    assert_eq!(policy["enforcement"]["human_doc"], "docs/DISK-POLICY.md");
+    assert_eq!(
+        policy["enforcement"]["manifest_binding"],
+        "docs/agent-model-manifest.json#disk_policy"
+    );
+    for key in ["machine_gate", "pre_commit"] {
+        let rel = policy["enforcement"][key]
+            .as_str()
+            .unwrap_or_else(|| panic!("enforcement.{key} 缺失"));
+        assert!(
+            repo_root().join(rel).is_file(),
+            "enforcement.{key} 指向的 {rel} 必须存在"
+        );
+    }
+}
+
+#[test]
+fn manifest_binds_disk_and_git_policies() {
+    let manifest = json("docs/agent-model-manifest.json");
+
+    let disk = &manifest["disk_policy"];
+    assert_eq!(disk["contract"], "docs/agent-disk-policy.json");
+    assert_eq!(disk["schema"], "trit.agent-disk-policy/v1");
+    assert_eq!(disk["machine_gate"], "scripts/disk_policy_scan.py");
+    assert_eq!(disk["human_doc"], "docs/DISK-POLICY.md");
+    assert_eq!(
+        disk["conformance_test"],
+        "crates/trit-host/tests/agent_policy.rs"
+    );
+
+    let git_policy = &manifest["git_policy"];
+    assert_eq!(git_policy["contract"], "docs/agent-git-policy.json");
+    assert_eq!(git_policy["schema"], "trit.agent-git-policy/v1");
+    assert_eq!(git_policy["machine_gate"], "scripts/git_policy_scan.py");
+    assert_eq!(git_policy["human_doc"], "docs/GIT-POLICY.md");
+    // 身份与厂商标识只有一处判定；这里再判一遍就是策略分叉。
+    let delegates = strings(&git_policy["delegates_to"], "git_policy.delegates_to");
+    assert!(
+        delegates
+            .iter()
+            .any(|item| item.contains("copyright-guard")),
+        "git 策略必须把身份判定委托给全局护栏：{delegates:?}"
+    );
+
+    for rel in [
+        "docs/agent-disk-policy.json",
+        "docs/DISK-POLICY.md",
+        "docs/agent-git-policy.json",
+        "docs/GIT-POLICY.md",
+        "scripts/disk_policy_scan.py",
+        "scripts/git_policy_scan.py",
+    ] {
+        assert!(repo_root().join(rel).is_file(), "{rel} 必须存在");
+    }
+}
+
+#[test]
+fn disk_policy_doc_states_the_rule() {
+    let text = read("docs/DISK-POLICY.md");
+    assert!(text.contains("系统卷"), "文档必须点名系统卷");
+    assert!(text.contains("机械盘"), "文档必须点名机械盘");
+    assert!(
+        text.contains("python scripts/disk_policy_scan.py --check"),
+        "文档必须给出可执行的检查命令"
+    );
+    assert!(text.contains("模型无关"), "文档必须写明策略与模型无关");
+}
+
+#[test]
+fn git_policy_doc_states_the_rule() {
+    let text = read("docs/GIT-POLICY.md");
+    assert!(text.contains("分支"), "文档必须讲分支命名");
+    assert!(text.contains("提交信息"), "文档必须讲提交信息");
+    assert!(text.contains("人工判定"), "机器判不了的规则必须标明由谁判");
+    assert!(
+        text.contains("python scripts/git_policy_scan.py --check"),
+        "文档必须给出可执行的检查命令"
+    );
+}
+
+/// 门必须真的接上并能跑：报告结构齐全。不在这里断言绿——本机落点是否合规由门自己判，
+/// 写成断言会让 CI 在别人的机器上假红。
+#[test]
+fn disk_and_git_gates_report_json_on_this_tree() {
+    for script in ["scripts/disk_policy_scan.py", "scripts/git_policy_scan.py"] {
+        let output = run_gate(script, &repo_root(), &["--check", "--json"], &[]);
+        let report = gate_report(&output);
+        assert!(
+            report.get("ok").is_some(),
+            "{script} 的报告必须带 ok：{report}"
+        );
+        let _ = problems_of(&report);
+    }
+}
+
+/// 反证：把仓库显式声明的产物落点指到系统卷 + 机械盘上必须判红；
+/// 同一夹具换成 SSD 非系统卷后转绿（证明红不是「夹具本身不合法」的假红）。
+#[test]
+fn disk_gate_flags_system_volume_and_rotational_disk() {
+    let policy = json("docs/agent-disk-policy.json");
+    let names: Vec<String> = policy["env_placements"]
+        .as_array()
+        .expect("env_placements 必须是数组")
+        .iter()
+        .filter_map(|item| item["name"].as_str().map(str::to_owned))
+        .collect();
+    let policy_path = repo_root().join("docs/agent-disk-policy.json");
+
+    let root = trit_test_support::TempDir::new("disk-gate").unwrap();
+    std::fs::create_dir_all(root.join(".cargo")).unwrap();
+    // Windows 按盘符归卷，非 Windows 按挂载点归卷；两条路径都要落在夹具的盘图里。
+    let declared = if cfg!(windows) {
+        "C:/trit-disk-fixture".to_owned()
+    } else {
+        root.path().display().to_string()
+    };
+    std::fs::write(
+        root.join(".cargo/config.toml"),
+        format!("[build]\ntarget-dir = \"{declared}\"\n"),
+    )
+    .unwrap();
+
+    let map_path = root.join("disk-map.json");
+    let write_map = |media: &str, rotational: bool, is_system: bool| {
+        let map = serde_json::json!({
+            "volumes": {
+                "C": { "media": media, "rotational": rotational, "is_system": is_system },
+                "/": { "media": media, "rotational": rotational, "is_system": is_system },
+            }
+        });
+        std::fs::write(&map_path, serde_json::to_string(&map).unwrap()).unwrap();
+    };
+
+    write_map("HDD", true, true);
+    let red = run_gate(
+        "scripts/disk_policy_scan.py",
+        root.path(),
+        &[
+            "--check",
+            "--json",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "--disk-map",
+            map_path.to_str().unwrap(),
+        ],
+        &names,
+    );
+    assert!(!red.status.success(), "系统卷 + 机械盘必须判红");
+    let report = gate_report(&red);
+    let problems = problems_of(&report);
+    assert!(
+        problems.iter().any(|item| item.contains("系统卷")),
+        "红的原因必须点名系统卷：{report}"
+    );
+    assert!(
+        problems.iter().any(|item| item.contains("机械盘")),
+        "红的原因必须点名机械盘：{report}"
+    );
+
+    write_map("SSD", false, false);
+    let green = run_gate(
+        "scripts/disk_policy_scan.py",
+        root.path(),
+        &[
+            "--check",
+            "--json",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "--disk-map",
+            map_path.to_str().unwrap(),
+        ],
+        &names,
+    );
+    let report = gate_report(&green);
+    assert_eq!(report["ok"], true, "换成 SSD 非系统卷后应转绿：{report}");
+}
+
+/// 仓库声明的相对 `target-dir` 必须按仓库根解析。按进程 cwd 解析的话，同一个仓库
+/// 换个目录跑门就得出不同结论——这是实测出来的：别人的仓库会因此被判到不相干的盘上。
+#[test]
+fn disk_gate_resolves_repo_declared_relative_target_dir_against_the_root() {
+    let policy_path = repo_root().join("docs/agent-disk-policy.json");
+    let root = trit_test_support::TempDir::new("disk-relative").unwrap();
+    std::fs::create_dir_all(root.join(".cargo")).unwrap();
+    std::fs::write(
+        root.join(".cargo/config.toml"),
+        "[build]\ntarget-dir = \"build-out\"\n",
+    )
+    .unwrap();
+    let map_path = root.join("disk-map.json");
+    let map = serde_json::json!({
+        "volumes": {
+            "C": { "media": "SSD", "rotational": false, "is_system": false },
+            "/": { "media": "SSD", "rotational": false, "is_system": false },
+        }
+    });
+    std::fs::write(&map_path, serde_json::to_string(&map).unwrap()).unwrap();
+
+    let output = run_gate(
+        "scripts/disk_policy_scan.py",
+        root.path(),
+        &[
+            "--check",
+            "--json",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "--disk-map",
+            map_path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let report = gate_report(&output);
+    let entry = report["placements"]
+        .as_array()
+        .expect("placements 必须是数组")
+        .iter()
+        .find(|item| {
+            item["source"]
+                .as_str()
+                .is_some_and(|source| source.contains("target-dir"))
+        })
+        .unwrap_or_else(|| panic!("没判到仓库声明的落点：{report}"));
+    let path = entry["path"]
+        .as_str()
+        .expect("落点必须有路径")
+        .to_lowercase();
+    let normalize = |text: &str| text.replace('\\', "/");
+    assert!(
+        normalize(&path).ends_with("build-out"),
+        "相对落点没解析成绝对路径：{report}"
+    );
+    assert!(
+        !normalize(&path).starts_with(&normalize(&env!("CARGO_MANIFEST_DIR").to_lowercase())),
+        "相对落点被按进程 cwd 解析了：{report}"
+    );
+}
+
+/// 盘型认不出来必须判红：查不到不等于没问题。
+#[test]
+fn disk_gate_treats_unknown_media_as_red() {
+    let policy_path = repo_root().join("docs/agent-disk-policy.json");
+    let root = trit_test_support::TempDir::new("disk-unknown").unwrap();
+    std::fs::create_dir_all(root.join(".cargo")).unwrap();
+    let declared = if cfg!(windows) {
+        "C:/trit-disk-fixture".to_owned()
+    } else {
+        root.path().display().to_string()
+    };
+    std::fs::write(
+        root.join(".cargo/config.toml"),
+        format!("[build]\ntarget-dir = \"{declared}\"\n"),
+    )
+    .unwrap();
+    let map_path = root.join("disk-map.json");
+    let map = serde_json::json!({
+        "volumes": {
+            "C": { "media": "Unspecified" },
+            "/": { "media": "Unspecified" },
+        }
+    });
+    std::fs::write(&map_path, serde_json::to_string(&map).unwrap()).unwrap();
+
+    let output = run_gate(
+        "scripts/disk_policy_scan.py",
+        root.path(),
+        &[
+            "--check",
+            "--json",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "--disk-map",
+            map_path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(!output.status.success(), "盘型认不出来必须判红");
+    let report = gate_report(&output);
+    assert!(
+        problems_of(&report)
+            .iter()
+            .any(|item| item.contains("无法证明")),
+        "红的原因必须说明是盘型认不出：{report}"
+    );
+}
+
+// --------------------------------------------------------------------------- git 规范
+
+#[test]
+fn git_policy_is_well_formed() {
+    let policy = json("docs/agent-git-policy.json");
+    assert_eq!(policy["schema"], "trit.agent-git-policy/v1");
+
+    let protected = strings(&policy["branch"]["protected"], "branch.protected");
+    for name in ["main", "master", "develop"] {
+        assert!(
+            protected.iter().any(|item| item == name),
+            "受保护分支必须包含 {name}"
+        );
+    }
+    assert!(
+        policy["branch"]["pattern"]
+            .as_str()
+            .is_some_and(|p| !p.is_empty()),
+        "分支命名必须有成文正则"
+    );
+
+    let message = &policy["commit_message"];
+    assert_eq!(message["subject_max_chars"], 72);
+    assert_eq!(message["subject_must_not_be_empty"], true);
+    assert_eq!(message["body_separated_by_blank_line"], true);
+    // 提交信息要什么语言必须来自语言策略，不在这里再写一份「必须中文」。
+    assert_eq!(
+        message["locale_source"],
+        "docs/agent-language-policy.json#default_locale"
+    );
+
+    assert_eq!(policy["tracked_artifacts"]["forbidden"], true);
+    assert_eq!(
+        policy["tracked_artifacts"]["dir_list_source"],
+        "docs/agent-disk-policy.json#worktree_artifact_dirs"
+    );
+
+    // 机器判不了的规则必须标明由谁判，否则就是没人执行的规范。
+    let manual = policy["manual_rules"]
+        .as_array()
+        .expect("manual_rules 必须是数组");
+    assert!(!manual.is_empty());
+    for item in manual {
+        for key in ["id", "rule", "why", "judged_by"] {
+            assert!(item.get(key).is_some(), "manual_rules 条目缺少 {key}");
+        }
+    }
+
+    // 身份 / 推送 / 密钥三类判定只有一处来源。
+    let scope = &policy["scope"];
+    assert!(
+        scope["identity_and_vendor_rules"]
+            .as_str()
+            .is_some_and(|text| text.contains("copyright-guard")),
+        "身份判定必须委托给全局护栏"
+    );
+    assert!(
+        scope["push_and_history_rules"]
+            .as_str()
+            .is_some_and(|text| text.contains("AGENTS.md")),
+        "推送与历史判定必须委托给全局规则"
+    );
+
+    assert_eq!(
+        policy["enforcement"]["contract_test"],
+        "crates/trit-host/tests/agent_policy.rs"
+    );
+    assert_eq!(policy["enforcement"]["human_doc"], "docs/GIT-POLICY.md");
+    assert_eq!(
+        policy["enforcement"]["manifest_binding"],
+        "docs/agent-model-manifest.json#git_policy"
+    );
+    for key in ["machine_gate", "pre_commit"] {
+        let rel = policy["enforcement"][key]
+            .as_str()
+            .unwrap_or_else(|| panic!("enforcement.{key} 缺失"));
+        assert!(
+            repo_root().join(rel).is_file(),
+            "enforcement.{key} 指向的 {rel} 必须存在"
+        );
+    }
+}
+
+fn fixture_commit(root: &std::path::Path, message: &str) {
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=git 门夹具",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            message,
+        ],
+    );
+}
+
+/// 反证：中文分支名 + 英文提交信息 + 被跟踪的构建产物，三条路径必须各自判红并点名；
+/// 全部改对后转绿（证明红不是「夹具本身不合法」的假红）。
+#[test]
+fn git_gate_flags_branch_message_and_tracked_artifacts() {
+    let root = trit_test_support::TempDir::new("git-gate").unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    for rel in [
+        "docs/agent-git-policy.json",
+        "docs/agent-disk-policy.json",
+        "docs/agent-language-policy.json",
+    ] {
+        std::fs::copy(repo_root().join(rel), root.join(rel)).unwrap();
+    }
+    std::fs::create_dir_all(root.join("target")).unwrap();
+    std::fs::write(root.join("target/a.bin"), "夹具产物\n").unwrap();
+
+    git(root.path(), &["init", "--quiet"]);
+    // 夹具必须自备钩子目录：全局 core.hooksPath 里的身份守卫会拒掉占位作者，
+    // 于是这个测试在装了全局钩子的机器上必然红，与被测的判定逻辑无关。
+    git(
+        root.path(),
+        &["config", "core.hooksPath", ".no-hooks-fixture"],
+    );
+    git(
+        root.path(),
+        &["symbolic-ref", "HEAD", "refs/heads/我的分支"],
+    );
+    git(root.path(), &["add", "-A"]);
+    fixture_commit(root.path(), "初始化夹具");
+
+    let message_path = root.join("COMMIT_EDITMSG");
+    std::fs::write(&message_path, "fix the thing\n").unwrap();
+
+    let red = run_gate(
+        "scripts/git_policy_scan.py",
+        root.path(),
+        &[
+            "--check",
+            "--json",
+            "--message-file",
+            message_path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(!red.status.success(), "三条违规必须判红");
+    let report = gate_report(&red);
+    let problems = problems_of(&report);
+    assert!(
+        problems.iter().any(|item| item.contains("分支名")),
+        "红的原因必须点名分支名：{report}"
+    );
+    assert!(
+        problems.iter().any(|item| item.contains("没有任何中文")),
+        "红的原因必须点名提交信息语言：{report}"
+    );
+    assert!(
+        problems
+            .iter()
+            .any(|item| item.contains("构建产物被 git 跟踪")),
+        "红的原因必须点名被跟踪的产物：{report}"
+    );
+
+    git(
+        root.path(),
+        &["symbolic-ref", "HEAD", "refs/heads/fix/login-redirect"],
+    );
+    git(root.path(), &["rm", "--cached", "--quiet", "-r", "target"]);
+    std::fs::write(&message_path, "修好登录跳转\n").unwrap();
+
+    let green = run_gate(
+        "scripts/git_policy_scan.py",
+        root.path(),
+        &[
+            "--check",
+            "--json",
+            "--message-file",
+            message_path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let report = gate_report(&green);
+    assert_eq!(report["ok"], true, "全部改对后应转绿：{report}");
+}
+
+/// 全局安装场景：被检查的仓库里一个策略文件都没有，策略从 `--policy` 指过去。
+/// 这时门必须照样判出被跟踪的产物与提交信息语言，否则全局装完对别的仓库就是摆设。
+#[test]
+fn git_gate_judges_a_repo_without_its_own_policy_files() {
+    let root = trit_test_support::TempDir::new("git-global").unwrap();
+    std::fs::create_dir_all(root.join("target")).unwrap();
+    std::fs::write(root.join("target/a.bin"), "夹具产物\n").unwrap();
+    git(root.path(), &["init", "--quiet"]);
+    git(
+        root.path(),
+        &["config", "core.hooksPath", ".no-hooks-fixture"],
+    );
+    git(root.path(), &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    git(root.path(), &["add", "-A"]);
+    fixture_commit(root.path(), "初始化夹具");
+
+    let policy_path = repo_root().join("docs/agent-git-policy.json");
+    let message_path = root.join("COMMIT_EDITMSG");
+    std::fs::write(&message_path, "fix the thing\n").unwrap();
+
+    let red = run_gate(
+        "scripts/git_policy_scan.py",
+        root.path(),
+        &[
+            "--check",
+            "--json",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "--message-file",
+            message_path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(!red.status.success(), "全局策略下违规必须判红");
+    let report = gate_report(&red);
+    let problems = problems_of(&report);
+    assert!(
+        problems
+            .iter()
+            .any(|item| item.contains("构建产物被 git 跟踪")),
+        "策略目录回退没生效，产物判定丢了：{report}"
+    );
+    assert!(
+        problems.iter().any(|item| item.contains("没有任何中文")),
+        "策略目录回退没生效，语言判定丢了：{report}"
+    );
+}
+
+/// 提交信息首行超长、以句号结尾、与正文之间没有空行，都必须判红。
+#[test]
+fn git_gate_flags_message_shape() {
+    let root = trit_test_support::TempDir::new("git-message").unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    for rel in [
+        "docs/agent-git-policy.json",
+        "docs/agent-disk-policy.json",
+        "docs/agent-language-policy.json",
+    ] {
+        std::fs::copy(repo_root().join(rel), root.join(rel)).unwrap();
+    }
+    git(root.path(), &["init", "--quiet"]);
+    git(
+        root.path(),
+        &["config", "core.hooksPath", ".no-hooks-fixture"],
+    );
+    git(root.path(), &["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+    let message_path = root.join("COMMIT_EDITMSG");
+    let long_subject = format!("{}\n", "把提交信息首行写得非常长".repeat(8));
+    std::fs::write(&message_path, long_subject).unwrap();
+    let red = run_gate(
+        "scripts/git_policy_scan.py",
+        root.path(),
+        &[
+            "--check",
+            "--json",
+            "--message-file",
+            message_path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(!red.status.success(), "超长首行必须判红");
+    let report = gate_report(&red);
+    assert!(
+        problems_of(&report)
+            .iter()
+            .any(|item| item.contains("超过上限")),
+        "红的原因必须点名超长：{report}"
+    );
+
+    std::fs::write(&message_path, "修好登录跳转。\n正文紧跟首行\n").unwrap();
+    let red = run_gate(
+        "scripts/git_policy_scan.py",
+        root.path(),
+        &[
+            "--check",
+            "--json",
+            "--message-file",
+            message_path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(!red.status.success(), "句号结尾与正文未空行必须判红");
+    let report = gate_report(&red);
+    let problems = problems_of(&report);
+    assert!(
+        problems.iter().any(|item| item.contains("结尾")),
+        "红的原因必须点名句号结尾：{report}"
+    );
+    assert!(
+        problems.iter().any(|item| item.contains("空行")),
+        "红的原因必须点名正文未空行：{report}"
+    );
+}
+
+// --------------------------------------------------------------------------- 去重规范
+
+use std::collections::HashSet;
+
+fn nonempty(value: &serde_json::Value) -> bool {
+    value.as_str().is_some_and(|text| !text.trim().is_empty())
+}
+
+#[test]
+fn dedupe_policy_is_well_formed() {
+    let policy = json("docs/agent-dedupe-policy.json");
+    assert_eq!(policy["schema"], "trit.agent-dedupe-policy/v1");
+    assert!(
+        policy["scope"]["gate_scope"]
+            .as_str()
+            .is_some_and(|text| text.contains("只拦新增")),
+        "策略必须写明门只拦新增重复"
+    );
+
+    let scan = &policy["scan"];
+    // 读不到一律判红：查不到不等于没问题。
+    assert_eq!(scan["fail_closed"], true);
+    assert!(nonempty(&scan["fail_closed_reason"]), "判红必须写明理由");
+    for key in [
+        "min_block_lines",
+        "min_block_chars",
+        "min_seed_chars",
+        "max_seed_files",
+    ] {
+        assert!(
+            scan[key].as_u64().is_some(),
+            "scan.{key} 必须是数字：没有阈值就等于没有口径"
+        );
+    }
+    for key in ["exact_file", "block", "constant"] {
+        assert!(nonempty(&policy["kinds"][key]), "kinds.{key} 必须写明口径");
+    }
+
+    assert_eq!(
+        policy["enforcement"]["contract_test"],
+        "crates/trit-host/tests/agent_policy.rs"
+    );
+    assert_eq!(policy["enforcement"]["human_doc"], "docs/DEDUPE-POLICY.md");
+    assert_eq!(
+        policy["enforcement"]["manifest_binding"],
+        "docs/agent-model-manifest.json#dedupe_policy"
+    );
+    for key in ["machine_gate", "pre_commit"] {
+        let rel = policy["enforcement"][key]
+            .as_str()
+            .unwrap_or_else(|| panic!("enforcement.{key} 缺失"));
+        assert!(
+            repo_root().join(rel).is_file(),
+            "enforcement.{key} 指向的 {rel} 必须存在"
+        );
+    }
+
+    let neutrality = &policy["model_neutrality"];
+    assert!(
+        neutrality["applies_to"]
+            .as_str()
+            .is_some_and(|scope| scope.contains("future")),
+        "去重策略必须覆盖将来的模型"
+    );
+    assert!(
+        strings(&neutrality["model_must_not_bring"], "model_must_not_bring")
+            .iter()
+            .any(|item| item == "second-implementation-of-an-existing-policy"),
+        "必须禁止「同一策略写第二处实现」"
+    );
+    assert!(
+        strings(
+            &neutrality["adding_a_model_requires"],
+            "adding_a_model_requires"
+        )
+        .iter()
+        .any(|item| item == "dedupe-policy-acknowledgement")
+    );
+}
+
+/// 基线是「已知重复」的唯一出处：每条都必须能追到一个写清了理由与判定人的分组。
+/// 少了这一条，基线就是免死金牌——谁都能往里塞一条，门就永远绿。
+#[test]
+fn dedupe_baseline_entries_are_traceable() {
+    let policy = json("docs/agent-dedupe-policy.json");
+    let groups = policy["baseline_groups"]
+        .as_object()
+        .expect("baseline_groups 必须是对象");
+    assert!(!groups.is_empty(), "一个分组都没有，基线条目就无处可归");
+    for (name, group) in groups {
+        assert!(nonempty(&group["reason"]), "分组 {name} 必须写明理由");
+        assert!(
+            nonempty(&group["judged_by"]),
+            "分组 {name} 必须写明由谁判定"
+        );
+    }
+
+    let entries = policy["known_duplicates"]
+        .as_array()
+        .expect("known_duplicates 必须是数组");
+    assert!(
+        !entries.is_empty(),
+        "本仓已知重复必须登记进基线：否则门第一次跑就红，拦不住任何新增"
+    );
+    let mut ids = HashSet::new();
+    let mut keys = HashSet::new();
+    for entry in entries {
+        let id = entry["id"].as_str().unwrap_or("<missing id>");
+        for key in ["id", "group", "kind", "fingerprint", "files", "detail"] {
+            assert!(entry.get(key).is_some(), "{id} 缺少 {key}");
+        }
+        let group = entry["group"].as_str().unwrap_or_default();
+        assert!(
+            groups.contains_key(group),
+            "{id} 引用了不存在的分组 {group}"
+        );
+        let fingerprint = entry["fingerprint"].as_str().unwrap_or_default();
+        assert_eq!(fingerprint.len(), 64, "{id} 的指纹必须是 sha256");
+        let files = entry["files"].as_array().unwrap_or_else(|| panic!("{id}"));
+        assert!(!files.is_empty(), "{id} 必须写明涉及哪些文件");
+        assert!(ids.insert(id.to_owned()), "{id} 重复登记");
+        let mut sorted: Vec<String> = files
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect();
+        sorted.sort();
+        let key = format!(
+            "{}|{fingerprint}|{}",
+            entry["kind"].as_str().unwrap_or_default(),
+            sorted.join(",")
+        );
+        assert!(keys.insert(key), "{id} 与另一条登记的是同一处重复");
+    }
+}
+
+#[test]
+fn dedupe_policy_doc_states_the_rule() {
+    let text = read("docs/DEDUPE-POLICY.md");
+    assert!(text.contains("只拦新增"), "文档必须写明门只拦新增");
+    assert!(
+        text.contains("unreviewed"),
+        "文档必须写明未签字的基线不算已批准"
+    );
+    assert!(
+        text.contains("人工判定"),
+        "机器判不了的语义重复必须标明由谁判"
+    );
+    assert!(
+        text.contains("python scripts/dedupe_scan.py --check"),
+        "文档必须给出可执行的检查命令"
+    );
+}
+
+#[test]
+fn dedupe_gate_is_green_on_this_tree() {
+    let output = run_gate(
+        "scripts/dedupe_scan.py",
+        &repo_root(),
+        &["--check", "--json"],
+        &[],
+    );
+    let report = gate_report(&output);
+    assert_eq!(report["ok"], true, "去重门必须绿：{report}");
+    assert!(
+        report["checked"].as_u64().unwrap_or(0) > 0,
+        "门必须真扫到文件：{report}"
+    );
+    assert_eq!(
+        report["new_findings"].as_array().map(Vec::len),
+        Some(0),
+        "本仓不许有未登记的新增重复：{report}"
+    );
+}
+
+fn dedupe_fixture_policy() -> serde_json::Value {
+    serde_json::json!({
+        "schema": "trit.agent-dedupe-policy/v1",
+        "scan": {
+            "extensions": [".rs"],
+            "skip_dirs": [".git", "target"],
+            "skip_globs": [],
+            "min_block_lines": 12,
+            "min_block_chars": 200,
+            "min_seed_chars": 20,
+            "max_seed_files": 20,
+            "normalize": { "strip_comments": true, "collapse_whitespace": true },
+            "fail_closed": true
+        },
+        "constant_patterns": {
+            ".rs": "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?const\\s+([A-Z][A-Z0-9_]*)\\s*:\\s*[^=]+=\\s*(.+?);\\s*$"
+        },
+        "baseline_groups": {},
+        "known_duplicates": []
+    })
+}
+
+/// 夹具：两个文件共享一段 14 行的实现（各自包一层不同的函数名）。
+fn write_dedupe_fixture(root: &std::path::Path) -> std::path::PathBuf {
+    let docs = root.join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    let policy_path = docs.join("agent-dedupe-policy.json");
+    std::fs::write(
+        &policy_path,
+        serde_json::to_string(&dedupe_fixture_policy()).unwrap(),
+    )
+    .unwrap();
+
+    let block: String = (0..14)
+        .map(|index| {
+            format!(
+                "    let value_{index} = compute_something_expensive({index}, \"重复片段夹具\");\n"
+            )
+        })
+        .collect();
+    std::fs::write(
+        root.join("a.rs"),
+        format!("// 甲文件\nfn alpha() {{\n{block}}}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("b.rs"),
+        format!("// 乙文件\nfn beta() {{\n{block}}}\n"),
+    )
+    .unwrap();
+    policy_path
+}
+
+fn run_dedupe_gate(
+    root: &std::path::Path,
+    policy: &std::path::Path,
+    args: &[&str],
+) -> std::process::Output {
+    let mut all = vec!["--policy", policy.to_str().unwrap()];
+    all.extend_from_slice(args);
+    run_gate("scripts/dedupe_scan.py", root, &all, &[])
+}
+
+/// 反证：新增的重复块必须判红；把同一处重复按指纹登记进基线后转绿
+/// （证明红不是「基线缺失」的假红，绿也不是「门没在判」）。
+#[test]
+fn dedupe_gate_flags_a_new_duplicate_block_until_it_is_baselined() {
+    let root = trit_test_support::TempDir::new("dedupe-gate").unwrap();
+    let policy_path = write_dedupe_fixture(root.path());
+
+    let red = run_dedupe_gate(root.path(), &policy_path, &["--check", "--json"]);
+    assert!(!red.status.success(), "新增重复必须判红");
+    let report = gate_report(&red);
+    assert_eq!(
+        report["new_findings"].as_array().map(Vec::len),
+        Some(1),
+        "夹具里只有一处重复：{report}"
+    );
+    assert!(
+        problems_of(&report)
+            .iter()
+            .any(|item| item.contains("新增重复")),
+        "红的原因必须点名新增重复：{report}"
+    );
+
+    let emitted = run_dedupe_gate(root.path(), &policy_path, &["--emit-baseline"]);
+    assert!(
+        emitted.status.success(),
+        "候选基线必须能打出来：{}",
+        String::from_utf8_lossy(&emitted.stdout)
+    );
+    let candidates: serde_json::Value =
+        serde_json::from_slice(&emitted.stdout).expect("候选基线必须是 JSON");
+    let entries: Vec<serde_json::Value> = candidates
+        .as_array()
+        .expect("候选基线必须是数组")
+        .iter()
+        .map(|item| {
+            let mut entry = item.clone();
+            entry["group"] = serde_json::json!("fixture-group");
+            entry
+        })
+        .collect();
+    assert_eq!(entries.len(), 1, "候选基线条数不对：{candidates}");
+
+    let mut policy = dedupe_fixture_policy();
+    policy["known_duplicates"] = serde_json::Value::Array(entries);
+    policy["baseline_groups"] = serde_json::json!({
+        "fixture-group": {
+            "reason": "夹具：确认是同一段实现的两份拷贝",
+            "judged_by": "去重门夹具"
+        }
+    });
+    std::fs::write(&policy_path, serde_json::to_string(&policy).unwrap()).unwrap();
+
+    let green = run_dedupe_gate(root.path(), &policy_path, &["--check", "--json"]);
+    let report = gate_report(&green);
+    assert_eq!(report["ok"], true, "登记基线后应转绿：{report}");
+    assert_eq!(report["known_matched"].as_u64(), Some(1), "{report}");
+    assert!(
+        report["warnings"]
+            .as_array()
+            .is_some_and(|items| items.is_empty()),
+        "已签字的基线不该再警告：{report}"
+    );
+}
+
+/// 没签字的债不算已批准：基线可以过，但必须一直警告，直到有人签。
+#[test]
+fn dedupe_gate_warns_while_a_baseline_group_is_unreviewed() {
+    let root = trit_test_support::TempDir::new("dedupe-unreviewed").unwrap();
+    let policy_path = write_dedupe_fixture(root.path());
+    let emitted = run_dedupe_gate(root.path(), &policy_path, &["--emit-baseline"]);
+    let candidates: serde_json::Value =
+        serde_json::from_slice(&emitted.stdout).expect("候选基线必须是 JSON");
+
+    let mut policy = dedupe_fixture_policy();
+    policy["known_duplicates"] = candidates
+        .as_array()
+        .expect("候选基线必须是数组")
+        .iter()
+        .map(|item| {
+            let mut entry = item.clone();
+            entry["group"] = serde_json::json!("fixture-group");
+            entry
+        })
+        .collect::<Vec<_>>()
+        .into();
+    policy["baseline_groups"] = serde_json::json!({
+        "fixture-group": { "reason": "夹具：还没人看过", "judged_by": "unreviewed" }
+    });
+    std::fs::write(&policy_path, serde_json::to_string(&policy).unwrap()).unwrap();
+
+    let output = run_dedupe_gate(root.path(), &policy_path, &["--check", "--json"]);
+    let report = gate_report(&output);
+    assert_eq!(report["ok"], true, "未审核的基线只警告不判红：{report}");
+    assert!(
+        report["warnings"]
+            .as_array()
+            .unwrap_or_else(|| panic!("warnings 必须是数组：{report}"))
+            .iter()
+            .any(|item| item.as_str().unwrap_or("").contains("unreviewed")),
+        "必须警告基线没人审核：{report}"
+    );
+}
+
+/// 读不到策略一律判红：查不到不等于没问题。
+#[test]
+fn dedupe_gate_is_red_when_the_policy_is_unreadable() {
+    let root = trit_test_support::TempDir::new("dedupe-no-policy").unwrap();
+    let output = run_gate(
+        "scripts/dedupe_scan.py",
+        root.path(),
+        &["--check", "--json"],
+        &[],
+    );
+    assert!(!output.status.success(), "读不到策略必须判红");
+    let report = gate_report(&output);
+    assert!(
+        problems_of(&report)
+            .iter()
+            .any(|item| item.contains("读不到策略")),
+        "红的原因必须点名读不到策略：{report}"
+    );
+}
+
+// --------------------------------------------------------------------------- 存在性声明
+
+#[test]
+fn claim_policy_is_well_formed() {
+    let policy = json("docs/agent-claim-policy.json");
+    assert_eq!(policy["schema"], "trit.agent-claim-policy/v1");
+    assert_eq!(
+        policy["principle"], "absence-claims-require-cross-repo-search-receipts",
+        "策略必须写明：声明不存在要有跨仓检索回执"
+    );
+    for key in ["inventory", "ledger"] {
+        let rel = format!(
+            "docs/{}",
+            policy[key].as_str().unwrap_or_else(|| panic!("{key} 缺失"))
+        );
+        assert!(repo_root().join(&rel).is_file(), "{rel} 必须存在");
+    }
+
+    let search = &policy["search"];
+    assert_eq!(search["fail_closed"], true);
+    assert!(nonempty(&search["fail_closed_reason"]), "判红必须写明理由");
+    let kinds = search["kinds"]
+        .as_object()
+        .expect("search.kinds 必须是对象");
+    for kind in ["symbol", "path", "text"] {
+        assert!(kinds.contains_key(kind), "检索口径必须包含 {kind}");
+    }
+
+    let required = strings(
+        &policy["rules"]["ledger_entry_requires"],
+        "rules.ledger_entry_requires",
+    );
+    for key in [
+        "claim",
+        "subject",
+        "kind",
+        "asserted_by",
+        "asserted_at",
+        "receipt",
+    ] {
+        assert!(
+            required.iter().any(|item| item == key),
+            "台账条目必须要求 {key}"
+        );
+    }
+    assert_eq!(
+        policy["rules"]["recheck_on_gate"], true,
+        "门必须复核台账，而不是相信台账里的结论"
+    );
+
+    assert_eq!(
+        policy["enforcement"]["contract_test"],
+        "crates/trit-host/tests/agent_policy.rs"
+    );
+    assert_eq!(policy["enforcement"]["human_doc"], "docs/CLAIM-POLICY.md");
+    assert_eq!(
+        policy["enforcement"]["manifest_binding"],
+        "docs/agent-model-manifest.json#claim_policy"
+    );
+    for key in ["machine_gate", "pre_commit"] {
+        let rel = policy["enforcement"][key]
+            .as_str()
+            .unwrap_or_else(|| panic!("enforcement.{key} 缺失"));
+        assert!(
+            repo_root().join(rel).is_file(),
+            "enforcement.{key} 指向的 {rel} 必须存在"
+        );
+    }
+
+    let neutrality = &policy["model_neutrality"];
+    assert!(
+        neutrality["applies_to"]
+            .as_str()
+            .is_some_and(|scope| scope.contains("future")),
+        "声明策略必须覆盖将来的模型"
+    );
+    let forbidden = strings(
+        &neutrality["model_must_not_bring"],
+        "claim_policy.model_must_not_bring",
+    );
+    for rule in [
+        "absence-claim-without-search",
+        "single-repo-blindness",
+        "context-only-memory-as-evidence",
+    ] {
+        assert!(forbidden.iter().any(|item| item == rule), "必须禁止 {rule}");
+    }
+    assert!(
+        strings(
+            &neutrality["adding_a_model_requires"],
+            "claim_policy.adding_a_model_requires"
+        )
+        .iter()
+        .any(|item| item == "claim-policy-acknowledgement")
+    );
+}
+
+/// 检索范围与台账本身的形状：少登记一个仓库，等于允许智能体对它视而不见。
+#[test]
+fn claim_inventory_and_ledger_are_well_formed() {
+    let inventory = json("docs/agent-inventory.json");
+    assert_eq!(inventory["schema"], "trit.agent-inventory/v1");
+    let repos = inventory["repos"]
+        .as_array()
+        .expect("repos 必须是数组")
+        .clone();
+    assert!(repos.len() >= 2, "只登记一个仓库，跨仓检索就是空话");
+    let mut ids = HashSet::new();
+    for repo in &repos {
+        for key in ["id", "root", "role"] {
+            assert!(repo.get(key).is_some(), "仓库条目缺少 {key}");
+        }
+        let id = repo["id"].as_str().unwrap_or_default();
+        assert!(ids.insert(id.to_owned()), "仓库 id 重复：{id}");
+    }
+    assert!(
+        repos
+            .iter()
+            .any(|repo| repo["role"].as_str().unwrap_or("").contains("主库")),
+        "主库必须在检索范围内：这次「没写」就是漏了它才说错的"
+    );
+
+    let ledger = json("docs/agent-claims.json");
+    assert_eq!(ledger["schema"], "trit.agent-claims/v1");
+    assert!(ledger["claims"].is_array(), "claims 必须是数组");
+}
+
+#[test]
+fn claim_policy_doc_states_the_rule() {
+    let text = read("docs/CLAIM-POLICY.md");
+    assert!(
+        text.contains("查不到不等于没有"),
+        "文档必须写明查不到不等于不存在"
+    );
+    assert!(text.contains("拒绝登记"), "文档必须写明检索到就不许登记");
+    assert!(
+        text.contains("机器判不了"),
+        "聊天里的口头声明机器判不了，必须写明"
+    );
+    assert!(
+        text.contains("python scripts/claim_scan.py --check"),
+        "文档必须给出可执行的检查命令"
+    );
+}
+
+#[test]
+fn manifest_binds_dedupe_and_claim_policies() {
+    let manifest = json("docs/agent-model-manifest.json");
+
+    let dedupe = &manifest["dedupe_policy"];
+    assert_eq!(dedupe["contract"], "docs/agent-dedupe-policy.json");
+    assert_eq!(dedupe["schema"], "trit.agent-dedupe-policy/v1");
+    assert_eq!(dedupe["machine_gate"], "scripts/dedupe_scan.py");
+    assert_eq!(dedupe["human_doc"], "docs/DEDUPE-POLICY.md");
+    assert_eq!(
+        dedupe["conformance_test"],
+        "crates/trit-host/tests/agent_policy.rs"
+    );
+
+    let claim = &manifest["claim_policy"];
+    assert_eq!(claim["contract"], "docs/agent-claim-policy.json");
+    assert_eq!(claim["schema"], "trit.agent-claim-policy/v1");
+    assert_eq!(
+        claim["principle"],
+        "absence-claims-require-cross-repo-search-receipts"
+    );
+    assert_eq!(claim["machine_gate"], "scripts/claim_scan.py");
+    assert_eq!(claim["human_doc"], "docs/CLAIM-POLICY.md");
+    assert_eq!(
+        claim["conformance_test"],
+        "crates/trit-host/tests/agent_policy.rs"
+    );
+
+    for rel in [
+        "docs/agent-dedupe-policy.json",
+        "docs/DEDUPE-POLICY.md",
+        "scripts/dedupe_scan.py",
+        "docs/agent-claim-policy.json",
+        "docs/agent-inventory.json",
+        "docs/agent-claims.json",
+        "docs/CLAIM-POLICY.md",
+        "scripts/claim_scan.py",
+    ] {
+        assert!(repo_root().join(rel).is_file(), "{rel} 必须存在");
+    }
+}
+
+/// 门必须真的接上并能跑：报告结构齐全。不在这里断言绿——注册仓库是否都在本机、
+/// 是否都还能检索，由门自己判；写成断言会在别人的机器上假红。
+#[test]
+fn claim_gate_reports_json_on_this_tree() {
+    let output = run_gate(
+        "scripts/claim_scan.py",
+        &repo_root(),
+        &["--check", "--json"],
+        &[],
+    );
+    let report = gate_report(&output);
+    for key in ["ok", "repos", "claims", "rechecked", "problems", "warnings"] {
+        assert!(report.get(key).is_some(), "报告缺少 {key}：{report}");
+    }
+}
+
+fn claim_fixture_policy() -> serde_json::Value {
+    serde_json::json!({
+        "schema": "trit.agent-claim-policy/v1",
+        "inventory": "agent-inventory.json",
+        "ledger": "agent-claims.json",
+        "search": {
+            "skip_dirs": ["target"],
+            "max_matches_per_repo": 20,
+            "fail_closed": true
+        },
+        "text_claims": {
+            "absence_markers": ["没有"],
+            "sources": ["*.md"],
+            "max_subjects": 10
+        }
+    })
+}
+
+/// 夹具：一个真 git 仓库，里面有一个 `compaction_gate` 实现。
+/// `repos` 里的 `(id, root)` 就是策略登记的检索范围。
+fn write_claim_fixture(root: &std::path::Path, repos: &[(&str, &str)]) -> std::path::PathBuf {
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub fn compaction_gate() {}\n").unwrap();
+    git(root, &["init", "--quiet"]);
+    // 夹具必须自备钩子目录：全局 core.hooksPath 里的身份守卫会拒掉占位作者。
+    git(root, &["config", "core.hooksPath", ".no-hooks-fixture"]);
+    git(root, &["add", "-A"]);
+    fixture_commit(root, "声明门夹具");
+
+    let policy_path = root.join("agent-claim-policy.json");
+    std::fs::write(
+        &policy_path,
+        serde_json::to_string(&claim_fixture_policy()).unwrap(),
+    )
+    .unwrap();
+    let inventory = serde_json::json!({
+        "schema": "trit.agent-inventory/v1",
+        "repos": repos
+            .iter()
+            .map(|(id, repo_root)| serde_json::json!({
+                "id": id,
+                "root": repo_root,
+                "role": "夹具"
+            }))
+            .collect::<Vec<_>>()
+    });
+    std::fs::write(
+        root.join("agent-inventory.json"),
+        serde_json::to_string(&inventory).unwrap(),
+    )
+    .unwrap();
+    policy_path
+}
+
+fn run_claim_gate(
+    root: &std::path::Path,
+    policy: &std::path::Path,
+    args: &[&str],
+) -> std::process::Output {
+    let mut all = vec!["--policy", policy.to_str().unwrap()];
+    all.extend_from_slice(args);
+    run_gate("scripts/claim_scan.py", root, &all, &[])
+}
+
+/// 反证：实现明明在仓库里，却声明「不存在」——登记时被拒，登记后被复核判红。
+#[test]
+fn claim_gate_flags_a_claim_the_code_contradicts() {
+    let root = trit_test_support::TempDir::new("claim-contradiction").unwrap();
+    let repo_root_text = root.path().display().to_string();
+    let policy_path = write_claim_fixture(root.path(), &[("fixture", &repo_root_text)]);
+    let ledger_path = root.path().join("agent-claims.json");
+
+    let refused = run_claim_gate(
+        root.path(),
+        &policy_path,
+        &[
+            "--json",
+            "--assert-absent",
+            "compaction_gate",
+            "--kind",
+            "symbol",
+            "--claim",
+            "本仓没有上下文自动压缩",
+            "--by",
+            "声明门夹具",
+        ],
+    );
+    assert!(!refused.status.success(), "检索到实现时必须拒绝登记");
+    let report = gate_report(&refused);
+    assert!(
+        problems_of(&report)
+            .iter()
+            .any(|item| item.contains("拒绝登记")),
+        "拒绝的原因必须点名：{report}"
+    );
+    assert!(!ledger_path.exists(), "被拒的声明不许写进台账");
+
+    // 绕过登记直接写台账：门不信任台账，复核时照样判红。
+    std::fs::write(
+        &ledger_path,
+        serde_json::to_string(&serde_json::json!({
+            "schema": "trit.agent-claims/v1",
+            "claims": [{
+                "id": "fixture0000000001",
+                "claim": "本仓没有上下文自动压缩",
+                "subject": "compaction_gate",
+                "kind": "symbol",
+                "asserted_by": "声明门夹具",
+                "asserted_at": "2026-01-01T00:00:00+00:00",
+                "receipt": { "schema": "trit.claim-receipt/1", "verdict": "absent" }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let red = run_claim_gate(root.path(), &policy_path, &["--check", "--json"]);
+    assert!(!red.status.success(), "与代码矛盾的声明必须判红");
+    let report = gate_report(&red);
+    assert!(
+        problems_of(&report)
+            .iter()
+            .any(|item| item.contains("认知错误")),
+        "红的原因必须点名认知错误：{report}"
+    );
+}
+
+/// 真没有的主体可以登记，登记后复核必须仍然绿（证明门不是「一律判红」）。
+#[test]
+fn claim_gate_registers_a_truly_absent_subject_and_rechecks_it() {
+    let root = trit_test_support::TempDir::new("claim-absent").unwrap();
+    let repo_root_text = root.path().display().to_string();
+    let policy_path = write_claim_fixture(root.path(), &[("fixture", &repo_root_text)]);
+
+    let registered = run_claim_gate(
+        root.path(),
+        &policy_path,
+        &[
+            "--json",
+            "--assert-absent",
+            "zzz_absent_fixture_symbol",
+            "--kind",
+            "symbol",
+            "--claim",
+            "本仓没有 zzz_absent_fixture_symbol",
+            "--by",
+            "声明门夹具",
+        ],
+    );
+    assert!(
+        registered.status.success(),
+        "真没有的主体必须能登记：{}",
+        String::from_utf8_lossy(&registered.stdout)
+    );
+    let report = gate_report(&registered);
+    assert_eq!(report["ok"], true, "登记必须成功：{report}");
+    assert_eq!(
+        report["claim"]["subject"].as_str(),
+        Some("zzz_absent_fixture_symbol"),
+        "{report}"
+    );
+
+    let green = run_claim_gate(root.path(), &policy_path, &["--check", "--json"]);
+    let report = gate_report(&green);
+    assert_eq!(report["ok"], true, "登记后复核应转绿：{report}");
+    assert_eq!(report["claims"].as_u64(), Some(1), "{report}");
+    assert_eq!(report["rechecked"].as_u64(), Some(1), "{report}");
+}
+
+/// 任何一个注册仓库不可检索都判红：查不到不等于没有。
+#[test]
+fn claim_gate_is_red_when_a_registered_repo_cannot_be_searched() {
+    let root = trit_test_support::TempDir::new("claim-unsearchable").unwrap();
+    let repo_root_text = root.path().display().to_string();
+    let missing = root.path().join("不存在的仓库");
+    let policy_path = write_claim_fixture(
+        root.path(),
+        &[
+            ("fixture", &repo_root_text),
+            ("missing", &missing.display().to_string()),
+        ],
+    );
+
+    let output = run_claim_gate(root.path(), &policy_path, &["--check", "--json"]);
+    assert!(!output.status.success(), "注册仓库不可检索必须判红");
+    let report = gate_report(&output);
+    assert!(
+        problems_of(&report)
+            .iter()
+            .any(|item| item.contains("路径不存在")),
+        "红的原因必须点名不可检索：{report}"
+    );
 }

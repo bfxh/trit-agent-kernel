@@ -6,6 +6,8 @@
 //! 规则：
 //! - 读取只接受 `schema ==` 当前版本；更大的版本 fail-closed，不猜布局。
 //! - 同版本内后加字段一律 `#[serde(default)]`，旧文件缺失即取默认值。
+//! - mutation 账本在 schema 2 破了上一条：每条记录必须带 `digest`，v1 记录无法校验，
+//!   读取直接 fail-closed（`journal.rs`）。这不是同版本加字段，是布局变更。
 //! - 写入只整行追加，不重写既有行；因此升级不会改动老字节。
 //! - 崩溃尾行：mutation/rewind 账本容忍最后一行的半截 JSON；会话日志不容忍，
 //!   它是权威记录，半行必须显式报错。
@@ -29,7 +31,7 @@ pub struct JsonlLayout {
 pub const WRITE_JOURNAL_LAYOUT: JsonlLayout = JsonlLayout {
     file: crate::journal::JOURNAL_PATH,
     schema: crate::journal::JOURNAL_SCHEMA,
-    required: &["schema", "seq", "op_id", "phase", "tool", "at"],
+    required: &["schema", "seq", "op_id", "phase", "tool", "at", "digest"],
     optional: &[
         "call_id",
         "paths",

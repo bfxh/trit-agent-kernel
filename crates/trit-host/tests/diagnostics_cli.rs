@@ -10,6 +10,14 @@ use trit_host::SessionEvent;
 use trit_host::SessionIndex;
 use trit_host::session::SessionLog;
 
+/// 构造带完整性摘要的账本内容：schema 2 起每条记录必须带 `digest`。
+fn journal_text(lines: &[&str]) -> String {
+    lines
+        .iter()
+        .map(|line| format!("{}\n", trit_host::seal_line(line).unwrap()))
+        .collect()
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -92,7 +100,7 @@ fn fresh_workspace_reports_without_creating_any_directory() {
     assert_eq!(report["search"]["serial_parallel_equal"], true);
     assert!(report["search"]["verdicts_checked"].as_u64().unwrap() > 0);
     assert_eq!(report["kernel"]["session"], 1);
-    assert_eq!(report["kernel"]["write_journal"], 1);
+    assert_eq!(report["kernel"]["write_journal"], 2);
     assert_eq!(report["kernel"]["rewind"], 1);
     assert_eq!(report["kernel"]["session_index"], 1);
     assert!(report["warnings"].as_array().unwrap().is_empty());
@@ -110,7 +118,9 @@ fn journal_in_doubt_surfaces_as_a_warning() {
     fs::create_dir_all(journal.parent().unwrap()).unwrap();
     fs::write(
         &journal,
-        "{\"schema\":1,\"seq\":1,\"op_id\":1,\"phase\":\"begin\",\"tool\":\"write_file\",\"at\":1}\n",
+        journal_text(&[
+            "{\"schema\":2,\"seq\":1,\"op_id\":1,\"phase\":\"begin\",\"tool\":\"write_file\",\"at\":1}",
+        ]),
     )
     .unwrap();
 

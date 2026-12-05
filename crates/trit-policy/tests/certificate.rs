@@ -84,11 +84,27 @@ fn unknown_fact_name_fails_at_load_time() {
             "id": "bad",
             "trigger": "pre_tool",
             "when": {"op": "fact", "fact": "no_such_fact"},
-            "on_true": {"kind": "allow"}
+            "on_true": {"kind": "allow"},
+            "on_false": {"kind": "allow"}
         }]
     }"#;
     let error = Policy::from_json_str(json).unwrap_err();
     assert!(error.to_string().contains("no_such_fact"), "{error}");
+}
+
+#[test]
+fn omitted_on_false_fails_at_load_time() {
+    let json = r#"{
+        "schema": "trit.policy/1",
+        "rules": [{
+            "id": "silent-allow",
+            "trigger": "pre_tool",
+            "when": {"op": "fact", "fact": "tool_name"},
+            "on_true": {"kind": "deny", "reason": "no"}
+        }]
+    }"#;
+    let error = Policy::from_json_str(json).unwrap_err();
+    assert!(error.to_string().contains("on_false"), "{error}");
 }
 
 #[test]
@@ -99,7 +115,8 @@ fn omitted_on_unknown_defaults_to_defer_not_allow() {
             "id": "claim",
             "trigger": "pre_tool",
             "when": {"op": "fact", "fact": "all_claims_valid"},
-            "on_true": {"kind": "allow"}
+            "on_true": {"kind": "allow"},
+            "on_false": {"kind": "allow"}
         }]
     }"#;
     let policy = Policy::from_json_str(json).unwrap();

@@ -9,6 +9,7 @@ fn config() -> ServeConfig {
         bind: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
         auth_token: None,
         allowed_origins: Vec::new(),
+        allow_unauthenticated: true,
     }
 }
 
@@ -32,6 +33,25 @@ fn serve_config_rejects_non_loopback_and_blank_token() {
     let mut blank = config;
     blank.auth_token = Some("  ".into());
     assert_eq!(blank.validate().unwrap_err().status, 403);
+}
+
+#[test]
+fn serve_config_requires_a_token_unless_unauthenticated_is_explicit() {
+    let mut guarded = config();
+    guarded.allow_unauthenticated = false;
+    let error = guarded.validate().unwrap_err();
+    assert_eq!(error.status, 403);
+    assert!(error.message.contains("token"), "{error:?}");
+    // 请求层同样拒绝：没有 token 又没有显式放弃鉴权时，一个请求都进不来。
+    assert_eq!(
+        authorize(&guarded, &headers("127.0.0.1:8080"))
+            .unwrap_err()
+            .status,
+        403
+    );
+
+    guarded.auth_token = Some("secret".into());
+    assert!(guarded.validate().is_ok());
 }
 
 #[test]

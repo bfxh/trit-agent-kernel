@@ -1521,7 +1521,7 @@ fn handle_agent_artifact(
                 }
                 Err(_) => return respond(stream, 500, "Internal Server Error", b""),
             };
-            if metadata.file_type().is_symlink() {
+            if crate::tools::is_reparse_point(&metadata) {
                 return respond(stream, 403, "Forbidden", "stderr 是符号链接".as_bytes());
             }
             if !metadata.is_file() {
@@ -1607,7 +1607,7 @@ fn collect_workspace_dir(
         let entry = entry?;
         let path = entry.path();
         let metadata = std::fs::symlink_metadata(&path)?;
-        if metadata.file_type().is_symlink() {
+        if crate::tools::is_reparse_point(&metadata) {
             continue;
         }
         if metadata.is_dir() {

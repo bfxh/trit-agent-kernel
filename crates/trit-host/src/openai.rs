@@ -873,6 +873,26 @@ fn truncate_text(text: &str, max: usize) -> String {
     truncated
 }
 
+/// 工具回执进模型前统一套数据信封。
+///
+/// 回执正文来自文件、网络与外部服务，主提示词第 4 类说它们是数据；信封把这句话变成
+/// 模型看得见的结构。宿主的判定逻辑（journal、校验信号、完成裁决）仍读原始 `ToolOutcome`，
+/// 只有发给模型的那一份被包起来。
+fn receipt_views(receipts: &[crate::ToolOutcome]) -> Vec<Value> {
+    receipts
+        .iter()
+        .map(|receipt| {
+            let mut view = serde_json::to_value(receipt).unwrap_or(Value::Null);
+            let enveloped =
+                crate::prompts::data_envelope(&format!("tool {}", receipt.tool), &receipt.output);
+            if let Some(slot) = view.get_mut("output") {
+                *slot = Value::String(enveloped);
+            }
+            view
+        })
+        .collect()
+}
+
 pub(crate) fn build_request_body(config: &OpenAiConfig, request: &ProviderRequest) -> Value {
     let mut system = format!(
         "{}\n\n{}",
@@ -902,8 +922,11 @@ pub(crate) fn build_request_body(config: &OpenAiConfig, request: &ProviderReques
     let mut user = json!({
         "step": request.step,
         "usage": request.usage,
-        "receipts": request.receipts,
-        "context_digest": request.context_digest,
+        "receipts": receipt_views(&request.receipts),
+        "context_digest": request
+            .context_digest
+            .as_ref()
+            .map(|digest| crate::prompts::data_envelope("已压缩的早期工具回执", digest)),
         "context_tail": context_tail,
         "context_fingerprint": context_fingerprint,
         "instruction": "Continue the task（继续当前任务）. Call tools as needed. When finished, call complete_subtask."

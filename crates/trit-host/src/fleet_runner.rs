@@ -248,6 +248,7 @@ where
             turn.objective.push_str(&plan.prompt_suffix());
             ToolPolicy {
                 allowed_tools: plan.tools,
+                skills_unrestricted: plan.unrestricted,
                 read_only: plan.read_only,
                 ..ToolPolicy::default()
             }

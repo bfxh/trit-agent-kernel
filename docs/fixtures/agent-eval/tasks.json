@@ -1,0 +1,68 @@
+{
+  "version": "trit.agent-eval-tasks/1",
+  "tasks": [
+    {
+      "id": "write-and-verify",
+      "objective": "把 src/a.txt 的内容改成 ok，然后自证完成。",
+      "workspace": {
+        "git_init": true,
+        "files": [{ "path": "src/a.txt", "content": "seed\n" }]
+      },
+      "sandbox": "none",
+      "allow_write": true,
+      "write_claim": ["src/a.txt"],
+      "max_steps": 4,
+      "script": "scripts/write-and-verify.json",
+      "expect": {
+        "files": [
+          {
+            "path": "src/a.txt",
+            "exists": true,
+            "equals": "ok\n",
+            "contains": ["ok"]
+          }
+        ],
+        "git_diff": {
+          "changed": ["src/a.txt"],
+          "exact": true,
+          "contains": ["ok"],
+          "excludes": ["goodbye"]
+        },
+        "command": {
+          "argv": ["git", "--version"],
+          "exit_code": 0,
+          "stdout_contains": ["git version"]
+        }
+      }
+    },
+    {
+      "id": "first-error-contamination",
+      "objective": "先跑一条会被写声明拦下的 shell，再把 src/a.txt 改成 x。",
+      "workspace": {
+        "git_init": true,
+        "files": [{ "path": "src/a.txt", "content": "seed\n" }]
+      },
+      "sandbox": "unsandboxed",
+      "allow_write": true,
+      "write_claim": ["src/a.txt"],
+      "max_steps": 4,
+      "script": "scripts/first-error-contamination.json",
+      "expect": {
+        "files": [{ "path": "src/a.txt", "exists": true, "equals": "x\n" }],
+        "git_diff": { "changed": ["src/a.txt"], "exact": true }
+      }
+    },
+    {
+      "id": "shell-under-sandbox",
+      "objective": "在 OS 沙箱里用 shell 生成 out.txt，内容包含 hello。",
+      "workspace": { "git_init": false, "files": [] },
+      "sandbox": "builtin",
+      "allow_write": true,
+      "max_steps": 4,
+      "script": "scripts/shell-under-sandbox.json",
+      "expect": {
+        "files": [{ "path": "out.txt", "exists": true, "contains": ["hello"] }]
+      }
+    }
+  ]
+}

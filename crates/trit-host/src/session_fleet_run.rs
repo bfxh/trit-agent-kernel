@@ -470,7 +470,7 @@ fn safe_task_path(dir: &Path, id: &str) -> PathBuf {
 
 fn reject_symlink(path: &Path) -> Result<(), String> {
     if let Ok(metadata) = std::fs::symlink_metadata(path)
-        && metadata.file_type().is_symlink()
+        && crate::tools::is_reparse_point(&metadata)
     {
         return Err(format!("refusing symlink target {}", path.display()));
     }
@@ -653,6 +653,7 @@ fn execute_once(
             turn.objective.push_str(&plan.prompt_suffix());
             ToolPolicy {
                 allowed_tools: plan.tools,
+                skills_unrestricted: plan.unrestricted,
                 read_only: plan.read_only,
                 ..ToolPolicy::default()
             }

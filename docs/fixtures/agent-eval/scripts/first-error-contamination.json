@@ -1,0 +1,38 @@
+[
+  {
+    "tool_calls": [
+      {
+        "call_id": "b1",
+        "tool": "bash",
+        "read_only": false,
+        "paths": ["src/a.txt"],
+        "command": "exit 1"
+      }
+    ]
+  },
+  {
+    "tool_calls": [
+      {
+        "call_id": "w1",
+        "tool": "write_file",
+        "read_only": false,
+        "paths": ["src/a.txt"],
+        "content": "x\n"
+      }
+    ]
+  },
+  {
+    "completion": {
+      "criteria": [
+        {
+          "id": "c1",
+          "kind": {
+            "kind": "diff",
+            "paths": ["src/a.txt"],
+            "evidence": [{ "path": "src/a.txt", "locator": "L1" }]
+          }
+        }
+      ]
+    }
+  }
+]

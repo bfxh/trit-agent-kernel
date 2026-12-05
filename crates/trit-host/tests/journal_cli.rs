@@ -21,6 +21,14 @@ fn root(tag: &str) -> PathBuf {
     path
 }
 
+/// 构造带完整性摘要的账本内容：schema 2 起每条记录必须带 `digest`。
+fn journal_text(lines: &[&str]) -> String {
+    lines
+        .iter()
+        .map(|line| format!("{}\n", trit_host::seal_line(line).unwrap()))
+        .collect()
+}
+
 fn write(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
     if let Some(parent) = path.parent() {
@@ -126,7 +134,9 @@ fn journal_status_exits_one_on_unclosed_begin() {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(
         &path,
-        "{\"schema\":1,\"seq\":1,\"op_id\":1,\"phase\":\"begin\",\"tool\":\"write_file\",\"call_id\":\"crash\",\"paths\":[\"src/b.rs\"],\"at\":1}\n",
+        journal_text(&[
+            "{\"schema\":2,\"seq\":1,\"op_id\":1,\"phase\":\"begin\",\"tool\":\"write_file\",\"call_id\":\"crash\",\"paths\":[\"src/b.rs\"],\"at\":1}",
+        ]),
     )
     .unwrap();
 
@@ -145,7 +155,9 @@ fn run_warns_when_journal_has_in_doubt() {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(
         &path,
-        "{\"schema\":1,\"seq\":1,\"op_id\":1,\"phase\":\"begin\",\"tool\":\"write_file\",\"call_id\":\"crash\",\"paths\":[\"src/b.rs\"],\"at\":1}\n",
+        journal_text(&[
+            "{\"schema\":2,\"seq\":1,\"op_id\":1,\"phase\":\"begin\",\"tool\":\"write_file\",\"call_id\":\"crash\",\"paths\":[\"src/b.rs\"],\"at\":1}",
+        ]),
     )
     .unwrap();
 
@@ -165,7 +177,9 @@ fn run_does_not_complete_when_declared_path_is_in_doubt() {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(
         &path,
-        "{\"schema\":1,\"seq\":1,\"op_id\":1,\"phase\":\"begin\",\"tool\":\"write_file\",\"call_id\":\"crash\",\"paths\":[\"src/a.rs\"],\"at\":1}\n",
+        journal_text(&[
+            "{\"schema\":2,\"seq\":1,\"op_id\":1,\"phase\":\"begin\",\"tool\":\"write_file\",\"call_id\":\"crash\",\"paths\":[\"src/a.rs\"],\"at\":1}",
+        ]),
     )
     .unwrap();
 
@@ -315,10 +329,12 @@ fn journal_status_prune_reclaims_closed_and_orphan_backups() {
     fs::create_dir_all(journal.parent().unwrap()).unwrap();
     fs::write(
         &journal,
-        "{\"schema\":1,\"seq\":1,\"op_id\":1,\"phase\":\"begin\",\"tool\":\"write_file\",\"at\":1}\n\
-         {\"schema\":1,\"seq\":2,\"op_id\":1,\"phase\":\"finish\",\"tool\":\"write_file\",\"passed\":true,\"at\":2}\n\
-         {\"schema\":1,\"seq\":3,\"op_id\":2,\"phase\":\"begin\",\"tool\":\"write_file\",\"at\":3}\n\
-         {\"schema\":1,\"seq\":4,\"op_id\":2,\"phase\":\"finish\",\"tool\":\"write_file\",\"passed\":false,\"at\":4}\n",
+        journal_text(&[
+            "{\"schema\":2,\"seq\":1,\"op_id\":1,\"phase\":\"begin\",\"tool\":\"write_file\",\"at\":1}",
+            "{\"schema\":2,\"seq\":2,\"op_id\":1,\"phase\":\"finish\",\"tool\":\"write_file\",\"passed\":true,\"at\":2}",
+            "{\"schema\":2,\"seq\":3,\"op_id\":2,\"phase\":\"begin\",\"tool\":\"write_file\",\"at\":3}",
+            "{\"schema\":2,\"seq\":4,\"op_id\":2,\"phase\":\"finish\",\"tool\":\"write_file\",\"passed\":false,\"at\":4}",
+        ]),
     )
     .unwrap();
     let backups = root.join(".agent/journal-backups");

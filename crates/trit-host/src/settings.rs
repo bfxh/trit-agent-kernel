@@ -166,17 +166,25 @@ pub fn path_for(root: &Path) -> PathBuf {
 
 /// 读取设置；缺文件返回默认值，损坏/版本不符 fail closed。
 pub fn load(root: &Path) -> Result<Settings, AgentError> {
-    let path = path_for(root);
+    load_path(&path_for(root))
+}
+
+/// 按显式路径读取设置。
+///
+/// 运行时路径只认这个入口：工作区可写，隐式发现的 `.agent/settings.json` 能改预算、
+/// 汇率与并发，等于让被审计方自己放宽门。
+pub fn load_path(path: &Path) -> Result<Settings, AgentError> {
+    let path = path.to_path_buf();
     if !path.is_file() {
         return Ok(Settings::default());
     }
     // 设置文件在 workspace 内，可能被写入方换成符号链接；读前一律拒绝。
     if std::fs::symlink_metadata(&path)
-        .map(|metadata| metadata.file_type().is_symlink())
+        .map(|metadata| crate::tools::is_reparse_point(&metadata))
         .unwrap_or(false)
     {
         return Err(AgentError::SessionState(format!(
-            "settings {} is a symlink",
+            "settings {} is a symlink or junction",
             path.display()
         )));
     }
@@ -207,11 +215,11 @@ pub fn save(root: &Path, settings: &Settings) -> Result<(), AgentError> {
     let path = path_for(root);
     // 目标被换成符号链接时，write 会覆盖链接目标（任意文件）。
     if std::fs::symlink_metadata(&path)
-        .map(|metadata| metadata.file_type().is_symlink())
+        .map(|metadata| crate::tools::is_reparse_point(&metadata))
         .unwrap_or(false)
     {
         return Err(AgentError::Io(format!(
-            "settings {} is a symlink",
+            "settings {} is a symlink or junction",
             path.display()
         )));
     }

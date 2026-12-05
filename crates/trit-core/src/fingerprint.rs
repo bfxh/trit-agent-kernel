@@ -66,6 +66,9 @@ fn compress(h: &mut [u32; 8], chunk: &[u8]) {
     h[7] = h[7].wrapping_add(hh);
 }
 
+/// 落盘 JSON 里完整性摘要的字段名；写与读两侧共用这一处定义。
+pub const DIGEST_FIELD: &str = "digest";
+
 /// 标准 SHA-256，返回 64 位小写十六进制。
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut h: [u32; 8] = [

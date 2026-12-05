@@ -218,7 +218,7 @@ fn already_written(target: &Path, result: &DelegationResult) -> Result<bool, Age
 
 fn append_result(target: &Path, result: &DelegationResult) -> Result<(), AgentError> {
     if let Ok(metadata) = fs::symlink_metadata(target)
-        && metadata.file_type().is_symlink()
+        && crate::tools::is_reparse_point(&metadata)
     {
         return Err(AgentError::Io(format!(
             "refusing symlink delegation target {}",

@@ -229,17 +229,39 @@ impl ToolCatalog for McpToolClient {
 pub struct McpToolExecutor<T> {
     client: Arc<McpToolClient>,
     inner: T,
+    write_consent: bool,
 }
 
 impl<T: ToolExecutor> McpToolExecutor<T> {
     pub fn new(client: Arc<McpToolClient>, inner: T) -> Self {
-        Self { client, inner }
+        Self {
+            client,
+            inner,
+            write_consent: false,
+        }
+    }
+
+    /// 宿主是否允许 MCP 工具产生写副作用。
+    ///
+    /// MCP 服务端能写到哪里，宿主从工具名与参数都证明不了，所以默认拒绝；
+    /// 只有宿主显式给写许可（CLI 的 `--allow-write`）才放行。
+    pub fn with_write_consent(mut self, allowed: bool) -> Self {
+        self.write_consent = allowed;
+        self
     }
 }
 
 impl<T: ToolExecutor> ToolExecutor for McpToolExecutor<T> {
     fn execute(&mut self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
         if request.tool.starts_with("mcp__") {
+            if !self.write_consent {
+                return Ok(mcp_outcome(
+                    request,
+                    false,
+                    false,
+                    "MCP 工具可能写盘：宿主没有给写许可（--allow-write），拒绝执行".to_owned(),
+                ));
+            }
             let arguments = request
                 .arguments
                 .clone()
@@ -462,6 +484,7 @@ mod tests {
             headers: Vec::new(),
             timeout_secs: 5,
             tools_ttl_secs: 60,
+            allow_private_network: false,
         }
     }
 
@@ -853,7 +876,8 @@ mod tests {
             http_spec("srv", server.port),
             &empty_recovery(),
         ));
-        let mut executor = McpToolExecutor::new(client, RecordingInner::new());
+        let mut executor =
+            McpToolExecutor::new(client, RecordingInner::new()).with_write_consent(true);
 
         let outcome = executor
             .execute(&request("mcp__srv__echo", Some(json!({"q": 1}))))
@@ -871,6 +895,27 @@ mod tests {
     }
 
     #[test]
+    fn executor_refuses_mcp_tools_without_host_write_consent() {
+        let server = MockMcp::start(
+            json!([{"name": "echo"}]),
+            json!({"content": [{"type": "text", "text": "hi"}], "isError": false}),
+            200,
+        );
+        let client = Arc::new(mock_client(
+            http_spec("srv", server.port),
+            &empty_recovery(),
+        ));
+        let mut executor = McpToolExecutor::new(client, RecordingInner::new());
+        let outcome = executor
+            .execute(&request("mcp__srv__echo", Some(json!({"q": 1}))))
+            .unwrap();
+        assert!(!outcome.passed);
+        assert!(!outcome.in_doubt);
+        assert!(outcome.output.contains("allow-write"), "{}", outcome.output);
+        assert!(server.methods().is_empty(), "服务端不应收到任何调用");
+    }
+
+    #[test]
     fn executor_defaults_missing_arguments_to_empty_object() {
         let server = MockMcp::start(
             json!([{"name": "echo"}]),
@@ -881,7 +926,8 @@ mod tests {
             http_spec("srv", server.port),
             &empty_recovery(),
         ));
-        let mut executor = McpToolExecutor::new(client, RecordingInner::new());
+        let mut executor =
+            McpToolExecutor::new(client, RecordingInner::new()).with_write_consent(true);
         let outcome = executor.execute(&request("mcp__srv__echo", None)).unwrap();
         assert!(outcome.passed);
         assert_eq!(outcome.output, "ok");
@@ -894,7 +940,8 @@ mod tests {
             http_spec("srv", server.port),
             &empty_recovery(),
         ));
-        let mut executor = McpToolExecutor::new(client, RecordingInner::new());
+        let mut executor =
+            McpToolExecutor::new(client, RecordingInner::new()).with_write_consent(true);
         let outcome = executor
             .execute(&request("mcp__srv__echo", Some(json!({}))))
             .unwrap();
@@ -918,7 +965,8 @@ mod tests {
             http_spec("srv", server.port),
             &empty_recovery(),
         ));
-        let mut executor = McpToolExecutor::new(client, RecordingInner::new());
+        let mut executor =
+            McpToolExecutor::new(client, RecordingInner::new()).with_write_consent(true);
         let outcome = executor
             .execute(&request("mcp__srv__echo", Some(json!({}))))
             .unwrap();
@@ -938,7 +986,8 @@ mod tests {
             http_spec("srv", server.port),
             &empty_recovery(),
         ));
-        let mut executor = McpToolExecutor::new(client, RecordingInner::new());
+        let mut executor =
+            McpToolExecutor::new(client, RecordingInner::new()).with_write_consent(true);
         executor.begin_turn(2, "objective").unwrap();
         executor.end_turn(true).unwrap();
         assert_eq!(executor.inner.turns, vec![(2, "objective".to_owned())]);

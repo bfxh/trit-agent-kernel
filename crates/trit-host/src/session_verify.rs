@@ -143,7 +143,7 @@ pub fn verify_callbacks(scan: &SessionScanReport) -> Result<CallbackVerifyReport
 }
 
 fn verify_chain(path: &Path) -> Option<String> {
-    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+    if fs::symlink_metadata(path).is_ok_and(|metadata| crate::tools::is_reparse_point(&metadata)) {
         return Some(format!(
             "delegations target is a symlink: {}",
             path.display()
@@ -180,7 +180,7 @@ fn last_record(
     parent: &str,
     child: &str,
 ) -> Result<Option<DelegationResult>, AgentError> {
-    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+    if fs::symlink_metadata(path).is_ok_and(|metadata| crate::tools::is_reparse_point(&metadata)) {
         return Err(AgentError::Io(format!(
             "refusing symlink delegation target {}",
             path.display()
