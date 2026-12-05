@@ -18,7 +18,7 @@ use crate::agent_fleet::RemoteMachine;
 use crate::agent_sync::GlobalAgentSnapshot;
 use crate::http_read::{
     DEFAULT_REQUEST_READ_TIMEOUT, DeadlineStream, HeaderReadError, IO_TIMEOUT, MAX_HEADER_BYTES,
-    MAX_HEADER_LINE_BYTES, MAX_HEADERS, is_timeout, read_http_line,
+    MAX_HEADER_LINE_BYTES, MAX_HEADERS, finish_early_rejection, is_timeout, read_http_line,
 };
 use crate::serve::{Route, ServeConfig, ServeHeaders, authorize, route};
 use crate::session_chat::{ChatDriver, ChatTurnRequest};
@@ -270,7 +270,10 @@ impl SessionApiServer {
         let (mut stream, _) = self.listener.accept()?;
         if self.active.fetch_add(1, Ordering::SeqCst) + 1 > self.max_connections {
             self.active.fetch_sub(1, Ordering::SeqCst);
-            return respond_error(&mut stream, 503, "server_busy", "连接数过多", None);
+            let result = respond_error(&mut stream, 503, "server_busy", "连接数过多", None);
+            // 请求还躺在接收缓冲里就关连接会发 RST，客户端可能连 503 都读不到。
+            finish_early_rejection(&mut stream);
+            return result;
         }
         let result = handle_connection(
             stream,
@@ -296,6 +299,8 @@ impl SessionApiServer {
             if self.active.fetch_add(1, Ordering::SeqCst) + 1 > self.max_connections {
                 self.active.fetch_sub(1, Ordering::SeqCst);
                 let _ = respond_error(&mut stream, 503, "server_busy", "连接数过多", None);
+                // 同上：先把对端还在发的字节读干净，再关连接，避免 RST 抢在 503 前面。
+                finish_early_rejection(&mut stream);
                 continue;
             }
             let guard = ConnectionGuard(Arc::clone(&self.active));
