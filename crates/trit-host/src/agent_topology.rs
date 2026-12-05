@@ -678,7 +678,7 @@ pub struct MemoryPermit {
 }
 
 /// 读当前可用内存；Linux 读 `MemAvailable`，Windows 走 `GlobalMemoryStatusEx`，
-/// macOS 用 `sysctl` 把 free / inactive / speculative / purgeable 四类页求和。
+/// macOS 跑 `vm_stat` 把 free / inactive / speculative / purgeable 四类页求和。
 /// 其余平台返回 `None`，由 `MemoryPolicy::check` fail closed。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SystemMemory {
@@ -729,47 +729,59 @@ fn read_available_memory() -> Option<u64> {
 
 #[cfg(target_os = "macos")]
 fn read_available_memory() -> Option<u64> {
-    // macOS 没有 /proc/meminfo：用 sysctl 取四类可回收页的页数，再乘页大小。
-    let output = std::process::Command::new("/usr/sbin/sysctl")
-        .args([
-            "-n",
-            "vm.page_free_count",
-            "vm.page_inactive_count",
-            "vm.page_speculative_count",
-            "vm.page_purgeable_count",
-            "hw.pagesize",
-        ])
+    // macOS 没有 /proc/meminfo：跑 vm_stat 读页计数，再乘表头里的页大小。
+    let output = std::process::Command::new("/usr/bin/vm_stat")
         .output()
         .ok()?;
     let text = String::from_utf8(output.stdout).ok()?;
-    let pages = parse_sysctl_pages(&text);
-    if pages.is_none() {
-        // 失败时把 sysctl 的原样输出打到 stderr，便于在 CI 日志里定位是哪个键没读到。
+    let bytes = parse_vm_stat(&text);
+    if bytes.is_none() {
+        // 失败时把 vm_stat 的原样输出打到 stderr，便于在 CI 日志里定位问题。
         eprintln!(
             "读取 macOS 可用内存失败（exit={}）：{}",
             output.status,
             text.trim()
         );
     }
-    pages
+    bytes
 }
 
-/// 解析 `sysctl -n` 五行数字输出：前四行是页数，第五行是页大小。页大小取
-/// `hw.pagesize`（Apple Silicon 是 16384，Intel 是 4096）。
+/// 解析 `vm_stat` 输出，换算成可用字节。
 ///
-/// 四类页（free / inactive / speculative / purgeable）不用换出就能交还，
-/// 口径最接近 Linux 的 `MemAvailable`。少一行、多一行或有一行不是数字都返回
-/// `None`，交给调用方 fail closed，不按剩下的几项猜一个偏小的数。
+/// 表头形如 `Mach Virtual Memory Statistics: (page size of 16384 bytes)`，
+/// 里面只有页大小这一个数字（Apple Silicon 是 16384，Intel 是 4096），取第一段
+/// 数字即可，不必为那句英文写匹配串。计数行形如 `Pages free:   43535.`，行尾
+/// 的句点是 `vm_stat` 自带的格式。
+///
+/// 取 free / inactive / speculative / purgeable 四类：这几类页不用换出就能
+/// 交还，口径最接近 Linux 的 `MemAvailable`。任何一项读不到都返回 `None`，交给
+/// 调用方 fail closed，不按剩下的几项猜一个偏小的数。
 #[cfg(any(target_os = "macos", test))]
-fn parse_sysctl_pages(text: &str) -> Option<u64> {
-    let mut values = text.lines().map(|line| line.trim().parse::<u64>().ok());
+fn parse_vm_stat(text: &str) -> Option<u64> {
+    let header = text.lines().next()?;
+    let page_size: u64 = header
+        .chars()
+        .skip_while(|character| !character.is_ascii_digit())
+        .take_while(|character| character.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .ok()?;
     let mut pages: u64 = 0;
-    for _ in 0..4 {
-        pages = pages.checked_add(values.next()??)?;
-    }
-    let page_size = values.next()??;
-    if values.next().is_some() {
-        return None;
+    for label in [
+        "Pages free:",
+        "Pages inactive:",
+        "Pages speculative:",
+        "Pages purgeable:",
+    ] {
+        let value = text.lines().find_map(|line| {
+            line.trim_start()
+                .strip_prefix(label)?
+                .trim()
+                .trim_end_matches('.')
+                .parse::<u64>()
+                .ok()
+        })?;
+        pages = pages.checked_add(value)?;
     }
     pages.checked_mul(page_size)
 }
@@ -1761,18 +1773,23 @@ mod tests {
     }
 
     #[test]
-    fn sysctl_pages_sum_to_available_bytes() {
-        // `sysctl -n` 的真实输出形状：四行页数，一行页大小。
-        let text = "43535\n717077\n2192\n1007\n16384\n";
+    fn vm_stat_pages_sum_to_available_bytes() {
+        // 真实输出样本放在 tests/data 下，免得把英文样本塞进源码里的字符串字面量。
+        let text = include_str!("../tests/data/vm_stat_macos.txt");
         let pages: u64 = 43535 + 717077 + 2192 + 1007;
-        assert_eq!(parse_sysctl_pages(text), Some(pages * 16384));
+        assert_eq!(parse_vm_stat(text), Some(pages * 16384));
     }
 
     #[test]
-    fn sysctl_without_a_bucket_is_unknown_not_zero() {
-        // 少一行就 fail closed，不按剩下的几项猜一个偏小的数。
-        let text = "1024\n2048\n";
-        assert_eq!(parse_sysctl_pages(text), None);
+    fn vm_stat_without_a_bucket_is_unknown_not_zero() {
+        // 少一类页就 fail closed，不按剩下的几项猜一个偏小的数。
+        let fixture = include_str!("../tests/data/vm_stat_macos.txt");
+        let text = fixture
+            .lines()
+            .filter(|line| !line.starts_with("Pages purgeable:"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(parse_vm_stat(&text), None);
     }
 
     #[test]
