@@ -1,0 +1,81 @@
+name: 提交身份检查
+
+# 为什么需要它：本地钩子拦不住通过 GitHub API（POST /git/commits、
+# Git Data API、Contents API）直接创建的提交——那条路径完全绕过 pre-commit
+# 和 pre-push。只有服务端检查能覆盖它。
+#
+# 用法：把这个文件放到仓库的 .github/workflows/ 下。
+# 本机可用 ~/bin/copyright-guard/install-workflow.sh <repo> 安装。
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  identity:
+    name: 提交身份（占位 / AI 厂商）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 检查待验证范围内的提交
+        shell: bash
+        run: |
+          set -u
+          PH_EMAIL='example\.(com|org|net)|@localhost|\.localdomain|\.invalid|\.test$|(^|@)(dev|developer|test|testuser|user|admin|root|ubuntu|runner|ci|git)@'
+          PH_NAME='^(developer|dev|your[ _-]?name|yourname|unknown|test|testuser|admin|user|ubuntu|runner|ci|git)$'
+          AI='anthropic|openai|open[_-]?ai|claude|copilot|deepseek|gemini|chatgpt|gpt-[0-9]|llama'
+
+          # 计算要检查的范围
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch -q origin "${{ github.base_ref }}" || true
+            if git rev-parse --verify -q "origin/${{ github.base_ref }}" >/dev/null; then
+              range="origin/${{ github.base_ref }}..HEAD"
+            else
+              range="HEAD --not --remotes"
+            fi
+          elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ] \
+            && git cat-file -e "${{ github.event.before }}^{commit}" 2>/dev/null; then
+            range="${{ github.event.before }}..${{ github.sha }}"
+          else
+            # 新分支 / 强制推送：远端还没有的提交全查。
+            # 不能用「最近 N 个」——分支上较早的坏提交会落在窗口外（实测漏过一次：
+            # 坏提交在 HEAD 往前 27 个，用 -20 就漏了）。
+            if [ -n "$(git rev-list HEAD --not --remotes 2>/dev/null | head -n 1)" ]; then
+              range="HEAD --not --remotes"
+            else
+              range="-20 HEAD"
+            fi
+          fi
+
+          echo "检查范围：$range"
+          commits="$(git rev-list $range 2>/dev/null | head -300)"
+          total="$(printf '%s' "$commits" | grep -c . || true)"
+          if [ "$total" -ge 300 ]; then
+            echo "::warning::范围内提交超过 300 个，只检查最近 300 个"
+          fi
+
+          fail=0
+          for sha in $commits; do
+            [ -z "$sha" ] && continue
+            an=$(git log -1 --format='%an' "$sha"); ae=$(git log -1 --format='%ae' "$sha")
+            cn=$(git log -1 --format='%cn' "$sha"); ce=$(git log -1 --format='%ce' "$sha")
+            subj=$(git log -1 --format='%s' "$sha")
+            why=""
+            if printf '%s' "$ae$ce" | grep -qiE "$PH_EMAIL"; then why="占位邮箱"; fi
+            if printf '%s' "$an$cn" | grep -qiE "$PH_NAME";  then why="$why 占位名字"; fi
+            if printf '%s %s %s %s' "$an" "$ae" "$cn" "$ce" | grep -qiE "$AI"; then why="$why AI厂商"; fi
+            if [ -n "$why" ]; then
+              echo "::error::$sha $an <$ae> / $cn <$ce> —— $why —— $subj"
+              fail=1
+            fi
+          done
+
+          if [ "$fail" -ne 0 ]; then
+            echo "提交身份不合规：author/committer 必须是用户本人（见 ~/AGENTS.md 第八条）。"
+            echo "若是 API 创建的提交，删掉 author/committer 字段重发，让 GitHub 按 token 账号补全。"
+            exit 1
+          fi
+          echo "身份检查通过。"
