@@ -3,7 +3,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -67,6 +67,30 @@ fn state_dir(tag: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&path).unwrap();
     path
+}
+
+/// 重新绑定同一份状态文件时，上一份 server 的锁偶尔比 `serve_connections`
+/// 返回晚一点释放（macOS 上更容易碰到）。这里做有界重试：等不到就让用例失败，
+/// 不把真正的锁泄漏吞掉。
+fn bind_state_server(state_path: &Path, max_agents: usize) -> RemoteServer {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let result = RemoteServer::bind(
+            RemoteServerConfig::new("127.0.0.1:0")
+                .with_max_agents(max_agents)
+                .with_agent_state(state_path),
+        );
+        match result {
+            Ok(server) => return server,
+            Err(error) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "等 5 秒仍拿不到状态文件锁：{error}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
 }
 
 fn endpoint(url: &str, token: Option<&str>, timeout_secs: u64) -> RemoteEndpoint {
@@ -1502,14 +1526,7 @@ fn agent_state_restores_completed_records_across_restart() {
         tier: "strong".into(),
     };
 
-    let first = Arc::new(
-        RemoteServer::bind(
-            RemoteServerConfig::new("127.0.0.1:0")
-                .with_max_agents(1)
-                .with_agent_state(&state_path),
-        )
-        .unwrap(),
-    );
+    let first = Arc::new(bind_state_server(&state_path, 1));
     let address = first.addr().unwrap();
     let serving = Arc::clone(&first);
     let handle = std::thread::spawn(move || {
@@ -1522,14 +1539,7 @@ fn agent_state_restores_completed_records_across_restart() {
     drop(first);
 
     // 重启后身份、任务和终态仍在；配额从 0 活跃开始。
-    let second = Arc::new(
-        RemoteServer::bind(
-            RemoteServerConfig::new("127.0.0.1:0")
-                .with_max_agents(1)
-                .with_agent_state(&state_path),
-        )
-        .unwrap(),
-    );
+    let second = Arc::new(bind_state_server(&state_path, 1));
     let address = second.addr().unwrap();
     let snapshot = second.agent_snapshot();
     assert_eq!(snapshot.len(), 1);
