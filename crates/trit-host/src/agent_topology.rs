@@ -678,7 +678,7 @@ pub struct MemoryPermit {
 }
 
 /// 读当前可用内存；Linux 读 `MemAvailable`，Windows 走 `GlobalMemoryStatusEx`，
-/// macOS 读 `vm_stat` 的 free / inactive / speculative / purgeable 四类页。
+/// macOS 用 `sysctl` 把 free / inactive / speculative / purgeable 四类页求和。
 /// 其余平台返回 `None`，由 `MemoryPolicy::check` fail closed。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SystemMemory {
@@ -729,47 +729,39 @@ fn read_available_memory() -> Option<u64> {
 
 #[cfg(target_os = "macos")]
 fn read_available_memory() -> Option<u64> {
-    let output = std::process::Command::new("vm_stat").output().ok()?;
+    // macOS 没有 /proc/meminfo：用 sysctl 取四类可回收页的页数，再乘页大小。
+    let output = std::process::Command::new("/usr/sbin/sysctl")
+        .args([
+            "-n",
+            "vm.page_free_count",
+            "vm.page_inactive_count",
+            "vm.page_speculative_count",
+            "vm.page_purgeable_count",
+            "vm.pagesize",
+        ])
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
-    parse_vm_stat(&String::from_utf8(output.stdout).ok()?)
+    parse_sysctl_pages(&String::from_utf8(output.stdout).ok()?)
 }
 
-/// 解析 `vm_stat` 输出里的可用页数，换算成字节。
+/// 解析 `sysctl -n` 五行数字输出：前四行是页数，第五行是页大小。
 ///
-/// 表头带页大小（Apple Silicon 是 16384，Intel 是 4096），计数行形如
-/// `Pages free:   43535.`——行尾那个句点是 `vm_stat` 自带的格式。取
-/// free / inactive / speculative / purgeable 四类：这几类页不用换出就能交还，
-/// 口径最接近 Linux 的 `MemAvailable`。任何一项读不到就返回 `None`，交给
-/// 调用方 fail closed，不做「少算一项」的猜测。
+/// 四类页（free / inactive / speculative / purgeable）不用换出就能交还，
+/// 口径最接近 Linux 的 `MemAvailable`。少一行、多一行或有一行不是数字都返回
+/// `None`，交给调用方 fail closed，不按剩下的几项猜一个偏小的数。
 #[cfg(any(target_os = "macos", test))]
-fn parse_vm_stat(text: &str) -> Option<u64> {
-    let page_size = text
-        .lines()
-        .next()?
-        .split("page size of ")
-        .nth(1)?
-        .split_whitespace()
-        .next()?
-        .parse::<u64>()
-        .ok()?;
+fn parse_sysctl_pages(text: &str) -> Option<u64> {
+    let mut values = text.lines().map(|line| line.trim().parse::<u64>().ok());
     let mut pages: u64 = 0;
-    for label in [
-        "Pages free:",
-        "Pages inactive:",
-        "Pages speculative:",
-        "Pages purgeable:",
-    ] {
-        let value = text.lines().find_map(|line| {
-            line.trim_start()
-                .strip_prefix(label)?
-                .trim()
-                .trim_end_matches('.')
-                .parse::<u64>()
-                .ok()
-        })?;
-        pages = pages.checked_add(value)?;
+    for _ in 0..4 {
+        pages = pages.checked_add(values.next()??)?;
+    }
+    let page_size = values.next()??;
+    if values.next().is_some() {
+        return None;
     }
     pages.checked_mul(page_size)
 }
@@ -1761,30 +1753,18 @@ mod tests {
     }
 
     #[test]
-    fn vm_stat_parses_available_pages() {
-        // 真实输出片段：表头写 16384 字节一页，计数行尾带句点。
-        let text = "\
-Mach Virtual Memory Statistics: (page size of 16384 bytes)
-Pages free:                               43535.
-Pages active:                            743291.
-Pages inactive:                          717077.
-Pages speculative:                         2192.
-Pages wired down:                        263641.
-Pages purgeable:                           1007.
-";
+    fn sysctl_pages_sum_to_available_bytes() {
+        // `sysctl -n` 的真实输出形状：四行页数，一行页大小。
+        let text = "43535\n717077\n2192\n1007\n16384\n";
         let pages: u64 = 43535 + 717077 + 2192 + 1007;
-        assert_eq!(parse_vm_stat(text), Some(pages * 16384));
+        assert_eq!(parse_sysctl_pages(text), Some(pages * 16384));
     }
 
     #[test]
-    fn vm_stat_without_a_bucket_is_unknown_not_zero() {
-        // 少一类页就 fail closed，不按剩下的几项猜一个偏小的数。
-        let text = "\
-Mach Virtual Memory Statistics: (page size of 4096 bytes)
-Pages free:                               1024.
-Pages inactive:                           2048.
-";
-        assert_eq!(parse_vm_stat(text), None);
+    fn sysctl_without_a_bucket_is_unknown_not_zero() {
+        // 少一行就 fail closed，不按剩下的几项猜一个偏小的数。
+        let text = "1024\n2048\n";
+        assert_eq!(parse_sysctl_pages(text), None);
     }
 
     #[test]
