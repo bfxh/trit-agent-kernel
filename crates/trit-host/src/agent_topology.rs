@@ -677,8 +677,9 @@ pub struct MemoryPermit {
     pub required_bytes: u64,
 }
 
-/// 读当前可用内存；Linux 读 `MemAvailable`，Windows 走 `GlobalMemoryStatusEx`。
-/// 其他平台返回 `None`，由 `MemoryPolicy::check` fail closed。
+/// 读当前可用内存；Linux 读 `MemAvailable`，Windows 走 `GlobalMemoryStatusEx`，
+/// macOS 读 `vm_stat` 的 free / inactive / speculative / purgeable 四类页。
+/// 其余平台返回 `None`，由 `MemoryPolicy::check` fail closed。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SystemMemory {
     pub available_bytes: Option<u64>,
@@ -726,7 +727,54 @@ fn read_available_memory() -> Option<u64> {
     (ok != 0).then_some(status.ullAvailPhys)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "macos")]
+fn read_available_memory() -> Option<u64> {
+    let output = std::process::Command::new("vm_stat").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_vm_stat(&String::from_utf8(output.stdout).ok()?)
+}
+
+/// 解析 `vm_stat` 输出里的可用页数，换算成字节。
+///
+/// 表头带页大小（Apple Silicon 是 16384，Intel 是 4096），计数行形如
+/// `Pages free:   43535.`——行尾那个句点是 `vm_stat` 自带的格式。取
+/// free / inactive / speculative / purgeable 四类：这几类页不用换出就能交还，
+/// 口径最接近 Linux 的 `MemAvailable`。任何一项读不到就返回 `None`，交给
+/// 调用方 fail closed，不做「少算一项」的猜测。
+#[cfg(any(target_os = "macos", test))]
+fn parse_vm_stat(text: &str) -> Option<u64> {
+    let page_size = text
+        .lines()
+        .next()?
+        .split("page size of ")
+        .nth(1)?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?;
+    let mut pages: u64 = 0;
+    for label in [
+        "Pages free:",
+        "Pages inactive:",
+        "Pages speculative:",
+        "Pages purgeable:",
+    ] {
+        let value = text.lines().find_map(|line| {
+            line.trim_start()
+                .strip_prefix(label)?
+                .trim()
+                .trim_end_matches('.')
+                .parse::<u64>()
+                .ok()
+        })?;
+        pages = pages.checked_add(value)?;
+    }
+    pages.checked_mul(page_size)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 fn read_available_memory() -> Option<u64> {
     None
 }
@@ -1710,6 +1758,33 @@ mod tests {
             policy.check(None, 1).unwrap_err(),
             AgentTopologyError::MemoryUnknown { .. }
         ));
+    }
+
+    #[test]
+    fn vm_stat_parses_available_pages() {
+        // 真实输出片段：表头写 16384 字节一页，计数行尾带句点。
+        let text = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               43535.
+Pages active:                            743291.
+Pages inactive:                          717077.
+Pages speculative:                         2192.
+Pages wired down:                        263641.
+Pages purgeable:                           1007.
+";
+        let pages: u64 = 43535 + 717077 + 2192 + 1007;
+        assert_eq!(parse_vm_stat(text), Some(pages * 16384));
+    }
+
+    #[test]
+    fn vm_stat_without_a_bucket_is_unknown_not_zero() {
+        // 少一类页就 fail closed，不按剩下的几项猜一个偏小的数。
+        let text = "\
+Mach Virtual Memory Statistics: (page size of 4096 bytes)
+Pages free:                               1024.
+Pages inactive:                           2048.
+";
+        assert_eq!(parse_vm_stat(text), None);
     }
 
     #[test]
