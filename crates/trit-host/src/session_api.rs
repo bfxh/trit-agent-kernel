@@ -1498,6 +1498,7 @@ mod tests {
     use crate::session_library::{ContextMissItem, LibraryRef, SessionLibraryState};
     use serde_json::json;
     use std::io::{BufRead, Write};
+    use std::sync::Condvar;
     use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
     fn library(id: &str) -> LibraryRef {
@@ -2201,13 +2202,15 @@ mod tests {
     fn connection_limit_returns_503() {
         let hub = hub_with_session();
         let entered = Arc::new(AtomicBool::new(false));
+        let released: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
         let server = SessionApiServer::bind_with_driver(
             config(),
             Arc::clone(&hub),
             resolver(),
             Some(Arc::new(SlowDriver {
-                delay: Duration::from_millis(400),
+                hold_bound: Duration::from_secs(30),
                 entered: Arc::clone(&entered),
+                released: Arc::clone(&released),
             })),
         )
         .unwrap()
@@ -2217,7 +2220,7 @@ mod tests {
             let _ = server.serve_forever();
         });
 
-        // 第一个连接占住唯一的槽位：请求已进入模型调用（慢驱动还没返回）。
+        // 第一个连接占住唯一的槽位：请求已进入模型调用（慢驱动被测试扣住，还没返回）。
         let body = json!({ "session_id": "s1", "content": "hold" }).to_string();
         let mut first = TcpStream::connect(addr).unwrap();
         first
@@ -2229,7 +2232,7 @@ mod tests {
                 .as_bytes(),
             )
             .unwrap();
-        for _ in 0..100 {
+        for _ in 0..3000 {
             if entered.load(AtomicOrdering::SeqCst) {
                 break;
             }
@@ -2241,6 +2244,9 @@ mod tests {
         );
 
         let status = raw_status(addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        // 先放行再断言：断言失败时也不该把服务端连接线程扣到 30 秒超时。
+        *released.0.lock().unwrap() = true;
+        released.1.notify_all();
         assert_eq!(status, 503, "超过连接上限要 503 server_busy");
     }
 
@@ -2307,14 +2313,29 @@ mod tests {
     }
 
     struct SlowDriver {
-        delay: Duration,
+        /// 放行前的最长占用时间：测试漏掉放行也不会把连接线程吊死。
+        hold_bound: Duration,
         entered: Arc<AtomicBool>,
+        released: Arc<(Mutex<bool>, Condvar)>,
     }
 
     impl ChatDriver for SlowDriver {
         fn respond(&self, _request: ChatTurnRequest) -> Result<ChatTurnReply, ChatDriverError> {
             self.entered.store(true, AtomicOrdering::SeqCst);
-            std::thread::sleep(self.delay);
+            // 等测试放行，而不是睡固定时长：睡固定时长时，满载机器上「观察到 entered」
+            // 与「发起第二个连接」之间的间隔可能超过睡眠本身，槽位已经释放 → 拿到 200。
+            let (lock, cv) = &*self.released;
+            let started = Instant::now();
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                let wait = cv
+                    .wait_timeout(released, self.hold_bound.saturating_sub(started.elapsed()))
+                    .unwrap();
+                released = wait.0;
+                if started.elapsed() >= self.hold_bound {
+                    break;
+                }
+            }
             Ok(ChatTurnReply {
                 content: "慢回复".into(),
                 verdicts: Vec::new(),
