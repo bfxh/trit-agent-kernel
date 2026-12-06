@@ -379,6 +379,22 @@ impl Protocol {
         }
     }
 
+    /// 模型名只认请求 URL 的协议：请求体里写了也不作数。
+    ///
+    /// Bedrock / Gemini / Vertex 的模型名是路径的一段（`/model/{id}/converse`、
+    /// `/models/{id}:generateContent`），Azure 认的是部署名占的同一段；这四家
+    /// 的转换函数会把 body 的 `model` 丢掉。调用方若在此换名字，请求仍打到配置
+    /// 那个模型上，返回体形状完全正常——只能在这里拦，事后无从分辨。
+    pub fn model_selected_by_url(&self) -> bool {
+        matches!(
+            self,
+            Self::BedrockConverse
+                | Self::GeminiGenerateContent
+                | Self::VertexGenerateContent
+                | Self::AzureOpenAi
+        )
+    }
+
     /// 流式解码器；各协议的 SSE 事件形状不同，统一产出 `ProviderStreamEvent`。
     pub fn stream_decoder(&self) -> Box<dyn ProtocolStream> {
         match self {

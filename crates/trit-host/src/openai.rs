@@ -746,6 +746,20 @@ impl OpenAiProvider {
     /// 配置了推理档位时在这里统一注入；`task` 模式没有任务上下文，
     /// 按 `without_task_context` 落到关推理（交互/检测/判官都不需要推理）。
     pub fn complete_chat(&self, body: &Value) -> Result<Value, AgentError> {
+        // 「调用方要的那个模型」以请求体为准：判官/检测器跑的是自己的档位名，
+        // 不是 provider 的主模型名。没写才按主模型算。
+        // 注意别名（`TRIT_MODEL_ALIASES`）只在 `from_env` 建配置时展开一次，
+        // 这条路不重复展开——档位名走这里会被判成换模型，报错信息两侧都点名。
+        let requested = chat_body_model(body)
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.config.model.clone());
+        if self.config.protocol.model_selected_by_url() && requested != self.config.model {
+            return Err(AgentError::Provider(format!(
+                "模型身份不一致：{} 的模型名只认请求 URL（{}），请求体要的 {requested} 会被丢弃",
+                self.config.protocol.as_str(),
+                self.config.model
+            )));
+        }
         // 先把 OpenAI Chat 结构转成协议原生结构：Anthropic/Gemini 的原生请求体
         // 与 Chat 完全不同，直接发必然 400。
         let converted = crate::protocol::convert_chat_body(self.config.protocol, body);
@@ -760,9 +774,23 @@ impl OpenAiProvider {
                 self.post_chat(&converted)?
             }
         };
+        // 原始 chat 同样要过身份核验：这条路被 MCP sampling 与判官循环使用，
+        // 网关换了模型时返回体一样能解析出正文，没人会起疑。
+        let observed = self.config.protocol.observed_model(&text);
+        self.config
+            .protocol
+            .verify_model_identity(&requested, observed.as_deref())?;
         serde_json::from_str(&text)
             .map_err(|error| AgentError::Provider(format!("bad json: {error}")))
     }
+}
+
+/// chat 结构请求体自带的模型名；缺失或空白返回 `None`。
+fn chat_body_model(body: &Value) -> Option<&str> {
+    body.get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
 }
 
 impl Provider for OpenAiProvider {
@@ -823,6 +851,9 @@ impl StreamingProvider for OpenAiProvider {
                 Ok(())
             })?;
             let mut response = assembler.finish(&request.tools)?;
+            // 这里不接 `verify_model_identity`：Bedrock 的响应帧不带模型名
+            // （名字只在请求 URL 的 `/model/{modelId}/converse-stream` 里），
+            // 接上也只是拿 `None` 走「无从核验」。已在 PROTOCOLS.md 登记为盲区。
             on_event(ProviderStreamEvent::Done)?;
             attach_context_receipt(&mut response, request, delivery);
             return Ok(response);

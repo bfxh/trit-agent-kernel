@@ -191,8 +191,8 @@ Gemini/Vertex 按 `part.thought == true` 分流，OpenAI 兼容层优先 `reason
 网关可能在响应里自报另一个模型（`gpt-4o` 请求回来 `gpt-4o-mini`）。传输层在解析完
 响应体后核对请求名与自报名，不一致即 fail closed，报 `模型身份不一致` 并同时点名两侧：
 
-- 判定在 `OpenAiProvider::complete` 与 `complete_stream` 两处，即「请求名与响应体同时在场」
-  的唯一位置；`parse_body` 一类纯解析函数不做核验（拿不到请求名）。
+- 判定在 `OpenAiProvider::complete`、`complete_stream`、`complete_chat` 三处，即「请求名与
+  响应体同时在场」的唯一位置；`parse_body` 一类纯解析函数不做核验（拿不到请求名）。
 - 放行条件只有两种：完全同名，或自报名是「请求名 + `-` + 数字开头的 `[0-9.-]` 后缀」
   （厂商按快照日期回名，如 `claude-sonnet-4-5` → `claude-sonnet-4-5-20250929`）。
   `-mini`、`-turbo-latest`、空的 `-` 后缀、以及反向（请求快照名、回笼统名）都判红。
@@ -204,6 +204,31 @@ Gemini/Vertex 按 `part.thought == true` 分流，OpenAI 兼容层优先 `reason
 - `-latest` 这类滚动别名是已知代价：网关回具体快照名（`claude-3-5-sonnet-latest` →
   `claude-3-5-sonnet-20241022`）会判红。这是有意的——滚动别名正是「静默换模型」最常见的
   入口。要用别名就在请求里钉死快照名，或给这条路由配 Azure 式部署名。
+
+### 原始 chat 路径（`complete_chat`）
+
+MCP sampling、会话判官、检测器循环都走 `complete_chat`，它们请求的是**自己的档位名**
+（`DetectorConfig.model`、MCP 服务端自报的 hint），不是 provider 的主模型名。因此：
+
+- 核验基准取请求体里的 `model`；body 没写或写成空白才回落到 `config.model`。
+  取错基准会双重失效：判官被换成主模型看不出来，主模型正常跑又天天误报。
+- Bedrock / Gemini / Vertex / Azure 四家的模型名只认请求 URL（`/model/{id}/converse`、
+  `/models/{id}:generateContent`、`/openai/deployments/{id}/...`），转换函数会把 body 的
+  `model` 丢掉。调用方另指一个名字时，请求会照配置那个模型打完、返回体形状完全正常，
+  事后无从分辨——所以这条在**发出前**就 fail closed（`模型身份不一致：… 只认请求 URL …`），
+  而不是替调用方决定用哪个模型。由请求体定模型的协议（OpenAI Chat 系、Responses、
+  Anthropic Messages）不受此限制。
+- 别名 `TRIT_MODEL_ALIASES` 只在 `from_env` 建配置时展开一次，`complete_chat` 不重复展开：
+  把档位名（`fast`）直接送进这条路径会判成换模型。报错两侧都点名，按提示改成真实模型名。
+
+### 已知盲区
+
+- **Bedrock 的 `/converse-stream` 没有可对照的自报值**：二进制事件帧里不带模型名
+  （`bedrock_stream.rs` 全程不碰 model 字段），非流式 `converse` 同理。这条路的
+  「身份一致」无法从响应侧证明——即使网关按 URL 的 modelId 回了别的模型。
+  可选的替代证据只有请求侧（URL 由 `config.model` 拼出，属于同源自证，不算独立证据），
+  所以这里保持「无从核验」并在 `complete_stream` 的 Bedrock 分支写明，不接一个恒为
+  `None` 的核验调用冒充覆盖。
 
 ## 6. 推理强度
 

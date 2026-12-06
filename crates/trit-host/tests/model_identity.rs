@@ -4,10 +4,14 @@
 //! `gpt-4o-mini` 时宿主毫无察觉，账本、单价、裁决全按请求名走。
 //! 这里既测判定规则本身，也测「规则真的接在传输层」——只测纯函数不算接上。
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
+use serde_json::json;
 use trit_host::{
     OpenAiConfig, OpenAiProvider, OpenAiStreamAssembler, Protocol, Provider, ProviderRequest,
     ProviderStreamEvent, SseEvent, StreamingProvider,
@@ -44,40 +48,79 @@ fn request() -> ProviderRequest {
 
 /// 一次性本地 HTTP：回一段固定正文，读掉请求体后结束。
 fn serve(body: &str, content_type: &'static str) -> (String, JoinHandle<()>) {
+    let (base_url, hits, handle) = serve_counted(body, content_type);
+    drop(hits);
+    (base_url, handle)
+}
+
+/// 同上，但额外暴露「收到几条请求」：用来断言拦截发生在**发出之前**，
+/// 而不是靠连不上把一个能发出去的变异混成「也报错了」。
+///
+/// `accept` 走非阻塞轮询 + 截止时间：请求没来时线程自己收摊。
+/// 阻塞式 `accept` 一旦遇到「按设计根本不该发请求」的变异，`join()` 就永久挂住。
+fn serve_counted(
+    body: &str,
+    content_type: &'static str,
+) -> (String, Arc<AtomicUsize>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
     let body = body.to_owned();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&hits);
     let handle = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut content_length = 0usize;
-        let mut line = String::new();
-        loop {
-            line.clear();
-            reader.read_line(&mut line).unwrap();
-            if line == "\r\n" || line == "\n" || line.is_empty() {
-                break;
-            }
-            if let Some(value) = line
-                .to_lowercase()
-                .strip_prefix("content-length:")
-                .map(|value| value.trim())
-            {
-                content_length = value.parse().unwrap();
+        // 一条请求服务完就走；没人来则等满宽限期再走。宽限期就是「没发出去」的证据窗口，
+        // 客户端是同步发的，毫秒级就到，不必让它等满秒级。
+        let deadline = Instant::now() + Duration::from_millis(1_500);
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    serve_one(&mut stream, &body, content_type);
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
             }
         }
-        let mut request_body = vec![0u8; content_length];
-        reader.read_exact(&mut request_body).unwrap();
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        )
-        .unwrap();
-        stream.flush().unwrap();
     });
-    (format!("http://{address}/v1"), handle)
+    (format!("http://{address}/v1"), hits, handle)
+}
+
+/// 读完一条请求再回正文；沿用非阻塞套接字会让 `read_line` 直接吐 WouldBlock。
+fn serve_one(stream: &mut std::net::TcpStream, body: &str, content_type: &str) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut content_length = 0usize;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some(value) = line
+            .to_lowercase()
+            .strip_prefix("content-length:")
+            .map(|value| value.trim())
+        {
+            content_length = value.parse().unwrap_or(0);
+        }
+    }
+    let mut request_body = vec![0u8; content_length];
+    let _ = reader.read_exact(&mut request_body);
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.flush();
 }
 
 fn serve_json(body: &str) -> (String, JoinHandle<()>) {
@@ -411,4 +454,200 @@ fn stream_roundtrip_accepts_matching_report_and_nothing_when_absent() {
             .is_ok()
     );
     server.join().unwrap();
+}
+
+// ---- 原始 chat 路径：`complete_chat` 的基准是请求体里的名字 ----
+
+#[test]
+fn raw_chat_verifies_against_the_body_model_not_the_config_default() {
+    // 判官/检测器跑自己的档位名。网关把它换成主模型名时必须判红——
+    // 拿配置名当基准的话，这条替换会被当成「名字对上了」放过去。
+    let (base_url, server) = serve_json(
+        r#"{"model":"chat-model","choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]}"#,
+    );
+    let provider = OpenAiProvider::new(OpenAiConfig::new(base_url, "sk-test", "chat-model"));
+    let error = provider
+        .complete_chat(&json!({"model": "detector-model"}))
+        .unwrap_err();
+    let message = error.to_string();
+    server.join().unwrap();
+    assert!(
+        message.contains("chat-model") && message.contains("detector-model"),
+        "两侧都要点名：{message}"
+    );
+
+    // 回的就是请求体要的那个名字：放行。基准取错成配置名时这条会红。
+    let (base_url, server) = serve_json(
+        r#"{"model":"detector-model","choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]}"#,
+    );
+    let provider = OpenAiProvider::new(OpenAiConfig::new(base_url, "sk-test", "chat-model"));
+    assert!(
+        provider
+            .complete_chat(&json!({"model": "detector-model"}))
+            .is_ok()
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn raw_chat_falls_back_to_the_config_model_and_keeps_absent_reports_unverified() {
+    // 请求体没写 model：按主模型名核验，网关回别的就判红。
+    let (base_url, server) = serve_json(CHAT_WITH_MINI);
+    let provider = OpenAiProvider::new(OpenAiConfig::new(base_url, "sk-test", "gpt-4o"));
+    let error = provider.complete_chat(&json!({})).unwrap_err();
+    let message = error.to_string();
+    server.join().unwrap();
+    assert!(
+        message.contains("gpt-4o") && message.contains("gpt-4o-mini"),
+        "空白请求体要按主模型名判：{message}"
+    );
+
+    // 无自报值 = 无从核验：放行，但不算证明。
+    let (base_url, server) = serve_json(CHAT_WITHOUT_MODEL);
+    let provider = OpenAiProvider::new(OpenAiConfig::new(base_url, "sk-test", "gpt-4o"));
+    assert!(provider.complete_chat(&json!({"model": "gpt-4o"})).is_ok());
+    server.join().unwrap();
+
+    // 空白档位名不许当成「调用方自己选的模型」：那会让核验整个失效。
+    let (base_url, server) = serve_json(CHAT_WITH_MINI);
+    let provider = OpenAiProvider::new(OpenAiConfig::new(base_url, "sk-test", "gpt-4o"));
+    let error = provider
+        .complete_chat(&json!({"model": "   "}))
+        .unwrap_err();
+    let message = error.to_string();
+    server.join().unwrap();
+    assert!(
+        message.contains("gpt-4o") && message.contains("gpt-4o-mini"),
+        "空白 model 要回落到主模型名再判：{message}"
+    );
+}
+
+#[test]
+fn url_selected_protocols_refuse_a_body_model_the_endpoint_would_drop() {
+    // 四家的模型名只认 URL（取自配置），请求体写了也会被转换函数丢掉。
+    // 网关照常在线：拦截必须发生在发出之前，收到的请求条数就是证据。
+    for protocol in [
+        Protocol::BedrockConverse,
+        Protocol::GeminiGenerateContent,
+        Protocol::VertexGenerateContent,
+        Protocol::AzureOpenAi,
+    ] {
+        assert!(
+            protocol.model_selected_by_url(),
+            "{protocol:?} 的模型名应在 URL 上"
+        );
+        let (base_url, hits, server) = serve_counted(r#"{"choices":[]}"#, "application/json");
+        let provider = OpenAiProvider::new(
+            OpenAiConfig::new(base_url, "sk-test", "main-model").with_protocol(protocol),
+        );
+        let error = provider
+            .complete_chat(&json!({"model": "other-model"}))
+            .unwrap_err();
+        let message = error.to_string();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "{protocol:?} 不许把请求发出去"
+        );
+        server.join().unwrap();
+        assert!(
+            message.contains("只认请求 URL")
+                && message.contains("main-model")
+                && message.contains("other-model"),
+            "{protocol:?} 应拒绝并点名两侧：{message}"
+        );
+    }
+
+    // 名单不许漏人：其余协议由请求体定模型，走正常的响应核验。
+    for protocol in [
+        Protocol::OpenAiChat,
+        Protocol::DeepSeekChat,
+        Protocol::DashScopeChat,
+        Protocol::OpenAiResponses,
+        Protocol::AnthropicMessages,
+    ] {
+        assert!(
+            !protocol.model_selected_by_url(),
+            "{protocol:?} 的模型名应在请求体里"
+        );
+    }
+}
+
+#[test]
+fn url_selected_protocols_still_send_when_the_names_agree() {
+    // 反向证据：同名的请求体不许被上面那道门吃掉，否则整条 raw 路径在 Gemini 上就废了。
+    let (base_url, server) = serve_json(r#"{"modelVersion":"gemini-2.5-pro","candidates":[]}"#);
+    let provider = OpenAiProvider::new(
+        OpenAiConfig::new(base_url, "sk-test", "gemini-2.5-pro")
+            .with_protocol(Protocol::GeminiGenerateContent),
+    );
+    assert!(
+        provider
+            .complete_chat(&json!({"model": "gemini-2.5-pro"}))
+            .is_ok()
+    );
+    server.join().unwrap();
+
+    // 请求体省略 model 时按配置名走，不许误判成「调用方换了模型」。
+    let (base_url, server) = serve_json(r#"{"candidates":[]}"#);
+    let provider = OpenAiProvider::new(
+        OpenAiConfig::new(base_url, "sk-test", "gemini-2.5-pro")
+            .with_protocol(Protocol::GeminiGenerateContent),
+    );
+    assert!(provider.complete_chat(&json!({"temperature": 0.2})).is_ok());
+    server.join().unwrap();
+}
+
+#[test]
+fn raw_chat_over_the_anthropic_conversion_checks_the_body_model() {
+    // Anthropic 的转换保留 body 的 model，响应也自报 model：换家族名必须判红。
+    let (base_url, server) = serve_json(r#"{"model":"claude-opus-4-1","content":[]}"#);
+    let provider = OpenAiProvider::new(
+        OpenAiConfig::new(base_url, "sk-test", "claude-sonnet-4-5")
+            .with_protocol(Protocol::AnthropicMessages),
+    );
+    let error = provider
+        .complete_chat(&json!({"model": "claude-sonnet-4-5"}))
+        .unwrap_err();
+    let message = error.to_string();
+    server.join().unwrap();
+    assert!(
+        message.contains("claude-sonnet-4-5") && message.contains("claude-opus-4-1"),
+        "{message}"
+    );
+}
+
+#[test]
+fn raw_chat_keeps_the_azure_response_exemption_but_not_the_url_binding() {
+    // Azure 的部署名与响应名按设计不同：响应侧照旧豁免。
+    let (base_url, server) = serve_json(
+        r#"{"model":"gpt-4o-2024-05-13","choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]}"#,
+    );
+    let provider = OpenAiProvider::new(
+        OpenAiConfig::new(base_url, "sk-test", "my-deployment")
+            .with_protocol(Protocol::AzureOpenAi),
+    );
+    assert!(provider.complete_chat(&json!({})).is_ok());
+    server.join().unwrap();
+
+    // 但请求体另指一个模型时，URL 里仍是部署名——那身豁免不许扩到这里。
+    let (base_url, hits, server) = serve_counted(
+        r#"{"model":"gpt-4o-2024-05-13","choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]}"#,
+        "application/json",
+    );
+    let provider = OpenAiProvider::new(
+        OpenAiConfig::new(base_url, "sk-test", "my-deployment")
+            .with_protocol(Protocol::AzureOpenAi),
+    );
+    let message = provider
+        .complete_chat(&json!({"model": "gpt-4o"}))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "Azure 也不许把丢弃请求名的请求发出去"
+    );
+    server.join().unwrap();
+    assert!(message.contains("只认请求 URL"), "{message}");
 }
