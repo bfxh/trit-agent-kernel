@@ -28,9 +28,12 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import contextlib
+import io
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 RULES: list[tuple[str, re.Pattern[str]]] = [
@@ -44,6 +47,20 @@ RULES: list[tuple[str, re.Pattern[str]]] = [
     ("google-api-key", re.compile(r"AIza[0-9A-Za-z_-]{35}")),
     # `sk-` 后允许连字符与下划线：sk-proj-… / sk-ant-api03-… 这类形态才不会被漏掉。
     ("openai-style-key", re.compile(r"sk-[A-Za-z0-9_-]{32,}")),
+    # 智谱 / bigmodel.cn：`<32 位小写十六进制>.<16~32 位 base62>`（实测 49 字符）。
+    # 没有厂商前缀可锚，只能靠形状；两处边界是控假阳的关键：
+    # - 前面的 `(?<![0-9A-Za-z])` 让 64 位校验和的后半截不再冒充 32 位前段；
+    # - 后面的长度前瞻 + 非字母数字收尾，让 `<md5>.min.js` 这类文件名不进来。
+    # 要求后段含一个大写：挡掉 `<32hex>.<16 位全小写>` 这种校验和拼接，
+    # 代价是后段恰好全小写的真 key 会漏（按 base62 均匀分布约 (36/62)^16 ≈ 2e-4）。
+    # 该形状此前不在门里：真实 key 能直接提交进主干（反证用例见 --self-test）。
+    (
+        "zhipu-bigmodel-key",
+        re.compile(
+            r"(?<![0-9A-Za-z])[0-9a-f]{32}\."
+            r"(?=[A-Za-z0-9]{16,32}(?![0-9A-Za-z]))[A-Za-z0-9]*[A-Z][A-Za-z0-9]*"
+        ),
+    ),
 ]
 
 # 退回遍历时唯一允许整棵跳过的目录：版本库元数据与构建产物。
@@ -190,7 +207,138 @@ def scan_file(path: Path, root: Path, allowed: set[str]) -> list[str]:
     return findings
 
 
-def main() -> int:
+# --- 反证夹具（`--self-test`）：把「门有没有真的接上」写成断言 ---
+
+ZHIPU_HEAD = "0123456789abcdef" * 2  # 合成值的前段；字面量只出现 16 位，不会被自己的门扫到
+
+
+def zhipu_key(suffix: str = "Abcdef0123456789", head: str = ZHIPU_HEAD) -> str:
+    """运行时拼出智谱 key 的形状。
+
+    不写成整串字面量：那样 `python3 scripts/secret_scan.py --root .` 会先在这条门
+    自己的源文件上判红，CI 变成「门拦住了自己」，没人再敢改它。
+    """
+    return f"{head}.{suffix}"
+
+
+# (用例名, 行内容, 期望规则)——漏检就判红。
+HITS: list[tuple[str, str, str]] = [
+    ("Rust 字符串里的裸 key", f'const K: &str = "{zhipu_key()}";', "zhipu-bigmodel-key"),
+    ("provider 变量名赋值", f"ZHIPUAI_API_KEY={zhipu_key()}", "zhipu-bigmodel-key"),
+    ("YAML 引号包裹", f'api_key: "{zhipu_key()}"', "zhipu-bigmodel-key"),
+    ("大写落在后段末尾", zhipu_key("abcdefghijklmnopQ"), "zhipu-bigmodel-key"),
+    ("大写落在后段中间", zhipu_key("abcdEfghijklmnop"), "zhipu-bigmodel-key"),
+    ("后段 32 位", zhipu_key("Abcdef0123456789Abcdef012345"), "zhipu-bigmodel-key"),
+    ("带尾随逗号的赋值", f'key = "{zhipu_key()}",', "zhipu-bigmodel-key"),
+    ("sk- 形状仍归 openai 规则", "sk-" + "A1" * 20, "openai-style-key"),
+]
+
+# (用例名, 行内容)——必须一条都不命中；这是防「为了补洞把门开成筛子」。
+MISSES: list[tuple[str, str]] = [
+    ("md5 加短后缀", "d41d8cd98f00b204e9800998ecf8427e.min.js"),
+    ("64 位校验和后段接大写", "0123456789abcdef" * 4 + "." + "Abcdef0123456789"),
+    ("带连字符的 uuid", "f47ac10b-58cc-4372-a567-0e02b2c3d479"),
+    ("32 位十六进制单独出现", ZHIPU_HEAD),
+    ("hex32 接文件扩展名", ZHIPU_HEAD + ".json"),
+    ("后段全小写（已知取舍，见 RULES 注释）", zhipu_key("abcdef0123456789")),
+    ("前段含大写十六进制（已知取舍）", zhipu_key(head="0123456789ABCDEF" * 2)),
+    ("后段 40 位（越界）", zhipu_key("A" + "b" * 39)),
+    ("后段 15 位（不足）", zhipu_key("Abcdef012345678")),
+]
+
+
+def _findings_of(line: str) -> list[str]:
+    return scan_line("fixture.rs", 1, line)
+
+
+def _rule_of(finding: str) -> str:
+    return finding.rsplit(" ", 1)[-1]
+
+
+def _main_capture(root: Path) -> tuple[int, str]:
+    """走 `main()` 的取数口径，而不是只调库函数——库函数绿、门没接上是一类缺陷。
+
+    stdout 与 stderr 都要接住：反证夹具本身就带命中，让"命中 N 处"漏到控制台上，
+    读者会以为仓库真泄了密钥。
+    """
+    out = io.StringIO()
+    err = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = main(["--root", str(root)])
+    return code, out.getvalue() + err.getvalue()
+
+
+def run_self_test() -> int:
+    problems: list[str] = []
+    hit_count = miss_count = exempt_count = wire_count = 0
+
+    for name, line, rule in HITS:
+        found = _findings_of(line)
+        if not found:
+            problems.append(f"[{name}] 期望命中 {rule}，实际什么都没扫到")
+        elif any(_rule_of(item) == rule for item in found):
+            hit_count += 1
+        else:
+            problems.append(f"[{name}] 期望 {rule}，实际报成 {found}")
+
+    for name, line in MISSES:
+        found = _findings_of(line)
+        if found:
+            problems.append(f"[{name}] 不该命中任何规则，实际 {found}")
+        else:
+            miss_count += 1
+
+    # 豁免语义：标记落在注释里才放行，落在字符串字面量里仍要判红。
+    if _findings_of(f"ZHIPUAI_API_KEY={zhipu_key()}  # allowlist secret 合成夹具"):
+        problems.append("[注释里的豁免标记] 仍被判红")
+    else:
+        exempt_count += 1
+    smuggled = f'let hint = "allowlist secret"; let k = "{zhipu_key()}";'
+    if not any(_rule_of(item) == "zhipu-bigmodel-key" for item in _findings_of(smuggled)):
+        problems.append("[字符串字面量冒充豁免] 应当仍然判红")
+    else:
+        exempt_count += 1
+
+    with tempfile.TemporaryDirectory(prefix="trit-secret-selftest-") as tmp:
+        root = Path(tmp)
+        (root / "clean.txt").write_text("printf hello\\n", encoding="utf-8")
+        code, out = _main_capture(root)
+        if code != 0:
+            problems.append(f"[接线] 干净目录应判 0，实际 rc={code} 输出 {out.strip()!r}")
+        else:
+            wire_count += 1
+        (root / "leak.env").write_text(
+            f"ZHIPUAI_API_KEY={zhipu_key()}  # allowlist secret 合成夹具\n", encoding="utf-8"
+        )
+        code, out = _main_capture(root)
+        if code != 0:
+            problems.append(f"[接线] 行内豁免应判 0，实际 rc={code} 输出 {out.strip()!r}")
+        else:
+            wire_count += 1
+        (root / "leak.env").write_text(f"ZHIPUAI_API_KEY={zhipu_key()}\n", encoding="utf-8")
+        code, out = _main_capture(root)
+        named = [item for item in out.splitlines() if "zhipu-bigmodel-key" in item]
+        if code != 1 or len(named) != 1:
+            problems.append(
+                f"[接线] 合成 key 应判 1 且恰好命中 1 处，实际 rc={code} 命中 {len(named)} 处"
+            )
+        else:
+            wire_count += 1
+
+    for problem in problems:
+        print(f"FAIL {problem}", file=sys.stderr)
+    if problems:
+        print(f"secret_scan self-test: 判红（{len(problems)} 例不符）")
+        return 1
+    print(
+        "secret_scan self-test: ok（命中 "
+        f"{hit_count}/{len(HITS)}、放行 {miss_count}/{len(MISSES)}、"
+        f"豁免 {exempt_count}/2、接线 {wire_count}/3）"
+    )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="高置信度密钥扫描")
     parser.add_argument("--root", default=".", help="仓库根目录")
     parser.add_argument(
@@ -198,7 +346,14 @@ def main() -> int:
         default="scripts/secret_scan_allow.txt",
         help="路径豁免文件（相对仓库根）",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="只跑内置反证夹具（合成形状，不落任何真实凭据），不扫仓库",
+    )
+    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    if args.self_test:
+        return run_self_test()
     root = Path(args.root).resolve()
     if not root.is_dir():
         print(f"根目录不存在：{root}", file=sys.stderr)

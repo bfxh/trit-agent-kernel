@@ -35,6 +35,8 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - if: runner.os == 'Linux'
+        run: python3 scripts/secret_scan.py --self-test
+      - if: runner.os == 'Linux'
         run: python3 scripts/secret_scan.py --root .
       - if: runner.os == 'Linux'
         run: git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main

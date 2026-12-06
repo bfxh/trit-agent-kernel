@@ -17,7 +17,8 @@
 | 本地命令 | CI job | 覆盖 |
 | --- | --- | --- |
 | `cargo fmt --all -- --check` | `test`（ubuntu / windows / macos） | 格式 |
-| `python3 scripts/secret_scan.py --root .` | `test`（Linux 分片） | 高置信度密钥前缀（私钥、GitHub/AWS/Slack/Google/OpenAI 形状） |
+| `python3 scripts/secret_scan.py --root .` | `test`（Linux 分片） | 高置信度密钥前缀（私钥、GitHub/AWS/Slack/Google/OpenAI、智谱 bigmodel 的 `<32hex>.<base62>` 形状） |
+| `python3 scripts/secret_scan.py --self-test` | `test`（Linux 分片） | 密钥门自己的反证：合成夹具的命中/放行/豁免/接线逐条判定，规则被改坏当场判红 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | `test`（三平台） | lint |
 | `cargo test --workspace --no-fail-fast` | `test`（三平台） | 单测 + 集成；一个二进制失败不影响其它二进制的结论 |
 | `cargo check --workspace --all-targets --target aarch64-unknown-linux-gnu` | `cross-check` | ARM64 整工作区编译 |
