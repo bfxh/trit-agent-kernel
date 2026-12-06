@@ -201,6 +201,9 @@ Gemini/Vertex 按 `part.thought == true` 分流，OpenAI 兼容层优先 `reason
 - Azure 不判：`model` 字段照写，但真正决定模型的是 deployment 路径，deployment 名
   与底层模型名按设计不同（见第 7 节）。Bedrock 的响应体根本没有模型名（在请求 URL 上），
   因此这条路只能停留在「无从核验」。
+- `-latest` 这类滚动别名是已知代价：网关回具体快照名（`claude-3-5-sonnet-latest` →
+  `claude-3-5-sonnet-20241022`）会判红。这是有意的——滚动别名正是「静默换模型」最常见的
+  入口。要用别名就在请求里钉死快照名，或给这条路由配 Azure 式部署名。
 
 ## 6. 推理强度
 
