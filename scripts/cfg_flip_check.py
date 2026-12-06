@@ -273,16 +273,24 @@ def evidence_lines(workflow: str, evidence: str) -> list[str]:
     """workflow 里真把 evidence 绑到编译目标的行；空列表 = 只是碰巧出现过。"""
     escaped = re.escape(evidence)
     patterns = (
-        rf"^\s*-\s*os:\s*{escaped}\s*$",  # matrix 里的宿主 runner
+        rf"^\s*-\s*os:\s*{escaped}\s*$",  # matrix 里的宿主 runner（块式）
         rf"^\s*runs-on:\s*{escaped}\s*$",  # 直接指定 runner
         rf"^\s*-\s*target:\s*{escaped}\s*$",  # cross-check 的交叉目标
         rf"^\s*target:\s*{escaped}\s*$",
     )
-    return [
-        line
-        for line in workflow.splitlines()
-        if any(re.match(pattern, line) for pattern in patterns)
-    ]
+    flow = re.compile(r"^\s*os:\s*\[([^\]]*)\]\s*$")  # matrix 里的宿主 runner（流式）
+    lines: list[str] = []
+    for line in workflow.splitlines():
+        if any(re.match(pattern, line) for pattern in patterns):
+            lines.append(line)
+            continue
+        entry = flow.match(line)
+        if entry and any(
+            item.strip().strip("\"'") == evidence
+            for item in entry.group(1).split(",")
+        ):
+            lines.append(line)
+    return lines
 
 
 def known_failure_problems(ledger: dict, today: date) -> list[str]:
