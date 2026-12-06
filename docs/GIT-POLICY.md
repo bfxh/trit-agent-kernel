@@ -26,7 +26,20 @@ python scripts/git_policy_scan.py --check                        # 人读
 python scripts/git_policy_scan.py --check --json                 # 机器读
 python scripts/git_policy_scan.py --check --range origin/main..HEAD
 python scripts/git_policy_scan.py --check --message-file .git/COMMIT_EDITMSG
+python scripts/git_policy_scan.py --check --branch fix/audit-100 --range "$BASE..$HEAD"
 ```
+
+判定者有三处，缺一处的后果各不同：
+
+| 判定者 | 何时跑 | 拦不住什么 |
+|---|---|---|
+| `.github/workflows/git-policy-check.yml`（必需检查 `git 规范门`） | 每次 push 与每个 PR | PR 合入之后再 squash 历史（那已经在主干上了） |
+| 本地 `scripts/pre-commit.sh` 第 4 步 | 装了钩子才跑：`bash scripts/install-hooks.sh` | 没装钩子的机器、API 直接创建的提交 |
+| 契约测试 `crates/trit-host/tests/agent_policy.rs` | 每次 CI | 这个仓库的真实历史——夹具只证明扫描器判得对 |
+
+只有 CI 那一处不依赖任何人的本机状态，所以它是主干口径的执行点；本地钩子只是把同一组
+判定提前到提交前。CI 上 `HEAD` 通常是 detached（PR 检出的是合并 ref），分支名要由工作流
+用 `--branch` 逐字喂进去——不然「分支命名」这一项没有判定对象，绿是空转出来的。
 
 ### 1. 分支命名
 
@@ -97,7 +110,12 @@ python scripts/git_policy_scan.py --check          # 顺带判合入形态
 mkdir -p <仓库>/docs
 cp docs/agent-git-policy.json docs/agent-language-policy.json docs/agent-disk-policy.json <仓库>/docs/
 cp scripts/git_policy_scan.py <仓库>/scripts/
+mkdir -p <仓库>/.github/workflows
+cp .github/workflows/git-policy-check.yml <仓库>/.github/workflows/
 ```
+
+工作流那份也要拷：只拷脚本，门就只在「装了钩子的那台机器」上存在，换个人、换台机器、
+或者用 API 直接建提交，规范立刻退化成建议。
 
 仓库没有语言策略文件时，提交信息的语言检查会退化成警告而不是红——查不到不等于
 没问题，但也不该因此拦住一个刚建的仓库。

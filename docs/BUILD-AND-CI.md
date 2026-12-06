@@ -28,9 +28,16 @@
 | `cargo-verus verify`（在 `bfxh/trit` 验证锚点内替换本仓 `trit-core`） | `verified-core` | K3 形式验证 |
 | `python3 scripts/language_policy_scan.py --root . --check` | 未进 CI | 产物语言策略门：文档硬门 + 代码注释/字符串棘轮（见 [LANGUAGE-POLICY.md](LANGUAGE-POLICY.md) §6.1） |
 | `python3 scripts/cfg_flip_check.py --root . --check` | 未进 CI | cfg 覆盖判据 + 合成平台双编译（见 [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md) §4） |
+| `python3 scripts/git_policy_scan.py --root . --check` | `git-policy-check.yml` → `git 规范门` | 分支命名 / 提交信息 / 被跟踪产物 / 主干合入形态（见 [GIT-POLICY.md](GIT-POLICY.md) §二） |
 
-本地一键：`bash scripts/install-hooks.sh` 安装 pre-commit（fmt → 密钥 → clippy）；
-`bash scripts/pre-commit.sh --with-tests` 追加整工作区测试。钩子只是把同一组命令提前到提交前，不替代 CI。
+本地一键：`bash scripts/install-hooks.sh` 安装 pre-commit（fmt → 密钥 → clippy → git 规范
+→ 磁盘落点 → 去重 → 存在性声明）；`bash scripts/pre-commit.sh --with-tests` 追加整工作区测试。
+钩子只是把同一组命令提前到提交前，不替代 CI。
+
+本机 `core.hooksPath` 指向 `~/.githooks`（全局护栏），git 不会看 `.git/hooks/pre-commit`；
+护栏自己会在跑完后串联 `.git/hooks/pre-commit`，所以 `install-hooks.sh` 装的链仍然生效——
+但前提是**装过**。没装钩子的机器上这条链一次都不会跑，主干口径靠 `git 规范门` 这个服务端
+必需检查兜。
 
 ## 3. 本地环境注意
 
@@ -52,13 +59,14 @@
 
 ## 5. main 的必需状态检查
 
-`main` 的 ruleset（`101`）把下面 8 个 job 设为必需状态检查，未全绿不可合并：
+`main` 的 ruleset（`101`）把下面 9 个 job 设为必需状态检查，未全绿不可合并：
 
 - `test (ubuntu-latest, stable)` / `test (windows-latest, stable)` / `test (macos-latest, stable)`
 - `cross-check (aarch64-unknown-linux-gnu)` / `cross-check (loongarch64-unknown-linux-gnu)`
 - `runtime + chaos invariants (repeat)`
 - `bench compile gate`
 - `embedded trit-core K3 specs`（`verified-core`）
+- `git 规范门`（`git-policy-check.yml`）
 
 同时启用 `strict_required_status_checks_policy`：PR 分支必须与 `main` 同步（up-to-date）
 才能合并，避免“绿在旧 base 上”。

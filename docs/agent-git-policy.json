@@ -74,6 +74,7 @@
   ],
   "enforcement": {
     "machine_gate": "scripts/git_policy_scan.py",
+    "ci_gate": ".github/workflows/git-policy-check.yml（必需检查 `git 规范门`；服务端判定者，不依赖本机是否装了钩子）",
     "contract_test": "crates/trit-host/tests/agent_policy.rs",
     "human_doc": "docs/GIT-POLICY.md",
     "manifest_binding": "docs/agent-model-manifest.json#git_policy",

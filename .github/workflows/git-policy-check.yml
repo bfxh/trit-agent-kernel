@@ -1,0 +1,65 @@
+name: git 规范检查
+
+# 为什么需要它：仓库的 git 规范门本来只有两个判定者——本地 pre-commit（要靠
+# `bash scripts/install-hooks.sh` 装上，没装就没门）和夹具测试（只判扫描器自己的逻辑，
+# 不判这个仓库的历史）。直推主干、绕过钩子的提交、以及在 GitHub 上选了 squash 合入，
+# 本地那条链一个都拦不住。只有服务端也跑一遍，判定者才不依赖每个人的本机状态。
+#
+# 契约在 docs/agent-git-policy.json，人类面说明在 docs/GIT-POLICY.md。
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: git-policy-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  git-policy:
+    name: git 规范门
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          # 合入形态要沿 HEAD 的第一父链找合并节点，还要读策略里的生效点 anchor。
+          # 默认浅克隆只有 1 个提交，anchor 会被读成「不在本仓」——门就退化成警告。
+          fetch-depth: 0
+
+      - name: 分支命名 / 提交信息 / 被跟踪产物 / 主干合入形态
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          REF_NAME: ${{ github.ref_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          args=(--root . --check)
+          # CI 上 HEAD 多半是 detached（PR 检出的是合并 ref），扫描器读不出分支名就会
+          # 跳过分支命名判定。分支名由事件载荷给出，逐字喂进去，别留给「反正判不到」。
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            args+=(--branch "$HEAD_REF")
+            git fetch -q origin "$BASE_REF" || true
+            if ! git rev-parse --verify --quiet "origin/$BASE_REF" >/dev/null; then
+              echo "::error::读不到 base（origin/$BASE_REF）：判不了本 PR 的提交信息，这不算「没问题」"
+              exit 1
+            fi
+            args+=(--range "origin/$BASE_REF..$HEAD_SHA")
+          else
+            args+=(--branch "$REF_NAME")
+            if [ -n "$BEFORE_SHA" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              args+=(--range "$BEFORE_SHA..$HEAD_SHA")
+            else
+              # 新分支或强推：没有可信起点，就把「远端还没有的提交」全判掉。
+              args+=(--range "$HEAD_SHA --not --remotes")
+            fi
+          fi
+          echo "判定参数：${args[*]}"
+          python3 scripts/git_policy_scan.py "${args[@]}"

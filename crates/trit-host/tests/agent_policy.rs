@@ -83,6 +83,15 @@ fn problems_of(report: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+fn warnings_of(report: &serde_json::Value) -> Vec<String> {
+    report["warnings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("warnings 必须是数组：{report}"))
+        .iter()
+        .filter_map(|item| item.as_str().map(str::to_owned))
+        .collect()
+}
+
 #[test]
 fn language_policy_is_well_formed() {
     let policy = json("docs/agent-language-policy.json");
@@ -519,6 +528,11 @@ fn manifest_binds_disk_and_git_policies() {
     assert_eq!(git_policy["contract"], "docs/agent-git-policy.json");
     assert_eq!(git_policy["schema"], "trit.agent-git-policy/v1");
     assert_eq!(git_policy["machine_gate"], "scripts/git_policy_scan.py");
+    // 判定者不能只有本机钩子：契约要点名服务端那一遍，换台机器才不会退化成建议。
+    assert_eq!(
+        git_policy["ci_gate"],
+        ".github/workflows/git-policy-check.yml"
+    );
     assert_eq!(git_policy["human_doc"], "docs/GIT-POLICY.md");
     // 身份与厂商标识只有一处判定；这里再判一遍就是策略分叉。
     let delegates = strings(&git_policy["delegates_to"], "git_policy.delegates_to");
@@ -1214,8 +1228,116 @@ fn git_gate_flags_a_squashed_pr_merge() {
     );
 }
 
-// --------------------------------------------------------------------------- 去重规范
+/// 接线断言：夹具证明门脚本本身判得对，证明不了 CI 在跑它。这里判「工作流真的调了
+/// git 规范门，并且带齐判定所需的参数」——少带一个参数，对应那一项就静默变成没得判。
+#[test]
+fn ci_workflow_wires_the_git_gate() {
+    let workflow = read(".github/workflows/git-policy-check.yml");
+    assert!(
+        workflow.contains("scripts/git_policy_scan.py") && workflow.contains("--check"),
+        "CI 必须跑 git 规范门本体，且带 --check（不带就只打印不拦人）"
+    );
+    assert!(
+        workflow.contains("fetch-depth: 0"),
+        "浅克隆读不到首父链与生效点 anchor，合入形态会退化成一条警告"
+    );
+    assert!(
+        workflow.contains("--branch"),
+        "CI 上 HEAD 是 detached，不喂分支名等于没判分支命名"
+    );
+    assert!(
+        workflow.contains("--range"),
+        "不显式给范围就退回 @{{u}}..HEAD，而 CI 检出没有上游 → 一条提交信息都不判"
+    );
+    assert!(
+        workflow.contains("pull_request:"),
+        "必需检查必须在 PR 上上报；只在 push 上跑的 job 写进台账会让 PR 永远卡死"
+    );
+    assert!(
+        workflow.contains("name: git 规范门"),
+        "job 名是稳定契约，改名必须同步台账与远端规则"
+    );
+    let ledger = read(".github/required-checks.txt");
+    assert!(
+        ledger
+            .lines()
+            .map(str::trim)
+            .any(|line| line == "git 规范门" || line == "\"git 规范门\""),
+        "job 名必须逐字进必需检查台账：{ledger}"
+    );
+    let policy = json("docs/agent-git-policy.json");
+    assert!(
+        policy["enforcement"]["ci_gate"]
+            .as_str()
+            .is_some_and(|text| text.contains("git-policy-check.yml")),
+        "契约要把服务端判定者写进 enforcement，不然下一个人只会去找本地钩子：{}",
+        policy["enforcement"]
+    );
+}
 
+/// 反证：调用方点名要判的范围读不出来时必须判红；没传 `--range`（本机没有上游）
+/// 仍只是警告——否则每个新克隆的第一次提交都会被拦住。
+#[test]
+fn git_gate_fails_closed_only_on_an_explicit_unreadable_range() {
+    let root = trit_test_support::TempDir::new("git-range-fail-closed").unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    for rel in [
+        "docs/agent-git-policy.json",
+        "docs/agent-disk-policy.json",
+        "docs/agent-language-policy.json",
+    ] {
+        std::fs::copy(repo_root().join(rel), root.join(rel)).unwrap();
+    }
+    git(root.path(), &["init", "--quiet"]);
+    git(
+        root.path(),
+        &["config", "core.hooksPath", ".no-hooks-fixture"],
+    );
+    git(root.path(), &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    std::fs::write(root.join("note.md"), "范围门夹具\n").unwrap();
+    git(root.path(), &["add", "-A"]);
+    fixture_commit(root.path(), "初始化夹具");
+
+    let quiet = run_gate(
+        "scripts/git_policy_scan.py",
+        root.path(),
+        &["--check", "--json"],
+        &[],
+    );
+    let report = gate_report(&quiet);
+    assert_eq!(report["ok"], true, "没有上游时该警告而不是拦人：{report}");
+    assert!(
+        warnings_of(&report)
+            .iter()
+            .any(|item| item.contains("本次不判已有提交")),
+        "退回默认范围判不到时必须是看得见的警告：{report}"
+    );
+
+    let loud = run_gate(
+        "scripts/git_policy_scan.py",
+        root.path(),
+        &[
+            "--check",
+            "--json",
+            "--range",
+            "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef..HEAD",
+        ],
+        &[],
+    );
+    assert!(
+        !loud.status.success(),
+        "点名要判的范围读不出来，必须判红而不是放行"
+    );
+    let report = gate_report(&loud);
+    assert!(
+        problems_of(&report)
+            .iter()
+            .any(|item| item.contains("读不出来")),
+        "红的原因必须写明是范围读不出来：{report}"
+    );
+}
+
+// --------------------------------------------------------------------------- 去重规范
 use std::collections::HashSet;
 
 fn nonempty(value: &serde_json::Value) -> bool {
