@@ -246,8 +246,10 @@ pub fn resolve_lexically(path: &Path) -> Result<PathBuf, String> {
 /// 任何能写那个目录的人都能预先配对任意对端，撤销与免同意开关都拦不住。
 pub fn ensure_inside_state_dir(path: &Path, what: &str) -> Result<(), String> {
     let state = user_state_dir()?;
-    let state_real = std::fs::canonicalize(&state)
-        .map_err(|error| format!("用户状态目录 {} 不可解析：{error}", state.display()))?;
+    // 状态目录本身也可能还没建（全新机器上的 `~/.local/state`）：用同一套词法解析，
+    // 否则首次配对会因为「信任根目录还不存在」而被自己拦死。已存在的祖先照样规范化，
+    // 符号链接逃逸仍然拦得住。
+    let state_real = resolve_lexically(&state)?;
     let real = resolve_lexically(path)?;
     if !real.starts_with(&state_real) {
         return Err(format!(
@@ -387,7 +389,13 @@ mod tests {
             .join("..")
             .join("escaped-trust.json");
         let error = ensure_inside_state_dir(&escaped, "信任库").unwrap_err();
-        assert!(error.contains("用户状态目录"), "{error}");
+        // 两个平台都拒绝，但理由不同：Windows 上 `..` 被系统按字面折叠后能解析出来，
+        // 于是报「必须落在用户状态目录之内」；unix 上 `..` 之前的不存在分量让
+        // canonicalize 失败，按 fail-closed 报「路径无法解析」。两种都是拒绝。
+        assert!(
+            error.contains("用户状态目录") || error.contains("路径无法解析"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -400,5 +408,18 @@ mod tests {
         let outside = std::env::current_dir().unwrap().join("trust.json");
         let error = ensure_inside_state_dir(&outside, "信任库").unwrap_err();
         assert!(error.contains("用户状态目录"), "{error}");
+    }
+
+    #[test]
+    fn trust_root_is_accepted_before_the_state_dir_exists() {
+        // 全新 Linux 机器上 `~/.local/state` 还没建：这时默认路径必须判「通过」，
+        // 否则首次配对在干净机器上直接把自己拦死。构造一个状态目录下的深路径，
+        // 不依赖本机是否已有该目录。
+        let probe = user_state_dir()
+            .unwrap()
+            .join("trit")
+            .join("not-created-yet")
+            .join("peer-trust.json");
+        assert!(ensure_inside_state_dir(&probe, "信任库").is_ok());
     }
 }
