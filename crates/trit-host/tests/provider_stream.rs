@@ -14,6 +14,10 @@ const LENGTH_FIXTURE: &str = include_str!("fixtures/reasonix/streaming/deepseek_
 const TOOL_FIXTURE: &str =
     include_str!("fixtures/reasonix/streaming/deepseek_stream_tool_call.sse");
 
+// 录像自带的模型名（`deepseek_stream_tool_call.request.json` 里请求的也是这个）。
+const RECORDED_STOP_MODEL: &str = "deepseek-flash";
+const RECORDED_TOOL_MODEL: &str = "deepseek-v4-pro";
+
 fn serve_sse(body: &'static str) -> (String, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -108,7 +112,9 @@ fn assemble(fixture: &str, tools: &[trit_host::ToolSpec]) -> (String, Vec<Provid
 #[test]
 fn openai_provider_complete_stream_reads_recorded_sse_over_http() {
     let (base_url, server) = serve_sse(STOP_FIXTURE);
-    let mut provider = OpenAiProvider::new(OpenAiConfig::new(base_url, "sk-test", "model-x"));
+    // 请求名必须和录像里自报的 `model` 一致：换模型核验会把对不上的流直接判红。
+    let mut provider =
+        OpenAiProvider::new(OpenAiConfig::new(base_url, "sk-test", RECORDED_STOP_MODEL));
     let mut events = Vec::new();
     let response = provider
         .complete_stream(&provider_request(), &mut |event| {
@@ -168,7 +174,8 @@ fn recorded_deepseek_length_stream_keeps_truncation_reason() {
 #[test]
 fn recorded_deepseek_tool_call_stream_roundtrips_over_http() {
     let (base_url, server) = serve_sse(TOOL_FIXTURE);
-    let mut provider = OpenAiProvider::new(OpenAiConfig::new(base_url, "sk-test", "model-x"));
+    let mut provider =
+        OpenAiProvider::new(OpenAiConfig::new(base_url, "sk-test", RECORDED_TOOL_MODEL));
     let mut events = Vec::new();
     let response = provider
         .complete_stream(&provider_request(), &mut |event| {
@@ -261,7 +268,7 @@ fn stream_without_finish_or_done_fails_closed() {
 #[test]
 fn provider_model_stream_sink_receives_deltas() {
     let (base_url, server) = serve_sse(STOP_FIXTURE);
-    let provider = OpenAiProvider::new(OpenAiConfig::new(base_url, "sk-test", "model-x"));
+    let provider = OpenAiProvider::new(OpenAiConfig::new(base_url, "sk-test", RECORDED_STOP_MODEL));
     let events = Arc::new(Mutex::new(Vec::new()));
     let collected = Arc::clone(&events);
     let sink: Arc<dyn Fn(&ProviderStreamEvent) + Send + Sync> = Arc::new(move |event| {

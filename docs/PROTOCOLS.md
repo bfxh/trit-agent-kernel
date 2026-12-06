@@ -180,6 +180,31 @@ Responses 的 `output[]` 通常同时有文本、`function_call` 和 `reasoning`
 不能假设文本一定在 `output[0].content[0]`；解析时按 `type` 分派，
 文本拼 `output_text`，推理取 `reasoning.summary[].text`。
 
+推理/思考文本的采集在非流式与流式两条路上是对称的，落到 `ProviderResponse.reasoning`
+并写进 session 台账：Anthropic 取 `content[].type=thinking` 块与流式 `thinking_delta`，
+Gemini/Vertex 按 `part.thought == true` 分流，OpenAI 兼容层优先 `reasoning_content`
+再退 `reasoning`（含 `content[]` 里带 `type` 的块数组），Bedrock 取 `reasoningContent`。
+只有推理、没有文本与工具调用的回复不算「空提议」，否则纯思考模型会被宿主判空后丢弃。
+
+### 模型身份核验
+
+网关可能在响应里自报另一个模型（`gpt-4o` 请求回来 `gpt-4o-mini`）。传输层在解析完
+响应体后核对请求名与自报名，不一致即 fail closed，报 `模型身份不一致` 并同时点名两侧：
+
+- 判定在 `OpenAiProvider::complete` 与 `complete_stream` 两处，即「请求名与响应体同时在场」
+  的唯一位置；`parse_body` 一类纯解析函数不做核验（拿不到请求名）。
+- 放行条件只有两种：完全同名，或自报名是「请求名 + `-` + 数字开头的 `[0-9.-]` 后缀」
+  （厂商按快照日期回名，如 `claude-sonnet-4-5` → `claude-sonnet-4-5-20250929`）。
+  `-mini`、`-turbo-latest`、空的 `-` 后缀、以及反向（请求快照名、回笼统名）都判红。
+- 流式额外查同一条流内的漂移：分片自报名变化即判红，不需要对照请求名。
+- 响应不带自报名 = 无从核验：放行但不算证明，绝不拿请求名反推一个「已核验」结论。
+- Azure 不判：`model` 字段照写，但真正决定模型的是 deployment 路径，deployment 名
+  与底层模型名按设计不同（见第 7 节）。Bedrock 的响应体根本没有模型名（在请求 URL 上），
+  因此这条路只能停留在「无从核验」。
+- `-latest` 这类滚动别名是已知代价：网关回具体快照名（`claude-3-5-sonnet-latest` →
+  `claude-3-5-sonnet-20241022`）会判红。这是有意的——滚动别名正是「静默换模型」最常见的
+  入口。要用别名就在请求里钉死快照名，或给这条路由配 Azure 式部署名。
+
 ## 6. 推理强度
 
 `TRIT_REASONING` 控制是否注入推理参数，`ReasoningMode::apply` 按协议写各自的字段：
@@ -209,7 +234,8 @@ Responses 的 `output[]` 通常同时有文本、`function_call` 和 `reasoning`
 ## 7. 边界
 
 - DeepSeek 走 OpenAI Chat 兼容形状：`prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`
-  已按 DeepSeek 字段名识别；`deepseek-reasoner` 的 `reasoning_content` 目前不进上下文。
+  已按 DeepSeek 字段名识别；`deepseek-reasoner` 的 `reasoning_content` 会进
+  `ProviderResponse.reasoning` 与 session 台账，但不回灌进下一轮上下文。
 - DashScope 同样走 OpenAI Chat 兼容形状（`compatible-mode/v1`），但推理开关是非标准字段
   `enable_thinking`；OpenAI 官方端点没有等价字段，`off` 对它无效果。
 - Gemini 的 function call 没有 id，适配层生成 `gemini-call-<n>`；会话与回执按该 id 对齐。

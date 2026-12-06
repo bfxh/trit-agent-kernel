@@ -6194,6 +6194,30 @@
       }
     },
     {
+      "id": "block-d4365027e726-70665f",
+      "group": "test-bench-boilerplate",
+      "kind": "block",
+      "fingerprint": "d4365027e726ece7d2f22f9de5789d13d30f70ec01ea2095420ad146f309b56e",
+      "files": [
+        "crates/trit-host/tests/model_identity.rs",
+        "crates/trit-host/tests/provider_stream.rs"
+      ],
+      "detail": {
+        "lines": 23,
+        "chars": 462,
+        "left": {
+          "file": "crates/trit-host/tests/model_identity.rs",
+          "start": 21,
+          "end": 43
+        },
+        "right": {
+          "file": "crates/trit-host/tests/provider_stream.rs",
+          "start": 59,
+          "end": 81
+        }
+      }
+    },
+    {
       "id": "constant-ea61d4f273ee-f4e11a",
       "group": "constant-divergence",
       "kind": "constant",

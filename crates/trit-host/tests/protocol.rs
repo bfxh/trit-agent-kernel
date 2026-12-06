@@ -542,6 +542,50 @@ fn anthropic_parse_maps_tool_use_and_usage() {
     assert_eq!(response.usage.completion_tokens, 5);
     assert!(!response.usage.estimated);
     assert_eq!(response.text.as_deref(), Some("working"));
+    assert_eq!(response.reasoning, None, "没有思考块时不许凭空造出推理");
+}
+
+/// 非流式的思考块此前被整块丢掉（流式路径已在收 `thinking_delta`）：
+/// 丢掉的不只是一段展示文本，上层 `EmptyProposal` 判据会漏掉 reasoning，
+/// 「只思考、没正文」的一轮会被判成空提议中止。
+#[test]
+fn anthropic_parse_keeps_thinking_blocks() {
+    let tools = vec![tool("bash")];
+    let body = r#"{
+        "content": [
+            {"type": "thinking", "thinking": "先看目录再决定", "signature": "sig_1"},
+            {"type": "text", "text": "working"},
+            {"type": "tool_use", "id": "toolu_3", "name": "bash", "input": {"command": "ls"}}
+        ],
+        "usage": {"input_tokens": 1, "output_tokens": 1}
+    }"#;
+    let response = Protocol::AnthropicMessages
+        .parse_body(body, &tools)
+        .unwrap();
+    assert_eq!(response.reasoning.as_deref(), Some("先看目录再决定"));
+    assert_eq!(response.text.as_deref(), Some("working"));
+    assert_eq!(response.tool_calls.len(), 1);
+
+    let thinking_only = r#"{
+        "content": [
+            {"type": "thinking", "thinking": "第一段"},
+            {"type": "thinking", "thinking": "第二段"}
+        ],
+        "usage": {"input_tokens": 1, "output_tokens": 1}
+    }"#;
+    let response = Protocol::AnthropicMessages
+        .parse_body(thinking_only, &tools)
+        .unwrap();
+    assert_eq!(response.text, None, "思考不能当成正文回给上层");
+    assert_eq!(
+        response.reasoning.as_deref(),
+        Some("第一段第二段"),
+        "多个思考块按出现顺序拼接，与 text 块的口径一致"
+    );
+    assert!(
+        response.tool_calls.is_empty() && response.completion.is_none(),
+        "思考块不能被误判成工具调用"
+    );
 }
 
 #[test]
@@ -591,6 +635,36 @@ fn gemini_parse_maps_function_call_and_usage() {
     assert_eq!(response.usage.cache_miss_tokens, 15);
     assert_eq!(response.usage.completion_tokens, 7);
     assert_eq!(response.text.as_deref(), Some("ok"));
+}
+
+/// Gemini 用 `thought: true` 标思考块；不认这个标记会把推理混进正文，
+/// 上层拿到的「答案」其实是模型的中间推理。
+#[test]
+fn gemini_parse_separates_thought_parts() {
+    let tools = vec![tool("bash")];
+    let body = r#"{
+        "candidates": [{"content": {"parts": [
+            {"text": "先算一遍", "thought": true},
+            {"text": "ok"},
+            {"functionCall": {"name": "bash", "args": {"command": "pwd"}}}
+        ]}, "finishReason": "STOP"}]
+    }"#;
+    let response = Protocol::GeminiGenerateContent
+        .parse_body(body, &tools)
+        .unwrap();
+    assert_eq!(response.reasoning.as_deref(), Some("先算一遍"));
+    assert_eq!(response.text.as_deref(), Some("ok"));
+    assert_eq!(response.tool_calls.len(), 1);
+
+    let thought_only = r#"{
+        "candidates": [{"content": {"parts": [{"text": "只想了一段", "thought": true}]},
+                        "finishReason": "STOP"}]
+    }"#;
+    let response = Protocol::GeminiGenerateContent
+        .parse_body(thought_only, &[])
+        .unwrap();
+    assert_eq!(response.text, None);
+    assert_eq!(response.reasoning.as_deref(), Some("只想了一段"));
 }
 
 #[test]
@@ -659,6 +733,35 @@ fn gemini_stream_assembles_function_call() {
     assert_eq!(response.tool_calls.len(), 1);
     assert_eq!(response.tool_calls[0].command.as_deref(), Some("ls"));
     assert_eq!(response.usage.prompt_tokens, 4);
+}
+
+#[test]
+fn gemini_stream_separates_thought_parts() {
+    let tools = vec![tool("bash")];
+    let mut decoder = Protocol::GeminiGenerateContent.stream_decoder();
+    let chunks = [
+        r#"{"candidates":[{"content":{"parts":[{"text":"先算一遍","thought":true}]}}]}"#,
+        r#"{"candidates":[{"content":{"parts":[{"text":"结论"}]},"finishReason":"STOP"}]}"#,
+    ];
+    let mut events = Vec::new();
+    for chunk in chunks {
+        events.extend(decoder.push(&sse(chunk)).unwrap());
+    }
+    assert!(
+        events.iter().any(
+            |event| matches!(event, ProviderStreamEvent::ReasoningDelta(text) if text == "先算一遍")
+        ),
+        "思考增量必须转出 ReasoningDelta"
+    );
+    assert!(
+        !events.iter().any(
+            |event| matches!(event, ProviderStreamEvent::TextDelta(text) if text == "先算一遍")
+        ),
+        "思考不许混进 TextDelta"
+    );
+    let response = decoder.finish(&tools).unwrap();
+    assert_eq!(response.reasoning.as_deref(), Some("先算一遍"));
+    assert_eq!(response.text.as_deref(), Some("结论"));
 }
 
 #[test]
