@@ -32,7 +32,8 @@ python scripts/claim_scan.py --check --json
 python scripts/claim_scan.py --check --scan-text   # 额外提醒文档里的缺席声明行（只警告）
 ```
 
-检索用 `git grep -n -I --untracked -E`：`symbol` 按词边界、`path` 按仓库相对路径、`text` 按字面子串。
+检索用 `git grep -n -I --untracked -F`（纯字面量），词边界由脚本自己复核：`symbol` 要求整词、`path` 按仓库相对路径、`text` 按字面子串。
+判定不许外包给正则方言——`-E` 里的 GNU `\b` 在 BSD（macOS）上不是词边界，会把「有实现」读成「查不到」，门在某个平台上静默失效。
 未跟踪文件也检索——刚写完还没提交的实现同样算数。
 
 ## 边界

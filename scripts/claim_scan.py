@@ -70,10 +70,14 @@ def repo_head(root: Path) -> str | None:
     return result.stdout.decode("utf-8", "replace").strip() or None
 
 
-def pattern_for(subject: str, kind: str) -> str:
-    if kind == "symbol":
-        return r"\b" + re.escape(subject) + r"\b"
-    return re.escape(subject)
+def whole_word(subject: str) -> "re.Pattern[str]":
+    """整词判定只能在 Python 侧做。
+
+    `git grep -E` 吃的是各平台自带的正则方言：GNU 的 `\\b` 在 BSD（macOS）上不是词边界，
+    会被当成一个字面量去匹配 → 检索返回「没有命中」而不是报错 → 门以为「确实不存在」
+    → 假声明被放行登记。「查不到」和「没有」不是一回事，判定不许外包给正则方言。
+    """
+    return re.compile(r"(?<![0-9A-Za-z_])" + re.escape(subject) + r"(?![0-9A-Za-z_])")
 
 
 def search_repo(
@@ -96,7 +100,8 @@ def search_repo(
         entry["head"] = repo_head(root)
         return entry
 
-    args = ["grep", "-n", "-I", "--untracked", "-E", pattern_for(subject, kind)]
+    # 检索只用 `-F`（纯字面量），任何正则方言都无从参与；词边界在 Python 侧判。
+    args = ["grep", "-n", "-I", "--untracked", "-F", "-e", subject]
     pathspecs = [f":(exclude){name}" for name in search.get("skip_dirs", [])]
     pathspecs.extend(f":(exclude){name}" for name in exclude_paths)
     if pathspecs:
@@ -107,11 +112,16 @@ def search_repo(
         entry["error"] = result.stderr.decode("utf-8", "replace").strip() or "git grep 失败"
         return entry
     limit = int(search.get("max_matches_per_repo", 20))
-    for line in result.stdout.decode("utf-8", "replace").splitlines()[:limit]:
+    word = whole_word(subject) if kind == "symbol" else None
+    for line in result.stdout.decode("utf-8", "replace").splitlines():
         parts = line.split(":", 2)
         if len(parts) < 3:
             continue
+        if word is not None and not word.search(parts[2]):
+            continue
         entry["matches"].append({"file": parts[0], "line": int(parts[1]) if parts[1].isdigit() else 0})
+        if len(entry["matches"]) >= limit:
+            break
     entry["searched"] = True
     entry["head"] = repo_head(root)
     return entry

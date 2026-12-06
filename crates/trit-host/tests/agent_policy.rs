@@ -1764,6 +1764,45 @@ fn claim_gate_flags_a_claim_the_code_contradicts() {
     );
 }
 
+/// 命中必须是整词：`compaction` / `action_gate` 只作为更长标识符的片段出现时，算「没有」。
+/// 词边界判定由脚本自己用固定串检索 + Python 复核完成，不吃各平台的正则方言——
+/// `git grep -E` 里的 GNU `\b` 在 BSD 上是字面量，会把「有实现」读成「查不到」，门静默失效。
+#[test]
+fn claim_gate_needs_the_whole_word_not_a_substring() {
+    let root = trit_test_support::TempDir::new("claim-word-boundary").unwrap();
+    let repo_root_text = root.path().display().to_string();
+    let policy_path = write_claim_fixture(root.path(), &[("fixture", &repo_root_text)]);
+
+    for subject in ["compaction", "action_gate"] {
+        let claim = format!("本仓没有 {}", subject);
+        let registered = run_claim_gate(
+            root.path(),
+            &policy_path,
+            &[
+                "--json",
+                "--assert-absent",
+                subject,
+                "--kind",
+                "symbol",
+                "--claim",
+                &claim,
+                "--by",
+                "声明门夹具",
+            ],
+        );
+        let report = gate_report(&registered);
+        assert_eq!(
+            report["ok"], true,
+            "{subject} 只是更长标识符的片段，必须判为缺席：{report}"
+        );
+    }
+
+    let green = run_claim_gate(root.path(), &policy_path, &["--check", "--json"]);
+    let report = gate_report(&green);
+    assert_eq!(report["ok"], true, "登记后复核应转绿：{report}");
+    assert_eq!(report["claims"].as_u64(), Some(2), "{report}");
+}
+
 /// 真没有的主体可以登记，登记后复核必须仍然绿（证明门不是「一律判红」）。
 #[test]
 fn claim_gate_registers_a_truly_absent_subject_and_rechecks_it() {
