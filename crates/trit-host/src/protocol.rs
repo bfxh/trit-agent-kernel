@@ -1067,6 +1067,7 @@ fn block_index(value: &Value) -> usize {
 #[derive(Debug, Default)]
 pub struct GeminiProtocolStream {
     text: String,
+    reasoning: String,
     calls: Vec<(String, String, String)>, // (id, name, arguments json)
     usage: Option<HostUsage>,
     saw_finish: bool,
@@ -1102,8 +1103,17 @@ impl ProtocolStream for GeminiProtocolStream {
         for part in parts {
             if let Some(text) = part.get("text").and_then(Value::as_str) {
                 if !text.is_empty() {
-                    openai::accumulate_bounded(&mut self.text, text, "文本")?;
-                    out.push(ProviderStreamEvent::TextDelta(text.to_owned()));
+                    if part
+                        .get("thought")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        openai::accumulate_bounded(&mut self.reasoning, text, "推理")?;
+                        out.push(ProviderStreamEvent::ReasoningDelta(text.to_owned()));
+                    } else {
+                        openai::accumulate_bounded(&mut self.text, text, "文本")?;
+                        out.push(ProviderStreamEvent::TextDelta(text.to_owned()));
+                    }
                 }
                 continue;
             }
@@ -1161,6 +1171,7 @@ impl ProtocolStream for GeminiProtocolStream {
         let (tool_calls, completion) =
             openai::parse_message(&json!({ "tool_calls": calls }), tools)?;
         let text = openai::non_empty(Some(self.text.as_str()));
+        let reasoning = openai::non_empty(Some(self.reasoning.as_str()));
         Ok(ProviderResponse {
             tool_calls,
             completion,
@@ -1168,7 +1179,7 @@ impl ProtocolStream for GeminiProtocolStream {
             prefix: None,
             context: None,
             text,
-            reasoning: None,
+            reasoning,
         })
     }
 }
@@ -1438,12 +1449,21 @@ fn anthropic_parse(body: &str, tools: &[ToolSpec]) -> Result<ProviderResponse, A
     }
     let mut calls = Vec::new();
     let mut text = String::new();
+    let mut reasoning = String::new();
     if let Some(blocks) = value.get("content").and_then(Value::as_array) {
         for block in blocks {
             match block.get("type").and_then(Value::as_str) {
                 Some("text") => {
                     if let Some(value) = block.get("text").and_then(Value::as_str) {
                         text.push_str(value);
+                    }
+                    continue;
+                }
+                // 思考块与非流式的 text 一样是整块给出的；漏掉它等于把这轮的推理
+                // 全丢进黑洞，而流式路径（thinking_delta）本来就在收。
+                Some("thinking") => {
+                    if let Some(value) = block.get("thinking").and_then(Value::as_str) {
+                        reasoning.push_str(value);
                     }
                     continue;
                 }
@@ -1473,7 +1493,7 @@ fn anthropic_parse(body: &str, tools: &[ToolSpec]) -> Result<ProviderResponse, A
         prefix: None,
         context: None,
         text: openai::non_empty(Some(text.as_str())),
-        reasoning: None,
+        reasoning: openai::non_empty(Some(reasoning.as_str())),
     })
 }
 
@@ -1526,13 +1546,24 @@ fn gemini_parse(body: &str, tools: &[ToolSpec]) -> Result<ProviderResponse, Agen
     }
     let mut calls = Vec::new();
     let mut text = String::new();
+    let mut reasoning = String::new();
     if let Some(parts) = value
         .pointer("/candidates/0/content/parts")
         .and_then(Value::as_array)
     {
         for part in parts {
             if let Some(value) = part.get("text").and_then(Value::as_str) {
-                text.push_str(value);
+                // `thought: true` 标记的是思考内容；不区分会把推理当成正文返回，
+                // 既污染展示，也让「只有思考、没有正文」的回复被当成有效回答。
+                if part
+                    .get("thought")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    reasoning.push_str(value);
+                } else {
+                    text.push_str(value);
+                }
             }
             let Some(call) = part.get("functionCall") else {
                 continue;
@@ -1558,7 +1589,7 @@ fn gemini_parse(body: &str, tools: &[ToolSpec]) -> Result<ProviderResponse, Agen
         prefix: None,
         context: None,
         text: openai::non_empty(Some(text.as_str())),
-        reasoning: None,
+        reasoning: openai::non_empty(Some(reasoning.as_str())),
     })
 }
 

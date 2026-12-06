@@ -1020,16 +1020,58 @@ pub(crate) fn non_empty(value: Option<&str>) -> Option<String> {
 }
 
 pub(crate) fn message_text(message: &Value) -> Option<String> {
-    non_empty(message.get("content").and_then(Value::as_str))
+    let content = message.get("content");
+    if let Some(parts) = content.and_then(Value::as_array) {
+        return join_blocks(parts.iter(), BlockKind::Text);
+    }
+    non_empty(content.and_then(Value::as_str))
 }
 
 pub(crate) fn message_reasoning(message: &Value) -> Option<String> {
-    non_empty(
-        message
-            .get("reasoning_content")
-            .or_else(|| message.get("reasoning"))
-            .and_then(Value::as_str),
-    )
+    let direct = message
+        .get("reasoning_content")
+        .or_else(|| message.get("reasoning"))
+        .and_then(Value::as_str);
+    if let Some(text) = non_empty(direct) {
+        return Some(text);
+    }
+    // 少数兼容网关把思考塞进 `content` 的块数组里；不认这块就等于整段推理丢失。
+    message
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|parts| join_blocks(parts.iter(), BlockKind::Thinking))
+}
+
+/// 块数组里的两类内容：正文块与思考块。判定只看 `type`，缺 `type` 的块按正文处理
+/// （部分网关只回 `{"text": "..."}`），但思考块必须显式标 type，不能靠猜。
+enum BlockKind {
+    Text,
+    Thinking,
+}
+
+fn join_blocks<'a>(parts: impl Iterator<Item = &'a Value>, kind: BlockKind) -> Option<String> {
+    let joined: String = parts
+        .filter(|part| match kind {
+            BlockKind::Text => matches!(
+                part.get("type").and_then(Value::as_str),
+                None | Some("text") | Some("output_text")
+            ),
+            BlockKind::Thinking => {
+                matches!(
+                    part.get("type").and_then(Value::as_str),
+                    Some("thinking") | Some("reasoning")
+                )
+            }
+        })
+        .filter_map(|part| match kind {
+            BlockKind::Text => part.get("text").and_then(Value::as_str),
+            BlockKind::Thinking => part
+                .get("thinking")
+                .or_else(|| part.get("text"))
+                .and_then(Value::as_str),
+        })
+        .collect();
+    non_empty(Some(joined.as_str()))
 }
 
 pub(crate) fn parse_message(
@@ -2137,6 +2179,51 @@ mod tests {
         )
         .unwrap();
         assert!(empty.text.is_none());
+    }
+
+    /// 兼容网关（Anthropic 形状的转发层）会把 `content` 回成块数组。
+    /// 只吃字符串形态时整段回答会静默消失，思考块更是无人认领。
+    #[test]
+    fn parse_response_reads_block_array_content() {
+        let body = r#"{
+            "choices": [{"message": {"content": [
+                {"type": "thinking", "thinking": "先想"},
+                {"type": "text", "text": "正文一"},
+                {"type": "text", "text": "正文二"}
+            ]}}],
+            "usage": {}
+        }"#;
+        let response = parse_response(body, &[]).unwrap();
+        assert_eq!(response.text.as_deref(), Some("正文一正文二"));
+        assert_eq!(response.reasoning.as_deref(), Some("先想"));
+
+        // 顶层 `reasoning_content` 仍是主形态，块数组只作兜底。
+        let direct = r#"{
+            "choices": [{"message": {"content": [{"type": "text", "text": "正文"}],
+                                      "reasoning_content": "直给"}}],
+            "usage": {}
+        }"#;
+        let response = parse_response(direct, &[]).unwrap();
+        assert_eq!(response.reasoning.as_deref(), Some("直给"));
+        assert_eq!(response.text.as_deref(), Some("正文"));
+
+        // 纯思考：正文判空、思考留痕，且缺 `thinking` 字段时回落到 `text`。
+        let thinking = parse_response(
+            r#"{"choices":[{"message":{"content":[{"type":"thinking","text":"只想"}]}}],"usage":{}}"#,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(thinking.text, None);
+        assert_eq!(thinking.reasoning.as_deref(), Some("只想"));
+
+        // 缺 `type` 的块按正文处理：部分网关只回 `{"text": "..."}`，认不出就等于丢答案。
+        let bare = parse_response(
+            r#"{"choices":[{"message":{"content":[{"text":"裸块"}]}}],"usage":{}}"#,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(bare.text.as_deref(), Some("裸块"));
+        assert_eq!(bare.reasoning, None);
     }
 
     #[test]

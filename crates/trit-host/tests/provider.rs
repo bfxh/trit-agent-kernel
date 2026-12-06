@@ -195,6 +195,49 @@ fn prefix_change_emits_rebasis_obligation() {
     assert_eq!(outcome.rebasis[0].subject, "prefix");
 }
 
+/// reasoning 既进台账事件，也参与「空提议」判据。
+///
+/// 这条走 `AgentHost::run_turn`，不是只测解析函数：判据在宿主侧，解析侧填了字段
+/// 但宿主没接上，同样是「非流式丢 thinking」。纯思考的一轮必须活到下一步
+/// （报 `ModelExhausted`），而不是被判成 `EmptyProposal` 直接中止。
+#[test]
+fn reasoning_only_proposal_reaches_ledger_and_is_not_empty() {
+    let provider = ScriptedProvider::new(vec![ProviderResponse {
+        tool_calls: vec![],
+        completion: None,
+        usage: HostUsage::default(),
+        prefix: None,
+        context: None,
+        text: None,
+        reasoning: Some("只想了一段".into()),
+    }]);
+    let path = std::env::temp_dir().join(format!(
+        "trit-reasoning-only-{}-{:?}.jsonl",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let mut log = SessionLog::open(&path).unwrap();
+    let mut host = AgentHost::new(ProviderModel::new(provider), ScriptedTools::new(vec![]));
+    let error = host.run_turn_with_session(&turn(), &mut log).unwrap_err();
+    assert_eq!(
+        error,
+        AgentError::ModelExhausted,
+        "纯思考不该被判空提议：{error}"
+    );
+    let events = log.load().unwrap();
+    let recorded = events.iter().find_map(|record| match &record.event {
+        SessionEvent::Proposal { reasoning, .. } => reasoning.clone(),
+        _ => None,
+    });
+    assert_eq!(
+        recorded.as_deref(),
+        Some("只想了一段"),
+        "reasoning 必须落进 session 台账"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
 fn inclusion_receipt(fingerprint: &str) -> ContextReceipt {
     ContextReceipt {
         inclusion: Some(InclusionReceipt {
