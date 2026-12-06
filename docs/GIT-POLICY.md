@@ -15,11 +15,11 @@
 | author / committer 身份、AI 厂商标识、远程地址、CLA/DCO | 全局护栏 `~/bin/copyright-guard` |
 | 推送时机、未推送工作、force-push、worktree 归档 | 全局 `~/AGENTS.md` 第六条 + `check.sh unpushed` |
 | 密钥 | `scripts/secret_scan.py` |
-| 分支命名、提交信息、被跟踪的构建产物 | **本规范** |
+| 分支命名、提交信息、被跟踪的构建产物、主干合入形态 | **本规范** |
 
 本扫描器**刻意不实现**上面三行的任何一条。缺了它不是漏判，是分工。
 
-## 二、机器可判的三条
+## 二、机器可判的四条
 
 ```bash
 python scripts/git_policy_scan.py --check                        # 人读
@@ -55,7 +55,20 @@ feat|fix|docs|refactor|test|perf|build|ci|chore|revert / <小写 ASCII 描述>
 理由：产物进版本库会让每次 checkout 都背上几 GB，还会把二进制差异塞进历史，
 之后永远删不干净。
 
-## 三、机器判不了、必须人判的五条
+### 4. 主干合入形态
+
+PR 合入主干只能用 **merge commit**（`gh pr merge <n> --merge`）。squash 与 rebase 都会
+把「一个提交只做一件事」攒下的那些「为什么」压掉：回滚只能整块回，评审追不回当初的判据。
+
+门沿 `HEAD` 的第一父链找「首行以 `(#N)` 结尾、却只有一个父提交」的合入——那是 GitHub
+squash 合入留下的形状。生效点由策略里的 `merge_method.enforced_from_commit` 钉住，
+之前的历史按当时的口径算，不追溯。策略声明成 `squash` / `rebase` 时本门不判，只提示。
+
+```bash
+python scripts/git_policy_scan.py --check          # 顺带判合入形态
+```
+
+## 三、机器判不了、必须人判的六条
 
 每条都标了判定方式——没有判定者的规则只是建议。标「人工判定」的规则**没有机器门**，
 交付前由标注的人看；全局 `~/AGENTS.md` 第九条要求所有「必须 / 不得」都这样标注。
@@ -70,6 +83,10 @@ feat|fix|docs|refactor|test|perf|build|ci|chore|revert / <小写 ASCII 描述>
    工作看起来像已完成，下一个会话不会再捡起来。—— 人工判定：评审时看交付说明。
 5. **提交里不得含密钥、令牌、口令。** 进了历史就永远在历史里。
    —— `scripts/secret_scan.py`（机器门已存在，本规范不重复实现）。
+6. **rebase 合入同样违反 merge 口径，但机器认不出来。** rebase 后的首行是分支里第一条
+   提交的信息，不带 GitHub 加的 `(#N)` 尾巴，与一次普通提交无从区分；按「首父链上没有
+   合并节点」判又会误伤直推与本地实验。—— 人工判定：合并那一步选 `--merge`，
+   评审时看主干有没有出现合并节点。
 
 ## 四、怎么在别的仓库里用
 
