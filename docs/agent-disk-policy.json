@@ -62,6 +62,24 @@
     "scan": true,
     "reason": "多智能体会话会在 worktree 里编译；只看主仓库会漏掉它们。"
   },
+  "unregistered_load_dirs": {
+    "scan": true,
+    "sweep_roots": ["<root>/..", "<volume-root>"],
+    "name_patterns": [
+      "<repo-name>*",
+      "*cargo-target*",
+      "cargo-target*",
+      "*-target",
+      "*-target-*",
+      "*-tmp",
+      "*-work",
+      "*-build"
+    ],
+    "load_marker_dirs": ["target", "node_modules", ".venv"],
+    "rule": "仓库与已登记 worktree 之外、名字像构建/临时负载且真装着产物的目录，落在系统卷或机械盘上时逐条点名并计入 flagged，但判「警告」不拦提交：既成事实不是本次提交产生的，拦住提交只会逼人找绕过开关，绕过之后连名字都看不见。判定只往下看一层：机械盘上递归整棵树会把门跑成几十分钟，没人愿意跑的门等于没有门。扫描根读不出来（列目录失败）判红——查不到不等于没有。",
+    "why": "会话散落的 `cargo-target-*`、`<仓库名>-*` 不在 `git worktree list` 里，产物扫描永远碰不到它们——于是机械盘上躺着几十 GB 构建产物，门却报绿。看不见不等于没有。",
+    "detected_by": "scripts/disk_policy_scan.py"
+  },
   "enforcement": {
     "machine_gate": "scripts/disk_policy_scan.py",
     "contract_test": "crates/trit-host/tests/agent_policy.rs",
