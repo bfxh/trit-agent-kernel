@@ -5,7 +5,7 @@ use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use trit_host::remote_ledger::{self, Claim};
 use trit_host::{
@@ -693,7 +693,14 @@ fn legacy_done_only_state_still_loads() {
 #[test]
 fn pending_lease_survives_restart_and_expires() {
     let path = state_file("pending");
+    // 三段 TTL 各司其职：原始占位 1s、续租 6s、装载端 1.5s。
+    // 「已过原始 TTL」只靠 `thread::sleep` 的单边保证（只会超期、不会不足），
+    // 期限值取自落盘记录，和判定同一本墙钟；「仍在续租有效期内」由装载端的 1.5s 兜住。
+    // 旧写法只睡 600ms 而原始 TTL 是 1s：既没跨过原始 TTL（性质没验到），
+    // 可用窗口又只有 claim→renew 那几十毫秒，满载 runner 上靠运气判绿。
     let ttl = Duration::from_secs(1);
+    let renewed_ttl = Duration::from_secs(6);
+    let loader_ttl = Duration::from_millis(1_500);
     let ledger = LedgerServer::bind(
         LedgerServerConfig::new("127.0.0.1:0")
             .with_pending_ttl(ttl)
@@ -705,6 +712,10 @@ fn pending_lease_survives_restart_and_expires() {
     let running = Arc::new(ledger);
     let server = Arc::clone(&running);
     let handle = thread::spawn(move || server.serve_once().unwrap());
+    let claimed_at_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
     let Claim::New { lease: lease_one } = remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap()
     else {
         panic!("expected first claim to win");
@@ -720,7 +731,7 @@ fn pending_lease_survives_restart_and_expires() {
     let restarted = Arc::new(
         LedgerServer::bind(
             LedgerServerConfig::new("127.0.0.1:0")
-                .with_pending_ttl(ttl)
+                .with_pending_ttl(renewed_ttl)
                 .with_state_path(&path),
         )
         .unwrap(),
@@ -742,12 +753,44 @@ fn pending_lease_survives_restart_and_expires() {
     handle.join().unwrap();
     drop(restarted);
 
-    // 原始 TTL 已过，但续租记录也落盘了：再次重启仍保持 Pending。
-    thread::sleep(Duration::from_millis(600));
+    // 原始期限的上界：claim 之前取的墙钟 + ttl，再加 2ms 容忍毫秒截断。
+    // 落盘记录里最晚的占位期限必须越过它，才叫「续租真的把期限推后并写进了账本」。
+    let original_deadline = claimed_at_unix_ms + ttl.as_millis() as u64 + 2;
+    // Done 记录不带 `expires_unix_ms`，所以带这个字段的行就是占位流水。
+    let renewed_expiry = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|record| record["key"] == "t1@0" && record["expires_unix_ms"].is_number())
+        .map(|record| record["expires_unix_ms"].as_u64().unwrap())
+        .max()
+        .expect("状态文件里必须留有 t1@0 的占位流水");
+    // 只比原期限多出几十毫秒，等于没续租。门槛取一个原始 TTL（绝对值，不从 renewed_ttl
+    // 推导——否则把 renewed_ttl 调回 ttl 的变异会连门槛一起缩小，永远追不上）。
+    let min_extension_ms = ttl.as_millis() as u64;
+    assert!(
+        renewed_expiry >= original_deadline + min_extension_ms,
+        "续租必须把落盘期限推到远过原始 TTL：{renewed_expiry} 应不小于 \
+         {original_deadline} 再加门槛 {min_extension_ms}"
+    );
+
+    // 睡过原始 TTL：`thread::sleep` 只会超期不会不足，且和落盘期限同一本墙钟。
+    thread::sleep(Duration::from_millis(1_200));
+    let now_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert!(
+        now_unix_ms > original_deadline,
+        "用例并没有等到原始 TTL 之后：now {now_unix_ms} <= 原期限上界 {original_deadline}"
+    );
+
+    // 原期限确实过了还判 Pending，只能由续租解释。装载端会把读到的剩余时长按自身 TTL
+    // 封顶（防时钟漂移把租约无限延长），所以这里给 1.5s 而不是复用 1s。
     let renewed = Arc::new(
         LedgerServer::bind(
             LedgerServerConfig::new("127.0.0.1:0")
-                .with_pending_ttl(ttl)
+                .with_pending_ttl(loader_ttl)
                 .with_state_path(&path),
         )
         .unwrap(),
@@ -796,8 +839,8 @@ fn pending_lease_survives_restart_and_expires() {
     })
     .unwrap();
 
-    // 超过 TTL 再重启：过期占位被丢弃，旧令牌不能写完成。
-    thread::sleep(Duration::from_millis(1100));
+    // 超过 t2 在装载端拿到的 1.5s 期限再重启：过期占位被丢弃，旧令牌不能写完成。
+    thread::sleep(Duration::from_millis(1_700));
     let expired = Arc::new(
         LedgerServer::bind(
             LedgerServerConfig::new("127.0.0.1:0")
