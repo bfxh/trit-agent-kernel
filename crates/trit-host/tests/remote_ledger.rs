@@ -764,14 +764,14 @@ fn pending_lease_survives_restart_and_expires() {
         .filter(|record| record["key"] == "t1@0" && record["expires_unix_ms"].is_number())
         .map(|record| record["expires_unix_ms"].as_u64().unwrap())
         .max()
-        .expect("state file must hold the pending record for t1@0");
+        .expect("状态文件里必须留有 t1@0 的占位流水");
     // 只比原期限多出几十毫秒，等于没续租。门槛取一个原始 TTL（绝对值，不从 renewed_ttl
     // 推导——否则把 renewed_ttl 调回 ttl 的变异会连门槛一起缩小，永远追不上）。
     let min_extension_ms = ttl.as_millis() as u64;
     assert!(
         renewed_expiry >= original_deadline + min_extension_ms,
-        "renew must push the durable deadline well past the original TTL: \
-         {renewed_expiry} < {original_deadline} + {min_extension_ms}"
+        "续租必须把落盘期限推到远过原始 TTL：{renewed_expiry} 应不小于 \
+         {original_deadline} 再加门槛 {min_extension_ms}"
     );
 
     // 睡过原始 TTL：`thread::sleep` 只会超期不会不足，且和落盘期限同一本墙钟。
