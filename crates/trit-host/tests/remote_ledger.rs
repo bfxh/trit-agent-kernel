@@ -189,13 +189,22 @@ fn ledger_limits_connections_with_503() {
 
 #[test]
 fn ledger_bounds_request_read_time_with_408() {
+    // 总时限 1200ms，客户端每 150ms 滴一个字节：任意空档都远小于时限，按「空闲超时」
+    // 切的实现要等到最后一次写入之后 1200ms 才切断，末尾那条耗时断言把两者分开。
+    const READ_TIMEOUT_MS: u64 = 1200;
+    const DRIP_STEP_MS: u64 = 150;
+    const DRIPS: u64 = 6;
+    // 最后一次写入必须留在时限之外：服务端发完 408 就关连接，之后再写会被对端回 RST，
+    // macOS 的 RST 会把已排队的响应一起丢掉（实测读回空串，就是这条用例在
+    // macos-latest 上红过一次的原因）。
+    const WRITE_CUTOFF_MS: u64 = READ_TIMEOUT_MS - 250;
     let mut child = Command::new(env!("CARGO_BIN_EXE_trit-host"))
         .arg("remote-ledger")
         .arg("--bind")
         .arg("127.0.0.1:0")
         .arg("--once")
         .arg("--request-read-timeout-ms")
-        .arg("400")
+        .arg(READ_TIMEOUT_MS.to_string())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -212,19 +221,24 @@ fn ledger_bounds_request_read_time_with_408() {
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let mut writer = stream.try_clone().unwrap();
-    let writer = thread::spawn(move || {
+    let sent_at = Instant::now();
+    let drip = thread::spawn(move || {
+        let elapsed_ms = |at: Instant| at.elapsed().as_millis() as u64;
+        let mut marks = Vec::new();
         writer
             .write_all(b"POST /claim HTTP/1.1\r\nHost: test\r\nX-Trit-Idempotency: a@1\r\nX-Slow: ")
             .unwrap();
-        for _ in 0..5 {
-            thread::sleep(Duration::from_millis(150));
-            if writer.write_all(b"a").is_err() {
+        marks.push(elapsed_ms(sent_at));
+        for _ in 0..DRIPS {
+            thread::sleep(Duration::from_millis(DRIP_STEP_MS));
+            if elapsed_ms(sent_at) >= WRITE_CUTOFF_MS || writer.write_all(b"a").is_err() {
                 break;
             }
+            marks.push(elapsed_ms(sent_at));
         }
+        marks
     });
     let mut response = Vec::new();
-    // macOS 可能在服务端超时关闭连接时把已排队的 408 变成 RST；已读到的字节仍然有效。
     match std::io::Read::read_to_end(&mut stream, &mut response) {
         Ok(_) => {}
         Err(error)
@@ -234,13 +248,38 @@ fn ledger_bounds_request_read_time_with_408() {
             ) => {}
         Err(error) => panic!("ledger response read failed: {error}"),
     }
+    let elapsed = sent_at.elapsed();
     let response = String::from_utf8(response).unwrap();
-    let _ = writer.join();
+    let marks = drip.join().expect("滴字节的线程没能收尾");
     let _ = child.kill();
     let _ = child.wait();
+    // 空档一旦接近时限，空闲超时也会在同一刻切断，耗时断言就白判了——当场点名。
+    let mut max_gap_ms = marks.first().copied().unwrap_or(0);
+    for pair in marks.windows(2) {
+        max_gap_ms = max_gap_ms.max(pair[1].saturating_sub(pair[0]));
+    }
+    assert!(
+        max_gap_ms < READ_TIMEOUT_MS,
+        "相邻两次写入最大空档 {max_gap_ms}ms，已逼近 {READ_TIMEOUT_MS}ms 时限：本次分不出总时限与空闲超时"
+    );
+    let last_write_ms = marks.last().copied().unwrap_or(0);
+    assert!(
+        last_write_ms < READ_TIMEOUT_MS,
+        "最后一次写入落在 {last_write_ms}ms，已在时限之后：对端的 RST 会吞掉排队的 408"
+    );
     assert!(
         response.starts_with("HTTP/1.1 408"),
         "slow ledger request must hit the total read deadline, got {response}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(READ_TIMEOUT_MS - 200),
+        "408 比总时限早到，读取被提前切断：耗时 {:?}",
+        elapsed
+    );
+    let idle_cut_ms = last_write_ms + READ_TIMEOUT_MS;
+    assert!(
+        elapsed < Duration::from_millis(idle_cut_ms.min(READ_TIMEOUT_MS + 700)),
+        "408 撑过了总时限、直到最后一次写入后 {READ_TIMEOUT_MS}ms 才到：按的是空闲超时。耗时 {elapsed:?}"
     );
 }
 
@@ -1089,26 +1128,35 @@ fn stale_completion_is_aborted_instead_of_returned() {
 
     let node = RemoteServer::bind(
         RemoteServerConfig::new("127.0.0.1:0")
-            .with_sleep_ms(300)
+            .with_sleep_ms(2000)
             .with_ledger(ledger_endpoint.clone())
-            // 配置值再大也会被自校正成 min(配置值, ttl/2).max(50ms)，所以让外部持有者
-            // 抢得到租约的是上面那个低于 50ms 下限的 TTL；节点被抢后不会在执行中途发现，
-            // 要到登记完成时才撞上 403——这条路径正是本用例要钉的。
+            // 配置值再大也会被自校正成 min(配置值, ttl/2).max(50ms)：TTL 只有 10ms，
+            // 所以心跳落在 50ms 下限，占位在两次心跳之间必然过窗，外部持有者才抢得到。
+            // 抢走后节点要么在下一次心跳被取消（那条时序由 lease_loss_aborts_in_flight_execution
+            // 钉），要么撑到执行结束在登记完成时撞上 403——两条路径客户端看到的都是
+            // Aborted + lease_lost + 账本里没有它自己的完成帧，本用例钉的是这个可见结果。
             .with_ledger_renew_interval(Duration::from_secs(30)),
     )
     .unwrap();
     let url = format!("http://{}/run", node.addr().unwrap());
     let server = thread::spawn(move || node.serve_once().unwrap());
+    let started = Instant::now();
     let client =
         thread::spawn(move || run_remote_subagent_reply(&endpoint(&url, None, 10), &request()));
 
-    // node 已开始 300ms 睡眠；TTL 过期后外部持有者接管并写入自己的完成帧。
+    // node 已开始 2000ms 睡眠；TTL 过期后外部持有者接管并写入自己的完成帧。
+    // 余量从 100ms 抬到 1800ms：满载 runner 上这条测试线程能被饿过 100ms，一旦节点先
+    // 登记完成，抢不到租约的就成了测试本身——报的却是「意外完成」。加大睡眠不拖慢用例，
+    // 接管后节点的下一次心跳（≤50ms）就发现租约丢失并取消执行。
     thread::sleep(Duration::from_millis(200));
     let lease = loop {
         match remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap() {
             Claim::New { lease } => break lease,
             Claim::Pending => thread::sleep(Duration::from_millis(5)),
-            Claim::Done(_) => panic!("unexpected completion before takeover"),
+            Claim::Done(_) => panic!(
+                "接管前账本里已有完成帧：节点抢先登记，本用例没判到接管路径（已等 {:?}）",
+                started.elapsed()
+            ),
         }
     };
     let winner = SubagentResponse {
