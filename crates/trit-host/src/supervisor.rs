@@ -3679,9 +3679,17 @@ done
         )));
         let mut loop_handle =
             SupervisorLoop::spawn_process(Arc::clone(&supervisor), Duration::from_millis(10));
-        std::thread::sleep(Duration::from_millis(300));
+        // 固定睡 300 毫秒在满载机器上不够：改成等条件成立，断言本身不变。
+        let mut restarts = 0;
+        for _ in 0..3000 {
+            restarts = supervisor.lock().unwrap().restarts();
+            if restarts >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         loop_handle.stop();
-        assert!(supervisor.lock().unwrap().restarts() >= 1);
+        assert!(restarts >= 1);
     }
 
     #[test]
