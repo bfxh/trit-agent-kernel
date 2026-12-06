@@ -30,6 +30,11 @@ jobs:
           # 默认浅克隆只有 1 个提交，anchor 会被读成「不在本仓」——门就退化成警告。
           fetch-depth: 0
 
+      # HEAD_SHA 在 pull_request 事件里是 GitHub 现造的合桩（refs/pull/N/merge），它的首行
+      # 是两条完整 sha、纯英文，不是任何人写的。提交信息判定按策略里
+      # commit_message.machine_generated_merge_stub 豁免这一条并点名，范围不必改成 PR 头提交：
+      # 改成 head.sha 就漏掉了「Update branch」推到分支上的同一种合桩。
+
       - name: 分支命名 / 提交信息 / 被跟踪产物 / 主干合入形态
         shell: bash
         env:

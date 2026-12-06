@@ -60,6 +60,17 @@ feat|fix|docs|refactor|test|perf|build|ci|chore|revert / <小写 ASCII 描述>
   本规范**不再写一份**「必须中文」，语言策略才是唯一来源。
 - 写**为什么**，不写改了什么：改了什么 diff 已经说了。
 
+**唯一的豁免**：GitHub 自己造的合桩提交（`pull_request` 检出的是 `<n>/merge` ref，点
+「Update branch」也会往分支上推一条）。它的首行是 `Merge <40位sha> into <40位sha>`，
+92 个字符、纯英文——那段文字不是任何人写的，本地也永远复现不出这条红。判定条件是
+**≥2 个父提交且首行吻合**该形态，形态写在 `commit_message.machine_generated_merge_stub`
+里，脚本不硬编码。豁免只免「提交信息」这一项，合入形态照判，且**每一条豁免都在报告里点名**
+（`warnings` + `checked.merge_stubs_skipped`）——静默跳过等于给「借个合桩首行」留门。
+
+```bash
+python scripts/git_policy_scan.py --check --json | python -c "import json,sys;print(json.load(sys.stdin)['checked'])"
+```
+
 ### 3. 构建产物不进版本库
 
 目录名单来自 `docs/agent-disk-policy.json#worktree_artifact_dirs`（`target/`、

@@ -26,7 +26,7 @@
     python scripts/git_policy_scan.py --check --branch fix/audit-100 --range "$BASE..$HEAD"
 
 CI 上要带 `--branch`：`pull_request` 事件检出的是 detached 的合并 ref，
-`git symbolic-ref` 读不出分支名，不带就等於「分支命名」这一项没有判定对象。
+`git symbolic-ref` 读不出分支名，不带就等于「分支命名」这一项没有判定对象。
 """
 
 from __future__ import annotations
@@ -160,18 +160,49 @@ def judge_message(policy: dict, label: str, message: str, want_cjk: bool) -> lis
     return problems
 
 
-def commit_messages(root: Path, rev_range: str) -> list[tuple[str, str]]:
-    process = git(root, "log", f"--format=%H{FIELD}%B{RECORD}", *range_args(rev_range))
+def merge_stub_rule(policy: dict) -> tuple[re.Pattern[str] | None, int, list[str]]:
+    """读出「GitHub 自动生成的合桩提交」豁免规则。
+
+    合桩提交的首行是两条完整 sha，语言与长度都不是人写的：`pull_request` 检出的是
+    `<n>/merge` ref，点「Update branch」也会往分支上推一条同样的合桩。判它等于把平台
+    行为算到提交者头上。豁免只免「提交信息」这一项，合入形态照判。
+    """
+    rules = policy.get("commit_message", {}).get("machine_generated_merge_stub")
+    if not isinstance(rules, dict):
+        return (
+            None,
+            0,
+            [
+                "策略没写 commit_message.machine_generated_merge_stub："
+                "GitHub 自动生成的合桩提交会被判成违规，要豁免就在策略里写明形态"
+            ],
+        )
+    pattern = str(rules.get("subject_pattern") or "")
+    if not pattern:
+        return None, 0, ["machine_generated_merge_stub 没有 subject_pattern：本次不合桩豁免"]
+    try:
+        compiled = re.compile(pattern)
+    except re.error as error:
+        return None, 0, [f"machine_generated_merge_stub.subject_pattern 编译不了（{error}）：本次不合桩豁免"]
+    min_parents = int(rules.get("min_parents", 2) or 0)
+    return compiled, max(min_parents, 2), []
+
+
+def commit_messages(root: Path, rev_range: str) -> list[tuple[str, int, str]]:
+    process = git(
+        root, "log", f"--format=%H{FIELD}%P{FIELD}%B{RECORD}", *range_args(rev_range)
+    )
     if process.returncode != 0:
         detail = process.stderr.decode("utf-8", "replace").strip()
         raise RuntimeError(f"git log {rev_range} 失败：{detail}")
-    out: list[tuple[str, str]] = []
+    out: list[tuple[str, int, str]] = []
     for chunk in process.stdout.decode("utf-8", "replace").split(RECORD):
         chunk = chunk.strip("\n")
         if not chunk:
             continue
-        sha, _, body = chunk.partition(FIELD)
-        out.append((sha[:12], body))
+        sha, _, rest = chunk.partition(FIELD)
+        parents, _, body = rest.partition(FIELD)
+        out.append((sha[:12], len([item for item in parents.split() if item]), body))
     return out
 
 
@@ -363,8 +394,24 @@ def main(argv: list[str]) -> int:
                     problems.append(str(error))
                     messages = []
                 checked["commits"] = len(messages)
-                for sha, body in messages:
+                stub_pattern, stub_min_parents, stub_warnings = merge_stub_rule(policy)
+                warnings.extend(stub_warnings)
+                stubs = 0
+                for sha, parents, body in messages:
+                    subject = body.split("\n")[0].strip()
+                    if (
+                        stub_pattern is not None
+                        and parents >= stub_min_parents
+                        and stub_pattern.match(subject)
+                    ):
+                        stubs += 1
+                        warnings.append(
+                            f"{sha} 是 {parents} 父的合桩提交（首行「{subject}」）："
+                            "按策略豁免提交信息判定，合入形态照判"
+                        )
+                        continue
                     problems.extend(judge_message(policy, sha, body, want_cjk))
+                checked["merge_stubs_skipped"] = stubs
 
         dirs, dir_problems = artifact_dirs(root, policy_path.parent, policy)
         problems.extend(dir_problems)

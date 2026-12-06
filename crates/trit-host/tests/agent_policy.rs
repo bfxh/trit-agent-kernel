@@ -814,6 +814,20 @@ fn git_policy_is_well_formed() {
         message["locale_source"],
         "docs/agent-language-policy.json#default_locale"
     );
+    // 合桩豁免只能来自契约：脚本里硬编码一份，策略就分叉了。
+    let stub = &message["machine_generated_merge_stub"];
+    assert!(
+        nonempty(&stub["subject_pattern"]),
+        "GitHub 合桩提交的首行形态必须写进策略：{stub}"
+    );
+    assert_eq!(
+        stub["min_parents"], 2,
+        "豁免只认多父的真合桩，单父提交不许借这个形状漏判"
+    );
+    assert!(
+        nonempty(&stub["detected_by"]),
+        "豁免由谁执行必须点名：{stub}"
+    );
 
     assert_eq!(policy["tracked_artifacts"]["forbidden"], true);
     assert_eq!(
@@ -1250,6 +1264,10 @@ fn ci_workflow_wires_the_git_gate() {
         "不显式给范围就退回 @{{u}}..HEAD，而 CI 检出没有上游 → 一条提交信息都不判"
     );
     assert!(
+        workflow.contains("machine_generated_merge_stub"),
+        "PR 检出的是 GitHub 的合桩 ref，豁免口径要在 workflow 里留字，否则下一个人会把范围改成 PR 头提交"
+    );
+    assert!(
         workflow.contains("pull_request:"),
         "必需检查必须在 PR 上上报；只在 push 上跑的 job 写进台账会让 PR 永远卡死"
     );
@@ -1334,6 +1352,147 @@ fn git_gate_fails_closed_only_on_an_explicit_unreadable_range() {
             .iter()
             .any(|item| item.contains("读不出来")),
         "红的原因必须写明是范围读不出来：{report}"
+    );
+}
+
+/// GitHub 自动生成的合桩提交（`<n>/merge` ref 与「Update branch」都会造）首行是两条完整
+/// sha、92 字符、纯英文。判它等于把平台行为算到提交者头上，而这条红本地永远复现不了。
+/// 三条都要钉住：豁免逐条点名、豁免只在策略声明时生效、普通提交不许借形状漏判。
+#[test]
+fn git_gate_skips_github_merge_stub_without_exempting_real_commits() {
+    let root = trit_test_support::TempDir::new("git-merge-stub").unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    for rel in [
+        "docs/agent-git-policy.json",
+        "docs/agent-disk-policy.json",
+        "docs/agent-language-policy.json",
+    ] {
+        std::fs::copy(repo_root().join(rel), root.join(rel)).unwrap();
+    }
+    git(root.path(), &["init", "--quiet"]);
+    git(
+        root.path(),
+        &["config", "core.hooksPath", ".no-hooks-fixture"],
+    );
+    git(root.path(), &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    std::fs::write(root.join("note.md"), "合桩夹具主干\n").unwrap();
+    git(root.path(), &["add", "-A"]);
+    fixture_commit(root.path(), "初始化夹具");
+    let base = git_text(root.path(), &["rev-parse", "HEAD"]);
+
+    git(root.path(), &["checkout", "-q", "-b", "side"]);
+    std::fs::write(root.join("side.md"), "侧支说明\n").unwrap();
+    git(root.path(), &["add", "-A"]);
+    fixture_commit(root.path(), "侧支改动");
+    let side = git_text(root.path(), &["rev-parse", "HEAD"]);
+    git(root.path(), &["checkout", "-q", "main"]);
+    let tree = git_text(root.path(), &["rev-parse", "HEAD^{tree}"]);
+
+    // 首行照抄 GitHub 的形状：两条 sha 是载荷，Merge / into 是平台固定的连接词而非本仓散文，
+    // 所以逐段拼——语言棘轮不该被平台的自动生成文案挤红。
+    let stub_subject = format!("{} {} {} {}", "Merge", side, "into", base);
+    let stub = git_text(
+        root.path(),
+        &[
+            "-c",
+            "user.name=合桩夹具",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit-tree",
+            tree.as_str(),
+            "-p",
+            base.as_str(),
+            "-p",
+            side.as_str(),
+            "-m",
+            stub_subject.as_str(),
+        ],
+    );
+    git(
+        root.path(),
+        &["update-ref", "refs/heads/main", stub.as_str()],
+    );
+    let range = format!("{base}..HEAD");
+    let policy_path = root.join("docs/agent-git-policy.json");
+    let policy_backup = std::fs::read_to_string(&policy_path).unwrap();
+
+    let green = run_gate(
+        "scripts/git_policy_scan.py",
+        root.path(),
+        &["--check", "--json", "--range", range.as_str()],
+        &[],
+    );
+    let report = gate_report(&green);
+    assert_eq!(report["ok"], true, "合桩提交是平台造的，不该判红：{report}");
+    assert_eq!(
+        report["checked"]["commits"], 2,
+        "判定范围必须真的覆盖合桩与侧支提交：{report}"
+    );
+    assert_eq!(report["checked"]["merge_stubs_skipped"], 1);
+    assert!(
+        warnings_of(&report)
+            .iter()
+            .any(|item| item.contains("合桩提交") && item.contains(&stub[..12])),
+        "豁免要逐条点名，静默跳过等于给绕过留门：{report}"
+    );
+
+    // 反证一：把豁免从策略里删掉，合桩就必须照判——豁免只能来自契约，不能硬编码在脚本里。
+    let mut stripped: serde_json::Value = serde_json::from_str(&policy_backup).unwrap();
+    stripped["commit_message"]
+        .as_object_mut()
+        .unwrap()
+        .remove("machine_generated_merge_stub");
+    std::fs::write(&policy_path, serde_json::to_string(&stripped).unwrap()).unwrap();
+    let no_rule = run_gate(
+        "scripts/git_policy_scan.py",
+        root.path(),
+        &["--check", "--json", "--range", range.as_str()],
+        &[],
+    );
+    assert!(
+        !no_rule.status.success(),
+        "策略没声明豁免时，合桩也要被判定，不许脚本自己留后门"
+    );
+    let report = gate_report(&no_rule);
+    assert!(
+        problems_of(&report)
+            .iter()
+            .any(|item| item.contains(&stub[..12]) && item.contains("超过上限")),
+        "红要点名到那条合桩：{report}"
+    );
+
+    std::fs::write(&policy_path, policy_backup).unwrap();
+
+    // 反证二：单父提交照抄合桩首行也不许漏判——豁免只认「两父」的真合桩。
+    std::fs::write(root.join("late.md"), "借形状漏判\n").unwrap();
+    git(root.path(), &["add", "-A"]);
+    fixture_commit(root.path(), stub_subject.as_str());
+    let impostor = git_text(root.path(), &["rev-parse", "HEAD"]);
+    let leaked = run_gate(
+        "scripts/git_policy_scan.py",
+        root.path(),
+        &["--check", "--json", "--range", range.as_str()],
+        &[],
+    );
+    assert!(
+        !leaked.status.success(),
+        "单父提交借合桩形状逃判定，必须仍然判红"
+    );
+    let report = gate_report(&leaked);
+    assert_eq!(
+        report["checked"]["merge_stubs_skipped"], 1,
+        "只豁免那一条真合桩：{report}"
+    );
+    let named = problems_of(&report)
+        .into_iter()
+        .filter(|item| item.contains(&impostor[..12]))
+        .collect::<Vec<String>>();
+    assert!(
+        named.iter().any(|item| item.contains("超过上限"))
+            && named.iter().any(|item| item.contains("没有任何中文")),
+        "冒牌合桩要点名到提交号并说明判红原因：{report}"
     );
 }
 
