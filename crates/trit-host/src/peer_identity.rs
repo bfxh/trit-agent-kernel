@@ -259,12 +259,12 @@ fn cpu_model() -> String {
     {
         if let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") {
             for line in text.lines() {
-                if let Some((_, value)) = line.split_once(':') {
-                    if line.starts_with("model name") {
-                        let trimmed = value.trim();
-                        if !trimmed.is_empty() {
-                            return trimmed.to_owned();
-                        }
+                if let Some((_, value)) = line.split_once(':')
+                    && line.starts_with("model name")
+                {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_owned();
                     }
                 }
             }
