@@ -71,9 +71,9 @@
 
 ## 5. main 的必需状态检查
 
-台账（`.github/required-checks.txt`）列 9 条；**远端实际生效的是前 8 条**——`git 规范门`
-的 ruleset 写入还没落地（见本节末），所以它目前是「服务端跑、事后判红」，还不是拦住合并按钮的
-必需检查。把这一条差异写成「已生效」就是文档漂移，改之前先复算：
+台账（`.github/required-checks.txt`）列 9 条，**远端生效的也是这 9 条**——`git 规范门` 已于
+2026-12-06 写进 ruleset，它不再只是「服务端跑、事后判红」，而是拦住合并按钮的必需检查。
+这句话不许凭记忆写，改之前先复算：
 
 ```bash
 gh api repos/bfxh/trit-agent-kernel/rulesets/28253801 \
@@ -85,22 +85,26 @@ gh api repos/bfxh/trit-agent-kernel/rulesets/28253801 \
 - `runtime + chaos invariants (repeat)`
 - `bench compile gate`
 - `embedded trit-core K3 specs`（`verified-core`）
-- `git 规范门`（`git-policy-check.yml`）← 台账里有、远端还没有
+- `git 规范门`（`git-policy-check.yml`）← 2026-12-06 补上，台账与远端逐条对齐（9/9）
 
-ruleset 的 `name` 是 `101`，数字 id 是 `28253801`——REST 路径只吃 id，拿 `101` 请求会 404，
-而 404 在这里既可能是「id 错」也可能是「令牌没有写权限」，两种成因要分开验（先 `GET /rulesets` 列表）。
+ruleset 的 `name` 是 `101`，数字 id 是 `28253801`——REST 路径只吃 id，拿 `101` 请求会 404。
+404 在这里有三种成因，要分开验，别一律当成「没权限」：① id 错（`GET /rulesets` 列表核对）；
+② 令牌缺 `Administration: Read and write`（`gh api repos/<仓库> --jq .permissions.admin` 读出
+`false`）；③ **方法用错**——本机实测在 `permissions.admin` 已为 `true` 的 fine-grained 令牌下
+`PATCH /rulesets/{id}` 仍回 404，同一份载荷换成 `PUT` 立刻成功。写不进去先换方法再查权限。
 
 同时启用 `strict_required_status_checks_policy`：PR 分支必须与 `main` 同步（up-to-date）
 才能合并，避免“绿在旧 base 上”。
 
-`allowed_merge_methods` 的目标值是 `["merge"]`（主干合入形态只允许 merge commit，见
-[GIT-POLICY.md](GIT-POLICY.md) §二），远端当前仍是 `["merge","squash","rebase"]`：squash 按钮
-还在，`git_policy_scan.py` 只能在合入之后判红。这一条与上一条同因——本机 fine-grained PAT 缺
-`Administration: Read and write`，PATCH 一律 404（GET 正常）。载荷 `E:/tmp/ruleset-101-new.json`、
-回滚点 `E:/tmp/ruleset-101-backup.json`；给令牌补上该权限后重放：
+`allowed_merge_methods` 现在是 `["merge"]`：squash 与 rebase 按钮已从 UI 消失，主干合入形态
+由 ruleset 拦住而不只是事后判红（口径见 [GIT-POLICY.md](GIT-POLICY.md) §二）。载荷
+`E:/tmp/ruleset-101-new.json`；改前快照 `E:/tmp/ruleset-101-backup-20261206223002.json`
+（8 条必需检查 + `["merge","squash","rebase"]`）。临时目录会被清，要回滚就现取一份再改：
 
 ```bash
-gh api -X PATCH repos/bfxh/trit-agent-kernel/rulesets/28253801 --input /e/tmp/ruleset-101-new.json
+# 重放到期望值
+gh api -X PUT repos/bfxh/trit-agent-kernel/rulesets/28253801 --input /e/tmp/ruleset-101-new.json
+# 回滚：先 GET 现网，剥掉只读字段（id/node_id/created_at/updated_at/_links/source*）再改回旧值 PUT
 ```
 
 - 合并前用 `gh pr checks <n>` 确认全部 pass；`gh pr merge --auto` 现在会真正等待这些检查。
