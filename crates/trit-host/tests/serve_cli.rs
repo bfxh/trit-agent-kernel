@@ -29,6 +29,9 @@ fn spawn_once(workspace: &Path, extra: &[&str]) -> (Child, BufReader<ChildStdout
         .args(extra)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
+    if !extra.contains(&"--token") {
+        command.arg("--allow-unauthenticated");
+    }
     let mut child = command.spawn().expect("spawn trit-host serve");
     let stdout = child.stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
@@ -54,6 +57,9 @@ fn spawn_server(workspace: &Path, extra: &[&str]) -> (Child, SocketAddr) {
         .args(extra)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
+    if !extra.contains(&"--token") {
+        command.arg("--allow-unauthenticated");
+    }
     let mut child = command.spawn().expect("启动 trit-host serve");
     let stdout = child.stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
@@ -232,6 +238,24 @@ fn foreign_host_is_forbidden() {
     let value: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(value["code"], "forbidden");
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn serve_refuses_to_start_without_a_token_or_explicit_opt_out() {
+    let root = temp_root("no-token");
+    let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .arg("serve")
+        .arg("--workspace")
+        .arg(&root)
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .arg("--once")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("token"), "{stderr}");
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

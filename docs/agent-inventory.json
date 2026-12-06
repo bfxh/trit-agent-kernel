@@ -1,0 +1,16 @@
+{
+  "schema": "trit.agent-inventory/v1",
+  "note": "「不存在」声明的检索范围。少登记一个仓库，就等于允许智能体对它视而不见。",
+  "repos": [
+    {
+      "id": "trit-kernel",
+      "root": "~/trit-kernel",
+      "role": "本仓（trit-agent-kernel）"
+    },
+    {
+      "id": "trit",
+      "root": "~/trit",
+      "role": "主库（github.com/bfxh/trit）：历史实现多数在这里"
+    }
+  ]
+}

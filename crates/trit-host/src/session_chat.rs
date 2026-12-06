@@ -3,10 +3,14 @@
 //! 交互模型只解释事实、不执行工具；工具回合仍归干活模型与 supervisor。
 //! 这一层只做「历史 + 本轮输入 → 回复文本 → 语义检测」，把结果交回传输层落库与推送。
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+use trit_core::value::Ternary;
+use trit_orch::{CompactionDecision, ContextFacts, MAX_THRESHOLD_BP, MIN_THRESHOLD_BP, Overflow};
 
+use crate::context_window::{PlanStatus, WindowConfig, WindowMessage, WindowPlan, auto_compact};
 use crate::openai::OpenAiProvider;
 use crate::session_detector::{
     DetectorConfig, DetectorItem, DetectorRequest, DetectorRunError, run as run_detector,
@@ -80,16 +84,27 @@ pub fn system_prompt(library: &LibraryRef) -> String {
 /// 事实放在历史之后、本轮输入之前：这样 system + 历史是一段稳定前缀，
 /// 供应商的前缀缓存不会因为每轮变化的事实而整段失效。
 pub fn build_chat_messages(request: &ChatTurnRequest, max_history: usize) -> Vec<Value> {
-    let mut messages = vec![json!({
-        "role": "system",
-        "content": system_prompt(&request.library),
-    })];
+    chat_window_messages(request, max_history)
+        .iter()
+        .map(window_to_json)
+        .collect()
+}
+
+/// 同一份组装的窗口形态：压缩规划只看这个序列，不看 JSON 外壳。
+///
+/// `role == tool` 的历史消息标成 `evidence`：它们在会话库里按 `msg_id` 落盘，
+/// 只有宿主证实可回读（`recall_reachable`）时闸门才会放行 prune。
+pub fn chat_window_messages(request: &ChatTurnRequest, max_history: usize) -> Vec<WindowMessage> {
+    let mut messages = vec![WindowMessage::new(
+        "system",
+        system_prompt(&request.library),
+    )];
     let start = request.history.len().saturating_sub(max_history);
     for message in &request.history[start..] {
-        messages.push(json!({
-            "role": role_name(message.role),
-            "content": message.content,
-        }));
+        messages.push(
+            WindowMessage::new(role_name(message.role), message.content.clone())
+                .evidence(message.role == MessageRole::Tool),
+        );
     }
     if let Some(facts) = request
         .facts
@@ -97,13 +112,80 @@ pub fn build_chat_messages(request: &ChatTurnRequest, max_history: usize) -> Vec
         .filter(|facts| !facts.trim().is_empty())
     {
         let facts = clip_chars(facts, MAX_FACTS_CHARS);
-        messages.push(json!({
-            "role": "user",
-            "content": format!("（系统注入的事实说明，不是用户发言）本轮工具回合事实（只可解释，不可改写）：\n{facts}"),
-        }));
+        messages.push(WindowMessage::new(
+            "user",
+            format!("（系统注入的事实说明，不是用户发言）本轮工具回合事实（只可解释，不可改写）：\n{facts}"),
+        ));
     }
-    messages.push(json!({ "role": "user", "content": request.content }));
+    messages.push(WindowMessage::new("user", request.content.clone()));
     messages
+}
+
+fn window_to_json(message: &WindowMessage) -> Value {
+    json!({ "role": message.role, "content": message.content })
+}
+
+/// 聊天路径的自动压缩接线：闸门事实由宿主给，没有证据就保持 `Unknown`。
+#[derive(Debug, Clone)]
+pub struct ChatCompaction {
+    pub config: WindowConfig,
+    /// 被压内容能否按 `msg_id` 读回原字节。
+    pub recall_reachable: Ternary,
+    /// 承重事实是否已有上下文之外的副本。
+    pub durable_flushed: Ternary,
+}
+
+/// 每个会话的压缩计量：上一次真实请求的 prompt tokens 与上次压缩时的历史长度。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChatMeter {
+    pub prompt_tokens: Option<u64>,
+    pub compacted_at: Option<usize>,
+}
+
+/// 对一轮对话做闸门 + 规划；`Err` 一律是 fail-closed，调用方不得退回去发原样请求。
+pub fn plan_chat_compaction(
+    request: &ChatTurnRequest,
+    max_history: usize,
+    compaction: &ChatCompaction,
+    meter: ChatMeter,
+) -> Result<(CompactionDecision, WindowPlan), ChatDriverError> {
+    let config = WindowConfig {
+        recent_keep: max_history,
+        ..compaction.config.clone()
+    };
+    let threshold_bp = u32::try_from(
+        config
+            .auto_compact_at
+            .saturating_mul(10_000)
+            .checked_div(config.window_tokens)
+            .unwrap_or_default(),
+    )
+    .unwrap_or_default();
+    if config.window_tokens == 0 || !(MIN_THRESHOLD_BP..=MAX_THRESHOLD_BP).contains(&threshold_bp) {
+        return Err(ChatDriverError::Provider(format!(
+            "上下文压缩：auto_compact_at 折算阈值 {threshold_bp} 基点越界，允许区间 [{MIN_THRESHOLD_BP}, {MAX_THRESHOLD_BP}]"
+        )));
+    }
+    let messages = chat_window_messages(request, usize::MAX);
+    // 逐字约束块必然落在稳定前缀里：plan 的锚点强制包含 system 与首/末 user。
+    let facts = ContextFacts {
+        measured_tokens: meter.prompt_tokens,
+        context_window: config.window_tokens,
+        threshold_bp,
+        prunable_tokens: 0,
+        overflow: Overflow::NotReported,
+        durable_flushed: compaction.durable_flushed,
+        recall_reachable: compaction.recall_reachable,
+        constraints_pinned: Ternary::True,
+        // 没有过压缩、或压缩之后历史又变长，才算有新的落盘进展。
+        progress_since_compaction: match meter.compacted_at {
+            None => Ternary::True,
+            Some(count) if request.history.len() > count => Ternary::True,
+            Some(_) => Ternary::Unknown,
+        },
+    };
+    auto_compact(&messages, &config, &facts)
+        .map_err(|error| ChatDriverError::Provider(format!("上下文压缩：{error}")))
 }
 
 /// 按字符截断并补 `…`；用于把外部文本压进固定预算。
@@ -161,6 +243,8 @@ pub struct ProviderChatDriver {
     detector: DetectorConfig,
     max_history: usize,
     max_output_tokens: Option<u64>,
+    compaction: Option<ChatCompaction>,
+    meters: Mutex<HashMap<String, ChatMeter>>,
 }
 
 impl ProviderChatDriver {
@@ -170,6 +254,41 @@ impl ProviderChatDriver {
             detector,
             max_history: 20,
             max_output_tokens: Some(DEFAULT_CHAT_MAX_TOKENS),
+            compaction: None,
+            meters: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// 开启窗口自动压缩；闸门事实由宿主给，缺证据就保持 `Unknown`（永不压缩）。
+    pub fn with_compaction(mut self, compaction: ChatCompaction) -> Self {
+        self.compaction = Some(compaction);
+        self
+    }
+
+    fn meter(&self, session_id: &str) -> ChatMeter {
+        self.meters
+            .lock()
+            .ok()
+            .and_then(|meters| meters.get(session_id).copied())
+            .unwrap_or_default()
+    }
+
+    fn record_meter(
+        &self,
+        session_id: &str,
+        response: &Value,
+        history_len: usize,
+        compacted: bool,
+    ) {
+        let prompt_tokens = response
+            .pointer("/usage/prompt_tokens")
+            .and_then(Value::as_u64);
+        if let Ok(mut meters) = self.meters.lock() {
+            let entry = meters.entry(session_id.to_string()).or_default();
+            entry.prompt_tokens = prompt_tokens;
+            if compacted {
+                entry.compacted_at = Some(history_len);
+            }
         }
     }
 
@@ -194,10 +313,25 @@ impl ProviderChatDriver {
         &self,
         request: &ChatTurnRequest,
     ) -> Result<(String, Option<Value>), ChatDriverError> {
+        let (messages, compacted) = match self.compaction.as_ref() {
+            Some(compaction) => {
+                let meter = self.meter(&request.session_id);
+                let (_, plan) = plan_chat_compaction(request, self.max_history, compaction, meter)?;
+                let compacted = plan.status == PlanStatus::Compacted;
+                (
+                    plan.messages
+                        .iter()
+                        .map(window_to_json)
+                        .collect::<Vec<Value>>(),
+                    compacted,
+                )
+            }
+            None => (build_chat_messages(request, self.max_history), false),
+        };
         let mut body = json!({
             "model": self.detector.model,
             "temperature": 0.4,
-            "messages": build_chat_messages(request, self.max_history),
+            "messages": messages,
         });
         if let Some(max_tokens) = self.max_output_tokens {
             body["max_tokens"] = json!(max_tokens);
@@ -206,6 +340,12 @@ impl ProviderChatDriver {
             .provider
             .complete_chat(&body)
             .map_err(|error| ChatDriverError::Provider(error.to_string()))?;
+        self.record_meter(
+            &request.session_id,
+            &response,
+            request.history.len(),
+            compacted,
+        );
         let content = reply_content(&response)?;
         Ok((content, response.get("usage").cloned()))
     }
@@ -363,6 +503,100 @@ mod tests {
         assert_eq!(messages.len(), 4);
         assert_eq!(messages[1]["content"], "msg-8");
         assert_eq!(messages[2]["content"], "msg-9");
+    }
+
+    fn tool_message(index: usize, content: &str) -> ChatMessage {
+        ChatMessage {
+            msg_id: format!("t-{index}"),
+            role: MessageRole::Tool,
+            label: MessageLabel::User,
+            content: content.to_string(),
+            ref_item_ids: Vec::new(),
+        }
+    }
+
+    fn small_compaction(durable_flushed: Ternary) -> ChatCompaction {
+        ChatCompaction {
+            config: WindowConfig {
+                window_tokens: 1_000,
+                auto_compact_at: 800,
+                target_tokens: 700,
+                recent_keep: 2,
+                preserve_tool_evidence: true,
+                fail_closed: true,
+            },
+            recall_reachable: Ternary::True,
+            durable_flushed,
+        }
+    }
+
+    #[test]
+    fn tool_history_is_marked_as_re_readable_evidence() {
+        let mut turn = request(0);
+        turn.history = vec![tool_message(0, "tool output")];
+        let messages = chat_window_messages(&turn, 20);
+        assert_eq!(messages[0].role, "system");
+        assert!(messages[1].evidence);
+        assert!(!messages[2].evidence);
+    }
+
+    #[test]
+    fn unmeasured_pressure_leaves_history_untouched() {
+        let turn = request(4);
+        let (_, plan) = plan_chat_compaction(
+            &turn,
+            2,
+            &small_compaction(Ternary::True),
+            ChatMeter::default(),
+        )
+        .expect("plan");
+        assert_eq!(plan.status, PlanStatus::Noop);
+        assert_eq!(plan.messages, chat_window_messages(&turn, usize::MAX));
+    }
+
+    #[test]
+    fn pressure_without_proven_recall_fails_closed() {
+        let mut turn = request(0);
+        turn.history = (0..6)
+            .map(|index| tool_message(index, &"t".repeat(1_000)))
+            .collect();
+        let compaction = ChatCompaction {
+            recall_reachable: Ternary::Unknown,
+            ..small_compaction(Ternary::Unknown)
+        };
+        let error = plan_chat_compaction(
+            &turn,
+            2,
+            &compaction,
+            ChatMeter {
+                prompt_tokens: Some(900),
+                compacted_at: None,
+            },
+        )
+        .expect_err("必须 fail closed");
+        assert!(matches!(error, ChatDriverError::Provider(_)));
+        assert!(error.to_string().contains("上下文压缩"));
+    }
+
+    #[test]
+    fn measured_pressure_with_evidence_prunes_re_readable_outputs() {
+        let mut turn = request(0);
+        turn.history = (0..6)
+            .map(|index| tool_message(index, &"t".repeat(1_000)))
+            .collect();
+        let (decision, plan) = plan_chat_compaction(
+            &turn,
+            2,
+            &small_compaction(Ternary::True),
+            ChatMeter {
+                prompt_tokens: Some(900),
+                compacted_at: None,
+            },
+        )
+        .expect("plan");
+        assert_eq!(decision.need, Ternary::True);
+        assert_eq!(plan.status, PlanStatus::Compacted);
+        assert!(plan.dropped.iter().all(|dropped| dropped.role == "tool"));
     }
 
     #[test]

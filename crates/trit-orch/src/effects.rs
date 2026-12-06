@@ -342,7 +342,7 @@ impl LedgerStore {
     pub fn load(&self) -> Result<Ledger, Error> {
         // 台账路径被换成符号链接时，读取会落到链接目标（任意文件）；一律拒绝。
         if std::fs::symlink_metadata(&self.path)
-            .map(|metadata| metadata.file_type().is_symlink())
+            .map(|metadata| crate::repo::is_reparse_point(&metadata))
             .unwrap_or(false)
         {
             return Err(self.io(std::io::Error::other("effect ledger is a symlink")));

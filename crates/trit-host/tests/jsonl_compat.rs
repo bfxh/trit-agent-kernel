@@ -94,7 +94,7 @@ fn future_session_schema_is_rejected() {
 }
 
 #[test]
-fn legacy_write_journal_reads_with_defaults() {
+fn legacy_write_journal_is_rejected_without_digest() {
     let dir = temp_dir("journal-legacy");
     let root = dir.join("workspace");
     copy_fixture(
@@ -102,20 +102,10 @@ fn legacy_write_journal_reads_with_defaults() {
         &root.join(".agent/write-journal.jsonl"),
     );
 
-    let journal = MutationJournal::open(&root).unwrap();
-    let report = journal.report().unwrap();
-    assert_eq!(report.total, 3);
-    assert_eq!(report.completed, 1);
-    assert_eq!(report.failed, 0);
-    assert_eq!(report.in_doubt.len(), 1);
-
-    // 第四刀之前的老 begin：只有 lease_epoch，没有锁路径与备份。
-    let doubt = &report.in_doubt[0];
-    assert_eq!(doubt.op_id, 2);
-    assert_eq!(doubt.lease_epoch, Some(5));
-    assert!(doubt.lease_locks.is_empty());
-    assert!(doubt.backups.is_empty());
-    assert!(!doubt.passed);
+    // schema 1 的记录没有 digest，无法校验是否被改写：读取必须 fail-closed，
+    // 不能按默认值「读进去当没事发生」。
+    let error = MutationJournal::open(&root).unwrap_err().to_string();
+    assert!(error.contains("schema 1"), "{error}");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -124,11 +114,44 @@ fn future_write_journal_schema_is_rejected() {
     let dir = temp_dir("journal-future");
     let root = dir.join("workspace");
     copy_fixture(
-        "write-journal-v2-future.jsonl",
+        "write-journal-v3-future.jsonl",
         &root.join(".agent/write-journal.jsonl"),
     );
     let error = MutationJournal::open(&root).unwrap_err().to_string();
-    assert!(error.contains("schema 2"), "{error}");
+    assert!(error.contains("schema 3"), "{error}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn current_schema_journal_without_digest_is_rejected() {
+    let dir = temp_dir("journal-nodigest");
+    let root = dir.join("workspace");
+    let path = root.join(".agent/write-journal.jsonl");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        "{\"schema\":2,\"seq\":1,\"op_id\":1,\"phase\":\"begin\",\"tool\":\"write_file\",\"at\":1}\n",
+    )
+    .unwrap();
+    let error = MutationJournal::open(&root).unwrap_err().to_string();
+    assert!(error.contains("digest"), "{error}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sealed_journal_lines_round_trip_through_the_reader() {
+    let dir = temp_dir("journal-sealed");
+    let root = dir.join("workspace");
+    let path = root.join(".agent/write-journal.jsonl");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let begin = trit_host::seal_line(
+        "{\"schema\":2,\"seq\":1,\"op_id\":1,\"phase\":\"begin\",\"tool\":\"write_file\",\"at\":1}",
+    )
+    .unwrap();
+    fs::write(&path, format!("{begin}\n")).unwrap();
+    let report = MutationJournal::open(&root).unwrap().report().unwrap();
+    assert_eq!(report.total, 1);
+    assert_eq!(report.in_doubt.len(), 1);
     let _ = fs::remove_dir_all(&dir);
 }
 

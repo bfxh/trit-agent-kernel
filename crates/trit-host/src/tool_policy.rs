@@ -22,6 +22,11 @@ pub struct ToolPolicy {
     pub hooks: Option<HookRegistry>,
     /// 非空时只允许这些工具执行。
     pub allowed_tools: Vec<String>,
+    /// 有技能显式声明 `tools: ["*"]`，白名单层因此不生效。
+    ///
+    /// 只用于把「技能主动要了完整工具面」与「没有加载任何技能」区分开：
+    /// 两者 `allowed_tools` 都是空，但前者在 `is_unrestricted()` 里算受限路径。
+    pub skills_unrestricted: bool,
     /// 只允许只读工具执行；即使外层给了写权限也会被拒绝。
     pub read_only: bool,
     /// 三值运行时策略；`None` 表示不启用，保持旧路径逐字节不变。
@@ -35,6 +40,7 @@ impl Default for ToolPolicy {
         Self {
             hooks: None,
             allowed_tools: Vec::new(),
+            skills_unrestricted: false,
             read_only: false,
             runtime_policy: None,
             permission: PermissionPolicy::new(crate::permissions::PermissionMode::Auto),
@@ -47,6 +53,7 @@ impl ToolPolicy {
     pub fn is_unrestricted(&self) -> bool {
         self.hooks.is_none()
             && self.allowed_tools.is_empty()
+            && !self.skills_unrestricted
             && !self.read_only
             && self.runtime_policy.is_none()
             && self.permission.mode == crate::permissions::PermissionMode::Auto

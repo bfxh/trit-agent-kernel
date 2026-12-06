@@ -1,0 +1,26 @@
+[
+  {
+    "tool_calls": [
+      {
+        "call_id": "b1",
+        "tool": "bash",
+        "read_only": false,
+        "command": "echo hello > out.txt"
+      }
+    ]
+  },
+  {
+    "completion": {
+      "criteria": [
+        {
+          "id": "c1",
+          "kind": {
+            "kind": "diff",
+            "paths": ["out.txt"],
+            "evidence": [{ "path": "out.txt", "locator": "L1" }]
+          }
+        }
+      ]
+    }
+  }
+]

@@ -1,7 +1,7 @@
 //! 会话库状态的落盘与恢复。
 //!
 //! 每个会话一个 `{session_id}.session-library.json`；写入先落 `.tmp` 再原子替换，
-//! 读取校验 schema，损坏或版本不符都拒绝而不是静默接受半份状态。
+//! 读取校验 schema 与完整性摘要，损坏、被改写或版本不符都拒绝而不是静默接受半份状态。
 
 use std::fs;
 use std::io;
@@ -10,13 +10,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::session_library::{SessionLibraryHub, SessionLibraryState};
+use crate::session_library::{MessageLabel, MessageRole, SessionLibraryHub, SessionLibraryState};
+use trit_core::fingerprint::DIGEST_FIELD;
 
 /// 临时文件名序号；同一进程内单调递增。
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// 快照格式版本；不匹配即拒绝。
-pub const SESSION_LIBRARY_SCHEMA: &str = "trit.session-library/1";
+/// 快照格式版本；不匹配即拒绝。v2 起每份快照必须带 `digest`。
+pub const SESSION_LIBRARY_SCHEMA: &str = "trit.session-library/2";
+
+/// 单个快照文件大小上限。快照在 workspace 内且可写，不设上限的话仓库带一个
+/// 2 GB 的 `.agent/session-library/*.json` 就能让 `serve` 启动时 OOM。
+const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// 磁盘上的会话库快照。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -24,6 +29,22 @@ pub struct SessionLibrarySnapshot {
     pub schema: String,
     pub saved_at: u64,
     pub state: SessionLibraryState,
+    /// 对去掉 `digest` 后的规范化 JSON 取的 SHA-256；缺失或不匹配即拒绝读取。
+    pub digest: String,
+}
+
+/// 快照完整性摘要：与 journal 同一口径，只覆盖去掉 `digest` 后的规范化 JSON。
+///
+/// 摘要能发现损坏与改动，挡不住「有 workspace 写权限的一方重算摘要」。
+pub fn snapshot_digest(snapshot: &SessionLibrarySnapshot) -> Result<String, StoreError> {
+    let mut value = serde_json::to_value(snapshot)
+        .map_err(|error| StoreError::InvalidJson(error.to_string()))?;
+    if let Some(object) = value.as_object_mut() {
+        object.remove(DIGEST_FIELD);
+    }
+    let canonical = serde_json::to_string(&value)
+        .map_err(|error| StoreError::InvalidJson(error.to_string()))?;
+    Ok(trit_core::fingerprint::sha256_hex(canonical.as_bytes()))
 }
 
 /// 存储错误；全部按“拒绝读取”，由调用方决定是否用空状态兜底。
@@ -86,11 +107,13 @@ pub fn save_session(state: &SessionLibraryState, path: &Path, now: u64) -> Resul
     {
         fs::create_dir_all(parent)?;
     }
-    let snapshot = SessionLibrarySnapshot {
+    let mut snapshot = SessionLibrarySnapshot {
         schema: SESSION_LIBRARY_SCHEMA.to_string(),
         saved_at: now,
         state: state.clone(),
+        digest: String::new(),
     };
+    snapshot.digest = snapshot_digest(&snapshot)?;
     let json = serde_json::to_string_pretty(&snapshot)
         .map_err(|error| StoreError::InvalidJson(error.to_string()))?;
     let tmp = temp_path(path);
@@ -114,6 +137,22 @@ fn temp_path(path: &Path) -> PathBuf {
 
 /// 读取单个会话；schema 不符或 JSON 损坏都返回错误。
 pub fn load_session(path: &Path) -> Result<SessionLibraryState, StoreError> {
+    // 快照目录可写：换成 symlink / junction 就能把读取引到 workspace 外。
+    if let Ok(metadata) = fs::symlink_metadata(path)
+        && crate::tools::is_reparse_point(&metadata)
+    {
+        return Err(StoreError::InvalidJson(format!(
+            "快照 {} 是 symlink 或 junction",
+            path.display()
+        )));
+    }
+    let size = fs::metadata(path)?.len();
+    if size > MAX_SNAPSHOT_BYTES {
+        return Err(StoreError::InvalidJson(format!(
+            "快照 {} 有 {size} 字节，超过 {MAX_SNAPSHOT_BYTES} 字节上限",
+            path.display()
+        )));
+    }
     let text = fs::read_to_string(path)?;
     let value: serde_json::Value =
         serde_json::from_str(&text).map_err(|error| StoreError::InvalidJson(error.to_string()))?;
@@ -127,10 +166,35 @@ pub fn load_session(path: &Path) -> Result<SessionLibraryState, StoreError> {
             actual: schema.to_string(),
         });
     }
+    // 快照在 workspace 内可写：内容自洽不代表没被改过，摘要对不上就拒绝。
+    let digest = value
+        .get(DIGEST_FIELD)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| StoreError::InvalidJson(format!("快照 {} 缺少 digest", path.display())))?
+        .to_string();
+    let mut bare = value.clone();
+    if let Some(object) = bare.as_object_mut() {
+        object.remove(DIGEST_FIELD);
+    }
+    let canonical =
+        serde_json::to_string(&bare).map_err(|error| StoreError::InvalidJson(error.to_string()))?;
+    if digest != trit_core::fingerprint::sha256_hex(canonical.as_bytes()) {
+        return Err(StoreError::InvalidJson(format!(
+            "快照 {} digest 不匹配：文件被改写",
+            path.display()
+        )));
+    }
     let snapshot: SessionLibrarySnapshot = serde_json::from_value(value)
         .map_err(|error| StoreError::InvalidJson(error.to_string()))?;
     let mut state = snapshot.state;
     state.repair_message_seq();
+    // 快照可写，所以 `role=system` 只能信任内核自己会产出的那一种（review 注入）。
+    // 其余一律降级成 tool，否则仓库自带的快照文件就能往 system prompt 里塞指令。
+    for message in &mut state.messages {
+        if message.role == MessageRole::System && message.label != MessageLabel::ReviewInject {
+            message.role = MessageRole::Tool;
+        }
+    }
     Ok(state)
 }
 
@@ -246,11 +310,40 @@ mod tests {
         let path = dir.path().join("bad.session-library.json");
         fs::write(
             &path,
-            r#"{"schema":"trit.session-library/0","saved_at":1,"state":{}}"#,
+            r#"{"schema":"trit.session-library/0","saved_at":1,"state":{},"digest":"x"}"#,
         )
         .unwrap();
         let error = load_session(&path).unwrap_err();
         assert!(matches!(error, StoreError::SchemaMismatch { .. }));
+    }
+
+    #[test]
+    fn tampered_snapshot_is_rejected() {
+        let dir = TempDir::new("session-store").unwrap();
+        let path = library_file_path(dir.path(), "s1");
+        save_session(&populated(), &path, 200).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let tampered = text.replace(
+            concat!("\"review_enabled\":", " true"),
+            concat!("\"review_enabled\":", " false"),
+        );
+        assert_ne!(tampered, text, "夹具必须含 review_enabled");
+        fs::write(&path, tampered).unwrap();
+        let error = load_session(&path).unwrap_err().to_string();
+        assert!(error.contains("digest"), "{error}");
+    }
+
+    #[test]
+    fn snapshot_without_digest_is_rejected() {
+        let dir = TempDir::new("session-store").unwrap();
+        let path = library_file_path(dir.path(), "s1");
+        save_session(&populated(), &path, 200).unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove(DIGEST_FIELD);
+        fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
+        let error = load_session(&path).unwrap_err().to_string();
+        assert!(error.contains("digest"), "{error}");
     }
 
     #[test]

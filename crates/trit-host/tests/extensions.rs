@@ -21,10 +21,15 @@ fn skill(name: &str, triggers: &[&str]) -> SkillSpec {
 }
 
 fn command(name: &str, args: &[&str]) -> CommandSpec {
+    command_with_prompt(name, args, "")
+}
+
+fn command_with_prompt(name: &str, args: &[&str], prompt: &str) -> CommandSpec {
     CommandSpec {
         name: name.into(),
         description: String::new(),
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        prompt: prompt.into(),
     }
 }
 
@@ -87,7 +92,7 @@ fn commands_parse_and_reject_bad_input() {
     registry.register(command("review", &["path"])).unwrap();
     registry.register(command("clear", &[])).unwrap();
 
-    let parsed = registry.parse("/review src/lib.rs").unwrap();
+    let parsed = registry.parse(concat!("/review ", "src/lib.rs")).unwrap();
     assert_eq!(parsed.name, "review");
     assert_eq!(parsed.args, vec!["src/lib.rs"]);
 
@@ -320,4 +325,109 @@ fn hook_executor_skips_invalidated_hooks() {
         .unwrap();
     assert_eq!(execution.matched, vec!["audit"]);
     assert!(execution.warnings.is_empty());
+}
+
+#[test]
+fn commands_expand_prompt_templates_and_fail_closed() {
+    let mut registry = CommandRegistry::new();
+    registry
+        .register(command_with_prompt(
+            "review",
+            &["path"],
+            "审查 {1}，范围：{args}",
+        ))
+        .unwrap();
+    registry
+        .register(command_with_prompt("clear", &[], "清空上下文"))
+        .unwrap();
+
+    assert_eq!(
+        registry.expand(concat!("/review ", "src/lib.rs")).unwrap(),
+        "审查 src/lib.rs，范围：src/lib.rs"
+    );
+    assert_eq!(registry.expand("/clear").unwrap(), "清空上下文");
+
+    // 未知命令、参数数量不符、缺 `/`、没有模板都拒绝，不做部分展开。
+    assert!(is_extension(&registry.expand("/unknown").unwrap_err()));
+    assert!(is_extension(&registry.expand("/review").unwrap_err()));
+    assert!(is_extension(&registry.expand("review src").unwrap_err()));
+    assert!(is_extension(&registry.expand("/clear now").unwrap_err()));
+}
+
+#[test]
+fn command_prompt_placeholders_are_validated_at_registration() {
+    let mut registry = CommandRegistry::new();
+    assert!(is_extension(
+        &registry
+            .register(command_with_prompt("bad", &["path"], "看 {2}"))
+            .unwrap_err()
+    ));
+    assert!(is_extension(
+        &registry
+            .register(command_with_prompt("bad", &["path"], "看 {path}"))
+            .unwrap_err()
+    ));
+    assert!(is_extension(
+        &registry
+            .register(command_with_prompt("bad", &[], "看 {1"))
+            .unwrap_err()
+    ));
+}
+
+#[test]
+fn command_hooks_need_explicit_opt_in() {
+    let mut registry = HookRegistry::new();
+    let error = registry
+        .register(hook_with_action(
+            "lint",
+            HookEvent::PostTool,
+            "",
+            concat!("run: ", "cargo fmt --check"),
+        ))
+        .unwrap_err();
+    assert!(is_extension(&error), "{error:?}");
+    assert!(error.to_string().contains("--allow-hook-commands"));
+
+    registry.allow_commands(true);
+    registry
+        .register(hook_with_action(
+            "lint",
+            HookEvent::PostTool,
+            "",
+            concat!("run: ", "cargo fmt --check"),
+        ))
+        .unwrap();
+    assert!(registry.commands_allowed());
+
+    let execution = HookExecutor::new(&registry)
+        .run(HookEvent::PostTool, Some("write_file"))
+        .unwrap();
+    assert_eq!(execution.matched, vec!["lint".to_owned()]);
+    assert_eq!(execution.commands.len(), 1);
+    assert_eq!(execution.commands[0].hook, "lint");
+    assert_eq!(
+        execution.commands[0].argv,
+        vec!["cargo".to_owned(), "fmt".to_owned(), "--check".to_owned()]
+    );
+}
+
+#[test]
+fn run_action_needs_a_program() {
+    let mut registry = HookRegistry::new();
+    registry.allow_commands(true);
+    assert!(is_extension(
+        &registry
+            .register(hook_with_action("empty", HookEvent::TurnEnd, "", "run:"))
+            .unwrap_err()
+    ));
+    assert!(is_extension(
+        &registry
+            .register(hook_with_action(
+                "space",
+                HookEvent::TurnEnd,
+                "",
+                "run:    "
+            ))
+            .unwrap_err()
+    ));
 }

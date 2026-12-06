@@ -46,17 +46,37 @@ pub struct RepoIdentity {
     pub notes: String,
 }
 
+/// 元数据是否指向 reparse point（符号链接或 Windows junction）。
+///
+/// `FileType::is_symlink()` 在 Windows 上只认 `IO_REPARSE_TAG_SYMLINK`；
+/// junction 的 tag 是 `IO_REPARSE_TAG_MOUNT_POINT`，会被当成普通目录放行。
+pub(crate) fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT
+        metadata.file_attributes() & 0x0400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 impl RepoIdentity {
     /// 从 `<root>/.agent/repo.json` 读取；文件缺失或坏 JSON 都返回错误。
     pub fn load(root: &Path) -> Result<Self, Error> {
         let path = root.join(DEFAULT_PATH);
         // 身份文件在 workspace 内；符号链接会把读取引到别处，超大文件会吃内存。
         if fs::symlink_metadata(&path)
-            .map(|metadata| metadata.file_type().is_symlink())
+            .map(|metadata| is_reparse_point(&metadata))
             .unwrap_or(false)
         {
             return Err(Error::InputParse {
-                message: format!("repo identity {} is a symlink", path.display()),
+                message: format!("repo identity {} is a symlink or junction", path.display()),
             });
         }
         if fs::metadata(&path).is_ok_and(|metadata| metadata.len() > MAX_REPO_BYTES) {

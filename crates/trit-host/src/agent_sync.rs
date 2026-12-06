@@ -348,7 +348,7 @@ pub fn download_remote_artifact_batch_with_options(
         return Err(AgentError::Provider("产物下载预算必须为正数".into()));
     }
     if let Ok(metadata) = std::fs::symlink_metadata(target)
-        && metadata.file_type().is_symlink()
+        && crate::tools::is_reparse_point(&metadata)
     {
         return Err(AgentError::Provider(format!(
             "产物目标是符号链接：{}",
@@ -426,7 +426,7 @@ pub fn download_remote_artifact_batch_with_options(
             file.modified_unix_ms,
         );
         if let Ok(metadata) = std::fs::symlink_metadata(&part)
-            && metadata.file_type().is_symlink()
+            && crate::tools::is_reparse_point(&metadata)
         {
             return Err(AgentError::Provider(format!(
                 "产物分片是符号链接：{}",
@@ -539,7 +539,7 @@ fn artifact_parts_dir(parent: &Path, key: &str) -> PathBuf {
 fn lock_artifact_target(parent: &Path, key: &str) -> Result<std::fs::File, AgentError> {
     let path = parent.join(format!(".trit-artifact-download-{key}.lock"));
     if let Ok(metadata) = std::fs::symlink_metadata(&path)
-        && metadata.file_type().is_symlink()
+        && crate::tools::is_reparse_point(&metadata)
     {
         return Err(AgentError::Provider(format!(
             "产物锁是符号链接：{}",
@@ -553,7 +553,7 @@ fn lock_artifact_target(parent: &Path, key: &str) -> Result<std::fs::File, Agent
 
 fn load_artifact_cache(path: &Path) -> Option<ArtifactCache> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    if crate::tools::is_reparse_point(&metadata) || !metadata.is_file() {
         return None;
     }
     let text = std::fs::read_to_string(path).ok()?;
@@ -564,7 +564,7 @@ fn load_artifact_cache(path: &Path) -> Option<ArtifactCache> {
 fn artifact_file_is_complete(path: &Path, expected: u64) -> bool {
     std::fs::symlink_metadata(path)
         .ok()
-        .filter(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+        .filter(|metadata| metadata.is_file() && !crate::tools::is_reparse_point(&metadata))
         .map(|metadata| metadata.len() == expected)
         .unwrap_or(false)
 }
@@ -583,7 +583,7 @@ fn artifact_part_path(
 
 fn write_artifact_cache(path: &Path, files: &[RemoteArtifactFile]) {
     if let Ok(metadata) = std::fs::symlink_metadata(path)
-        && metadata.file_type().is_symlink()
+        && crate::tools::is_reparse_point(&metadata)
     {
         return;
     }
@@ -600,7 +600,7 @@ fn write_artifact_cache(path: &Path, files: &[RemoteArtifactFile]) {
 fn prune_artifact_parts(parts: &Path, work: &[ArtifactWork]) {
     if std::fs::symlink_metadata(parts)
         .ok()
-        .is_some_and(|metadata| metadata.file_type().is_symlink())
+        .is_some_and(|metadata| crate::tools::is_reparse_point(&metadata))
     {
         return;
     }
@@ -627,7 +627,7 @@ fn download_artifact_work(
     workers: usize,
 ) -> Result<u64, AgentError> {
     if let Ok(metadata) = std::fs::symlink_metadata(parts)
-        && metadata.file_type().is_symlink()
+        && crate::tools::is_reparse_point(&metadata)
     {
         return Err(AgentError::Provider(format!(
             "产物分片目录是符号链接：{}",
@@ -697,7 +697,7 @@ fn download_artifact_file(
 ) -> Result<u64, AgentError> {
     let expected = item.file.size;
     if let Ok(metadata) = std::fs::symlink_metadata(&item.part)
-        && (metadata.file_type().is_symlink() || !metadata.is_file())
+        && (crate::tools::is_reparse_point(&metadata) || !metadata.is_file())
     {
         return Err(AgentError::Provider(format!(
             "产物分片不是普通文件：{}",
@@ -736,7 +736,7 @@ fn download_artifact_file(
     for _ in 0..4 {
         let part_len = std::fs::symlink_metadata(&item.part)
             .ok()
-            .filter(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+            .filter(|metadata| metadata.is_file() && !crate::tools::is_reparse_point(&metadata))
             .map(|metadata| metadata.len())
             .unwrap_or(0);
         if part_len > expected {

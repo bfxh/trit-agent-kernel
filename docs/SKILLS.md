@@ -98,6 +98,10 @@ trit-host run ... --skill <name> [--skills-dir <dir>]
 - 白名单同时收缩两侧：执行侧用 `ToolWhitelist` 只放行列出的工具，模型侧用 `restrict_catalog`
   过滤看到的工具目录，否则限制只停在执行侧、模型仍会调不存在的工具。`submit_plan` 豁免——它是
   计划协议自身的控制工具，被白名单抹掉会让 planner 交不出计划。
+- `tools: ["*"]` 与「没加载任何技能」在 `SkillPlan.tools` 上都表现为空列表，但两者靠
+  `SkillPlan.unrestricted` / `ToolPolicy.skills_unrestricted` 区分：前者是技能主动要了完整工具面，
+  `ToolPolicy::is_unrestricted()` 因此不算无限制路径，CLI 也会在 stderr 打出
+  `skill: … 声明了 tools:["*"]，工具白名单层不生效（完整工具面）`。
 - `read_only: true` 时：执行侧套 `ReadOnlyTools`；即使命令行给了 `--allow-write`，写调用也会被拒绝。
 - `--hooks` 与技能策略可同时使用；包装顺序是 hook → 白名单 → 只读 → 工具。
 - 多技能、触发词自动选择、技能间依赖已支持：`--skill` 可重复；只给 `--skills-dir` 时按 objective 的触发词自动选择（最长触发词优先）。技能可声明 `depends: [name]`，按依赖拓扑排序并检测循环；工具白名单取并集（缺 `tools` 声明视为笔误 ⇒ 报错，只有显式 `tools: ["*"]` 表示放开全部），仅当所有选中技能都是 `read_only` 时才把整体降为只读。

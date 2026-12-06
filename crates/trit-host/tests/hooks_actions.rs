@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use trit_host::{
-    AgentError, HookAction, HookEvent, HookExecutor, HookRegistry, HookSpec, HookTools,
-    ToolExecutor, ToolOutcome, ToolRequest,
+    AgentError, HookAction, HookCommand, HookEvent, HookExecution, HookExecutor, HookRegistry,
+    HookSpec, HookTools, ToolExecutor, ToolOutcome, ToolRequest, run_command_hooks,
 };
 
 fn hook(name: &str, event: HookEvent, matcher: &str, action: &str) -> HookSpec {
@@ -104,7 +104,7 @@ fn unknown_actions_fail_closed() {
         let error = HookAction::parse(raw).unwrap_err();
         assert!(matches!(error, AgentError::Extension { .. }), "{error:?}");
         assert!(
-            error.to_string().contains("unknown hook action"),
+            error.to_string().contains("未知 hook 动作"),
             "{raw}: {error}"
         );
     }
@@ -485,4 +485,118 @@ fn hook_tools_exposes_the_registry_it_wraps() {
         registry(vec![hook("guard", HookEvent::PreTool, "", "noop")]),
     );
     assert_eq!(tools.registry().len(), 1);
+}
+
+fn command_execution(hook_name: &str, argv: &[&str]) -> HookExecution {
+    HookExecution {
+        commands: vec![HookCommand {
+            hook: hook_name.into(),
+            argv: argv.iter().map(|arg| (*arg).to_owned()).collect(),
+        }],
+        ..HookExecution::default()
+    }
+}
+
+#[test]
+fn command_hook_success_does_not_deny() {
+    let execution = command_execution("ok", &[env!("CARGO_BIN_EXE_trit-host"), "--help"]);
+    let report = run_command_hooks(
+        &execution,
+        HookEvent::PreTool,
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    assert!(report.denial.is_none(), "{report:?}");
+}
+
+#[test]
+fn command_hook_failure_denies_pre_tool_and_only_warns_elsewhere() {
+    let execution = command_execution(
+        "guard",
+        &[env!("CARGO_BIN_EXE_trit-host"), "no-such-subcommand"],
+    );
+    let pre = run_command_hooks(
+        &execution,
+        HookEvent::PreTool,
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    let denial = pre.denial.expect("pre_tool 上的失败必须拒绝");
+    assert_eq!(denial.hook, "guard");
+
+    let post = run_command_hooks(
+        &execution,
+        HookEvent::PostTool,
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    assert!(post.denial.is_none(), "post_tool 不能事后否决");
+    assert!(
+        post.warnings
+            .iter()
+            .any(|warning| warning.contains("guard")),
+        "{post:?}"
+    );
+}
+
+#[test]
+fn unspawnable_command_hook_denies_pre_tool() {
+    let execution = command_execution("missing", &["trit-host-no-such-program-xyz"]);
+    let report = run_command_hooks(
+        &execution,
+        HookEvent::PreTool,
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    assert!(report.denial.is_some(), "{report:?}");
+}
+
+#[test]
+fn declarative_deny_short_circuits_command_hooks() {
+    let probe = ProbeTools::new();
+    let calls = Arc::clone(&probe.calls);
+    let mut hooks = HookRegistry::new();
+    hooks.allow_commands(true);
+    hooks
+        .register(hook(
+            "guard",
+            HookEvent::PreTool,
+            "",
+            concat!("deny: ", "no writes"),
+        ))
+        .unwrap();
+    hooks
+        .register(hook(
+            "side-effect",
+            HookEvent::PreTool,
+            "",
+            concat!("run: ", "trit-host-no-such-program-xyz"),
+        ))
+        .unwrap();
+    let mut tools = HookTools::new(probe, hooks);
+
+    let error = tools.execute(&request("write_file")).unwrap_err();
+    assert!(matches!(error, AgentError::ToolDenied { .. }), "{error:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn failing_command_hook_blocks_the_inner_tool_on_pre_tool() {
+    let probe = ProbeTools::new();
+    let calls = Arc::clone(&probe.calls);
+    let mut hooks = HookRegistry::new();
+    hooks.allow_commands(true);
+    hooks
+        .register(hook(
+            "guard",
+            HookEvent::PreTool,
+            "",
+            concat!("run: ", "trit-host-no-such-program-xyz"),
+        ))
+        .unwrap();
+    let mut tools = HookTools::new(probe, hooks);
+
+    let error = tools.execute(&request("write_file")).unwrap_err();
+    assert!(matches!(error, AgentError::ToolDenied { .. }), "{error:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "内层工具不能被调用");
 }

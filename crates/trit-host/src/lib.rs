@@ -2120,6 +2120,7 @@ pub fn run_headless_with_policy<M: Model>(
     }
 }
 
+pub mod agent_eval;
 pub mod agent_fleet;
 pub mod agent_sync;
 pub mod agent_topology;
@@ -2138,6 +2139,7 @@ pub mod context;
 pub mod context_layers;
 pub mod context_projection;
 pub mod context_tools;
+pub mod context_window;
 pub mod cost;
 pub mod credit_feed;
 pub mod diagnostics;
@@ -2146,6 +2148,7 @@ mod file_lock;
 pub mod fleet_runner;
 pub mod frontend_compat;
 pub mod git_checkpoint;
+pub mod git_read;
 pub mod hook_tools;
 mod http_read;
 pub mod journal;
@@ -2158,10 +2161,15 @@ pub mod memory_file;
 pub mod model_catalog;
 pub mod model_routes;
 pub mod openai;
+pub mod peer_identity;
+pub mod peer_link;
+pub mod peer_notify;
+pub mod peer_trust;
 pub mod permissions;
 pub mod plan_exec;
 pub mod planner;
 pub mod port_bridge;
+pub mod prompts;
 pub mod protocol;
 pub mod provider;
 pub mod provider_health;
@@ -2260,6 +2268,11 @@ pub use context_tools::{
     AgentContextPlanner, AgentContextTools, CachePressurePolicy, ContextAddRecord,
     ContextReadRecord, ContextReadTools, LowHitPolicy,
 };
+pub use context_window::{
+    DIGEST_LINE_CHARS, DIGEST_MAX_CHARS, DroppedMessage, PlanStatus,
+    SCHEMA as CONTEXT_WINDOW_SCHEMA, WindowConfig, WindowMessage, WindowPlan, auto_compact,
+    message_tokens, plan_prune, plan_summarize, prunable_tokens, window_estimate_tokens,
+};
 pub use credit_feed::{
     CreditFeed, CreditFeedConfig, CreditRecord, CreditSummary, PolicyAdvantage, TurnCredit,
     TurnObservation, TurnSnapshot,
@@ -2270,8 +2283,8 @@ pub use diagnostics::{
     diagnose, live_mcp_diagnostics, redact_line,
 };
 pub use extensions::{
-    CommandRegistry, CommandSpec, HookAction, HookDenial, HookEvent, HookExecution, HookExecutor,
-    HookRegistry, HookSpec, ParsedCommand, SkillIndex, SkillSpec,
+    CommandRegistry, CommandSpec, HookAction, HookCommand, HookDenial, HookEvent, HookExecution,
+    HookExecutor, HookRegistry, HookSpec, ParsedCommand, SkillIndex, SkillSpec,
 };
 pub use fleet_runner::{
     FleetJob, HeadlessFleetRunner, run_fleet, session_path, turn_spec_from_task,
@@ -2284,15 +2297,15 @@ pub use frontend_compat::{
 pub use git_checkpoint::{
     GitCheckpointStore, GitCheckpointingTools, rewind_session_git, rewind_session_git_with_policy,
 };
-pub use hook_tools::HookTools;
+pub use hook_tools::{HOOK_COMMAND_TIMEOUT, HookCommandReport, HookTools, run_command_hooks};
 pub use journal::{
     BackupEntry, JOURNAL_PATH, JOURNAL_SCHEMA, JournalEntry, JournalError, JournalPhase,
-    JournalRecord, JournalReport, MutationJournal, RollbackOutcome,
+    JournalRecord, JournalReport, MutationJournal, RollbackOutcome, seal_line,
 };
 pub use lease::{LEASE_PATH, LeaseError, OperationLease, SingleInstanceLock};
 pub use mcp_tools::{McpToolClient, McpToolExecutor, McpToolRoute};
 pub use memory::{MemoryEntry, MemoryHit, MemoryStore};
-pub use memory_file::{MEMORY_PATH, MEMORY_SCHEMA, MemoryFile};
+pub use memory_file::{MEMORY_PATH, MEMORY_SCHEMA, MemoryFile, snapshot_digest};
 pub use model_catalog::{ModelSpec, builtin as model_catalog, find as find_model};
 pub use model_routes::{FleetModelRoutes, TaskModelRoute};
 pub use openai::{OpenAiConfig, OpenAiProvider, ReasoningMode};

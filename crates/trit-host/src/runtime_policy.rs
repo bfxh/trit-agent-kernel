@@ -108,7 +108,12 @@ impl<T> PolicyTools<T> {
     fn facts(&self, request: &ToolRequest) -> FactSet {
         let mut facts = FactSet::new()
             .with_text(FactKey::ToolName, request.tool.clone())
-            .with_bool(FactKey::ReadOnly, request.read_only)
+            // `read_only` 必须取宿主判定，不能取模型自报的 `request.read_only`：
+            // 否则策略里一条 `read_only == true → Allow` 就被模型每个写请求绕过。
+            .with_bool(
+                FactKey::ReadOnly,
+                crate::permissions::request_is_host_read_only(request),
+            )
             .with_texts(FactKey::Paths, request.paths.clone())
             .with_text(FactKey::TaskId, self.task.clone())
             .with_text(FactKey::TurnPhase, "pre_tool");

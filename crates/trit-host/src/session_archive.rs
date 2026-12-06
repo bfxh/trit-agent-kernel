@@ -205,7 +205,7 @@ fn apply_moves(dir: &Path, report: &mut ArchiveReport) {
         let source = PathBuf::from(&candidate.path);
         let target = PathBuf::from(&candidate.target);
         if std::fs::symlink_metadata(&source)
-            .map(|metadata| metadata.file_type().is_symlink())
+            .map(|metadata| crate::tools::is_reparse_point(&metadata))
             .unwrap_or(false)
         {
             report
@@ -216,7 +216,7 @@ fn apply_moves(dir: &Path, report: &mut ArchiveReport) {
         let sidecar = candidate.sidecar.as_ref().map(PathBuf::from);
         if let Some(sidecar) = sidecar.as_deref()
             && std::fs::symlink_metadata(sidecar)
-                .map(|metadata| metadata.file_type().is_symlink() || !metadata.is_file())
+                .map(|metadata| crate::tools::is_reparse_point(&metadata) || !metadata.is_file())
                 .unwrap_or(false)
         {
             report.failures.push(format!(
@@ -324,7 +324,7 @@ fn append_manifest(path: &Path, line: &str) -> std::io::Result<()> {
 
 fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
-        .map(|metadata| metadata.file_type().is_symlink())
+        .map(|metadata| crate::tools::is_reparse_point(&metadata))
         .unwrap_or(false)
 }
 
@@ -337,7 +337,7 @@ fn reject_symlink_ancestors(base: &Path, path: &Path) -> std::io::Result<()> {
     for component in relative.components() {
         current.push(component);
         match std::fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+            Ok(metadata) if crate::tools::is_reparse_point(&metadata) => {
                 return Err(std::io::Error::other(format!(
                     "symlink component {}",
                     current.display()

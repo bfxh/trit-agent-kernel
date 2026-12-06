@@ -48,6 +48,9 @@ pub fn compact_receipts(receipts: &[ToolOutcome], policy: &ContextPolicy) -> Com
     let mut kept = Vec::with_capacity(receipts.len());
     let mut truncated = 0;
     let mut truncated_chars: usize = 0;
+    // 增量维护总字符数。旧写法在循环条件里重扫整个 kept（逐条 chars().count()）
+    // 并用 remove(0) 丢队首，合起来是 O(n²) 字符解码 + O(n²) memmove。
+    let mut total: usize = 0;
     for receipt in receipts {
         let mut receipt = receipt.clone();
         let (output, omitted) = truncate(receipt.output, policy.max_output_chars);
@@ -56,11 +59,12 @@ pub fn compact_receipts(receipts: &[ToolOutcome], policy: &ContextPolicy) -> Com
             truncated += 1;
             truncated_chars = truncated_chars.saturating_add(omitted);
         }
+        total = total.saturating_add(receipt_chars(&receipt));
         kept.push(receipt);
     }
 
     // 需要丢弃旧回执时，为摘要预留预算；单条回执不需要丢弃，不预留。
-    let will_drop = kept.len() > max_receipts || (kept.len() > 1 && total_chars(&kept) > max_chars);
+    let will_drop = kept.len() > max_receipts || (kept.len() > 1 && total > max_chars);
     let summary_budget = if will_drop {
         (max_chars / 4).min(MAX_SUMMARY_CHARS)
     } else {
@@ -68,14 +72,19 @@ pub fn compact_receipts(receipts: &[ToolOutcome], policy: &ContextPolicy) -> Com
     };
     let body_budget = max_chars.saturating_sub(summary_budget);
 
-    let mut dropped_receipts = Vec::new();
-    while kept.len() > max_receipts {
-        dropped_receipts.push(kept.remove(0));
+    // 用队首下标代替 remove(0)，最后一次性 drain。
+    let mut head = 0usize;
+    while kept.len() - head > max_receipts {
+        total = total.saturating_sub(receipt_chars(&kept[head]));
+        head += 1;
     }
-    while total_chars(&kept) > body_budget && kept.len() > 1 {
-        dropped_receipts.push(kept.remove(0));
+    while total > body_budget && kept.len() - head > 1 {
+        total = total.saturating_sub(receipt_chars(&kept[head]));
+        head += 1;
     }
-    if kept.len() == 1 && total_chars(&kept) > body_budget {
+    let dropped_receipts: Vec<ToolOutcome> = kept.drain(..head).collect();
+
+    if kept.len() == 1 && total > body_budget {
         let receipt = &mut kept[0];
         let budget = body_budget.saturating_sub(receipt.tool.chars().count());
         let (output, omitted) = truncate(std::mem::take(&mut receipt.output), budget);
@@ -89,7 +98,7 @@ pub fn compact_receipts(receipts: &[ToolOutcome], policy: &ContextPolicy) -> Com
     let dropped = dropped_receipts.len();
     let dropped_chars = dropped_receipts
         .iter()
-        .map(|receipt| receipt.tool.chars().count() + receipt.output.chars().count())
+        .map(receipt_chars)
         .fold(0usize, usize::saturating_add);
     let digest = if dropped > 0 && summary_budget > 0 {
         Some(summarize(
@@ -181,11 +190,13 @@ fn excerpt(output: &str, max_chars: usize) -> String {
     excerpt
 }
 
+fn receipt_chars(receipt: &ToolOutcome) -> usize {
+    receipt.tool.chars().count() + receipt.output.chars().count()
+}
+
+#[cfg(test)]
 fn total_chars(receipts: &[ToolOutcome]) -> usize {
-    receipts
-        .iter()
-        .map(|receipt| receipt.tool.chars().count() + receipt.output.chars().count())
-        .sum()
+    receipts.iter().map(receipt_chars).sum()
 }
 
 fn truncate(mut text: String, max: usize) -> (String, usize) {

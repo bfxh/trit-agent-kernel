@@ -25,7 +25,7 @@ use crate::session_chat::{ChatDriver, ChatTurnRequest};
 use crate::session_detector::DetectorItem;
 use crate::session_library::{
     AttendStatus, ChatMessage, LibraryEvent, LibraryRef, MessageLabel, MessageRole,
-    SessionLibraryHub,
+    SessionLibraryHub, SessionLibraryState,
 };
 use crate::session_library_store::{StoreError, load_hub, save_session, session_file_name};
 use crate::session_stream::{encode_event, heartbeat, reconnect_hint};
@@ -78,7 +78,10 @@ impl AgentSnapshotCache {
     }
 }
 
-/// `/api/chat` 的每会话滑窗限流；`limit == 0` 表示关闭。
+/// `/api/chat` 的滑窗限流；`limit == 0` 表示关闭。
+///
+/// key 是对端 IP：session_id 由客户端自报，单靠它等于让对端自己换 key 绕限流；
+/// 端口每次连接都变，不能进 key。同一来源换 session_id 仍然撞在同一把闸门上。
 struct ChatRateLimiter {
     limit: usize,
     window: Duration,
@@ -94,19 +97,19 @@ impl ChatRateLimiter {
         }
     }
 
-    fn allow(&mut self, session_id: &str) -> bool {
+    fn allow(&mut self, key: &str) -> bool {
         if self.limit == 0 {
             return true;
         }
         let now = Instant::now();
-        if !self.hits.contains_key(session_id) && self.hits.len() >= MAX_TRACKED_SESSIONS {
+        if !self.hits.contains_key(key) && self.hits.len() >= MAX_TRACKED_SESSIONS {
             self.evict_expired(now);
             if self.hits.len() >= MAX_TRACKED_SESSIONS {
-                // 表满说明对端在刷不同的 session_id 绕限流：拒绝，不无界增长。
+                // 表满说明对端在刷不同的 key 绕限流：拒绝，不无界增长。
                 return false;
             }
         }
-        let queue = self.hits.entry(session_id.to_string()).or_default();
+        let queue = self.hits.entry(key.to_string()).or_default();
         while let Some(front) = queue.front() {
             if now.saturating_duration_since(*front) >= self.window {
                 queue.pop_front();
@@ -168,6 +171,11 @@ pub struct SessionApiServer {
     agent_cache: Arc<Mutex<AgentSnapshotCache>>,
     /// 冷缓存刷新闸：同一时刻只允许一个请求去逐机拉取，避免 65k 记录时打爆远端。
     agent_refresh: Arc<Mutex<()>>,
+    /// 写序闸：落盘移出 hub 锁之后，两个并发变更可能乱序到达磁盘，旧快照覆盖新快照
+    /// 会让重启后回到更早的状态。这把锁在取 hub 锁**之前**拿、落盘**之后**放，
+    /// 保证「变更顺序 == 落盘顺序」，同时 hub 锁不再跨越磁盘与 socket。
+    /// 只读路由不拿它，所以读请求不再被任何写盘的请求挡住。
+    writes: Arc<Mutex<()>>,
 }
 
 impl SessionApiServer {
@@ -213,6 +221,7 @@ impl SessionApiServer {
             agent_machines: None,
             agent_cache: Arc::new(Mutex::new(AgentSnapshotCache::new(DEFAULT_AGENT_CACHE_TTL))),
             agent_refresh: Arc::new(Mutex::new(())),
+            writes: Arc::new(Mutex::new(())),
         })
     }
 
@@ -287,6 +296,7 @@ impl SessionApiServer {
             self.agent_machines.as_deref(),
             &self.agent_cache,
             &self.agent_refresh,
+            &self.writes,
         );
         self.active.fetch_sub(1, Ordering::SeqCst);
         result
@@ -314,6 +324,7 @@ impl SessionApiServer {
             let agent_machines = self.agent_machines.clone();
             let agent_cache = Arc::clone(&self.agent_cache);
             let agent_refresh = Arc::clone(&self.agent_refresh);
+            let writes = Arc::clone(&self.writes);
             std::thread::spawn(move || {
                 let _guard = guard;
                 let _task = crate::background::register("session-api-conn");
@@ -329,6 +340,7 @@ impl SessionApiServer {
                     agent_machines.as_deref(),
                     &agent_cache,
                     &agent_refresh,
+                    &writes,
                 );
             });
         }
@@ -348,9 +360,13 @@ fn handle_connection(
     agent_machines: Option<&[RemoteMachine]>,
     agent_cache: &Arc<Mutex<AgentSnapshotCache>>,
     agent_refresh: &Arc<Mutex<()>>,
+    writes: &Arc<Mutex<()>>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    // 响应都是小包（JSON 头 + 体、SSE 事件）；不关 Nagle 的话每个响应都要多等
+    // 一个 ACK 才发完。
+    let _ = stream.set_nodelay(true);
     let reader_stream = stream.try_clone()?;
     let mut reader = BufReader::new(DeadlineStream::new(
         reader_stream,
@@ -475,6 +491,7 @@ fn handle_connection(
         agent_machines,
         agent_cache,
         agent_refresh,
+        writes,
     )
 }
 
@@ -493,6 +510,7 @@ fn dispatch(
     agent_machines: Option<&[RemoteMachine]>,
     agent_cache: &Arc<Mutex<AgentSnapshotCache>>,
     agent_refresh: &Arc<Mutex<()>>,
+    writes: &Arc<Mutex<()>>,
 ) -> io::Result<()> {
     // `/v1/turn` 是 `/api/chat` 的兼容别名：同一请求体、同一 202 语义。
     let route = match route {
@@ -651,27 +669,41 @@ fn dispatch(
                     }
                 }
             };
-            let mut state = lock_hub(hub);
-            if state.state(session_id).is_some() {
-                return respond_error(
-                    stream,
-                    409,
-                    "session_exists",
-                    &format!("会话 {session_id} 已存在"),
-                    origin,
-                );
-            }
-            // 会话数必须有上限：循环 POST 就能让 hub 与磁盘文件数无界增长。
-            if state.sessions().count() >= MAX_SESSIONS {
-                return respond_error(stream, 429, "too_many_sessions", "会话数量已达上限", origin);
-            }
-            state.ensure_session(session_id, library, now_millis());
-            state.publish([LibraryEvent::StateUpdate {
-                session_id: session_id.to_string(),
-                tasks: Vec::new(),
-            }]);
-            persist(store, &state, session_id);
-            let value = session_json(&state, session_id).unwrap_or(Value::Null);
+            let _write_order = lock_writes(writes);
+            let (snapshot, value) = {
+                let mut state = lock_hub(hub);
+                if state.state(session_id).is_some() {
+                    drop(state);
+                    return respond_error(
+                        stream,
+                        409,
+                        "session_exists",
+                        &format!("会话 {session_id} 已存在"),
+                        origin,
+                    );
+                }
+                // 会话数必须有上限：循环 POST 就能让 hub 与磁盘文件数无界增长。
+                if state.sessions().count() >= MAX_SESSIONS {
+                    drop(state);
+                    return respond_error(
+                        stream,
+                        429,
+                        "too_many_sessions",
+                        "会话数量已达上限",
+                        origin,
+                    );
+                }
+                state.ensure_session(session_id, library, now_millis());
+                state.publish([LibraryEvent::StateUpdate {
+                    session_id: session_id.to_string(),
+                    tasks: Vec::new(),
+                }]);
+                (
+                    state.state(session_id).cloned(),
+                    session_json(&state, session_id).unwrap_or(Value::Null),
+                )
+            };
+            persist(store, snapshot.as_ref(), session_id);
             respond_json(stream, 201, "Created", &value, origin)
         }
         Route::ApiSession(session_id) => {
@@ -734,25 +766,42 @@ fn dispatch(
                     );
                 }
             };
-            let mut state = lock_hub(hub);
-            match state.state_mut(&session_id) {
-                None => respond_error(stream, 404, "session_not_found", "unknown session", origin),
-                Some(library_state) => match library_state.switch_library(target, now_millis()) {
-                    Ok(events) => {
-                        state.publish(events);
-                        persist(store, &state, &session_id);
-                        let value = session_json(&state, &session_id).unwrap_or(Value::Null);
-                        respond_json(stream, 200, "OK", &value, origin)
+            let _write_order = lock_writes(writes);
+            let (snapshot, value) = {
+                let mut state = lock_hub(hub);
+                match state.state_mut(&session_id) {
+                    None => {
+                        drop(state);
+                        return respond_error(
+                            stream,
+                            404,
+                            "session_not_found",
+                            "unknown session",
+                            origin,
+                        );
                     }
-                    Err(error) => respond_error(
-                        stream,
-                        error.status(),
-                        error.code(),
-                        &error.to_string(),
-                        origin,
-                    ),
-                },
-            }
+                    Some(library_state) => {
+                        match library_state.switch_library(target, now_millis()) {
+                            Ok(events) => {
+                                state.publish(events);
+                                (
+                                    state.state(&session_id).cloned(),
+                                    session_json(&state, &session_id).unwrap_or(Value::Null),
+                                )
+                            }
+                            Err(error) => {
+                                let status = error.status();
+                                let code = error.code();
+                                let message = error.to_string();
+                                drop(state);
+                                return respond_error(stream, status, code, &message, origin);
+                            }
+                        }
+                    }
+                }
+            };
+            persist(store, snapshot.as_ref(), &session_id);
+            respond_json(stream, 200, "OK", &value, origin)
         }
         Route::ApiReviewSetting(session_id) => {
             let Some(payload) = read_payload(body, stream, origin)? else {
@@ -770,17 +819,28 @@ fn dispatch(
                     );
                 }
             };
-            let mut state = lock_hub(hub);
-            match state.state_mut(&session_id) {
-                None => respond_error(stream, 404, "session_not_found", "unknown session", origin),
-                Some(library_state) => {
-                    let event = library_state.set_review_enabled(enabled, now_millis());
-                    state.publish(vec![event]);
-                    persist(store, &state, &session_id);
-                    let value = session_json(&state, &session_id).unwrap_or(Value::Null);
-                    respond_json(stream, 200, "OK", &value, origin)
-                }
-            }
+            let _write_order = lock_writes(writes);
+            let (snapshot, value) = {
+                let mut state = lock_hub(hub);
+                let Some(library_state) = state.state_mut(&session_id) else {
+                    drop(state);
+                    return respond_error(
+                        stream,
+                        404,
+                        "session_not_found",
+                        "unknown session",
+                        origin,
+                    );
+                };
+                let event = library_state.set_review_enabled(enabled, now_millis());
+                state.publish(vec![event]);
+                (
+                    state.state(&session_id).cloned(),
+                    session_json(&state, &session_id).unwrap_or(Value::Null),
+                )
+            };
+            persist(store, snapshot.as_ref(), &session_id);
+            respond_json(stream, 200, "OK", &value, origin)
         }
         Route::ApiStatusFull(session_id) => {
             let state = lock_hub(hub);
@@ -819,12 +879,23 @@ fn dispatch(
                     origin,
                 );
             }
+            // 拿不到对端地址就无法把限流落到真实来源上：拒绝，不按自报 session_id 放行。
+            let Ok(peer) = stream.peer_addr() else {
+                return respond_error(
+                    stream,
+                    403,
+                    "forbidden",
+                    "无法确定对端地址，拒绝计入限流",
+                    origin,
+                );
+            };
+            let rate_key = peer.ip().to_string();
             if !rate
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .allow(session_id)
+                .allow(&rate_key)
             {
-                return respond_error(stream, 429, "rate_limited", "该会话的对话请求过多", origin);
+                return respond_error(stream, 429, "rate_limited", "该来源的对话请求过多", origin);
             }
 
             // 同会话串行：闸门覆盖「落用户消息 → 调模型 → 落回复」，锁序固定 闸门 → hub。
@@ -833,34 +904,41 @@ fn dispatch(
 
             let Some(driver) = driver else {
                 // 未注入驱动：只落用户消息，保持传输层可单独使用。
-                let mut state = lock_hub(hub);
-                return match state.state_mut(session_id) {
-                    None => {
-                        respond_error(stream, 404, "session_not_found", "unknown session", origin)
-                    }
-                    Some(library_state) => {
-                        let msg_id = library_state.next_message_id();
-                        let event = library_state.push_message(
-                            ChatMessage {
-                                msg_id: msg_id.clone(),
-                                role: MessageRole::User,
-                                label: MessageLabel::User,
-                                content: content.to_string(),
-                                ref_item_ids: Vec::new(),
-                            },
-                            now_millis(),
-                        );
-                        state.publish(vec![event]);
-                        persist(store, &state, session_id);
-                        respond_json(
+                let _write_order = lock_writes(writes);
+                let (msg_id, snapshot) = {
+                    let mut state = lock_hub(hub);
+                    let Some(library_state) = state.state_mut(session_id) else {
+                        drop(state);
+                        return respond_error(
                             stream,
-                            202,
-                            "Accepted",
-                            &json!({ "accepted": true, "msg_id": msg_id }),
+                            404,
+                            "session_not_found",
+                            "unknown session",
                             origin,
-                        )
-                    }
+                        );
+                    };
+                    let msg_id = library_state.next_message_id();
+                    let event = library_state.push_message(
+                        ChatMessage {
+                            msg_id: msg_id.clone(),
+                            role: MessageRole::User,
+                            label: MessageLabel::User,
+                            content: content.to_string(),
+                            ref_item_ids: Vec::new(),
+                        },
+                        now_millis(),
+                    );
+                    state.publish(vec![event]);
+                    (msg_id, state.state(session_id).cloned())
                 };
+                persist(store, snapshot.as_ref(), session_id);
+                return respond_json(
+                    stream,
+                    202,
+                    "Accepted",
+                    &json!({ "accepted": true, "msg_id": msg_id }),
+                    origin,
+                );
             };
 
             let turn = {
@@ -896,29 +974,34 @@ fn dispatch(
 
             // 先落用户消息，再跑模型；模型失败时消息保留、返回 chat_failed。
             {
-                let mut state = lock_hub(hub);
-                let Some(library_state) = state.state_mut(session_id) else {
-                    return respond_error(
-                        stream,
-                        404,
-                        "session_not_found",
-                        "unknown session",
-                        origin,
+                let _write_order = lock_writes(writes);
+                let snapshot = {
+                    let mut state = lock_hub(hub);
+                    let Some(library_state) = state.state_mut(session_id) else {
+                        drop(state);
+                        return respond_error(
+                            stream,
+                            404,
+                            "session_not_found",
+                            "unknown session",
+                            origin,
+                        );
+                    };
+                    let msg_id = library_state.next_message_id();
+                    let event = library_state.push_message(
+                        ChatMessage {
+                            msg_id,
+                            role: MessageRole::User,
+                            label: MessageLabel::User,
+                            content: content.to_string(),
+                            ref_item_ids: Vec::new(),
+                        },
+                        now_millis(),
                     );
+                    state.publish(vec![event]);
+                    state.state(session_id).cloned()
                 };
-                let msg_id = library_state.next_message_id();
-                let event = library_state.push_message(
-                    ChatMessage {
-                        msg_id,
-                        role: MessageRole::User,
-                        label: MessageLabel::User,
-                        content: content.to_string(),
-                        ref_item_ids: Vec::new(),
-                    },
-                    now_millis(),
-                );
-                state.publish(vec![event]);
-                persist(store, &state, session_id);
+                persist(store, snapshot.as_ref(), session_id);
             }
 
             let reply = match driver.respond(turn) {
@@ -936,71 +1019,76 @@ fn dispatch(
                 "detector": reply.usage,
             });
 
-            let mut state = lock_hub(hub);
-            let (model_msg_id, events) = {
-                let Some(library_state) = state.state_mut(session_id) else {
-                    return respond_error(
-                        stream,
-                        404,
-                        "session_not_found",
-                        "unknown session",
-                        origin,
-                    );
-                };
-                let model_msg_id = library_state.next_message_id();
-                let ref_ids: Vec<String> = reply
-                    .verdicts
-                    .iter()
-                    .filter(|item| item.attend_status != AttendStatus::Attended)
-                    .map(|item| item.item_id.clone())
-                    .collect();
-                let model_event = library_state.push_message(
-                    ChatMessage {
-                        msg_id: model_msg_id.clone(),
-                        role: MessageRole::Model,
-                        label: MessageLabel::Model,
-                        content: reply.content,
-                        ref_item_ids: ref_ids,
-                    },
-                    now_millis(),
-                );
-                let miss_event = library_state.record_miss_list(reply.verdicts, now_millis());
-                if let Some(detail) = usage_detail(&usage) {
-                    library_state.record_chat_usage(now_millis(), detail);
-                }
-                let mut events = vec![model_event, miss_event];
-
-                if library_state.review_enabled {
-                    let plan = library_state.review_plan(&[], 2000);
-                    if !plan.injected.is_empty() {
-                        let review_text = plan
-                            .injected
-                            .iter()
-                            .map(|item| format!("{}：{}", item.title, item.reason))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let review_id = library_state.next_message_id();
-                        let event = library_state.push_message(
-                            ChatMessage {
-                                msg_id: review_id,
-                                role: MessageRole::System,
-                                label: MessageLabel::ReviewInject,
-                                content: review_text,
-                                ref_item_ids: plan
-                                    .injected
-                                    .iter()
-                                    .map(|item| item.item_id.clone())
-                                    .collect(),
-                            },
-                            now_millis(),
+            let _write_order = lock_writes(writes);
+            let (model_msg_id, snapshot) = {
+                let mut state = lock_hub(hub);
+                let (model_msg_id, events) = {
+                    let Some(library_state) = state.state_mut(session_id) else {
+                        drop(state);
+                        return respond_error(
+                            stream,
+                            404,
+                            "session_not_found",
+                            "unknown session",
+                            origin,
                         );
-                        events.push(event);
+                    };
+                    let model_msg_id = library_state.next_message_id();
+                    let ref_ids: Vec<String> = reply
+                        .verdicts
+                        .iter()
+                        .filter(|item| item.attend_status != AttendStatus::Attended)
+                        .map(|item| item.item_id.clone())
+                        .collect();
+                    let model_event = library_state.push_message(
+                        ChatMessage {
+                            msg_id: model_msg_id.clone(),
+                            role: MessageRole::Model,
+                            label: MessageLabel::Model,
+                            content: reply.content,
+                            ref_item_ids: ref_ids,
+                        },
+                        now_millis(),
+                    );
+                    let miss_event = library_state.record_miss_list(reply.verdicts, now_millis());
+                    if let Some(detail) = usage_detail(&usage) {
+                        library_state.record_chat_usage(now_millis(), detail);
                     }
-                }
-                (model_msg_id, events)
+                    let mut events = vec![model_event, miss_event];
+
+                    if library_state.review_enabled {
+                        let plan = library_state.review_plan(&[], 2000);
+                        if !plan.injected.is_empty() {
+                            let review_text = plan
+                                .injected
+                                .iter()
+                                .map(|item| format!("{}：{}", item.title, item.reason))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            let review_id = library_state.next_message_id();
+                            let event = library_state.push_message(
+                                ChatMessage {
+                                    msg_id: review_id,
+                                    role: MessageRole::System,
+                                    label: MessageLabel::ReviewInject,
+                                    content: review_text,
+                                    ref_item_ids: plan
+                                        .injected
+                                        .iter()
+                                        .map(|item| item.item_id.clone())
+                                        .collect(),
+                                },
+                                now_millis(),
+                            );
+                            events.push(event);
+                        }
+                    }
+                    (model_msg_id, events)
+                };
+                state.publish(events);
+                (model_msg_id, state.state(session_id).cloned())
             };
-            state.publish(events);
-            persist(store, &state, session_id);
+            persist(store, snapshot.as_ref(), session_id);
             respond_json(
                 stream,
                 202,
@@ -1133,13 +1221,23 @@ fn lock_hub(hub: &Arc<Mutex<SessionLibraryHub>>) -> std::sync::MutexGuard<'_, Se
     hub.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn lock_writes(writes: &Arc<Mutex<()>>) -> std::sync::MutexGuard<'_, ()> {
+    writes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// 状态变更后落盘；写盘失败只记录，不影响已完成的请求。
-fn persist(store: &Option<PathBuf>, hub: &SessionLibraryHub, session_id: &str) {
+///
+/// 收的是**快照**而不是 hub 本身：调用方在 hub 锁内 clone 好状态、出了锁再调这里。
+/// 压在全局 hub 锁里做 `to_string_pretty` + 写盘 + rename，会让所有只读请求
+/// 排队等磁盘——读 `/api/session/{id}` 不该因为别人在落盘而卡住。
+/// 顺序由调用方先拿的 `writes` 闸保证：变更顺序 == 落盘顺序。
+fn persist(store: &Option<PathBuf>, state: Option<&SessionLibraryState>, session_id: &str) {
     let Some(dir) = store else {
         return;
     };
-    // 只写变化的会话：每次状态变更都重写全部会话是 O(N²) 写盘。
-    let Some(state) = hub.state(session_id) else {
+    let Some(state) = state else {
         return;
     };
     let path = dir.join(session_file_name(session_id));
@@ -1178,8 +1276,12 @@ fn respond_json(
         ));
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(&body)?;
+    // 头和体合成一次 write：分两次写时第一个小包发出去后，第二个包会被 Nagle
+    // 憋到收到 ACK（Linux delayed-ACK 40ms），而且多一次 syscall。
+    let mut out = Vec::with_capacity(head.len() + body.len());
+    out.extend_from_slice(head.as_bytes());
+    out.extend_from_slice(&body);
+    stream.write_all(&out)?;
     stream.flush()
 }
 
@@ -1396,6 +1498,7 @@ mod tests {
     use crate::session_library::{ContextMissItem, LibraryRef, SessionLibraryState};
     use serde_json::json;
     use std::io::{BufRead, Write};
+    use std::sync::Condvar;
     use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
     fn library(id: &str) -> LibraryRef {
@@ -1413,6 +1516,7 @@ mod tests {
             bind: "127.0.0.1:0".parse().unwrap(),
             auth_token: None,
             allowed_origins: Vec::new(),
+            allow_unauthenticated: true,
         }
     }
 
@@ -2046,6 +2150,14 @@ mod tests {
         );
         assert_eq!(code, 429);
         assert_eq!(value["code"], "rate_limited");
+        // 换 session_id 绕不过去：限流按对端 IP 计。
+        let (code, value) = post(
+            addr,
+            "/api/chat",
+            json!({ "session_id": "s2", "content": "对齐 schema" }),
+        );
+        assert_eq!(code, 429, "{value}");
+        assert_eq!(value["code"], "rate_limited");
         assert_eq!(
             driver.calls.load(std::sync::atomic::Ordering::SeqCst),
             2,
@@ -2090,13 +2202,15 @@ mod tests {
     fn connection_limit_returns_503() {
         let hub = hub_with_session();
         let entered = Arc::new(AtomicBool::new(false));
+        let released: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
         let server = SessionApiServer::bind_with_driver(
             config(),
             Arc::clone(&hub),
             resolver(),
             Some(Arc::new(SlowDriver {
-                delay: Duration::from_millis(400),
+                hold_bound: Duration::from_secs(30),
                 entered: Arc::clone(&entered),
+                released: Arc::clone(&released),
             })),
         )
         .unwrap()
@@ -2106,7 +2220,7 @@ mod tests {
             let _ = server.serve_forever();
         });
 
-        // 第一个连接占住唯一的槽位：请求已进入模型调用（慢驱动还没返回）。
+        // 第一个连接占住唯一的槽位：请求已进入模型调用（慢驱动被测试扣住，还没返回）。
         let body = json!({ "session_id": "s1", "content": "hold" }).to_string();
         let mut first = TcpStream::connect(addr).unwrap();
         first
@@ -2118,7 +2232,7 @@ mod tests {
                 .as_bytes(),
             )
             .unwrap();
-        for _ in 0..100 {
+        for _ in 0..3000 {
             if entered.load(AtomicOrdering::SeqCst) {
                 break;
             }
@@ -2130,6 +2244,9 @@ mod tests {
         );
 
         let status = raw_status(addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        // 先放行再断言：断言失败时也不该把服务端连接线程扣到 30 秒超时。
+        *released.0.lock().unwrap() = true;
+        released.1.notify_all();
         assert_eq!(status, 503, "超过连接上限要 503 server_busy");
     }
 
@@ -2196,14 +2313,29 @@ mod tests {
     }
 
     struct SlowDriver {
-        delay: Duration,
+        /// 放行前的最长占用时间：测试漏掉放行也不会把连接线程吊死。
+        hold_bound: Duration,
         entered: Arc<AtomicBool>,
+        released: Arc<(Mutex<bool>, Condvar)>,
     }
 
     impl ChatDriver for SlowDriver {
         fn respond(&self, _request: ChatTurnRequest) -> Result<ChatTurnReply, ChatDriverError> {
             self.entered.store(true, AtomicOrdering::SeqCst);
-            std::thread::sleep(self.delay);
+            // 等测试放行，而不是睡固定时长：睡固定时长时，满载机器上「观察到 entered」
+            // 与「发起第二个连接」之间的间隔可能超过睡眠本身，槽位已经释放 → 拿到 200。
+            let (lock, cv) = &*self.released;
+            let started = Instant::now();
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                let wait = cv
+                    .wait_timeout(released, self.hold_bound.saturating_sub(started.elapsed()))
+                    .unwrap();
+                released = wait.0;
+                if started.elapsed() >= self.hold_bound {
+                    break;
+                }
+            }
             Ok(ChatTurnReply {
                 content: "慢回复".into(),
                 verdicts: Vec::new(),

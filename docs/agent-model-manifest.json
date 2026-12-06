@@ -463,6 +463,28 @@
     "human_doc": "docs/TECH-STACK-POLICY.md",
     "conformance_test": "crates/trit-host/tests/tech_stack_policy.rs"
   },
+  "disk_policy": {
+    "contract": "docs/agent-disk-policy.json",
+    "schema": "trit.agent-disk-policy/v1",
+    "principle": "build-loads-never-land-on-system-volume-or-rotational-disk",
+    "source_checkout_exempt": true,
+    "machine_gate": "scripts/disk_policy_scan.py",
+    "human_doc": "docs/DISK-POLICY.md",
+    "conformance_test": "crates/trit-host/tests/agent_policy.rs"
+  },
+  "git_policy": {
+    "contract": "docs/agent-git-policy.json",
+    "schema": "trit.agent-git-policy/v1",
+    "principle": "branch-and-message-shape-are-machine-judged-identity-and-secrets-are-delegated",
+    "delegates_to": [
+      "~/bin/copyright-guard",
+      "scripts/secret_scan.py",
+      "~/AGENTS.md"
+    ],
+    "machine_gate": "scripts/git_policy_scan.py",
+    "human_doc": "docs/GIT-POLICY.md",
+    "conformance_test": "crates/trit-host/tests/agent_policy.rs"
+  },
   "model_neutrality": {
     "applies_to": "every current and future model and provider",
     "forbidden": [
@@ -687,5 +709,21 @@
       ],
       "status": "supported"
     }
-  ]
+  ],
+  "dedupe_policy": {
+    "contract": "docs/agent-dedupe-policy.json",
+    "schema": "trit.agent-dedupe-policy/v1",
+    "principle": "one-problem-one-implementation-new-duplicates-fail-closed",
+    "machine_gate": "scripts/dedupe_scan.py",
+    "human_doc": "docs/DEDUPE-POLICY.md",
+    "conformance_test": "crates/trit-host/tests/agent_policy.rs"
+  },
+  "claim_policy": {
+    "contract": "docs/agent-claim-policy.json",
+    "schema": "trit.agent-claim-policy/v1",
+    "principle": "absence-claims-require-cross-repo-search-receipts",
+    "machine_gate": "scripts/claim_scan.py",
+    "human_doc": "docs/CLAIM-POLICY.md",
+    "conformance_test": "crates/trit-host/tests/agent_policy.rs"
+  }
 }

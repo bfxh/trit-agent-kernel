@@ -360,6 +360,15 @@ fn gate_chain_record(event: &SessionEvent) -> Option<GateChainRecord> {
 }
 
 fn read_records(path: &Path) -> Result<Vec<SessionRecord>, AgentError> {
+    // 会话日志可写：换成 symlink / junction 就能把读取引到 workspace 外。
+    if let Ok(metadata) = std::fs::symlink_metadata(path)
+        && crate::tools::is_reparse_point(&metadata)
+    {
+        return Err(AgentError::SessionState(format!(
+            "会话日志 {} 是 symlink 或 junction",
+            path.display()
+        )));
+    }
     if let Ok(metadata) = std::fs::metadata(path)
         && metadata.len() > MAX_SESSION_LOG_BYTES
     {

@@ -28,8 +28,15 @@ pub struct MemoryEntry {
     #[serde(default)]
     pub tags: Vec<String>,
     /// 敏感级别；`Secret` 默认不参与检索。
-    #[serde(default)]
+    ///
+    /// 落盘文件在工作区里可写：缺字段按 `Secret` 处理（fail-closed），
+    /// 否则一份被改写的快照只要省掉这个字段就能把私密条目变成可检索。
+    #[serde(default = "default_sensitivity")]
     pub sensitivity: Sensitivity,
+}
+
+fn default_sensitivity() -> Sensitivity {
+    Sensitivity::Secret
 }
 
 /// 一条检索命中。

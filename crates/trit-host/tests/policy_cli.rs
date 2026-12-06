@@ -40,13 +40,17 @@ fn write_proposal() -> Proposal {
 }
 
 fn run(workspace: &Path, script: &Path, extra: &[&str]) -> Output {
+    run_with_task(workspace, script, "write a file", extra)
+}
+
+fn run_with_task(workspace: &Path, script: &Path, task: &str, extra: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_trit-host"));
     command
         .arg("run")
         .arg("--workspace")
         .arg(workspace)
         .arg("--task")
-        .arg("write a file")
+        .arg(task)
         .arg("--provider")
         .arg("scripted")
         .arg("--script")
@@ -139,5 +143,56 @@ fn unknown_skill_fails_before_model_runs() {
     );
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr(&output).contains("not found"), "{}", stderr(&output));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn commands_dir_expands_the_task_and_fails_closed() {
+    let root = workspace("commands-dir");
+    let dir = root.join("commands");
+    std::fs::create_dir_all(&dir).unwrap();
+    file(
+        &dir.join("review.json"),
+        r#"{"name":"review","args":["path"],"prompt":"审查 {1}"}"#,
+    );
+    let script = script(&root, vec![write_proposal()]);
+
+    let good = run_with_task(
+        &root,
+        &script,
+        concat!("/review ", "src/lib.rs"),
+        &["--allow-write", "--commands-dir", dir.to_str().unwrap()],
+    );
+    let text = stderr(&good);
+    assert!(!text.contains("unknown command"), "{text}");
+    assert!(!text.contains("expects"), "{text}");
+    assert!(
+        root.join("a.txt").exists(),
+        "命令目录接线不应拦住工具循环：{text}"
+    );
+
+    let missing = root.join("no-such-commands");
+    let bad = run_with_task(
+        &root,
+        &script,
+        concat!("/review ", "src/lib.rs"),
+        &["--commands-dir", missing.to_str().unwrap()],
+    );
+    assert_eq!(bad.status.code(), Some(2), "{}", stderr(&bad));
+
+    let catalog = file(&root.join("catalog.json"), "[]");
+    let both = run_with_task(
+        &root,
+        &script,
+        "plain task",
+        &[
+            "--commands",
+            catalog.to_str().unwrap(),
+            "--commands-dir",
+            dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(both.status.code(), Some(2), "{}", stderr(&both));
+
     let _ = std::fs::remove_dir_all(&root);
 }

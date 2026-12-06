@@ -1,7 +1,6 @@
 use std::error::Error;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use trit_host::tools::{LocalTools, SandboxCommand, WorkspaceConfig};
@@ -109,8 +108,17 @@ fn run() -> Result<(), Box<dyn Error>> {
     if command == "hooks" {
         return run_hooks(args);
     }
+    if command == "commands" {
+        return run_commands(args);
+    }
+    if command == "context-plan" {
+        return run_context_plan(args);
+    }
     if command == "serve" {
         return run_serve(args);
+    }
+    if command == "peer" {
+        return run_peer(args);
     }
     if command == "journal-status" {
         return run_journal_status(args);
@@ -141,6 +149,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     if command == "agent-run" {
         return run_agent_run(args);
+    }
+    if command == "agent-eval" {
+        return run_agent_eval(args);
     }
     if command == "agent-list" {
         return run_agent_list(args);
@@ -194,6 +205,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut wire: Option<PathBuf> = None;
     let mut max_steps = 8usize;
     let mut allow_write = false;
+    let mut allow_secret_memory = false;
     let mut allow_shell = false;
     let mut session = None;
     let mut provider = "scripted".to_owned();
@@ -234,12 +246,16 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut mcp_sampling = false;
     let mut mcp_sampling_model: Option<String> = None;
     let mut hooks_path: Option<PathBuf> = None;
+    let mut allow_hook_commands = false;
+    let mut commands_path: Option<PathBuf> = None;
+    let mut commands_dir_path: Option<PathBuf> = None;
     let mut runtime_policy_path: Option<PathBuf> = None;
     let mut skill_names: Vec<String> = Vec::new();
     let mut skills_dir = PathBuf::from(".");
     let mut skills_dir_set = false;
     let mut skill_tools: Vec<String> = Vec::new();
     let mut skill_read_only = false;
+    let mut skill_unrestricted = false;
     let mut approval = String::from("auto");
     let mut permission_policy_path: Option<PathBuf> = None;
     // 人类面默认输出 Markdown；需要机器消费时显式 `--output-format json`。
@@ -284,6 +300,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     .map_err(|error| fail(format!("--max-steps 取值无效：{error}")))?;
             }
             "--allow-write" => allow_write = true,
+            "--allow-secret-memory" => allow_secret_memory = true,
             "--allow-shell" => allow_shell = true,
             "--session" => session = Some(PathBuf::from(next(&mut args, "--session")?)),
             "--provider" => provider = next(&mut args, "--provider")?,
@@ -426,6 +443,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                 mcp_sampling_model = Some(next(&mut args, "--mcp-sampling-model")?);
             }
             "--hooks" => hooks_path = Some(PathBuf::from(next(&mut args, "--hooks")?)),
+            "--allow-hook-commands" => allow_hook_commands = true,
+            "--commands" => commands_path = Some(PathBuf::from(next(&mut args, "--commands")?)),
+            "--commands-dir" => {
+                commands_dir_path = Some(PathBuf::from(next(&mut args, "--commands-dir")?))
+            }
             "--policy" => runtime_policy_path = Some(PathBuf::from(next(&mut args, "--policy")?)),
             "--skill" => skill_names.push(next(&mut args, "--skill")?),
             "--approval" => approval = next(&mut args, "--approval")?,
@@ -445,10 +467,14 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
 
+    // 命令来源必须唯一：两个来源拼起来的注册表没人能预测。
+    if commands_path.is_some() && commands_dir_path.is_some() {
+        return Err(fail("--commands 与 --commands-dir 只能给一个".to_owned()));
+    }
     // hook 配置在装配工具前加载；非法动作/越界 deny 在注册期失败关闭。
     let hook_registry = hooks_path
         .as_ref()
-        .map(|path| load_hook_registry(path))
+        .map(|path| load_hook_registry(path, allow_hook_commands))
         .transpose()?;
     let runtime_policy = runtime_policy_path
         .as_ref()
@@ -461,12 +487,35 @@ fn run() -> Result<(), Box<dyn Error>> {
         })
         .transpose()?;
     let mut objective = task.unwrap_or_else(|| "headless task".into());
+    // 自定义斜杠命令：任务以 `/` 开头就按注册表展开；未知命令直接失败，不把 `/x` 原样丢给模型。
+    if objective.trim_start().starts_with('/') {
+        if let Some(path) = commands_path.as_ref() {
+            objective = load_command_registry(path)?
+                .expand(&objective)
+                .map_err(|error| fail(error.to_string()))?;
+        } else if let Some(dir) = commands_dir_path.as_ref() {
+            objective = load_command_registry_from_dir(dir)?
+                .expand(&objective)
+                .map_err(|error| fail(error.to_string()))?;
+        }
+    }
     if !skill_names.is_empty() || skills_dir_set {
         let scan =
             trit_host::discover_skills_with(&skills_dir, &trit_host::SkillScanOptions::default());
         let plan = trit_host::plan_skills(&scan, &skill_names, &objective).map_err(fail)?;
         skill_tools = plan.tools.clone();
         skill_read_only = plan.read_only;
+        skill_unrestricted = plan.unrestricted;
+        if plan.unrestricted {
+            eprintln!(
+                "skill: {} 声明了 tools:[\"*\"]，工具白名单层不生效（完整工具面）",
+                plan.skills
+                    .iter()
+                    .map(|skill| skill.spec.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
         for skill in &plan.skills {
             if skill.prompt_truncated {
                 eprintln!(
@@ -524,6 +573,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let tool_policy = trit_host::ToolPolicy {
         hooks: hook_registry,
         allowed_tools: skill_tools,
+        skills_unrestricted: skill_unrestricted,
         read_only: skill_read_only,
         runtime_policy,
         permission,
@@ -652,7 +702,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
     // guard 会随工具一起装箱；完成裁决需要同一份范围做校验，因此先留一份克隆。
     let write_claim = write_guard.as_ref().map(|guard| guard.claim.clone());
-    let identity_path = workspace_root.join(trit_orch::repo::DEFAULT_PATH);
     let gate_chain_requested = gate_chain
         || handoff_packet.is_some()
         || alignment_manifest.is_some()
@@ -683,7 +732,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         } else {
             // 变更集读不出来（非 UTF-8 路径、git 报错等）时放弃自动取值，而不是
             // 让整条门链失败；原因由 degrade_alignment_changed 打到 stderr。
-            degrade_alignment_changed(git_changed(&workspace_root))
+            degrade_alignment_changed(trit_host::git_read::git_changed(&workspace_root))
         };
         let manifest = manifest_path.clone();
         let report = gate_chain_mod::run(&GateChainOptions {
@@ -738,7 +787,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 "gate chain rejected at {failed_at}: {reason}"
             )));
         }
-    } else if repo_identity || !repo_expected.trim().is_empty() || identity_path.exists() {
+    } else if repo_identity || !repo_expected.trim().is_empty() {
         let decision = trit_orch::repo::gate(&workspace_root, &repo_expected, &task_kind);
         if decision.gate != trit_orch::Ternary::True {
             return Err(fail(format!("repo gate rejected: {}", decision.reason)));
@@ -746,6 +795,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     let mut workspace = WorkspaceConfig::new(workspace);
     workspace.allow_write = allow_write;
+    workspace.allow_secret_memory = allow_secret_memory;
     workspace.allow_shell = allow_shell;
     workspace.allow_unsandboxed_shell = allow_unsandboxed_shell;
     workspace.sandbox = match sandbox {
@@ -884,11 +934,11 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some(path) if path.exists() => {
             // 路径来自 CLI，但仍拒绝符号链接/超大文件：前者会读到别处，后者会吃内存。
             if std::fs::symlink_metadata(path)
-                .map(|metadata| metadata.file_type().is_symlink())
+                .map(|metadata| trit_host::tools::is_reparse_point(&metadata))
                 .unwrap_or(false)
             {
                 return Err(fail(format!(
-                    "cache ledger {} is a symlink",
+                    "cache ledger {} 是符号链接或 junction",
                     path.display()
                 )));
             }
@@ -985,7 +1035,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             None => tools,
         };
         let tools: Box<dyn ToolExecutor> = match mcp_tool_client.as_ref() {
-            Some(client) => Box::new(McpToolExecutor::new(client.clone(), tools)),
+            Some(client) => Box::new(
+                McpToolExecutor::new(client.clone(), tools).with_write_consent(allow_write),
+            ),
             None => tools,
         };
         let tools = tool_policy.apply(apply_write_guard(tools, write_guard.take()));
@@ -1023,7 +1075,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             .with_max_chars(context_read_max)
             .with_read_budget(context_read_budget);
         let tools: Box<dyn ToolExecutor> = match mcp_tool_client.as_ref() {
-            Some(client) => Box::new(McpToolExecutor::new(client.clone(), tools)),
+            Some(client) => Box::new(
+                McpToolExecutor::new(client.clone(), tools).with_write_consent(allow_write),
+            ),
             None => Box::new(tools),
         };
         let tools = tool_policy.apply(apply_write_guard(tools, write_guard.take()));
@@ -1061,7 +1115,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         )?;
         if let Some(client) = mcp_tool_client.as_ref() {
             let local = LocalTools::new(config.workspace.clone())?;
-            let tools = McpToolExecutor::new(client.clone(), local);
+            let tools = McpToolExecutor::new(client.clone(), local).with_write_consent(allow_write);
             let tools = tool_policy.apply(apply_write_guard(
                 Box::new(tools),
                 config.write_guard.take(),
@@ -1354,72 +1408,290 @@ fn fail(message: impl Into<String>) -> Box<dyn Error> {
     Box::new(std::io::Error::new(ErrorKind::InvalidInput, message.into()))
 }
 
-/// 单次 `git status` 最多接受的变更路径数；超过就放弃自动取值（fail-closed）。
-const MAX_CHANGED_PATHS: usize = 10_000;
-
-/// 空设备路径：用来屏蔽用户级 / 系统级 git 配置。
-fn null_device() -> &'static str {
-    if cfg!(windows) { "NUL" } else { "/dev/null" }
-}
-
-/// 构造只读 git 命令：禁用 fsmonitor、屏蔽全局/系统配置、把工作树钉在 workspace。
+/// 局域网对端链路的命令行入口。
 ///
-/// 仓库自己的 `.git/config` 可以把 `core.fsmonitor` 指向一个程序（`git status`
-/// 会执行它），也可以把 `core.worktree` 指到 workspace 之外（扫描别的目录）。
-/// 这里用命令行配置与环境变量覆盖这两点，仓库配置仍会被读，但不能改变执行面。
-fn git_base_command(root: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new("git");
-    trit_host::child_env::sanitize(&mut command);
-    command
-        .arg("-C")
-        .arg(root)
-        .args(["-c", "core.fsmonitor=false"])
-        .args(args)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", null_device())
-        .env("GIT_WORK_TREE", root)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_INDEX_FILE");
-    command
-}
-
-/// 解析 `git status --porcelain -z`：返回 workspace 相对路径。
+/// 密钥、信任库、收件箱默认都在用户目录下，不在 workspace：workspace 可写，
+/// 信任根放进去等于没有信任根。
 ///
-/// 非 UTF-8 路径、超过上限都返回 `Err`，由调用方放弃自动取值。
-fn parse_git_status(prefix: &str, stdout: &[u8]) -> Result<Vec<String>, String> {
-    let mut entries = stdout.split(|byte| *byte == 0);
-    let mut paths = Vec::new();
-    while let Some(entry) = entries.next() {
-        if entry.len() < 4 {
-            continue;
-        }
-        let status = &entry[..2];
-        let path = std::str::from_utf8(&entry[3..])
-            .map_err(|_| "git status 返回了非 UTF-8 路径".to_owned())?;
-        let path = path.trim();
-        if path.is_empty() {
-            continue;
-        }
-        // rename / copy 的下一条 NUL 是旧路径，属于同一处变更。
-        if status.contains(&b'R') || status.contains(&b'C') {
-            let _ = entries.next();
-        }
-        let Some(rest) = path.strip_prefix(prefix) else {
-            continue;
-        };
-        if rest.is_empty() {
-            continue;
-        }
-        paths.push(rest.replace('\\', "/"));
-        if paths.len() > MAX_CHANGED_PATHS {
-            return Err(format!(
-                "git status 返回的变更路径超过 {MAX_CHANGED_PATHS} 条"
-            ));
+/// 用法：
+/// ```text
+/// trit-host peer identity
+/// trit-host peer list
+/// trit-host peer approve <指纹>
+/// trit-host peer deny <指纹>
+/// trit-host peer revoke <指纹>
+/// trit-host peer open-switch on|off
+/// trit-host peer control-list
+/// trit-host peer control-approve <请求号>
+/// trit-host peer control-deny <请求号>
+/// trit-host peer serve --listen <addr> [--inbox <dir>] [--control-workspace <dir>] [--allow-control]
+///                         [--allow-non-loopback]
+/// ```
+///
+/// `--listen` 默认只接受 loopback：非 loopback 会把对端链路暴露到网络上，必须由操作员
+/// 显式给 `--allow-non-loopback`。
+fn run_peer(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    use trit_host::peer_identity::load_or_create_key;
+    use trit_host::peer_link::{self, ControlState, LinkConfig, PeerLinkServer};
+    use trit_host::peer_trust::{TrustStore, default_trust_path, ensure_inside_state_dir};
+
+    let Some(sub) = args.next() else {
+        return Err(fail(
+            "peer 需要子命令：identity | list | approve | deny | revoke | open-switch | control-list | control-approve | control-deny | serve",
+        ));
+    };
+
+    let mut trust_path = default_trust_path()?;
+    let mut inbox: Option<PathBuf> = None;
+    let mut control_workspace: Option<PathBuf> = None;
+    let mut allow_control = false;
+    let mut allow_non_loopback = false;
+    let mut listen = "127.0.0.1:9477".to_owned();
+    let mut key_path: Option<PathBuf> = None;
+    let mut positional: Vec<String> = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--trust" => trust_path = PathBuf::from(next(&mut args, "--trust")?),
+            "--inbox" => inbox = Some(PathBuf::from(next(&mut args, "--inbox")?)),
+            "--control-workspace" => {
+                control_workspace = Some(PathBuf::from(next(&mut args, "--control-workspace")?))
+            }
+            "--allow-control" => allow_control = true,
+            "--allow-non-loopback" => allow_non_loopback = true,
+            "--listen" => listen = next(&mut args, "--listen")?,
+            "--key" => key_path = Some(PathBuf::from(next(&mut args, "--key")?)),
+            other => positional.push(other.to_owned()),
         }
     }
-    paths.sort();
-    paths.dedup();
-    Ok(paths)
+
+    // 先于任何落盘动作：非 loopback 监听等于把对端链路暴露到网络，必须显式打开。
+    if sub == "serve" && !allow_non_loopback {
+        use std::net::ToSocketAddrs;
+        let addrs: Vec<std::net::SocketAddr> = listen
+            .to_socket_addrs()
+            .map_err(|error| fail(format!("--listen {listen} 无法解析：{error}")))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(fail(format!("--listen {listen} 没有解析出地址")));
+        }
+        if addrs.iter().any(|addr| !addr.ip().is_loopback()) {
+            return Err(fail(format!(
+                "peer serve 默认只监听 loopback；{listen} 会把对端链路暴露到网络，需要时显式给 --allow-non-loopback"
+            )));
+        }
+    }
+
+    let key_path = match key_path {
+        Some(path) => path,
+        None => trust_path
+            .parent()
+            .ok_or_else(|| fail("信任库路径没有父目录"))?
+            .join("peer-key.pkcs8"),
+    };
+    let inbox = match inbox {
+        Some(path) => path,
+        None => trust_path
+            .parent()
+            .ok_or_else(|| fail("信任库路径没有父目录"))?
+            .join("peer-inbox"),
+    };
+    let control_workspace = match control_workspace {
+        Some(path) => path,
+        None => trust_path
+            .parent()
+            .ok_or_else(|| fail("信任库路径没有父目录"))?
+            .join("peer-control"),
+    };
+
+    // 信任根必须留在用户状态目录里：落进 workspace 等于把信任根交给可写的一方。
+    ensure_inside_state_dir(&trust_path, "信任库").map_err(fail)?;
+    ensure_inside_state_dir(&key_path, "本机密钥").map_err(fail)?;
+    // 对端数据与沙箱工作目录不能落进当前工作区，否则对端能把文件写进仓库。
+    ensure_outside_workspace(&inbox, "收件箱")?;
+    ensure_outside_workspace(&control_workspace, "操控目录")?;
+
+    match sub.as_str() {
+        "identity" => {
+            let local = load_or_create_key(&key_path)?;
+            let identity = local.identity();
+            println!("指纹      {}", identity.fingerprint);
+            println!("公钥      {}", identity.public_key);
+            println!("本机      {}", identity.facts.summary());
+            println!("密钥文件  {}", key_path.display());
+            println!("信任库    {}", trust_path.display());
+            println!("收件箱    {}", inbox.display());
+            println!("操控目录  {}", control_workspace.display());
+            Ok(())
+        }
+        "list" => {
+            let store = TrustStore::load(&trust_path)?;
+            println!(
+                "免同意开关：{}",
+                if store.open_switch { "开" } else { "关" }
+            );
+            let pending = peer_link::load_pending(&trust_path)?;
+            if !pending.is_empty() {
+                println!("\n待接受（{}）：", pending.len());
+                for item in &pending {
+                    println!("  {}  {}", item.fingerprint, item.facts.summary());
+                }
+            }
+            let trusted: Vec<_> = store.trusted_peers().collect();
+            println!("\n已信任（{}）：", trusted.len());
+            for record in trusted {
+                println!("  {}  {}", record.fingerprint, record.facts.summary());
+            }
+            let control = peer_link::load_control_requests(&trust_path)?;
+            if !control.is_empty() {
+                println!("\n待批准操控（{}）：", control.len());
+                for request in &control {
+                    println!(
+                        "  {}  {}  {} {:?}",
+                        request.id, request.hostname, request.program, request.args
+                    );
+                }
+                println!("  批准：trit-host peer control-approve <请求号>");
+            }
+            Ok(())
+        }
+        "approve" => {
+            let fingerprint = positional
+                .first()
+                .ok_or_else(|| fail("peer approve 需要指纹"))?;
+            let pending = peer_link::load_pending(&trust_path)?;
+            let identity = pending
+                .iter()
+                .find(|item| &item.fingerprint == fingerprint)
+                .ok_or_else(|| fail(format!("待接受队列里没有 {fingerprint}")))?;
+            peer_link::approve_peer(&trust_path, identity)?;
+            peer_link::remove_pending(&trust_path, fingerprint)?;
+            println!("已接受 {fingerprint}，后续连接不再需要确认。");
+            Ok(())
+        }
+        "deny" => {
+            let fingerprint = positional
+                .first()
+                .ok_or_else(|| fail("peer deny 需要指纹"))?;
+            if peer_link::remove_pending(&trust_path, fingerprint)? {
+                println!("已拒绝 {fingerprint}。");
+            } else {
+                println!("待接受队列里没有 {fingerprint}。");
+            }
+            Ok(())
+        }
+        "revoke" => {
+            let fingerprint = positional
+                .first()
+                .ok_or_else(|| fail("peer revoke 需要指纹"))?;
+            if peer_link::revoke_peer(&trust_path, fingerprint)? {
+                println!("已撤销 {fingerprint}；免同意开关也放不回它。");
+            } else {
+                println!("没有处于已信任状态的 {fingerprint}。");
+            }
+            Ok(())
+        }
+        "open-switch" => {
+            let value = positional
+                .first()
+                .ok_or_else(|| fail("peer open-switch 需要 on 或 off"))?;
+            let mut store = TrustStore::load(&trust_path)?;
+            store.open_switch = match value.as_str() {
+                "on" => true,
+                "off" => false,
+                other => return Err(fail(format!("open-switch 只接受 on/off，收到 {other}"))),
+            };
+            store.save(&trust_path)?;
+            if store.open_switch {
+                println!("免同意开关已开：陌生对端只要发了通知就能连入。");
+            } else {
+                println!("免同意开关已关：陌生对端必须由本机接受一次。");
+            }
+            Ok(())
+        }
+        "control-list" => {
+            let queue = peer_link::load_control_requests(&trust_path)?;
+            if queue.is_empty() {
+                println!("没有待处理的操控请求。");
+                return Ok(());
+            }
+            for request in &queue {
+                let state = match request.state {
+                    ControlState::Pending => "待批准",
+                    ControlState::Approved => "已批准",
+                    ControlState::Denied => "已拒绝",
+                };
+                println!("{}  [{}]  {}", request.id, state, request.hostname);
+                println!("  指纹  {}", request.fingerprint);
+                println!("  程序  {}", request.program);
+                for arg in &request.args {
+                    println!("  参数  {arg}");
+                }
+            }
+            Ok(())
+        }
+        "control-approve" | "control-deny" => {
+            let id = positional
+                .first()
+                .ok_or_else(|| fail(format!("peer {sub} 需要请求号")))?;
+            let approve = sub == "control-approve";
+            if peer_link::decide_control_request(&trust_path, id, approve)? {
+                println!("请求 {id} 已{}。", if approve { "批准" } else { "拒绝" });
+            } else {
+                println!("没有待批准的请求 {id}。");
+            }
+            Ok(())
+        }
+        "serve" => {
+            let local = load_or_create_key(&key_path)?;
+            std::fs::create_dir_all(&inbox)?;
+            let mut config =
+                LinkConfig::new(trust_path.clone(), inbox.clone(), control_workspace.clone());
+            config.allow_control = allow_control;
+            if allow_control {
+                std::fs::create_dir_all(&control_workspace)?;
+            }
+            let server = std::sync::Arc::new(PeerLinkServer::bind(&listen, config, local)?);
+            println!(
+                "对端链路监听 {}，收件箱 {}",
+                server.local_addr()?,
+                inbox.display()
+            );
+            if allow_control {
+                println!(
+                    "远程操控已开：每条请求都要本机批准，沙箱工作目录 {}",
+                    control_workspace.display()
+                );
+            } else {
+                println!("远程操控已关：对端只能传数据，不能执行命令。");
+            }
+            println!("本机指纹 {}", load_or_create_key(&key_path)?.fingerprint());
+            // 并发接受：串行处理时一条停在待批准窗口的连接就能堵死整条监听。
+            server.serve_forever()?;
+            Ok(())
+        }
+        other => Err(fail(format!(
+            "peer 未知子命令：{other}（identity | list | approve | deny | revoke | open-switch | control-list | control-approve | control-deny | serve）"
+        ))),
+    }
+}
+
+/// 对端落盘目录不得落在当前工作区之内。
+///
+/// 收件箱与沙箱工作目录装的是**对端可控**的数据；落进 workspace 之后，
+/// 对端只要推一个文件就能改仓库内容，还能借 git 把改动带走。
+fn ensure_outside_workspace(path: &Path, what: &str) -> Result<(), Box<dyn Error>> {
+    let cwd = std::env::current_dir()?;
+    let cwd_real = std::fs::canonicalize(&cwd)
+        .map_err(|error| fail(format!("当前工作区 {} 不可解析：{error}", cwd.display())))?;
+    let real = trit_host::peer_trust::resolve_lexically(path).map_err(fail)?;
+    if real.starts_with(&cwd_real) {
+        return Err(fail(format!(
+            "{what}不能落在当前工作区 {} 之内：{}",
+            cwd_real.display(),
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// 自动 changed 取值读不出来时降级为 `None`，并保留一行原因提示。
@@ -1443,53 +1715,6 @@ fn degrade_alignment_changed(changed: Result<Option<Vec<String>>, String>) -> Op
             None
         }
     }
-}
-
-/// 取 workspace 当前 git 变更路径（相对 workspace，含未跟踪文件）。
-///
-/// 三态返回，调用方必须区分：
-/// - `Ok(Some(paths))`：拿到了变更集；
-/// - `Ok(None)`：workspace 根本不是 git 仓，本来就没有变更集可查（既定语义）；
-/// - `Err(reason)`：是 git 仓却取不到——git 缺失、命令失败、路径非 UTF-8、
-///   变更路径超上限。怎么处置由调用方决定：`verify_post_alignment` 必须
-///   fail-closed（把「查不到」当成「不用查」会让对齐门整段跳过变更校验，agent
-///   造 10001 个未跟踪文件就能关掉这道门）；派发前的自动取值走
-///   [`degrade_alignment_changed`] 降级，理由见该函数的文档。
-fn git_changed(root: &Path) -> Result<Option<Vec<String>>, String> {
-    // `git status` 没有 `--relative`，用 `--show-prefix` 拿到当前目录相对 repo 根
-    // 的前缀，再把 status 的 repo-relative 路径裁成 workspace-relative。
-    let prefix = {
-        let output = git_base_command(root, &["rev-parse", "--show-prefix"])
-            .output()
-            .map_err(|error| format!("无法执行 git rev-parse：{error}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("not a git repository") {
-                return Ok(None);
-            }
-            return Err(format!(
-                "git rev-parse --show-prefix 失败：{}",
-                stderr.trim()
-            ));
-        }
-        std::str::from_utf8(&output.stdout)
-            .map_err(|_| "git rev-parse 返回了非 UTF-8 前缀".to_owned())?
-            .trim_end_matches(['\r', '\n'])
-            .to_owned()
-    };
-    let output = git_base_command(
-        root,
-        &["status", "--porcelain", "--untracked-files=all", "-z"],
-    )
-    .output()
-    .map_err(|error| format!("无法执行 git status：{error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git status 失败：{}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    parse_git_status(&prefix, &output.stdout).map(Some)
 }
 
 /// 把 `--alignment-changed` 的输入折成 workspace 相对的 `/` 路径。
@@ -1547,7 +1772,7 @@ fn verify_post_alignment(
     exclude: &[&Path],
     session: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
-    let mut changed = match git_changed(root) {
+    let mut changed = match trit_host::git_read::git_changed(root) {
         Ok(Some(paths)) => paths,
         Ok(None) => {
             return Err(fail(
@@ -1653,6 +1878,228 @@ fn relative_to_root(root: &Path, path: &Path) -> Option<String> {
     (!text.is_empty()).then(|| text.replace('\\', "/"))
 }
 
+/// `agent-eval`：agent 任务 × sandbox × 终态断言 的重复跑批评测。
+///
+/// 每次尝试起一个独立的 `trit-host run` 子进程，终态只看落盘结果；报告里带
+/// pass@k、Wilson 置信区间与首错步归因。有基线时按区间是否分离判回归。
+fn run_agent_eval(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    use trit_host::agent_eval::{
+        Report, Runner, TaskSetFile, aggregate, baseline_pass_rate, load_report, summarize,
+    };
+
+    let mut tasks_path: Option<PathBuf> = None;
+    let mut selected: Vec<String> = Vec::new();
+    let mut repeat = 3usize;
+    let mut pass_at = 1usize;
+    let mut min_pass_at_bp = 10_000u32;
+    let mut provider = "scripted".to_owned();
+    let mut protocol: Option<String> = None;
+    let mut work_root: Option<PathBuf> = None;
+    let mut keep = false;
+    let mut out: Option<PathBuf> = None;
+    let mut baseline: Option<PathBuf> = None;
+    let mut allow_assert_exec = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--tasks" => tasks_path = Some(PathBuf::from(next(&mut args, "--tasks")?)),
+            "--task" => selected.push(next(&mut args, "--task")?),
+            "--allow-assert-exec" => allow_assert_exec = true,
+            "--repeat" => {
+                repeat = next(&mut args, "--repeat")?
+                    .parse()
+                    .map_err(|error| fail(format!("--repeat 取值无效：{error}")))?
+            }
+            "--pass-at" => {
+                pass_at = next(&mut args, "--pass-at")?
+                    .parse()
+                    .map_err(|error| fail(format!("--pass-at 取值无效：{error}")))?
+            }
+            "--min-pass-at" => {
+                min_pass_at_bp = next(&mut args, "--min-pass-at")?
+                    .parse()
+                    .map_err(|error| fail(format!("--min-pass-at 取值无效：{error}")))?
+            }
+            "--provider" => provider = next(&mut args, "--provider")?,
+            "--protocol" => protocol = Some(next(&mut args, "--protocol")?),
+            "--work-root" => work_root = Some(PathBuf::from(next(&mut args, "--work-root")?)),
+            "--keep" => keep = true,
+            "--out" => out = Some(PathBuf::from(next(&mut args, "--out")?)),
+            "--baseline" => baseline = Some(PathBuf::from(next(&mut args, "--baseline")?)),
+            other => return Err(fail(format!("agent-eval 未知参数：{other}"))),
+        }
+    }
+    let tasks_path = tasks_path.ok_or_else(|| fail("agent-eval 需要 --tasks <任务集 json>"))?;
+    if repeat == 0 || repeat > 100 {
+        return Err(fail("--repeat 必须在 1..=100"));
+    }
+    if pass_at == 0 {
+        return Err(fail("--pass-at 必须大于 0"));
+    }
+    if min_pass_at_bp > 10_000 {
+        return Err(fail("--min-pass-at 必须在 0..=10000（万分比）"));
+    }
+
+    let file = TaskSetFile::load(&tasks_path).map_err(|error| fail(error.to_string()))?;
+    for task in &file.set.tasks {
+        trit_host::agent_eval::check_exec_policy(
+            &task.expect,
+            trit_host::agent_eval::ExecPolicy {
+                allow: allow_assert_exec,
+                sandbox: task.sandbox,
+            },
+        )
+        .map_err(|error| fail(error.to_string()))?;
+    }
+    let baseline_report = match baseline.as_deref() {
+        Some(path) => Some(load_report(path).map_err(|error| fail(error.to_string()))?),
+        None => None,
+    };
+    let tasks: Vec<&trit_host::agent_eval::Task> = if selected.is_empty() {
+        file.set.tasks.iter().collect()
+    } else {
+        for id in &selected {
+            if !file.set.tasks.iter().any(|task| &task.id == id) {
+                return Err(fail(format!("任务集里没有任务 {id}")));
+            }
+        }
+        file.set
+            .tasks
+            .iter()
+            .filter(|task| selected.contains(&task.id))
+            .collect()
+    };
+    if provider == "scripted" {
+        for task in &tasks {
+            let script = file.script_path(task).ok_or_else(|| {
+                fail(format!(
+                    "--provider scripted 需要任务 {} 声明 script",
+                    task.id
+                ))
+            })?;
+            if !script.is_file() {
+                return Err(fail(format!(
+                    "任务 {} 的脚本不存在：{}",
+                    task.id,
+                    script.display()
+                )));
+            }
+        }
+    }
+
+    let program =
+        std::env::current_exe().map_err(|error| fail(format!("定位自身可执行文件：{error}")))?;
+    let (work_root, created) = match work_root {
+        Some(root) => {
+            std::fs::create_dir_all(&root)
+                .map_err(|error| fail(format!("创建 --work-root {}：{error}", root.display())))?;
+            (root, false)
+        }
+        None => {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|error| fail(format!("系统时钟早于纪元：{error}")))?
+                .as_nanos();
+            let root = std::env::temp_dir()
+                .join(format!("trit-agent-eval-{}-{nanos}", std::process::id()));
+            // 必须是「我刚建的」：目录已存在就说明别人（可能是上一次被中断的评测，
+            // 也可能是别的进程）占了这个名字，复用它等于把别人的内容当成本次基线。
+            std::fs::create_dir(&root)
+                .map_err(|error| fail(format!("创建工作目录 {}：{error}", root.display())))?;
+            (root, true)
+        }
+    };
+
+    let runner = Runner {
+        program: &program,
+        provider: &provider,
+        protocol: protocol.as_deref(),
+        work_root: &work_root,
+        allow_assert_exec,
+    };
+    let mut reports = Vec::new();
+    for task in &tasks {
+        let mut runs = Vec::new();
+        for index in 1..=repeat {
+            eprintln!("agent-eval：{} 第 {index}/{repeat} 次", task.id);
+            // 宿主报错不能让整批中止：中止会丢掉其余任务的结果，报告也写不出来。
+            let attempt = match runner.attempt(&file, task, index) {
+                Ok(attempt) => attempt,
+                Err(error) => {
+                    eprintln!("  host_error：{error}");
+                    trit_host::agent_eval::failed_attempt(
+                        task,
+                        index,
+                        &work_root,
+                        error.to_string(),
+                    )
+                }
+            };
+            eprintln!(
+                concat!(
+                    "  passed={} ",
+                    "score_bp={} ",
+                    "host_exit={:?} ",
+                    "timed_out={}"
+                ),
+                attempt.passed, attempt.score_bp, attempt.host_exit, attempt.timed_out
+            );
+            runs.push(attempt);
+        }
+        let baseline_rate = baseline_report
+            .as_ref()
+            .and_then(|report| baseline_pass_rate(report, &task.id));
+        reports.push(summarize(
+            task,
+            runs,
+            pass_at,
+            min_pass_at_bp,
+            baseline_rate,
+        ));
+    }
+
+    let report = Report {
+        schema: trit_host::agent_eval::AGENT_EVAL_REPORT_SCHEMA.to_owned(),
+        generated_at_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_millis() as u64)
+            .unwrap_or_default(),
+        provider,
+        protocol,
+        repeat,
+        pass_at,
+        min_pass_at_bp,
+        aggregate: aggregate(&reports, min_pass_at_bp),
+        tasks: reports,
+    };
+    let text = serde_json::to_string_pretty(&report)
+        .map_err(|error| fail(format!("编码评测报告：{error}")))?;
+    if let Some(path) = out.as_deref() {
+        // 报告路径不跟着符号链接/junction 走：写穿出去等于把评测结果写到别处。
+        if let Ok(metadata) = std::fs::symlink_metadata(path)
+            && trit_host::tools::is_reparse_point(&metadata)
+        {
+            return Err(fail(format!(
+                "--out {} 是符号链接或 junction，拒绝写入",
+                path.display()
+            )));
+        }
+        std::fs::write(path, text.as_bytes())
+            .map_err(|error| fail(format!("写报告 {}：{error}", path.display())))?;
+    }
+    println!("{text}");
+    // 只清理自己建的临时目录；用户显式给的 --work-root 一律保留。
+    if created && !keep {
+        let _ = std::fs::remove_dir_all(&work_root);
+    }
+    if !report.aggregate.gate_failures.is_empty() {
+        for failure in &report.aggregate.gate_failures {
+            eprintln!("agent-eval 未达标：{failure}");
+        }
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 fn usage() {
     eprintln!(
         "trit-host - headless Rust agent host\n\n\
@@ -1682,14 +2129,27 @@ fn usage() {
          [--cache-search-order keep|dynamic-first] \\\n    \
          [--cache-task-selection normal|low-cost] [--cache-ledger <json>] \\\n    \
          [--supervisor-config <json>] [--mcp-sampling [--mcp-sampling-model <name>]]] \\\n    \
-         [--hooks <json>] [--policy <json>] [--skill <name> [--skill <name> ...]] [--skills-dir <dir>]\n\
+         [--hooks <json> [--allow-hook-commands]] [--commands <json> | --commands-dir <dir>] [--policy <json>] [--skill <name> [--skill <name> ...]] [--skills-dir <dir>]\n\
          [--approval auto|ask|yolo|deny] [--permission-policy <json>]\n\n\
          trit-host plan-exec --task <text> --workspace <dir> \\\n    \
          --planner-script <proposals.json> --script <proposals.json> \\\n    \
-         [--allow-write [--write-journal]] [--hooks <json>] \\\n    \
+         [--allow-write [--write-journal]] [--hooks <json> [--allow-hook-commands]] [--commands <json> | --commands-dir <dir>] \\\n    \
          [--skill <name> [--skill <name> ...]] [--skills-dir <dir>] \\\n    \
          [--max-plan-steps N] [--max-exec-steps N] [--capsule-budget N] \\\n    \
          [--protocol <name>] [--output-format md|json]\n\n\
+         trit-host agent-eval --tasks <tasks.json> [--task <id>]... \\\n    \
+         [--repeat N] [--pass-at K] [--min-pass-at BP] \\\n    \
+         [--provider scripted|<real provider>] [--protocol <name>] \\\n    \
+         [--work-root <dir>] [--keep] [--out <report.json>] [--baseline <report.json>] \\\n    \
+         [--allow-assert-exec]\n\n\
+         agent-eval: 每次尝试起一个独立的 `run` 子进程（新建 workspace / session / 写账本），\n\
+         终态只按落盘结果断言（文件、git diff、命令退出码），不采信模型声明的完成。\n\
+         报告给 pass@k、Wilson 95% 区间与首错步归因；给了 --baseline 时，新区间上界仍低于\n\
+         基线成功率才判 regressed。任一任务未达 --min-pass-at 或判 regressed 时退出码 1。\n\
+         --allow-assert-exec: 允许执行任务声明的 expect.command；它跑的是模型改过的代码，\n\
+         默认拒绝，任务声明 builtin 沙箱时断言命令套同一层沙箱。\n\
+         单次尝试的宿主报错只让该次失败（记 host_error），不中止整批。\n\
+         任务集 schema 见 docs/EVAL-AGENT-TASKS.md。\n\n\
          scripted: deterministic replay from a JSON array of Proposal objects.\n\
          openai:   OpenAI-compatible /chat/completions; set OPENAI_API_KEY,\n\
          OPENAI_MODEL and optionally OPENAI_BASE_URL.\n\
@@ -1747,6 +2207,17 @@ fn usage() {
          (requires --write-journal).\n\
          --hooks: JSON array of hook specs; pre_tool deny fails the tool call, other\n\
          events only emit warnings (see docs/EXTENSIONS.md).\n\
+         --allow-hook-commands: also accept `run: <program> [args...]` hook actions; they\n\
+         spawn processes with a sanitized environment, and any failure on pre_tool denies.\n\
+         --commands: JSON array of slash-command specs; a task starting with `/` is\n\
+         expanded through the prompt template (unknown commands fail closed).\n\
+         --commands-dir: directory of slash-command specs, one `*.json` per command whose\n\
+         file stem must equal the command name; subdirectories and dot-entries are skipped,\n\
+         while any other regular file, an empty directory, a name mismatch and unreadable or\n\
+         invalid JSON all fail closed. Never discovered implicitly; exclusive with --commands.\n\
+         --allow-secret-memory: let the model read memory entries with sensitivity=secret.\n\
+         Without it those entries are never returned, and a model-supplied allow_secret\n\
+         argument only leaves a denial receipt.\n\
          --policy: trit.policy/1 JSON; pre_tool decisions are logged as policy_decided\n\
          certificates. deny/defer block the call (defer also reports pending obligations),\n\
          ask reuses the existing approver, and evaluation errors fail closed.\n\
@@ -1809,10 +2280,12 @@ fn usage() {
          session-advance: trit-host session-advance --root <dir> [--workspace <dir>]\n\
          [--cache <path>] [--nodes <node-table.json>] [--scope S] [--max-items N]\n\
          [--workers N] [--max-concurrency N] [--max-steps N] [--retry N] [--budget-tokens N] [--budget-cny F]\n\
-         [--write-journal-rollback] [--resume] [--apply] [--compact]\n\
+         [--write-journal-rollback] [--resume] [--apply] [--compact] [--settings <json>]\n\
          one-shot scan → plan → auto dispatch → fleet run → callback → verify; dry-run\n\
          by default; --apply uses the OpenAI-compatible provider from the environment.\n\
          With --nodes, the fleet phase dispatches through the remote node table instead.\n\
+         --settings <json>: explicit settings file; without it the workspace\n\
+         .agent/settings.json is never read (workspace content is untrusted).\n\
          session-callback: trit-host session-callback --root <dir> [--cache <path>]\n\
          [--apply] [--compact]\n\
          writes parent/child results into delegations.jsonl; dry-run by default,\n\
@@ -1835,7 +2308,7 @@ fn usage() {
          [--cache <path>] [--skill <name>]... [--skills-dir <dir>]\n\
          [--provider <id|protocol|provider>] [--protocol <name>] [--model <name>]\n\
          [--task-model <task-id=model>]... [--task-provider <task-id=provider>]...\n\
-         [--model-routes <json>] [--apply] [--compact]\n\
+         [--model-routes <json>] [--apply] [--compact] [--settings <json>]\n\
          dry-run prints the plan; --apply runs tasks through trit-orch fleet with the\n\
          OpenAI-compatible provider from the environment and stops starting after a failure.\n\
          Skills are planned per task from its objective; explicit --skill names win and\n\
@@ -1844,7 +2317,7 @@ fn usage() {
          --allow-workspace root.\n\
          session-fleet-remote: trit-host session-fleet-remote --root <dir> --nodes <node-table.json>\n\
          [--workers N] [--max-concurrency N] [--retry N] [--budget-tokens N] [--scope S] [--health-probe]\n\
-         [--cache <path>] [--apply] [--compact]\n\
+         [--cache <path>] [--apply] [--compact] [--settings <json>]\n\
          dispatches session fleet tasks to remote nodes through NodeTable; dry-run by default.\n\
          agent-plan: trit-host agent-plan --machines <machines.json> --count N\n\
          reads [{{\"machine_id\":1,\"kernel_epoch\":0,\"endpoint\":{{\"url\":\"https://...\"}},\"max_agents\":512}}]\n\
@@ -1910,17 +2383,28 @@ fn usage() {
          scans SKILL.md files and prints the skill catalog plus shadowed / disabled / parse-error\n\
          diagnostics; read-only, grants no tools and runs nothing; --strict exits 1 on diagnostics.\n\
          hooks: trit-host hooks --file <path> --event <event> [--tool <name>] [--json]\n\
+         [--allow-hook-commands]\n\
          loads a JSON array of hook specs and evaluates the declarative actions for one event;\n\
          noop/warn allow, deny exits 1; unknown actions, invalid matchers and deny outside\n\
-         pre_tool are rejected before evaluation.\n\
+         pre_tool are rejected before evaluation; `run:` actions need --allow-hook-commands.\n\
+         commands: trit-host commands (--file <path> | --dir <dir>) [--input \"/name args...\"] [--json]\n\
+         loads slash-command specs from one JSON array (--file) or from a directory holding\n\
+         one `*.json` per command named after its file stem (--dir, explicit only); --input\n\
+         expands one command into prompt text, otherwise the catalog is printed; unknown\n\
+         commands, stray files, empty directories and name mismatches fail closed.\n\
+         context-plan: trit-host context-plan --file <transcript.json> [--window <n>]\n\
+         [--auto-compact-at <n>] [--target <n>] [--recent-keep <n>] [--prune] [--json]\n\
+         plans one deterministic compaction and prints the receipt; a refused plan exits 1.\n\
          serve: trit-host serve --workspace <dir> [--bind 127.0.0.1:8787] [--token <t>]\n\
          [--origin <url>]... [--libraries <json>] [--no-store] [--max-connections N]\n\
-         [--chat-limit N] [--machines <machines.json>] [--once]\n\
+         [--chat-limit N] [--machines <machines.json>] [--once] [--allow-unauthenticated]\n\
          serves the session library API over loopback; POST /api/session creates a session\n\
          (inline library object or library_id from --libraries), /v1/turn and /v1/events are\n\
          compatibility aliases, /v1/session/status reports the hub; --once handles one\n\
          connection and exits. With --machines, GET /api/agents returns the cross-machine\n\
          identity/quota snapshot aggregated from those machines.\n\
+         a bearer token is required (--token, or TRIT_SERVE_TOKEN in the environment);\n\
+         without one serve refuses to start unless --allow-unauthenticated is given.\n\
          memory: trit-host memory --workspace <dir> [--file <path>] [--json] <subcommand>\n\
          subcommands: add|update --id <id> --text <text> [--tag <t>]... [--scope public|internal|secret];\n\
          remove --id <id>; list; search --query <q> [--limit N] [--allow-secret]; archive.\n\
@@ -2022,6 +2506,7 @@ fn run_session_status(mut args: impl Iterator<Item = String>) -> Result<(), Box<
 /// 把 session-fleet 任务图按节点表跨机派发；默认 dry-run。
 fn run_session_fleet_remote(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut roots: Vec<PathBuf> = Vec::new();
+    let mut settings_path: Option<PathBuf> = None;
     let mut nodes_path: Option<PathBuf> = None;
     let mut workers = 4usize;
     let mut max_concurrency: Option<usize> = None;
@@ -2065,6 +2550,7 @@ fn run_session_fleet_remote(mut args: impl Iterator<Item = String>) -> Result<()
             "--cache" => cache = Some(PathBuf::from(next(&mut args, "--cache")?)),
             "--apply" => apply = true,
             "--compact" => compact = true,
+            "--settings" => settings_path = Some(PathBuf::from(next(&mut args, "--settings")?)),
             other => {
                 return Err(fail(format!("session-fleet-remote 未知参数：{other}")));
             }
@@ -2075,7 +2561,12 @@ fn run_session_fleet_remote(mut args: impl Iterator<Item = String>) -> Result<()
     let text = std::fs::read_to_string(&nodes_path)?;
     let nodes: Vec<trit_host::RemoteNode> = serde_json::from_str(&text)?;
     let roots = expand_roots(roots);
-    let settings = trit_host::settings::load(&roots[0])?;
+    let settings = match settings_path.as_ref() {
+        Some(path) => trit_host::settings::load_path(path)?,
+        // 工作区可写：隐式 `.agent/settings.json` 能改预算、汇率与并发。缺显式
+        // `--settings` 就用默认值，不给被审计方放宽门的入口。
+        None => trit_host::settings::Settings::default(),
+    };
     trit_host::cost::configure_rate(settings.cost.usd_cny);
     if !workers_given && settings.concurrency.workers > 0 {
         workers = settings.concurrency.workers as usize;
@@ -2116,6 +2607,7 @@ fn run_session_fleet_remote(mut args: impl Iterator<Item = String>) -> Result<()
 
 fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut roots: Vec<PathBuf> = Vec::new();
+    let mut settings_path: Option<PathBuf> = None;
     let mut workers = 4usize;
     let mut max_concurrency: Option<usize> = None;
     let mut workers_given = false;
@@ -2219,13 +2711,19 @@ fn run_session_fleet_run(mut args: impl Iterator<Item = String>) -> Result<(), B
             "--model-routes" => {
                 model_routes_path = Some(PathBuf::from(next(&mut args, "--model-routes")?))
             }
+            "--settings" => settings_path = Some(PathBuf::from(next(&mut args, "--settings")?)),
             other => {
                 return Err(fail(format!("unknown session-fleet-run argument: {other}")));
             }
         }
     }
     let roots = expand_roots(roots);
-    let settings = trit_host::settings::load(&roots[0])?;
+    let settings = match settings_path.as_ref() {
+        Some(path) => trit_host::settings::load_path(path)?,
+        // 工作区可写：隐式 `.agent/settings.json` 能改预算、汇率与并发。缺显式
+        // `--settings` 就用默认值，不给被审计方放宽门的入口。
+        None => trit_host::settings::Settings::default(),
+    };
     trit_host::cost::configure_rate(settings.cost.usd_cny);
     if !workers_given && settings.concurrency.workers > 0 {
         workers = settings.concurrency.workers as usize;
@@ -2550,6 +3048,7 @@ fn run_session_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
 /// `session-advance --root <dir> [...]`：一条命令推进多会话；默认 dry-run。
 fn run_session_advance(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut roots: Vec<PathBuf> = Vec::new();
+    let mut settings_path: Option<PathBuf> = None;
     let mut workspace: Option<PathBuf> = None;
     let mut cache: Option<PathBuf> = None;
     let mut nodes_path: Option<PathBuf> = None;
@@ -2631,13 +3130,19 @@ fn run_session_advance(mut args: impl Iterator<Item = String>) -> Result<(), Box
             "--resume" => resume = true,
             "--apply" => apply = true,
             "--compact" => compact = true,
+            "--settings" => settings_path = Some(PathBuf::from(next(&mut args, "--settings")?)),
             other => {
                 return Err(fail(format!("unknown session-advance argument: {other}")));
             }
         }
     }
     let roots = expand_roots(roots);
-    let settings = trit_host::settings::load(&roots[0])?;
+    let settings = match settings_path.as_ref() {
+        Some(path) => trit_host::settings::load_path(path)?,
+        // 工作区可写：隐式 `.agent/settings.json` 能改预算、汇率与并发。缺显式
+        // `--settings` 就用默认值，不给被审计方放宽门的入口。
+        None => trit_host::settings::Settings::default(),
+    };
     trit_host::cost::configure_rate(settings.cost.usd_cny);
     if !workers_given && settings.concurrency.workers > 0 {
         workers = settings.concurrency.workers as usize;
@@ -3266,6 +3771,7 @@ fn run_diagnostics(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
     let mut live_max_stderr = 40usize;
     let mut skills_dir: Option<PathBuf> = None;
     let mut hooks_path: Option<PathBuf> = None;
+    let mut allow_hook_commands = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--workspace" => workspace = PathBuf::from(next(&mut args, "--workspace")?),
@@ -3273,6 +3779,7 @@ fn run_diagnostics(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
             "--db" => db = Some(PathBuf::from(next(&mut args, "--db")?)),
             "--skills-dir" => skills_dir = Some(PathBuf::from(next(&mut args, "--skills-dir")?)),
             "--hooks" => hooks_path = Some(PathBuf::from(next(&mut args, "--hooks")?)),
+            "--allow-hook-commands" => allow_hook_commands = true,
             "--live-mcp" => live_program = Some(next(&mut args, "--live-mcp")?),
             "--live-mcp-arg" => live_args.push(next(&mut args, "--live-mcp-arg")?),
             "--live-wait-ms" => {
@@ -3313,7 +3820,7 @@ fn run_diagnostics(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn
         .map(|dir| trit_host::discover_skills_with(&dir, &trit_host::SkillScanOptions::default()));
     let hooks = hooks_path
         .as_ref()
-        .map(|path| load_hook_registry(path))
+        .map(|path| load_hook_registry(path, allow_hook_commands))
         .transpose()?;
     let report = trit_host::diagnose(&trit_host::DiagnosticsOptions {
         workspace: &workspace,
@@ -3562,7 +4069,7 @@ fn run_skills(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
 
 /// 用法：`serve --workspace <dir> [--bind <addr>] [--token <t>] [--origin <url>]...
 /// [--libraries <json>] [--no-store] [--max-connections N] [--chat-limit N]
-/// [--machines <json>] [--agent-cache-ms N] [--once]`：
+/// [--machines <json>] [--agent-cache-ms N] [--once] [--allow-unauthenticated]`：以上开关均可选。
 /// 起会话库 HTTP/SSE 服务；默认落盘 `<workspace>/.agent/session-library`。
 fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut workspace = PathBuf::from(".");
@@ -3572,6 +4079,7 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
     let mut libraries_path: Option<PathBuf> = None;
     let mut no_store = false;
     let mut once = false;
+    let mut allow_unauthenticated = false;
     let mut max_connections: Option<usize> = None;
     let mut chat_limit: Option<usize> = None;
     let mut machines_path: Option<PathBuf> = None;
@@ -3582,6 +4090,7 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
             "--workspace" => workspace = PathBuf::from(next(&mut args, "--workspace")?),
             "--bind" => bind = Some(next(&mut args, "--bind")?),
             "--token" => token = Some(next(&mut args, "--token")?),
+            "--allow-unauthenticated" => allow_unauthenticated = true,
             "--origin" => origins.push(next(&mut args, "--origin")?),
             "--libraries" => libraries_path = Some(PathBuf::from(next(&mut args, "--libraries")?)),
             "--no-store" => no_store = true,
@@ -3645,11 +4154,18 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
     let resolver =
         Arc::new(move |id: &str| libraries.iter().find(|library| library.id == id).cloned());
 
+    // token 只来自显式参数或环境变量；工作区内容不参与。
+    let token = token.or_else(|| {
+        std::env::var("TRIT_SERVE_TOKEN")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    });
     let auth_enabled = token.is_some();
     let config = trit_host::ServeConfig {
         bind,
         auth_token: token,
         allowed_origins: origins,
+        allow_unauthenticated,
     };
     let hub = Arc::new(Mutex::new(trit_host::SessionLibraryHub::new()));
     let mut server = trit_host::SessionApiServer::bind(config, hub, resolver)
@@ -3707,15 +4223,104 @@ fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
 }
 
 /// 从 JSON 数组加载 hook 配置；注册期校验失败即拒绝整个文件。
-fn load_hook_registry(file: &Path) -> Result<trit_host::HookRegistry, Box<dyn Error>> {
+///
+/// `allow_commands` 必须由宿主显式打开：`run:` 动作等于让配置文件决定本机执行什么。
+fn load_hook_registry(
+    file: &Path,
+    allow_commands: bool,
+) -> Result<trit_host::HookRegistry, Box<dyn Error>> {
     let text = std::fs::read_to_string(file)
         .map_err(|error| fail(format!("read {}: {error}", file.display())))?;
     let hooks: Vec<trit_host::HookSpec> = serde_json::from_str(&text)
         .map_err(|error| fail(format!("parse {}: {error}", file.display())))?;
     let mut registry = trit_host::HookRegistry::new();
+    registry.allow_commands(allow_commands);
     for hook in hooks {
         registry
             .register(hook)
+            .map_err(|error| fail(error.to_string()))?;
+    }
+    Ok(registry)
+}
+
+/// 从 JSON 数组加载自定义斜杠命令；注册期校验失败即拒绝整个文件。
+fn load_command_registry(file: &Path) -> Result<trit_host::CommandRegistry, Box<dyn Error>> {
+    let text = std::fs::read_to_string(file)
+        .map_err(|error| fail(format!("read {}: {error}", file.display())))?;
+    let commands: Vec<trit_host::CommandSpec> = serde_json::from_str(&text)
+        .map_err(|error| fail(format!("parse {}: {error}", file.display())))?;
+    let mut registry = trit_host::CommandRegistry::new();
+    for command in commands {
+        registry
+            .register(command)
+            .map_err(|error| fail(error.to_string()))?;
+    }
+    Ok(registry)
+}
+
+/// 从目录加载自定义斜杠命令；只认顶层 `*.json`，一个文件一条 [`trit_host::CommandSpec`]。
+///
+/// 目录内容按不可信输入处理：子目录与点条目跳过，其余常规文件不是 `.json` 就整份拒绝
+/// （多一个文件不等于少一条命令，静默忽略会让「目录里有命令」和「注册表里有命令」脱节），
+/// 文件名必须等于命令名、空目录、读不到、解析失败一律失败关闭。
+fn load_command_registry_from_dir(
+    dir: &Path,
+) -> Result<trit_host::CommandRegistry, Box<dyn Error>> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|error| fail(format!("读目录 {}: {error}", dir.display())))?;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| fail(format!("读目录 {}: {error}", dir.display())))?;
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let kind = entry
+            .file_type()
+            .map_err(|error| fail(format!("stat {}: {error}", path.display())))?;
+        if kind.is_dir() {
+            continue;
+        }
+        if !kind.is_file() {
+            return Err(fail(format!(
+                "commands 目录只接受常规文件：{}",
+                path.display()
+            )));
+        }
+        if path.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
+            return Err(fail(format!(
+                "commands 目录只接受 *.json，发现 {}",
+                path.display()
+            )));
+        }
+        paths.push(path);
+    }
+    paths.sort();
+    if paths.is_empty() {
+        return Err(fail(format!(
+            "commands 目录 {} 里没有 *.json",
+            dir.display()
+        )));
+    }
+    let mut registry = trit_host::CommandRegistry::new();
+    for path in paths {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| fail(format!("read {}: {error}", path.display())))?;
+        let command: trit_host::CommandSpec = serde_json::from_str(&text)
+            .map_err(|error| fail(format!("parse {}: {error}", path.display())))?;
+        let stem = path
+            .file_stem()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or_default();
+        if command.name != stem {
+            return Err(fail(format!(
+                "{} 里的命令名 {} 与文件名不一致",
+                path.display(),
+                command.name
+            )));
+        }
+        registry
+            .register(command)
             .map_err(|error| fail(error.to_string()))?;
     }
     Ok(registry)
@@ -3728,6 +4333,7 @@ fn run_hooks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
     let mut event: Option<trit_host::HookEvent> = None;
     let mut tool: Option<String> = None;
     let mut json = false;
+    let mut allow_commands = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--file" => file = Some(PathBuf::from(next(&mut args, "--file")?)),
@@ -3738,6 +4344,7 @@ fn run_hooks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
                 );
             }
             "--tool" => tool = Some(next(&mut args, "--tool")?),
+            "--allow-hook-commands" => allow_commands = true,
             "--json" => json = true,
             other => return Err(fail(format!("hooks 未知参数：{other}"))),
         }
@@ -3745,21 +4352,35 @@ fn run_hooks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
     let file = file.ok_or_else(|| fail("hooks 需要 --file <path>".to_owned()))?;
     let event = event.ok_or_else(|| fail("hooks 需要 --event <event>".to_owned()))?;
 
-    let registry = load_hook_registry(&file)?;
+    let registry = load_hook_registry(&file, allow_commands)?;
 
     let execution = trit_host::HookExecutor::new(&registry)
         .run(event, tool.as_deref())
         .map_err(|error| fail(error.to_string()))?;
+
+    // 声明式 deny 短路：已被拒的调用不再执行命令动作。
+    let command_report = if execution.is_denied() {
+        trit_host::HookCommandReport::default()
+    } else {
+        trit_host::run_command_hooks(&execution, event, trit_host::HOOK_COMMAND_TIMEOUT)?
+    };
+    let denial = execution
+        .denial
+        .clone()
+        .or_else(|| command_report.denial.clone());
+    let mut warnings = execution.warnings.clone();
+    warnings.extend(command_report.warnings.iter().cloned());
 
     if json {
         let report = serde_json::json!({
             "file": file,
             "event": event.as_str(),
             "tool": tool,
-            "ok": !execution.is_denied(),
+            "ok": denial.is_none(),
             "matched": execution.matched,
-            "warnings": execution.warnings,
-            "denial": execution.denial,
+            "warnings": warnings,
+            "commands": execution.commands,
+            "denial": denial,
         });
         println!(
             "{}",
@@ -3775,19 +4396,163 @@ fn run_hooks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error
         if !execution.matched.is_empty() {
             println!("  {}", execution.matched.join(", "));
         }
-        for warning in &execution.warnings {
+        for warning in &warnings {
             println!("warning: {warning}");
         }
-        match &execution.denial {
+        match &denial {
             Some(denial) => println!("decision: deny (hook {}: {})", denial.hook, denial.reason),
             None => println!("decision: allow"),
         }
     }
 
-    if execution.is_denied() {
+    if denial.is_some() {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// 用法：`commands (--file <path> | --dir <dir>) [--input "/name args..."] [--json]`：
+/// 加载斜杠命令（`--file` 是一份 JSON 数组，`--dir` 是每文件一条命令的目录）；
+/// 给了 `--input` 就展开成 prompt 文本，否则列出命令。解析/展开失败退出码 2。
+fn run_commands(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut file: Option<PathBuf> = None;
+    let mut dir: Option<PathBuf> = None;
+    let mut input: Option<String> = None;
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--file" => file = Some(PathBuf::from(next(&mut args, "--file")?)),
+            "--dir" => dir = Some(PathBuf::from(next(&mut args, "--dir")?)),
+            "--input" => input = Some(next(&mut args, "--input")?),
+            "--json" => json = true,
+            other => return Err(fail(format!("commands 未知参数：{other}"))),
+        }
+    }
+    let (registry, label, path) = match (file, dir) {
+        (Some(_), Some(_)) => {
+            return Err(fail("commands 的 --file 与 --dir 只能给一个".to_owned()));
+        }
+        (Some(path), None) => (load_command_registry(&path)?, "file", path),
+        (None, Some(path)) => (load_command_registry_from_dir(&path)?, "dir", path),
+        (None, None) => {
+            return Err(fail(
+                "commands 需要 --file <path> 或 --dir <dir>".to_owned(),
+            ));
+        }
+    };
+
+    if let Some(input) = input {
+        let expanded = registry
+            .expand(&input)
+            .map_err(|error| fail(error.to_string()))?;
+        if json {
+            let mut report = serde_json::json!({});
+            report[label] = serde_json::json!(path);
+            report["input"] = serde_json::json!(input);
+            report["prompt"] = serde_json::json!(expanded);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|error| fail(error.to_string()))?
+            );
+        } else {
+            println!("{expanded}");
+        }
+        return Ok(());
+    }
+
+    let commands: Vec<&trit_host::CommandSpec> = registry.commands().collect();
+    if json {
+        let mut report = serde_json::json!({});
+        report[label] = serde_json::json!(path);
+        report["commands"] = serde_json::json!(commands);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|error| fail(error.to_string()))?
+        );
+    } else {
+        println!("{label}: {}", path.display());
+        println!("commands: {}", commands.len());
+        for command in commands {
+            println!("  /{} {}", command.name, command.args.join(" "));
+        }
+    }
+    Ok(())
+}
+
+/// 用法：`context-plan --file <transcript.json> [...]`：对一份转录做一次确定性窗口规划并出回执；
+/// 压不动（`refused`）退出码 1，输入不合法退出码 2。不调模型、不写盘。
+fn run_context_plan(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let mut file: Option<PathBuf> = None;
+    let mut config = trit_host::WindowConfig::default();
+    let mut prune = false;
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--file" => file = Some(PathBuf::from(next(&mut args, "--file")?)),
+            "--window" => {
+                config.window_tokens = parse_u64(&next(&mut args, "--window")?, "--window")?
+            }
+            "--auto-compact-at" => {
+                config.auto_compact_at =
+                    parse_u64(&next(&mut args, "--auto-compact-at")?, "--auto-compact-at")?
+            }
+            "--target" => {
+                config.target_tokens = parse_u64(&next(&mut args, "--target")?, "--target")?
+            }
+            "--recent-keep" => {
+                config.recent_keep =
+                    parse_u64(&next(&mut args, "--recent-keep")?, "--recent-keep")? as usize
+            }
+            "--prune" => prune = true,
+            "--json" => json = true,
+            other => return Err(fail(format!("context-plan 未知参数：{other}"))),
+        }
+    }
+    let file = file.ok_or_else(|| fail("context-plan 需要 --file <path>".to_owned()))?;
+    let text = std::fs::read_to_string(&file)
+        .map_err(|error| fail(format!("read {}: {error}", file.display())))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| fail(format!("parse {}: {error}", file.display())))?;
+    let messages_value = value
+        .get("messages")
+        .cloned()
+        .unwrap_or_else(|| value.clone());
+    let messages: Vec<trit_host::WindowMessage> = serde_json::from_value(messages_value)
+        .map_err(|error| fail(format!("parse {}: {error}", file.display())))?;
+    let plan = if prune {
+        trit_host::plan_prune(&messages, &config)
+    } else {
+        trit_host::plan_summarize(&messages, &config)
+    }
+    .map_err(fail)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&plan).map_err(|error| fail(error.to_string()))?
+        );
+    } else {
+        println!("file: {}", file.display());
+        println!("status: {:?}", plan.status);
+        println!(
+            "tokens: {} -> {} (saved {})",
+            plan.before_tokens, plan.after_tokens, plan.saved_tokens
+        );
+        println!("anchors: {}", plan.anchors);
+        println!("dropped: {}", plan.dropped.len());
+        if let Some(error) = plan.error.as_ref() {
+            println!("error: {error}");
+        }
+    }
+    if plan.status == trit_host::PlanStatus::Refused {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn parse_u64(value: &str, flag: &str) -> Result<u64, Box<dyn Error>> {
+    value
+        .parse::<u64>()
+        .map_err(|error| fail(format!("{flag} 取值无效：{error}")))
 }
 
 /// 用法：`memory --workspace <dir> [--file <path>] [--json] <add|update|remove|list|search|archive>`：
@@ -5039,12 +5804,16 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     let mut planner_model_name: Option<String> = None;
     let mut executor_model_name: Option<String> = None;
     let mut allow_write = false;
+    let mut allow_secret_memory = false;
     let mut write_journal = false;
     let mut plan_max_steps = 8usize;
     let mut exec_max_steps = 8usize;
     let mut capsule_budget = 4096usize;
     let mut output_format = String::from("md");
     let mut hooks_path: Option<PathBuf> = None;
+    let mut allow_hook_commands = false;
+    let mut commands_path: Option<PathBuf> = None;
+    let mut commands_dir_path: Option<PathBuf> = None;
     let mut skill_names: Vec<String> = Vec::new();
     let mut skills_dir = PathBuf::from(".");
     let mut skills_dir_set = false;
@@ -5064,6 +5833,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             "--planner-model" => planner_model_name = Some(next(&mut args, "--planner-model")?),
             "--executor-model" => executor_model_name = Some(next(&mut args, "--executor-model")?),
             "--allow-write" => allow_write = true,
+            "--allow-secret-memory" => allow_secret_memory = true,
             "--write-journal" => write_journal = true,
             "--max-plan-steps" => {
                 plan_max_steps = next(&mut args, "--max-plan-steps")?
@@ -5088,6 +5858,11 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                 };
             }
             "--hooks" => hooks_path = Some(PathBuf::from(next(&mut args, "--hooks")?)),
+            "--allow-hook-commands" => allow_hook_commands = true,
+            "--commands" => commands_path = Some(PathBuf::from(next(&mut args, "--commands")?)),
+            "--commands-dir" => {
+                commands_dir_path = Some(PathBuf::from(next(&mut args, "--commands-dir")?))
+            }
             "--skill" => skill_names.push(next(&mut args, "--skill")?),
             "--skills-dir" => {
                 skills_dir = PathBuf::from(next(&mut args, "--skills-dir")?);
@@ -5096,7 +5871,26 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             other => return Err(fail(format!("plan-exec：未知参数 {other}"))),
         }
     }
+    if commands_path.is_some() && commands_dir_path.is_some() {
+        return Err(fail(
+            "plan-exec 的 --commands 与 --commands-dir 只能给一个".to_owned(),
+        ));
+    }
     let task = task.ok_or_else(|| fail("plan-exec 需要 --task"))?;
+    // 自定义斜杠命令：planner 与 executor 看到同一份展开后的任务文本。
+    let task = if !task.trim_start().starts_with('/') {
+        task
+    } else if let Some(path) = commands_path.as_ref() {
+        load_command_registry(path)?
+            .expand(&task)
+            .map_err(|error| fail(error.to_string()))?
+    } else if let Some(dir) = commands_dir_path.as_ref() {
+        load_command_registry_from_dir(dir)?
+            .expand(&task)
+            .map_err(|error| fail(error.to_string()))?
+    } else {
+        task
+    };
     if provider != "scripted"
         && provider != "openai"
         && provider != "anthropic"
@@ -5134,7 +5928,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     };
     let hook_registry = hooks_path
         .as_ref()
-        .map(|path| load_hook_registry(path))
+        .map(|path| load_hook_registry(path, allow_hook_commands))
         .transpose()?;
 
     // 技能在 planner / executor 装配之前展开：prompt 进 objective，工具面进白名单。
@@ -5147,6 +5941,16 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         let plan = trit_host::plan_skills(&scan, &skill_names, &task).map_err(fail)?;
         skill_tools = plan.tools.clone();
         skill_read_only = plan.read_only;
+        if plan.unrestricted {
+            eprintln!(
+                "skill: {} 声明了 tools:[\"*\"]，工具白名单层不生效（完整工具面）",
+                plan.skills
+                    .iter()
+                    .map(|skill| skill.spec.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
         for skill in &plan.skills {
             if skill.prompt_truncated {
                 eprintln!(
@@ -5169,6 +5973,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     // planner 侧只读：即便脚本里塞了写调用，也会被 ReadOnlyTools 拒绝。
     let mut planner_config = WorkspaceConfig::new(&workspace);
     planner_config.allow_write = false;
+    planner_config.allow_secret_memory = allow_secret_memory;
     let planner_tools: Box<dyn ToolExecutor> = apply_hooks(
         restrict_tools(
             Box::new(trit_host::ReadOnlyTools::new(LocalTools::new(
@@ -5204,6 +6009,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         move |plan: &trit_orch::PlanHandoff| -> Result<ExecutorSetup<Box<dyn ToolExecutor>>, trit_host::AgentError> {
             let mut config = WorkspaceConfig::new(&workspace_for_exec);
             config.allow_write = allow_write;
+            config.allow_secret_memory = allow_secret_memory;
             let local = LocalTools::new(config)?;
             let tools: Box<dyn ToolExecutor> = if allow_write {
                 Box::new(local)
@@ -5321,7 +6127,8 @@ fn plan_exec_model(
     )))
 }
 
-/// 用法：`subagent-run --workspace <dir> --script <proposals.json> [--max-steps N]`：
+/// 用法：`subagent-run --workspace <dir> --script <proposals.json> [--max-steps N]
+///   [--hooks <json> [--allow-hook-commands]]`：钩子为可选项。
 /// 可执行子 agent 参考实现。读一个请求帧，按 profile 权限跑一轮，回响应帧。
 ///
 /// 权限映射：`ReadOnly` → `ReadOnlyTools` 包 `LocalTools` 且 `allow_write = false`；
@@ -5443,15 +6250,18 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
                     .ok_or_else(|| fail(format!("unknown subagent backend {id}")))?,
                 None => specs[index % specs.len()],
             };
-            let (program, argv, stdin) = spec.command(prompt);
+            let wrapped = trit_host::prompts::subagent_prompt(prompt);
+            let (program, argv, stdin) = spec.command(&wrapped);
             // dry-run 的输出会进日志与远程回包：prompt 正文不外泄，只留长度。
+            // 比对的必须是实际传给 argv 的那个字符串（已包外壳），否则外壳一加就再也匹配不上，
+            // 正文直接进日志。
             let mut shown = argv.clone();
             if stdin.is_none()
-                && shown.last().map(String::as_str) == Some(prompt.as_str())
+                && shown.last().map(String::as_str) == Some(wrapped.as_str())
                 && !shown.is_empty()
             {
                 let last = shown.len() - 1;
-                shown[last] = format!("<prompt 正文已隐藏，{} 字节>", prompt.len());
+                shown[last] = format!("<prompt 正文已隐藏，{} 字节>", wrapped.len());
             }
             plan.push(serde_json::json!({
                 "id": id,
@@ -5518,7 +6328,11 @@ fn run_subagent_fanout(mut args: impl Iterator<Item = String>) -> Result<(), Box
                         ("TRIT_AGENT_TIER".to_owned(), "strong".to_owned()),
                     ];
                     let value = match trit_host::run_cli_agent_with_env(
-                        spec, prompt, &workspace, timeout, &extra_env,
+                        spec,
+                        &trit_host::prompts::subagent_prompt(prompt),
+                        &workspace,
+                        timeout,
+                        &extra_env,
                     ) {
                         Ok(run) => serde_json::json!({
                             "id": id,
@@ -6574,11 +7388,15 @@ fn run_subagent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dy
     let mut workspace = PathBuf::from(".");
     let mut script: Option<PathBuf> = None;
     let mut max_steps = 20usize;
+    let mut hooks_path: Option<PathBuf> = None;
+    let mut allow_hook_commands = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--workspace" => workspace = PathBuf::from(next(&mut args, "--workspace")?),
             "--script" => script = Some(PathBuf::from(next(&mut args, "--script")?)),
             "--max-steps" => max_steps = next(&mut args, "--max-steps")?.parse()?,
+            "--hooks" => hooks_path = Some(PathBuf::from(next(&mut args, "--hooks")?)),
+            "--allow-hook-commands" => allow_hook_commands = true,
             other => return Err(fail(format!("subagent-run 未知参数：{other}"))),
         }
     }
@@ -6624,6 +7442,14 @@ fn run_subagent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dy
     };
     let claim_for_host = write_guard.as_ref().map(|guard| guard.claim.clone());
     let tools = apply_write_guard(tools, write_guard);
+    // 子 agent 也受同一份 hook 约束：写在最外层，被拒的调用不产生任何副作用。
+    let tools = apply_hooks(
+        tools,
+        hooks_path
+            .as_ref()
+            .map(|path| load_hook_registry(path, allow_hook_commands))
+            .transpose()?,
+    );
 
     let script_path =
         script.ok_or_else(|| fail("subagent-run requires --script <proposals.json>"))?;
@@ -6723,31 +7549,6 @@ mod tests {
         let catalog = load_context_catalog(&path).unwrap();
         assert_eq!(catalog.len(), 1);
         let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn parses_git_status_entries_and_rejects_non_utf8() {
-        let stdout = b" M src/a.py\0?? src/b.py\0";
-        assert_eq!(
-            parse_git_status("", stdout).unwrap(),
-            ["src/a.py", "src/b.py"]
-        );
-
-        // rename：下一条 NUL 是旧路径，不应进 changed。
-        let renamed = b"R  new.py\0old.py\0";
-        assert_eq!(parse_git_status("", renamed).unwrap(), ["new.py"]);
-
-        // workspace 是 repo 子目录：前缀要裁掉。
-        let nested = b"?? sub/x.py\0";
-        assert_eq!(parse_git_status("sub/", nested).unwrap(), ["x.py"]);
-
-        // 非 UTF-8 路径：放弃自动取值，而不是替换字符。
-        let bad = b"?? non-utf8-\xFF.txt\0";
-        assert!(parse_git_status("", bad).is_err());
-
-        // 排序去重。
-        let dup = b"?? b.py\0?? a.py\0?? a.py\0";
-        assert_eq!(parse_git_status("", dup).unwrap(), ["a.py", "b.py"]);
     }
 
     #[test]

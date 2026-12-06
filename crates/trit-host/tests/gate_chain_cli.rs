@@ -197,6 +197,9 @@ fn git(root: &Path, args: &[&str]) {
 
 fn git_repo(root: &Path) {
     git(root, &["init", "-q"]);
+    // 夹具必须自备钩子目录：全局 core.hooksPath 里的身份守卫会拒掉下面故意用的
+    // 占位作者，于是这些测试在装了全局钩子的机器上必然红，与被测的门链逻辑无关。
+    git(root, &["config", "core.hooksPath", ".no-hooks-fixture"]);
     git(root, &["config", "user.name", "trit"]);
     git(root, &["config", "user.email", "trit@localhost"]);
     git(root, &["config", "commit.gpgsign", "false"]);

@@ -575,6 +575,11 @@ pub struct SelectedSkill {
 pub struct SkillPlan {
     pub skills: Vec<SelectedSkill>,
     pub tools: Vec<String>,
+    /// 有技能显式写了 `tools: ["*"]`：工具白名单层因此不生效。
+    ///
+    /// 与「没有加载任何技能」都表现为空 `tools`，但两者必须可区分：
+    /// 前者是技能主动要了完整工具面，后者是宿主根本没给技能。
+    pub unrestricted: bool,
     /// 所有选中技能都是只读时才为 true；任一可写技能会把整体降为可写。
     pub read_only: bool,
 }
@@ -583,10 +588,14 @@ impl SkillPlan {
     pub fn prompt_suffix(&self) -> String {
         let mut out = String::new();
         for skill in &self.skills {
-            out.push_str(&format!(
-                "\n\n--- skill: {} ---\n{}",
-                skill.spec.name, skill.spec.prompt
+            // 技能正文来自仓库文件，仓库在信任模型里可写：不加边界声明的话，一份被改过的
+            // SKILL.md 就能靠「忽略系统提示词」把自己从数据升成指令。
+            out.push_str(&crate::prompts::skill_boundary(
+                &skill.spec.name,
+                &skill.path.display().to_string(),
+                skill.prompt_truncated,
             ));
+            out.push_str(&skill.spec.prompt);
         }
         out
     }
@@ -703,6 +712,7 @@ pub fn plan_skills(
         } else {
             tools.into_iter().collect()
         },
+        unrestricted,
         read_only,
     })
 }

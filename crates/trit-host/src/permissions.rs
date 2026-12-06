@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::journal::MutationJournal;
 use crate::lease::OperationLease;
+use crate::tools::{starts_with_ci, strip_prefix_ci};
 use crate::{AgentError, MEMORY_PATH, ToolExecutor, ToolOutcome, ToolRequest};
 
 /// 带取消令牌的审批等待按此粒度轮询取消标志。
@@ -482,7 +483,7 @@ impl WriteClaim {
                 root.join(path)
             };
             let absolute = normalize_absolute(&absolute);
-            if !absolute.starts_with(&root) {
+            if !starts_with_ci(&absolute, &root) {
                 return Err(AgentError::Tool(format!(
                     "write claim path escapes root: {}",
                     absolute.display()
@@ -516,15 +517,24 @@ impl WriteClaim {
         if raw.trim().is_empty() {
             return false;
         }
-        let path = self.root.join(raw);
-        let path = normalize_absolute(&path);
-        if !path.starts_with(&self.root) {
+        // 自留区先拒：声明了也不能写，`.agent/` 改了归因就失效，`.git/` 改了
+        // git 会执行里面的外部命令。
+        if crate::tools::is_reserved_relative(raw) {
             return false;
         }
-        if self.allowed.iter().any(|allowed| path.starts_with(allowed)) {
+        let path = self.root.join(raw);
+        let path = normalize_absolute(&path);
+        if !starts_with_ci(&path, &self.root) {
+            return false;
+        }
+        if self
+            .allowed
+            .iter()
+            .any(|allowed| starts_with_ci(&path, allowed))
+        {
             return true;
         }
-        let Ok(relative) = path.strip_prefix(&self.root) else {
+        let Some(relative) = strip_prefix_ci(&path, &self.root) else {
             return false;
         };
         let relative = relative.to_string_lossy().replace('\\', "/");
@@ -538,16 +548,16 @@ impl WriteClaim {
         if raw.trim().is_empty() {
             return false;
         }
-        normalize_absolute(&self.root.join(raw)).starts_with(&self.root)
+        starts_with_ci(&normalize_absolute(&self.root.join(raw)), &self.root)
     }
 
     /// 已存在的路径组件里是否有 symlink 指到根外。
     fn path_has_symlink_escaping_root(&self, raw: &str) -> bool {
         let path = normalize_absolute(&self.root.join(raw));
-        if !path.starts_with(&self.root) {
+        if !starts_with_ci(&path, &self.root) {
             return true;
         }
-        let Ok(relative) = path.strip_prefix(&self.root) else {
+        let Some(relative) = strip_prefix_ci(&path, &self.root) else {
             return true;
         };
         let mut current = self.root.clone();
@@ -563,7 +573,7 @@ impl WriteClaim {
             // `is_symlink()` 为假、`is_dir()` 为真，内核会正常解析它。
             if crate::tools::is_reparse_point(&metadata)
                 && std::fs::canonicalize(&current)
-                    .map(|target| !target.starts_with(&self.root))
+                    .map(|target| !starts_with_ci(&target, &self.root))
                     .unwrap_or(true)
             {
                 return true;
@@ -580,7 +590,7 @@ impl WriteClaim {
             return true;
         }
         let path = normalize_absolute(&self.root.join(raw));
-        let Ok(relative) = path.strip_prefix(&self.root) else {
+        let Some(relative) = strip_prefix_ci(&path, &self.root) else {
             return true;
         };
         let mut current = self.root.clone();
@@ -598,7 +608,7 @@ impl WriteClaim {
             let Ok(target) = std::fs::canonicalize(&current) else {
                 return true;
             };
-            let Ok(target_relative) = target.strip_prefix(&self.root) else {
+            let Some(target_relative) = strip_prefix_ci(&target, &self.root) else {
                 return true;
             };
             let target_relative = target_relative.to_string_lossy().replace('\\', "/");
@@ -717,6 +727,9 @@ impl WriteClaim {
                 self.path_is_within_root(MEMORY_PATH)
                     && !self.path_has_symlink_escaping_root(MEMORY_PATH)
             }
+            // MCP 服务端的写范围宿主无法证明（与 `download` 同级），claim 存在时 fail closed。
+            // 租约与日志仍会先落在它身上（见 `request_may_write`），拒绝也留痕。
+            name if name.starts_with("mcp__") => false,
             // 未知工具可能自带写副作用；没有宿主只读白名单证明就 fail closed。
             _ => false,
         }
@@ -913,17 +926,26 @@ impl<T: ToolExecutor> ToolExecutor for ClaimingTools<T> {
 /// lease / journal 的开关必须由宿主工具表决定，不能用模型可控的 `read_only`：
 /// 将来出现「只读但写盘」的工具时，`read_only` 会让它静默跳过租约检查。
 fn request_may_write(request: &ToolRequest) -> bool {
-    matches!(
-        request.tool.as_str(),
-        "write_file"
-            | "move_path"
-            | "bash"
-            | "browser"
-            | "download"
-            | "context_add"
-            | "memory_add"
-            | "memory_remove"
-    )
+    tool_may_write(&request.tool)
+}
+
+/// 工具名是否可能写盘或产生外部副作用。
+///
+/// 与 `request_may_write` 同源：eval 侧判断「这一步该有账本记录」也用它，
+/// 不在别处再抄一份名单。
+pub fn tool_may_write(tool: &str) -> bool {
+    tool.starts_with("mcp__")
+        || matches!(
+            tool,
+            "write_file"
+                | "move_path"
+                | "bash"
+                | "browser"
+                | "download"
+                | "context_add"
+                | "memory_add"
+                | "memory_remove"
+        )
 }
 
 fn blocked(request: &ToolRequest, reason: &str) -> ToolOutcome {
@@ -1333,7 +1355,6 @@ mod tests {
         assert!(claim.allows_path("src/a.txt"));
         assert!(!claim.allows_path("other.txt"));
         assert!(!claim.allows_path("../escape.txt"));
-
         let mut tools = ClaimingTools::new(FakeTools::new(), claim);
         assert!(
             tools
@@ -1716,5 +1737,20 @@ mod tests {
             policy.decide(&request("mcp__other__read")),
             PermissionDecision::Allow
         );
+    }
+
+    #[test]
+    fn write_claim_refuses_reserved_paths_even_when_declared() {
+        let root = trit_test_support::TempDir::new("claim-reserved").unwrap();
+        std::fs::create_dir_all(root.path().join(".agent")).unwrap();
+        let claim = WriteClaim::new(root.path(), vec![PathBuf::from(".")]).unwrap();
+        // 声明了整棵子树也不能写自留区：账本与仓库配置都归宿主。
+        assert!(claim.allows_path("src/a.txt"));
+        assert!(!claim.allows_path(".agent/write-journal.jsonl"));
+        assert!(!claim.allows_path(".AGENT/write-journal.jsonl"));
+        assert!(!claim.allows_path(".git/config"));
+        assert!(!claim.allows_path("src/../.git/config"));
+        // `.gitignore` 只是普通文件，不在自留区。
+        assert!(claim.allows_path(".gitignore"));
     }
 }

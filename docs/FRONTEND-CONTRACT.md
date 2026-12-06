@@ -165,7 +165,7 @@ FeatureGroupSpec { id, members[] }
 
 设置项不是能力门禁的替代：能力决定“入口能不能显示”，设置决定“显示后默认开不开、参数是多少”。设置由前端持久化，内核只接受显式参数或环境变量；内核不读写注册表、不替用户改系统设置。
 
-设置文件：`<root>/.agent/settings.json`，用 `trit-host settings --root <dir> [--get KEY] [--set KEY=VALUE]` 读写；键与本节一致，缺文件用默认值，损坏或 schema 不符 fail closed。
+设置文件：`<root>/.agent/settings.json`，用 `trit-host settings --root <dir> [--get KEY] [--set KEY=VALUE]` 读写；键与本节一致，缺文件用默认值，损坏或 schema 不符 fail closed。运行路径（`run` / `plan-exec` 等）只认显式 `--settings <json>`：不给这个参数时用默认值，不读 workspace 里的 `.agent/settings.json`——workspace 可写，隐式发现等于让被审计方自己放宽预算、汇率与并发。
 
 ### 10.1 两项自启动
 

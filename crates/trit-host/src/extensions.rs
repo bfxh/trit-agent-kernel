@@ -9,10 +9,12 @@
 //! 3. [`HookRegistry`]：按事件 + 工具名匹配 hook；`matcher` 支持 `*` 通配，
 //!    空 pattern 表示全部；`invalidate_on` 与检查点/失效联动——被失效的 hook
 //!    不再出现在匹配结果里。
-//! 4. [`HookExecutor`]：执行匹配到的**声明式**动作——`noop` / `warn` / `deny`；
+//! 4. [`HookExecutor`]：求值匹配到的动作——`noop` / `warn` / `deny` / `run`；
 //!    `deny` 只在 `pre_tool` 生效，按注册顺序求值，首个 deny 短路。
 //!
-//! 这一层不启动进程、不执行 shell；动作语法与失败边界见 `docs/EXTENSIONS.md`。
+//! 这一层不启动进程、不执行 shell：`run` 动作只被**收集**成 [`HookCommand`]，
+//! 真正执行由 `hook_tools::run_command_hooks` 负责，且必须宿主显式开启。
+//! 动作语法与失败边界见 `docs/EXTENSIONS.md`。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -144,6 +146,9 @@ pub struct CommandSpec {
     /// 参数名列表；解析出的参数数量必须与之一致。
     #[serde(default)]
     pub args: Vec<String>,
+    /// 展开模板：`{1}`..`{n}` 取第 n 个参数，`{args}` 取全部参数（空格连接）。
+    #[serde(default)]
+    pub prompt: String,
 }
 
 /// 一次成功解析的命令。
@@ -171,12 +176,70 @@ impl CommandRegistry {
         if self.commands.contains_key(&command.name) {
             return Err(extension(format!("duplicate command {}", command.name)));
         }
+        // 模板越界留到展开时才报错就晚了：注册期就把非法占位符拒掉。
+        for token in placeholders(&command.prompt)? {
+            let known = token == "args"
+                || token
+                    .parse::<usize>()
+                    .is_ok_and(|index| (1..=command.args.len()).contains(&index));
+            if !known {
+                return Err(extension(format!(
+                    "命令 {} 的 prompt 引用了未知占位符 {{{token}}}",
+                    command.name
+                )));
+            }
+        }
         self.commands.insert(command.name.clone(), command);
         Ok(())
     }
 
     pub fn get(&self, name: &str) -> Option<&CommandSpec> {
         self.commands.get(name)
+    }
+
+    /// 按名字升序的命令列表。
+    pub fn commands(&self) -> impl Iterator<Item = &CommandSpec> {
+        self.commands.values()
+    }
+
+    /// 展开 `/name args...` 成 prompt 文本。
+    ///
+    /// 解析失败、模板为空、占位符越界一律返回 `extension` 错误，不做部分展开。
+    pub fn expand(&self, input: &str) -> Result<String, AgentError> {
+        let parsed = self.parse(input)?;
+        let spec = self
+            .commands
+            .get(&parsed.name)
+            .ok_or_else(|| extension(format!("unknown command {}", parsed.name)))?;
+        if spec.prompt.trim().is_empty() {
+            return Err(extension(format!("命令 {} 没有 prompt 模板", parsed.name)));
+        }
+        let mut out = String::new();
+        let mut rest = spec.prompt.as_str();
+        while let Some(start) = rest.find('{') {
+            let after = &rest[start + 1..];
+            let end = after
+                .find('}')
+                .ok_or_else(|| extension("命令 prompt 里有未闭合的 '{'"))?;
+            let token = &after[..end];
+            let replacement = if token == "args" {
+                parsed.args.join(" ")
+            } else {
+                let index: usize = token
+                    .parse()
+                    .map_err(|_| extension(format!("未知占位符 {{{token}}}")))?;
+                parsed
+                    .args
+                    .get(index.wrapping_sub(1))
+                    .cloned()
+                    .ok_or_else(|| extension(format!("占位符 {{{token}}} 没有对应参数")))?
+            };
+            out.push_str(&rest[..start]);
+            out.push_str(&replacement);
+            rest = &after[end + 1..];
+        }
+        out.push_str(rest);
+        Ok(out)
     }
 
     /// 解析 `/name arg...`。
@@ -260,9 +323,10 @@ pub struct HookSpec {
     /// 这些事件发生时不匹配该 hook。
     #[serde(default)]
     pub invalidate_on: Vec<HookEvent>,
-    /// hook 动作描述（由 [`HookExecutor`] 执行）。
+    /// hook 动作描述（由 [`HookExecutor`] 求值）。
     ///
-    /// 语法：空串 / `noop`、`warn` 或 `warn: message`、`deny` 或 `deny: reason`。
+    /// 语法：空串 / `noop`、`warn` 或 `warn: message`、`deny` 或 `deny: reason`、
+    /// `run: <program> [args...]`（需宿主显式开启命令 hook）。
     #[serde(default)]
     pub action: String,
 }
@@ -296,6 +360,7 @@ impl HookSpec {
 pub struct HookRegistry {
     hooks: Vec<HookSpec>,
     invalidated: BTreeSet<String>,
+    allow_commands: bool,
 }
 
 impl HookRegistry {
@@ -303,11 +368,28 @@ impl HookRegistry {
         Self::default()
     }
 
+    /// 显式开启命令动作；默认关闭——未开启时注册 `run:` 直接失败。
+    pub fn allow_commands(&mut self, allow: bool) {
+        self.allow_commands = allow;
+    }
+
+    pub fn commands_allowed(&self) -> bool {
+        self.allow_commands
+    }
+
     pub fn register(&mut self, hook: HookSpec) -> Result<(), AgentError> {
         if self.hooks.iter().any(|existing| existing.name == hook.name) {
             return Err(extension(format!("duplicate hook {}", hook.name)));
         }
         hook.validate()?;
+        if !self.allow_commands
+            && matches!(HookAction::parse(&hook.action)?, HookAction::Run { .. })
+        {
+            return Err(extension(format!(
+                "hook {} 用了命令动作，但命令 hook 未开启；请传 --allow-hook-commands",
+                hook.name
+            )));
+        }
         self.hooks.push(hook);
         Ok(())
     }
@@ -361,6 +443,8 @@ pub enum HookAction {
     Warn { message: Option<String> },
     /// 拒绝 `pre_tool` 调用。`None` 表示用默认文案。
     Deny { reason: Option<String> },
+    /// 交给宿主执行层运行的外部命令；注册表本身不启动进程。
+    Run { argv: Vec<String> },
 }
 
 impl HookAction {
@@ -381,11 +465,31 @@ impl HookAction {
             "deny" => Ok(Self::Deny {
                 reason: argument.map(str::to_owned),
             }),
+            // 只按空白切分、不走 shell：引号、管道、重定向都不会被解释，
+            // 需要这些语义时由用户显式写 `run: bash -lc ...`。
+            "run" => {
+                let argv: Vec<String> = argument
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect();
+                if argv.is_empty() {
+                    return Err(extension("run 动作需要命令：run: <program> [args...]"));
+                }
+                Ok(Self::Run { argv })
+            }
             _ => Err(extension(format!(
-                "unknown hook action {raw:?}; expected noop, warn[: message] or deny[: reason]"
+                "未知 hook 动作 {raw:?}；只支持 noop、warn[: message]、deny[: reason] 与 run: <program> [args...]"
             ))),
         }
     }
+}
+
+/// 一个待执行的命令动作。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookCommand {
+    pub hook: String,
+    pub argv: Vec<String>,
 }
 
 /// 一次 deny 的归因。
@@ -404,6 +508,9 @@ pub struct HookExecution {
     pub warnings: Vec<String>,
     /// 首个 deny；`None` 表示放行。
     pub denial: Option<HookDenial>,
+    /// `run` 动作，按注册顺序；宿主执行层负责运行，本层不启动进程。
+    #[serde(default)]
+    pub commands: Vec<HookCommand>,
 }
 
 impl HookExecution {
@@ -427,7 +534,7 @@ impl<'a> HookExecutor<'a> {
     ///
     /// - `pre_tool` / `post_tool` 必须给工具名；`turn_start` / `turn_end` 不能给。
     /// - 按注册顺序求值；`noop` 计入 `matched`，`warn` 收集提示，
-    ///   首个 `deny` 立即返回，后续 hook 不再求值。
+    ///   `run` 收集进 `commands`，首个 `deny` 立即返回，后续 hook 不再求值。
     pub fn run(&self, event: HookEvent, tool: Option<&str>) -> Result<HookExecution, AgentError> {
         let tool = normalize_tool(event, tool)?;
         let mut execution = HookExecution::default();
@@ -436,6 +543,10 @@ impl<'a> HookExecutor<'a> {
             execution.matched.push(hook.name.clone());
             match action {
                 HookAction::Noop => {}
+                HookAction::Run { argv } => execution.commands.push(HookCommand {
+                    hook: hook.name.clone(),
+                    argv,
+                }),
                 HookAction::Warn { message } => {
                     let message = message.filter(|message| !message.is_empty());
                     execution.warnings.push(format!(
@@ -495,6 +606,21 @@ fn matches_pattern(pattern: &str, value: &str) -> bool {
     globset::Glob::new(pattern)
         .map(|glob| glob.compile_matcher().is_match(value))
         .unwrap_or(false)
+}
+
+/// 取出模板里的 `{...}` 占位符；未闭合的 `{` 直接失败。
+fn placeholders(template: &str) -> Result<Vec<&str>, AgentError> {
+    let mut tokens = Vec::new();
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        let after = &rest[start + 1..];
+        let end = after
+            .find('}')
+            .ok_or_else(|| extension("命令 prompt 里有未闭合的 '{'"))?;
+        tokens.push(&after[..end]);
+        rest = &after[end + 1..];
+    }
+    Ok(tokens)
 }
 
 fn extension(message: impl Into<String>) -> AgentError {

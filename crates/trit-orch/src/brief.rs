@@ -90,7 +90,11 @@ pub fn render_brief(brief: &TaskBrief) -> String {
     let _ = writeln!(out);
 
     let _ = writeln!(out, "## Stop when");
-    write_list(&mut out, &brief.guidance.stop_when);
+    write_list_or(
+        &mut out,
+        &brief.guidance.stop_when,
+        "（未声明；仅当 complete_subtask 的每条准则都有回执支撑时结束）",
+    );
     let _ = writeln!(out);
 
     let _ = writeln!(out, "## Evidence");
@@ -150,8 +154,14 @@ pub fn render_brief(brief: &TaskBrief) -> String {
 }
 
 fn write_list(out: &mut String, items: &[String]) {
+    write_list_or(out, items, "（未声明）");
+}
+
+/// 空列表时必须给出可执行的兜底说法：`- (none)` 在「Stop when」下面读起来像
+/// 「没有停止条件」，模型会当成可以无限干下去。
+fn write_list_or(out: &mut String, items: &[String], empty: &str) {
     if items.is_empty() {
-        let _ = writeln!(out, "- (none)");
+        let _ = writeln!(out, "- {empty}");
     } else {
         for item in items {
             let _ = writeln!(out, "- {item}");

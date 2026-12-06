@@ -602,6 +602,11 @@ impl OpenAiProvider {
             .timeout_connect(config.connect_timeout)
             // 3xx 可能把自定义认证头带到未配置的目标；一律不跟随。
             .redirects(0)
+            // ureq 默认每主机只留 1 条空闲连接：并发请求里 N-1 个在响应结束后
+            // 关掉 TCP+TLS，下次重付完整握手（冷路径 50–200ms）。所有请求都打
+            // 同一个 provider host，所以把池放大到与并发上限同量级。
+            .max_idle_connections(256)
+            .max_idle_connections_per_host(256)
             .build();
         Self {
             config,
@@ -868,20 +873,31 @@ fn truncate_text(text: &str, max: usize) -> String {
     truncated
 }
 
+/// 工具回执进模型前统一套数据信封。
+///
+/// 回执正文来自文件、网络与外部服务，主提示词第 4 类说它们是数据；信封把这句话变成
+/// 模型看得见的结构。宿主的判定逻辑（journal、校验信号、完成裁决）仍读原始 `ToolOutcome`，
+/// 只有发给模型的那一份被包起来。
+fn receipt_views(receipts: &[crate::ToolOutcome]) -> Vec<Value> {
+    receipts
+        .iter()
+        .map(|receipt| {
+            let mut view = serde_json::to_value(receipt).unwrap_or(Value::Null);
+            let enveloped =
+                crate::prompts::data_envelope(&format!("tool {}", receipt.tool), &receipt.output);
+            if let Some(slot) = view.get_mut("output") {
+                *slot = Value::String(enveloped);
+            }
+            view
+        })
+        .collect()
+}
+
 pub(crate) fn build_request_body(config: &OpenAiConfig, request: &ProviderRequest) -> Value {
     let mut system = format!(
-        "{}\n\nYou are a headless coding agent. Use the provided tools. \
-         Only claim completion with complete_subtask. Every criterion must be backed \
-         by a tool result (a command that ran or paths that were written). \
-         For diff criteria, every path must also appear in `evidence` with a locator \
-         (`Lx`, `Lx-Ly` or `text:<snippet>`) or a sha256; the host checks it against the file.\
-         Manual notes are never evidence.",
-        request.brief.render()
-    );
-    system.push_str(
-        "\n\nFollow the project's existing programming language, framework, build tooling and \
-         package manager. Do not introduce a new language, framework or package manager unless \
-         the task brief explicitly authorizes it as an explicit_override.",
+        "{}\n\n{}",
+        request.brief.render(),
+        crate::prompts::main_system_prompt()
     );
     let mut context_tail = String::new();
     let mut context_fingerprint = String::new();
@@ -899,18 +915,21 @@ pub(crate) fn build_request_body(config: &OpenAiConfig, request: &ProviderReques
         .is_some_and(|signal| signal.repeated > 0)
     {
         system.push_str(
-            "\n\nSome commands were re-run with identical arguments. \
-             Do not repeat a verification command that already has a receipt; reuse its result.",
+            "\n\n本轮检测到有命令用完全相同的参数重跑过。已经有回执的验证命令不要再跑一遍，\
+             直接复用它的结果；重跑不会产生新证据。",
         );
     }
     let mut user = json!({
         "step": request.step,
         "usage": request.usage,
-        "receipts": request.receipts,
-        "context_digest": request.context_digest,
+        "receipts": receipt_views(&request.receipts),
+        "context_digest": request
+            .context_digest
+            .as_ref()
+            .map(|digest| crate::prompts::data_envelope("已压缩的早期工具回执", digest)),
         "context_tail": context_tail,
         "context_fingerprint": context_fingerprint,
-        "instruction": "Continue the task. Call tools as needed. When finished, call complete_subtask."
+        "instruction": "Continue the task（继续当前任务）. Call tools as needed. When finished, call complete_subtask."
     });
     if !request.assistant_history.is_empty() {
         // 只带最近若干步，单条截断：多轮上下文不能无界增长。

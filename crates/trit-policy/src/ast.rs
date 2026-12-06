@@ -237,16 +237,15 @@ pub struct PolicyRule {
     pub trigger: Trigger,
     pub when: Predicate,
     pub on_true: PolicyEffect,
-    /// 省略时默认 Allow；规则未命中不等于 Unknown。
-    #[serde(default = "default_allow")]
+    /// 必填：规则未命中时的效果必须由作者写明。
+    ///
+    /// 曾经默认 `Allow`，等于让「只写 `on_true` 的规则」对 false 分支静默放行一切；
+    /// 改成默认 `Deny` 又会让一条「只禁 rm -rf」的规则把其余工具调用全部否掉。
+    /// 缺字段在解析期失败关闭，语义只由作者决定。
     pub on_false: PolicyEffect,
     /// 省略时默认 Defer；缺事实绝不默认放行。
     #[serde(default = "default_unknown")]
     pub on_unknown: PolicyEffect,
-}
-
-fn default_allow() -> PolicyEffect {
-    PolicyEffect::Allow
 }
 
 fn default_unknown() -> PolicyEffect {

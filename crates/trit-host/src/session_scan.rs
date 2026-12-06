@@ -338,7 +338,7 @@ fn collect_session_files(
             Ok(metadata) => metadata,
             Err(_) => continue,
         };
-        if metadata.file_type().is_symlink() {
+        if crate::tools::is_reparse_point(&metadata) {
             continue;
         }
         if metadata.is_dir() {

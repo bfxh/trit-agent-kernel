@@ -51,7 +51,7 @@ impl GitCheckpointStore {
         }
         let dir = dir.into();
         if std::fs::symlink_metadata(&dir)
-            .is_ok_and(|metadata| metadata.file_type().is_symlink() || !metadata.is_dir())
+            .is_ok_and(|metadata| crate::tools::is_reparse_point(&metadata) || !metadata.is_dir())
         {
             return Err(AgentError::Io(format!(
                 "checkpoint dir is not a directory: {}",
@@ -567,6 +567,10 @@ impl GitCheckpointStore {
     }
 
     fn git_output(&self, args: &[&str]) -> Result<std::process::Output, AgentError> {
+        // 检查点仓库落在 workspace 里，模型可写：配置里的 filter / diff 驱动、fsmonitor、
+        // hooksPath 都会被 git 当成外部命令执行。取值前先过与只读 git 共用的同一道闸门。
+        crate::git_read::local_config_is_inert(&self.dir)
+            .map_err(|reason| AgentError::Io(format!("checkpoint git 配置不可信：{reason}")))?;
         // 不用裸 `git`：Windows 会先搜当前目录，workspace 内同名 exe 可劫持。
         let mut command = Command::new(crate::child_env::resolve_program("git"));
         crate::child_env::sanitize(&mut command);
@@ -575,17 +579,18 @@ impl GitCheckpointStore {
             .arg(command_path(&self.dir))
             .arg("--work-tree")
             .arg(command_path(&self.root))
+            .args(crate::git_read::harden_args())
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
-            .args(args)
-            .output()
-            .map_err(|error| {
-                AgentError::Io(format!(
-                    "git {}: {error}",
-                    args.first().copied().unwrap_or("")
-                ))
-            })
+            .args(args);
+        crate::git_read::shield_config(&mut command);
+        command.output().map_err(|error| {
+            AgentError::Io(format!(
+                "git {}: {error}",
+                args.first().copied().unwrap_or("")
+            ))
+        })
     }
 
     fn git(&self, args: &[&str]) -> Result<String, AgentError> {
