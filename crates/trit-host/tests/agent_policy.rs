@@ -2560,3 +2560,126 @@ fn claim_gate_is_red_when_a_registered_repo_cannot_be_searched() {
         "红的原因必须点名不可检索：{report}"
     );
 }
+
+/// 接线断言：夹具证明门脚本本身判得对，证明不了「提交时真的跑了它」。这里判本地钩子链
+/// 与 CI 是否跑到同一组脚本、命令是否逐字一致——少接一行，那一步就静默消失，而文档还在说它有。
+#[test]
+fn local_hook_chain_and_ci_run_the_same_gates() {
+    let hook = read("scripts/pre-commit.sh");
+    for script in [
+        "scripts/secret_scan.py",
+        "scripts/git_policy_scan.py",
+        "scripts/disk_policy_scan.py",
+        "scripts/dedupe_scan.py",
+        "scripts/claim_scan.py",
+    ] {
+        assert!(
+            hook.contains(script),
+            "pre-commit 必须调用 {script}；漏掉就等于这一步只在 CI 上判，而本地文档说它跑过了"
+        );
+    }
+    for cargo_step in [
+        "cargo fmt --all -- --check",
+        "cargo clippy --workspace --all-targets -- -D warnings",
+        "cargo test --workspace --no-fail-fast",
+    ] {
+        assert!(
+            hook.contains(cargo_step),
+            "pre-commit 的 cargo 步骤要和 CI 逐字一致：缺 `{cargo_step}`"
+        );
+    }
+    // 步骤号是跨文档契约：GIT-POLICY.md 用「第 4 步」指 git 规范门，重编号会让那句话指到别处。
+    assert!(
+        hook.contains("[4/7] git 规范门"),
+        "docs/GIT-POLICY.md 按步骤号引用 git 规范门，钩子重编号必须同步改文档"
+    );
+    // worktree 下 `.git` 是文件：写死 .git/COMMIT_EDITMSG 会让这一步在 worktree 里永远
+    // 判不到提交信息——绿是空转出来的。钉的是取值那一行，不是注释里提到的名字。
+    assert!(
+        hook.contains("git rev-parse --git-path COMMIT_EDITMSG"),
+        "待提交信息必须问 git 要路径，否则 worktree 里 git 规范门收不到提交信息"
+    );
+    // 落点预判：钩子最常见的坑不是漏判，是为了跑钩子先把几个 GB 写进禁区。
+    // 钉判定那一行——只查变量名的话，把变量改名也照样"绿"。
+    assert!(
+        hook.contains(r#"disk_policy_scan.py --root . --json"#)
+            && hook.contains(r#"if [[ "$allow_cargo" != yes ]]"#),
+        "pre-commit 必须在跑 cargo 之前预判 CARGO_TARGET_DIR 的落点，并真的据此跳过 clippy / 测试"
+    );
+
+    let installer = read("scripts/install-hooks.sh");
+    assert!(
+        installer.contains("git rev-parse --absolute-git-dir")
+            && installer.contains("git rev-parse --git-common-dir"),
+        "装钩子要问 git 要 worktree 的 git-dir 与公共 git-dir：拼 $root/.git/hooks 在 worktree 里指向不存在的路径，装完照样提交"
+    );
+    assert!(
+        installer.contains(r#"targets+=("$common/hooks")"#),
+        "linked worktree 的 git-dir 是 .git/worktrees/<name>，只装一处会让另一侧没有钩子：两处都要装"
+    );
+    assert!(
+        !installer.contains("git rev-parse --git-path hooks)"),
+        "`git rev-parse --git-path hooks` 尊重 core.hooksPath，本机指到 ~/.githooks；\
+         拿它当安装目录会覆盖全局身份护栏（实测踩过），只许在说明里提，不许用来定位安装点"
+    );
+    assert!(
+        installer.contains("拒绝覆盖非本脚本安装的钩子")
+            && installer.contains("由 scripts/install-hooks.sh 安装"),
+        "安装脚本必须靠标记判断目标是不是自己装的：静默覆盖别人的钩子，和没装一样危险"
+    );
+    assert!(
+        installer.contains("core.hooksPath") && installer.contains("等于没装"),
+        "护栏把 hooksPath 指到别处时，装的钩子只有被护栏串联才会跑；不核对并响亮报出来，就是「读数上有门、实际没门」"
+    );
+
+    let ci = read(".github/workflows/ci.yml");
+    assert!(
+        ci.contains("cargo test --workspace --no-fail-fast"),
+        "CI 少一个 --no-fail-fast，第一个失败的二进制就把后面所有二进制的结论换成「再推一次才知道」"
+    );
+
+    let doc = read("docs/BUILD-AND-CI.md");
+    assert!(
+        doc.contains("落点预判") && doc.contains("--no-fail-fast"),
+        "文档必须跟着门走：BUILD-AND-CI.md 还在描述旧钩子顺序或旧的 CI 命令，就是漂移"
+    );
+}
+
+/// 接线断言：cfg 台账里每个平台的 `evidence` 都必须真被 ci.yml 绑到编译目标，而不是只在
+/// job 名里出现过。`--report` 不双编译（实测 0.3 秒），漂移在 `ci_platforms` 那一步就判红。
+#[test]
+fn cfg_ledger_evidence_is_bound_in_the_ci_matrix() {
+    let output = run_gate(
+        "scripts/cfg_flip_check.py",
+        &repo_root(),
+        &["--report"],
+        &[],
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success(),
+        "cfg 台账与 ci.yml 矩阵漂移了（evidence 读不出绑定行 / 有分支没有平台编到）：{text}"
+    );
+    let ledger = json("docs/cfg-flip-ledger.json");
+    let evidences = ledger["ci_platforms"]
+        .as_array()
+        .unwrap_or_else(|| panic!("ci_platforms 必须是数组"))
+        .iter()
+        .filter_map(|entry| entry["evidence"].as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        evidences.len() >= 3,
+        "台账只剩一两个平台时这条断言就是在空转：{evidences:?}"
+    );
+    let workflow = read(".github/workflows/ci.yml");
+    for evidence in &evidences {
+        assert!(
+            workflow.contains(evidence),
+            "台账声明的 runner {evidence} 在 ci.yml 里根本不存在：{evidences:?}"
+        );
+    }
+}
