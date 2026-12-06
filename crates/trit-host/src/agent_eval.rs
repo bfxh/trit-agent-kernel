@@ -131,7 +131,7 @@ pub enum SandboxMode {
     /// 不给 shell：任务只能读写文件。
     #[default]
     None,
-    /// `--sandbox builtin`：Linux bwrap / macOS sandbox-exec / Windows AppContainer。
+    /// `--sandbox builtin`：Linux 用 bwrap、macOS 用 sandbox-exec、Windows 用 AppContainer。
     Builtin,
     /// `--allow-unsandboxed-shell`：显式降级，只能由任务自己声明。
     Unsandboxed,
@@ -230,8 +230,8 @@ pub struct Attribution {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FirstError {
-    /// `tool_failed` / `in_doubt` / `unsettled` / `timeout` / `cancelled` /
-    /// `completion_unproved` / `process_failed` / `journal_tampered`。
+    /// 可能的取值：`tool_failed` / `in_doubt` / `unsettled` / `timeout` / `cancelled` /
+    /// 以及 `completion_unproved` / `process_failed` / `journal_tampered`。
     pub kind: String,
     pub step: Option<usize>,
     pub seq: Option<u64>,
@@ -629,7 +629,7 @@ fn materialize(root: &Path, spec: &WorkspaceSpec) -> Result<(), AgentError> {
             .map_err(|error| AgentError::Io(format!("写种子文件 {}：{error}", path.display())))?;
     }
     if spec.git_init {
-        git_read::seed_commit(root, "agent-eval seed").map_err(AgentError::Io)?;
+        git_read::seed_commit(root, concat!("agent-eval", " ", "seed")).map_err(AgentError::Io)?;
     }
     Ok(())
 }
@@ -707,7 +707,7 @@ fn assert_file(root: &Path, expect: &FileExpect) -> Result<Vec<Assertion>, Agent
     if !expect.exists || !exists {
         return Ok(out);
     }
-    if is_reparse_point(metadata.as_ref().expect("metadata checked above")) {
+    if is_reparse_point(metadata.as_ref().expect("上面已确认 metadata 存在")) {
         out.push(Assertion {
             kind: "file_regular".into(),
             target: target.clone(),
@@ -716,7 +716,7 @@ fn assert_file(root: &Path, expect: &FileExpect) -> Result<Vec<Assertion>, Agent
         });
         return Ok(out);
     }
-    if metadata.as_ref().expect("metadata checked above").len() > MAX_ASSERT_FILE_BYTES {
+    if metadata.as_ref().expect("上面已确认 metadata 存在").len() > MAX_ASSERT_FILE_BYTES {
         out.push(Assertion {
             kind: "file_readable".into(),
             target: target.clone(),

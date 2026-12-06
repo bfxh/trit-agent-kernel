@@ -36,7 +36,7 @@
 - 聊天路径：`ProviderChatDriver::with_compaction(ChatCompaction)` → `plan_chat_compaction`。
   `recall_reachable` / `durable_flushed` 由宿主给，缺证据就 `Unknown`（永不压缩）；
   `constraints_pinned` 为 `True` 是有依据的——规划的锚点强制包含 system 与首/末 user。
-  压力成立但闸门没批准时返回 `ChatDriverError::Provider("context compaction: …")`，不退回原样请求。
+  压力成立但闸门没批准时返回 `ChatDriverError::Provider("上下文压缩：…")`，不退回原样请求。
 - 工具回合路径：仍由 `ContextPolicy` + `compact_receipts` + 上下文投影负责，
   那一路的上下文本来就有硬上限（`max_receipts` / `max_chars`），不需要窗口规划。
 

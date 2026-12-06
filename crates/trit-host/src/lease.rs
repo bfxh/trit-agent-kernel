@@ -130,7 +130,7 @@ impl OperationLease {
                     .is_some_and(|extension| extension == "lock");
             if !is_path_lock && resolved != root_lease {
                 return Err(LeaseError::Io(format!(
-                    "refusing lease lock outside {}: {}",
+                    "拒绝 {} 之外的租约锁：{}",
                     leases_dir.display(),
                     resolved.display()
                 )));
@@ -388,18 +388,18 @@ fn read_lease(path: &Path) -> Result<LeaseFile, LeaseError> {
 
 fn write_lease(file: &File, content: &LeaseFile) -> Result<(), LeaseError> {
     let mut value = serde_json::to_value(content)
-        .map_err(|error| LeaseError::Io(format!("encode lease: {error}")))?;
+        .map_err(|error| LeaseError::Io(format!("编码租约：{error}")))?;
     if let Some(object) = value.as_object_mut() {
         object.remove(DIGEST_FIELD);
     }
     let canonical = serde_json::to_string(&value)
-        .map_err(|error| LeaseError::Io(format!("encode lease: {error}")))?;
+        .map_err(|error| LeaseError::Io(format!("编码租约：{error}")))?;
     let digest = trit_core::fingerprint::sha256_hex(canonical.as_bytes());
     if let Some(object) = value.as_object_mut() {
         object.insert(DIGEST_FIELD.to_owned(), serde_json::Value::String(digest));
     }
     let text = serde_json::to_string(&value)
-        .map_err(|error| LeaseError::Io(format!("encode lease: {error}")))?;
+        .map_err(|error| LeaseError::Io(format!("编码租约：{error}")))?;
     let mut handle: &File = file;
     handle
         .seek(SeekFrom::Start(0))

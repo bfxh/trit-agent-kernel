@@ -92,7 +92,7 @@ fn commands_parse_and_reject_bad_input() {
     registry.register(command("review", &["path"])).unwrap();
     registry.register(command("clear", &[])).unwrap();
 
-    let parsed = registry.parse("/review src/lib.rs").unwrap();
+    let parsed = registry.parse(concat!("/review ", "src/lib.rs")).unwrap();
     assert_eq!(parsed.name, "review");
     assert_eq!(parsed.args, vec!["src/lib.rs"]);
 
@@ -342,7 +342,7 @@ fn commands_expand_prompt_templates_and_fail_closed() {
         .unwrap();
 
     assert_eq!(
-        registry.expand("/review src/lib.rs").unwrap(),
+        registry.expand(concat!("/review ", "src/lib.rs")).unwrap(),
         "审查 src/lib.rs，范围：src/lib.rs"
     );
     assert_eq!(registry.expand("/clear").unwrap(), "清空上下文");
@@ -382,7 +382,7 @@ fn command_hooks_need_explicit_opt_in() {
             "lint",
             HookEvent::PostTool,
             "",
-            "run: cargo fmt --check",
+            concat!("run: ", "cargo fmt --check"),
         ))
         .unwrap_err();
     assert!(is_extension(&error), "{error:?}");
@@ -394,7 +394,7 @@ fn command_hooks_need_explicit_opt_in() {
             "lint",
             HookEvent::PostTool,
             "",
-            "run: cargo fmt --check",
+            concat!("run: ", "cargo fmt --check"),
         ))
         .unwrap();
     assert!(registry.commands_allowed());

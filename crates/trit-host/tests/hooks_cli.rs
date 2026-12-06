@@ -67,7 +67,7 @@ fn unknown_action_fails_before_evaluation() {
     let output = run(&file, &["--event", "pre_tool", "--tool", "write_file"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(
-        stderr(&output).contains("unknown hook action"),
+        stderr(&output).contains("未知 hook 动作"),
         "{}",
         stderr(&output)
     );

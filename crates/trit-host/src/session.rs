@@ -365,7 +365,7 @@ fn read_records(path: &Path) -> Result<Vec<SessionRecord>, AgentError> {
         && crate::tools::is_reparse_point(&metadata)
     {
         return Err(AgentError::SessionState(format!(
-            "session log {} is a symlink or junction",
+            "会话日志 {} 是 symlink 或 junction",
             path.display()
         )));
     }

@@ -308,7 +308,7 @@ fn https_to_private_and_metadata_addresses_is_rejected_unless_opted_in() {
         });
         let error = client.tools().unwrap_err();
         assert!(
-            matches!(error, AgentError::Tool(ref message) if message.contains("private, link-local or metadata")),
+            matches!(error, AgentError::Tool(ref message) if message.contains("链路本地或元数据地址")),
             "{url}: {error}"
         );
     }
@@ -324,7 +324,7 @@ fn https_to_private_and_metadata_addresses_is_rejected_unless_opted_in() {
     });
     let error = client.tools().unwrap_err();
     assert!(
-        !matches!(error, AgentError::Tool(ref message) if message.contains("private, link-local or metadata")),
+        !matches!(error, AgentError::Tool(ref message) if message.contains("链路本地或元数据地址")),
         "{error}"
     );
 }

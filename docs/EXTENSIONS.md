@@ -142,7 +142,7 @@ CLI 只做一次求值，不执行任何工具，也不修改文件。
 - `execute`：先求值 `pre_tool`；有 deny 直接返回 `AgentError::ToolDenied`，**内层工具不会被调用**。
   没有 deny 才执行内层；无论成功或失败都会求值 `post_tool`，但工具本身失败时保留原错误。
 - `begin_turn` / `end_turn`：进入内层前后分别求值 `turn_start` / `turn_end`。
-- `warn` 以 `hook warning: <text>` 写到 stderr；不改变工具输出，也不写结构化事件。
+- `warn` 以 `hook 警告：<text>` 写到 stderr；不改变工具输出，也不写结构化事件。
 
 CLI 接线：
 

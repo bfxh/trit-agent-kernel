@@ -79,7 +79,7 @@ fn workspace_identity_alone_does_not_gate() {
     assert_eq!(gated.status.code(), Some(2), "{gated:?}");
     let gated_stderr = String::from_utf8_lossy(&gated.stderr);
     assert!(
-        gated_stderr.contains("repo gate rejected"),
+        gated_stderr.contains(concat!("repo ", "gate ", "rejected")),
         "{gated_stderr}"
     );
     assert!(

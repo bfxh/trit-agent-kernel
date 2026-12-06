@@ -39,7 +39,7 @@ pub fn run_subcommand_args(subcommand: &str, args: &[&str]) -> Output {
         .arg(subcommand)
         .args(args)
         .output()
-        .unwrap_or_else(|error| panic!("spawn trit-host {subcommand}: {error}"))
+        .unwrap_or_else(|error| panic!("启动 trit-host {subcommand} 失败：{error}"))
 }
 
 /// 跑 `trit-host <subcommand> --file <file> [args...]`。
@@ -50,7 +50,7 @@ pub fn run_subcommand(subcommand: &str, file: &std::path::Path, args: &[&str]) -
         .arg(file)
         .args(args)
         .output()
-        .unwrap_or_else(|error| panic!("spawn trit-host {subcommand}: {error}"))
+        .unwrap_or_else(|error| panic!("启动 trit-host {subcommand} 失败：{error}"))
 }
 
 pub fn stdout(output: &Output) -> String {

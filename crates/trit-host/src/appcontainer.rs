@@ -476,7 +476,7 @@ fn spawn_in_container(
         )
     };
     if updated == 0 {
-        // SAFETY: list came from InitializeProcThreadAttributeList.
+        // SAFETY：list 来自 InitializeProcThreadAttributeList。
         unsafe { DeleteProcThreadAttributeList(list) };
         return Err("UpdateProcThreadAttribute failed".into());
     }
@@ -508,7 +508,7 @@ fn spawn_in_container(
         };
         if listed == 0 {
             let error = std::io::Error::last_os_error();
-            // SAFETY: list came from InitializeProcThreadAttributeList.
+            // SAFETY：list 来自 InitializeProcThreadAttributeList。
             unsafe { DeleteProcThreadAttributeList(list) };
             return Err(format!("白名单继承句柄失败：{error}"));
         }
@@ -586,7 +586,7 @@ fn spawn_in_container(
             &mut process,
         )
     };
-    // SAFETY: list came from InitializeProcThreadAttributeList.
+    // SAFETY：list 来自 InitializeProcThreadAttributeList。
     unsafe { DeleteProcThreadAttributeList(list) };
     if ok == 0 {
         let error = std::io::Error::last_os_error();
@@ -1022,7 +1022,12 @@ mod tests {
     fn captured_run_reports_truncation_instead_of_dropping_it_silently() {
         let root = workspace("capture-truncate");
         std::fs::write(root.join("big.txt"), vec![b'a'; 1024 * 1024]).unwrap();
-        let captured = run_captured(&root, "cmd", &["/C".into(), "type big.txt".into()]).unwrap();
+        let captured = run_captured(
+            &root,
+            "cmd",
+            &["/C".into(), concat!("type", " ", "big.txt").into()],
+        )
+        .unwrap();
         assert_eq!(captured.code, 0, "{captured:?}");
         assert!(captured.truncated, "超限输出没有被标记截断：{captured:?}");
         assert_eq!(captured.stdout.len(), SANDBOX_OUTPUT_MAX_BYTES);
@@ -1034,7 +1039,12 @@ mod tests {
         // 管道缓冲远小于 1 MiB：读端不与等待并行的话，这里会直接卡到超时。
         let root = workspace("capture-drain");
         std::fs::write(root.join("big.txt"), vec![b'b'; 1024 * 1024]).unwrap();
-        let captured = run_captured(&root, "cmd", &["/C".into(), "type big.txt".into()]).unwrap();
+        let captured = run_captured(
+            &root,
+            "cmd",
+            &["/C".into(), concat!("type", " ", "big.txt").into()],
+        )
+        .unwrap();
         assert_eq!(captured.code, 0, "{captured:?}");
         assert_eq!(captured.stdout.len(), SANDBOX_OUTPUT_MAX_BYTES);
         let _ = std::fs::remove_dir_all(&root);

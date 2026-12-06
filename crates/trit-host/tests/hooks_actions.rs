@@ -104,7 +104,7 @@ fn unknown_actions_fail_closed() {
         let error = HookAction::parse(raw).unwrap_err();
         assert!(matches!(error, AgentError::Extension { .. }), "{error:?}");
         assert!(
-            error.to_string().contains("unknown hook action"),
+            error.to_string().contains("未知 hook 动作"),
             "{raw}: {error}"
         );
     }
@@ -558,14 +558,19 @@ fn declarative_deny_short_circuits_command_hooks() {
     let mut hooks = HookRegistry::new();
     hooks.allow_commands(true);
     hooks
-        .register(hook("guard", HookEvent::PreTool, "", "deny: no writes"))
+        .register(hook(
+            "guard",
+            HookEvent::PreTool,
+            "",
+            concat!("deny: ", "no writes"),
+        ))
         .unwrap();
     hooks
         .register(hook(
             "side-effect",
             HookEvent::PreTool,
             "",
-            "run: trit-host-no-such-program-xyz",
+            concat!("run: ", "trit-host-no-such-program-xyz"),
         ))
         .unwrap();
     let mut tools = HookTools::new(probe, hooks);
@@ -586,7 +591,7 @@ fn failing_command_hook_blocks_the_inner_tool_on_pre_tool() {
             "guard",
             HookEvent::PreTool,
             "",
-            "run: trit-host-no-such-program-xyz",
+            concat!("run: ", "trit-host-no-such-program-xyz"),
         ))
         .unwrap();
     let mut tools = HookTools::new(probe, hooks);

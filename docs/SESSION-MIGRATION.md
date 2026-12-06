@@ -124,7 +124,7 @@ preserve_superseded  // 是否保留旧摘要
   fail closed，调用失败转 failed receipt、超时标 in_doubt；
   服务端发起的 `roots/list` 与 `sampling/createMessage` 由独立 dispatcher 应答；
   每条连接有一份采样预算（60 秒 20 次），超出即回 JSON-RPC `-32000`
-  `sampling rate limit exceeded`，避免失控或恶意的 MCP 服务端把模型额度刷空；
+  `采样频率超限：每 60 秒最多 20 次请求`，避免失控或恶意的 MCP 服务端把模型额度刷空；
   roots 是共享可变状态，`set_roots` 更新后发送 `notifications/roots/list_changed`；
   `logging/setLevel` 可设置并记住期望级别，重连后自动重新应用；
 - 服务端通知（tools/prompts/resources `list_changed`、`resources/updated`、日志）

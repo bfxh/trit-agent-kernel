@@ -184,7 +184,7 @@ impl CommandRegistry {
                     .is_ok_and(|index| (1..=command.args.len()).contains(&index));
             if !known {
                 return Err(extension(format!(
-                    "command {} prompt references unknown placeholder {{{token}}}",
+                    "命令 {} 的 prompt 引用了未知占位符 {{{token}}}",
                     command.name
                 )));
             }
@@ -212,10 +212,7 @@ impl CommandRegistry {
             .get(&parsed.name)
             .ok_or_else(|| extension(format!("unknown command {}", parsed.name)))?;
         if spec.prompt.trim().is_empty() {
-            return Err(extension(format!(
-                "command {} has no prompt template",
-                parsed.name
-            )));
+            return Err(extension(format!("命令 {} 没有 prompt 模板", parsed.name)));
         }
         let mut out = String::new();
         let mut rest = spec.prompt.as_str();
@@ -223,19 +220,19 @@ impl CommandRegistry {
             let after = &rest[start + 1..];
             let end = after
                 .find('}')
-                .ok_or_else(|| extension("command prompt has an unclosed '{'"))?;
+                .ok_or_else(|| extension("命令 prompt 里有未闭合的 '{'"))?;
             let token = &after[..end];
             let replacement = if token == "args" {
                 parsed.args.join(" ")
             } else {
                 let index: usize = token
                     .parse()
-                    .map_err(|_| extension(format!("unknown placeholder {{{token}}}")))?;
+                    .map_err(|_| extension(format!("未知占位符 {{{token}}}")))?;
                 parsed
                     .args
                     .get(index.wrapping_sub(1))
                     .cloned()
-                    .ok_or_else(|| extension(format!("placeholder {{{token}}} has no argument")))?
+                    .ok_or_else(|| extension(format!("占位符 {{{token}}} 没有对应参数")))?
             };
             out.push_str(&rest[..start]);
             out.push_str(&replacement);
@@ -389,7 +386,7 @@ impl HookRegistry {
             && matches!(HookAction::parse(&hook.action)?, HookAction::Run { .. })
         {
             return Err(extension(format!(
-                "hook {} uses a command action but command hooks are disabled; pass --allow-hook-commands",
+                "hook {} 用了命令动作，但命令 hook 未开启；请传 --allow-hook-commands",
                 hook.name
             )));
         }
@@ -477,14 +474,12 @@ impl HookAction {
                     .map(str::to_owned)
                     .collect();
                 if argv.is_empty() {
-                    return Err(extension(
-                        "run action needs a command: run: <program> [args...]",
-                    ));
+                    return Err(extension("run 动作需要命令：run: <program> [args...]"));
                 }
                 Ok(Self::Run { argv })
             }
             _ => Err(extension(format!(
-                "unknown hook action {raw:?}; expected noop, warn[: message], deny[: reason] or run: <program> [args...]"
+                "未知 hook 动作 {raw:?}；只支持 noop、warn[: message]、deny[: reason] 与 run: <program> [args...]"
             ))),
         }
     }
@@ -621,7 +616,7 @@ fn placeholders(template: &str) -> Result<Vec<&str>, AgentError> {
         let after = &rest[start + 1..];
         let end = after
             .find('}')
-            .ok_or_else(|| extension("command prompt has an unclosed '{'"))?;
+            .ok_or_else(|| extension("命令 prompt 里有未闭合的 '{'"))?;
         tokens.push(&after[..end]);
         rest = &after[end + 1..];
     }

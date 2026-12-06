@@ -9,6 +9,7 @@
 //! 通知发不出去就是发不出去，返回 `Err`。调用方必须按 fail closed 处理：
 //! 「通知后免同意」这条路径上，通知失败就不能静默放行。
 
+#[cfg(target_os = "windows")]
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -190,15 +191,21 @@ fn run_powershell(script: &PathBuf, xml: &PathBuf) -> Result<(), String> {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn toast_xml(title: &str, body: &str) -> String {
     format!(
-        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text>\
-         </binding></visual></toast>",
+        concat!(
+            "<toast><visual><binding",
+            " template=\"ToastGeneric\">",
+            "<text>{}</text><text>{}</text>",
+            "</binding></visual></toast>"
+        ),
         xml_escape(title),
         xml_escape(body)
     )
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn xml_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -289,7 +296,7 @@ mod tests {
 
     /// 真系统通知探针：默认忽略，因为它依赖桌面会话与通知设置。
     /// 排查「通知弹不出来」时手动跑：`cargo test -p trit-host --lib \
-    /// system_notification_reaches_the_desktop -- --ignored --nocapture`
+    /// system_notification_reaches_the_desktop -- --ignored --nocapture`（需要桌面会话）
     #[test]
     #[ignore = "依赖桌面会话；排查通知问题时手动跑"]
     fn system_notification_reaches_the_desktop() {

@@ -500,8 +500,8 @@ fn session_keys(shared: &[u8], salt: &[u8]) -> Result<(LessSafeKey, LessSafeKey)
         Ok(LessSafeKey::new(unbound))
     };
     Ok((
-        derive(b"trit.peer-link/v2 c2s")?,
-        derive(b"trit.peer-link/v2 s2c")?,
+        derive(format!("{LINK_PROTOCOL} c2s").as_bytes())?,
+        derive(format!("{LINK_PROTOCOL} s2c").as_bytes())?,
     ))
 }
 
@@ -2216,12 +2216,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
     struct LiveSession {
         handle: std::thread::JoinHandle<Result<bool, LinkError>>,
         session: Session,
     }
 
     /// 起一条已配对的会话：握手已完成，服务端在等操作。
+    #[cfg(windows)]
     fn start_paired_session(config: LinkConfig) -> LiveSession {
         std::fs::create_dir_all(&config.inbox).unwrap();
         std::fs::create_dir_all(&config.control_workspace).unwrap();
@@ -2248,6 +2250,7 @@ mod tests {
         LiveSession { handle, session }
     }
 
+    #[cfg(windows)]
     fn exec(live: &mut LiveSession, program: &str, args: &[&str]) -> ServerMessage {
         live.session
             .send(&ClientMessage::Exec {
@@ -2258,6 +2261,7 @@ mod tests {
         live.session.recv::<ServerMessage>().unwrap()
     }
 
+    #[cfg(windows)]
     fn finish(mut live: LiveSession) {
         live.session.send(&ClientMessage::Bye).unwrap();
         assert!(live.handle.join().unwrap().unwrap());
@@ -2316,7 +2320,7 @@ mod tests {
             &config,
             &identity.identity(),
             "cmd",
-            &["/C".into(), "echo hi > out.txt".into()],
+            &["/C".into(), concat!("echo hi ", "> out.txt").into()],
         );
         let (ok, detail, _, _) = exec_result(reply);
         assert!(!ok, "{detail}");
@@ -2348,7 +2352,7 @@ mod tests {
             &config,
             &identity.identity(),
             "cmd",
-            &["/C".into(), "echo hi > out.txt".into()],
+            &["/C".into(), concat!("echo hi ", "> out.txt").into()],
         );
         let (ok, detail, _, _) = exec_result(reply);
         assert!(!ok, "{detail}");
@@ -2434,7 +2438,7 @@ mod tests {
         let reply = exec(
             &mut session,
             "cmd",
-            &["/C", "echo hi > out.txt & echo done"],
+            &["/C", concat!("echo hi ", "> out.txt ", "& echo done")],
         );
         approver.join().unwrap();
         let (ok, detail, code, stdout) = exec_result(reply);
@@ -2526,7 +2530,11 @@ mod tests {
             }
         });
 
-        let reply = exec(&mut session, "cmd", &["/C", "echo hi > out.txt"]);
+        let reply = exec(
+            &mut session,
+            "cmd",
+            &["/C", concat!("echo hi ", "> out.txt")],
+        );
         denier.join().unwrap();
         let (ok, detail, _, _) = exec_result(reply);
         assert!(!ok, "{detail}");

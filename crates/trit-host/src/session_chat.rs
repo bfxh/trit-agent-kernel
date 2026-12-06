@@ -163,7 +163,7 @@ pub fn plan_chat_compaction(
     .unwrap_or_default();
     if config.window_tokens == 0 || !(MIN_THRESHOLD_BP..=MAX_THRESHOLD_BP).contains(&threshold_bp) {
         return Err(ChatDriverError::Provider(format!(
-            "context compaction: auto_compact_at 折算阈值 {threshold_bp} 基点越界，允许区间 [{MIN_THRESHOLD_BP}, {MAX_THRESHOLD_BP}]"
+            "上下文压缩：auto_compact_at 折算阈值 {threshold_bp} 基点越界，允许区间 [{MIN_THRESHOLD_BP}, {MAX_THRESHOLD_BP}]"
         )));
     }
     let messages = chat_window_messages(request, usize::MAX);
@@ -185,7 +185,7 @@ pub fn plan_chat_compaction(
         },
     };
     auto_compact(&messages, &config, &facts)
-        .map_err(|error| ChatDriverError::Provider(format!("context compaction: {error}")))
+        .map_err(|error| ChatDriverError::Provider(format!("上下文压缩：{error}")))
 }
 
 /// 按字符截断并补 `…`；用于把外部文本压进固定预算。
@@ -573,9 +573,9 @@ mod tests {
                 compacted_at: None,
             },
         )
-        .expect_err("must fail closed");
+        .expect_err("必须 fail closed");
         assert!(matches!(error, ChatDriverError::Provider(_)));
-        assert!(error.to_string().contains("context compaction"));
+        assert!(error.to_string().contains("上下文压缩"));
     }
 
     #[test]

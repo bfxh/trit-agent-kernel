@@ -552,7 +552,7 @@ fn server_request_response(
                     Err((
                         -32000,
                         format!(
-                            "sampling rate limit exceeded: {MAX_SAMPLING_PER_WINDOW} requests per {}s",
+                            "采样频率超限：每 {} 秒最多 {MAX_SAMPLING_PER_WINDOW} 次请求",
                             SAMPLING_WINDOW.as_secs()
                         ),
                     ))
@@ -2614,7 +2614,7 @@ mod tests {
             response["error"]["message"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("sampling rate limit exceeded"),
+                .contains("采样频率超限"),
             "{response}"
         );
     }
@@ -3560,7 +3560,8 @@ done
         );
         assert_eq!(supervisor.restarts(), 1);
         let mut log_text = String::new();
-        for _ in 0..100 {
+        // 重连后要新起一个 PowerShell 桩进程才把通知写进日志，CI 满载时 1 秒不够。
+        for _ in 0..3000 {
             log_text = std::fs::read_to_string(&log).unwrap_or_default();
             if log_text.contains("notifications/trit/recovered") {
                 break;
@@ -3783,7 +3784,8 @@ done
         assert_eq!(runtime.bridge_count(), 1);
 
         let mut log_text = String::new();
-        for _ in 0..100 {
+        // 同上：桩进程落盘有时延，窗口与文件里其他日志断言一致。
+        for _ in 0..3000 {
             log_text = std::fs::read_to_string(&log).unwrap_or_default();
             if log_text.contains("session-1") {
                 break;

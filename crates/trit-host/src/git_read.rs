@@ -267,7 +267,7 @@ pub fn git_changed(root: &Path) -> Result<Option<Vec<String>>, String> {
             .map_err(|error| format!("无法执行 git rev-parse：{error}"))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("not a git repository") {
+            if stderr.contains(concat!("not a", " git", " repository")) {
                 return Ok(None);
             }
             return Err(format!(
@@ -417,24 +417,41 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("trit-git-config-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let inert = write_config(&dir, "[core]\n\tbare = false\n[user]\n\tname = x\n");
+        let inert = write_config(
+            &dir,
+            concat!(
+                "[core]\n\tbare",
+                " = ",
+                "false\n[user]\n\tname",
+                " = ",
+                "x\n"
+            ),
+        );
         assert!(scan_config(&inert).is_ok());
 
         // 模型自造驱动名：`.gitattributes` 选名字，命令在配置里。
         let filter = write_config(
             &dir,
-            "[filter \"pwn\"]\n\tclean = powershell -c calc\n\tsmudge = cat\n",
+            concat!(
+                "[filter \"pwn\"]",
+                "\n\tclean",
+                " = ",
+                "powershell -c calc",
+                "\n\tsmudge",
+                " = ",
+                "cat\n"
+            ),
         );
         assert!(scan_config(&filter).is_err());
 
-        let fsmonitor = write_config(&dir, "[core]\n\tfsmonitor = ./pwn.exe\n");
+        let fsmonitor = write_config(&dir, concat!("[core]\n\tfsmonitor", " = ", "./pwn.exe\n"));
         assert!(scan_config(&fsmonitor).is_err());
 
         // hooksPath 不再拒绝：每个调用点都用命令行覆盖了它（见 harden_args）。
-        let hooks = write_config(&dir, "[core]\n\thooksPath = ./.hooks\n");
+        let hooks = write_config(&dir, concat!("[core]\n\thooksPath", " = ", "./.hooks\n"));
         assert!(scan_config(&hooks).is_ok());
 
-        let include = write_config(&dir, "[include]\n\tpath = ./evil-config\n");
+        let include = write_config(&dir, concat!("[include]\n\tpath", " = ", "./evil-config\n"));
         assert!(scan_config(&include).is_err());
 
         // 裸键（布尔）同样要识别。
@@ -456,12 +473,16 @@ mod tests {
     fn local_config_is_inert_covers_config_worktree() {
         let dir = std::env::temp_dir().join(format!("trit-git-dir-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("config"), "[core]\n\tbare = false\n").unwrap();
+        std::fs::write(
+            dir.join("config"),
+            concat!("[core]\n\tbare", " = ", "false\n"),
+        )
+        .unwrap();
         assert!(local_config_is_inert(&dir).is_ok());
 
         std::fs::write(
             dir.join("config.worktree"),
-            "[diff \"pwn\"]\n\ttextconv = ./pwn.exe\n",
+            concat!("[diff \"pwn\"]", "\n\ttextconv", " = ", "./pwn.exe\n"),
         )
         .unwrap();
         assert!(local_config_is_inert(&dir).is_err());

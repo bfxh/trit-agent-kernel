@@ -142,14 +142,14 @@ pub fn load_session(path: &Path) -> Result<SessionLibraryState, StoreError> {
         && crate::tools::is_reparse_point(&metadata)
     {
         return Err(StoreError::InvalidJson(format!(
-            "snapshot {} is a symlink or junction",
+            "快照 {} 是 symlink 或 junction",
             path.display()
         )));
     }
     let size = fs::metadata(path)?.len();
     if size > MAX_SNAPSHOT_BYTES {
         return Err(StoreError::InvalidJson(format!(
-            "snapshot {} is {size} bytes, over the {MAX_SNAPSHOT_BYTES} byte limit",
+            "快照 {} 有 {size} 字节，超过 {MAX_SNAPSHOT_BYTES} 字节上限",
             path.display()
         )));
     }
@@ -170,9 +170,7 @@ pub fn load_session(path: &Path) -> Result<SessionLibraryState, StoreError> {
     let digest = value
         .get(DIGEST_FIELD)
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            StoreError::InvalidJson(format!("snapshot {} has no digest", path.display()))
-        })?
+        .ok_or_else(|| StoreError::InvalidJson(format!("快照 {} 缺少 digest", path.display())))?
         .to_string();
     let mut bare = value.clone();
     if let Some(object) = bare.as_object_mut() {
@@ -182,7 +180,7 @@ pub fn load_session(path: &Path) -> Result<SessionLibraryState, StoreError> {
         serde_json::to_string(&bare).map_err(|error| StoreError::InvalidJson(error.to_string()))?;
     if digest != trit_core::fingerprint::sha256_hex(canonical.as_bytes()) {
         return Err(StoreError::InvalidJson(format!(
-            "snapshot {} digest mismatch: file was rewritten",
+            "快照 {} digest 不匹配：文件被改写",
             path.display()
         )));
     }
@@ -325,8 +323,11 @@ mod tests {
         let path = library_file_path(dir.path(), "s1");
         save_session(&populated(), &path, 200).unwrap();
         let text = fs::read_to_string(&path).unwrap();
-        let tampered = text.replace("\"review_enabled\": true", "\"review_enabled\": false");
-        assert_ne!(tampered, text, "fixture must contain review_enabled");
+        let tampered = text.replace(
+            concat!("\"review_enabled\":", " true"),
+            concat!("\"review_enabled\":", " false"),
+        );
+        assert_ne!(tampered, text, "夹具必须含 review_enabled");
         fs::write(&path, tampered).unwrap();
         let error = load_session(&path).unwrap_err().to_string();
         assert!(error.contains("digest"), "{error}");

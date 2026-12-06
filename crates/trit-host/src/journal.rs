@@ -580,7 +580,7 @@ impl MutationJournal {
 
     fn append(&self, record: &JournalRecord) -> Result<(), JournalError> {
         let encoded = serde_json::to_string(record)
-            .map_err(|error| JournalError::Io(format!("encode journal: {error}")))?;
+            .map_err(|error| JournalError::Io(format!("编码账本：{error}")))?;
         let mut line = seal_line(&encoded)?;
         line.push('\n');
         let mut file = OpenOptions::new()
@@ -601,21 +601,20 @@ impl MutationJournal {
 /// 账本只有 [`MutationJournal`] 一个写入口；这个函数只供回放、迁移与测试构造记录行用。
 pub fn seal_line(line: &str) -> Result<String, JournalError> {
     let mut value: serde_json::Value = serde_json::from_str(line)
-        .map_err(|error| JournalError::Parse(format!("encode journal: {error}")))?;
+        .map_err(|error| JournalError::Parse(format!("编码账本：{error}")))?;
     let canonical = {
         let object = value
             .as_object_mut()
-            .ok_or_else(|| JournalError::Parse("journal record is not a JSON object".into()))?;
+            .ok_or_else(|| JournalError::Parse("账本记录不是 JSON object".into()))?;
         object.remove(DIGEST_FIELD);
         serde_json::to_string(&value)
-            .map_err(|error| JournalError::Parse(format!("encode journal: {error}")))?
+            .map_err(|error| JournalError::Parse(format!("编码账本：{error}")))?
     };
     let digest = trit_core::fingerprint::sha256_hex(canonical.as_bytes());
     if let Some(object) = value.as_object_mut() {
         object.insert(DIGEST_FIELD.to_owned(), serde_json::Value::String(digest));
     }
-    serde_json::to_string(&value)
-        .map_err(|error| JournalError::Parse(format!("encode journal: {error}")))
+    serde_json::to_string(&value).map_err(|error| JournalError::Parse(format!("编码账本：{error}")))
 }
 
 /// 校验记录行的摘要；缺失或不匹配都按「记录被改写」拒绝。
@@ -871,7 +870,7 @@ fn repair_incomplete_tail(path: &Path) -> Result<(), JournalError> {
         .unwrap_or(false)
     {
         return Err(JournalError::Io(format!(
-            "refusing symlink or junction journal {}",
+            "拒绝 symlink 或 junction 账本 {}",
             path.display()
         )));
     }
@@ -1046,7 +1045,7 @@ mod tests {
         // 把 begin 的 passed 改成 true：内容自洽，但摘要对不上。
         let text = std::fs::read_to_string(&path).unwrap();
         let tampered = text.replacen("\"passed\":false", "\"passed\":true", 1);
-        assert_ne!(tampered, text, "fixture must contain a passed:false field");
+        assert_ne!(tampered, text, "夹具必须含 passed:false 字段");
         std::fs::write(&path, tampered).unwrap();
         let error = MutationJournal::open(&root).unwrap_err().to_string();
         assert!(error.contains("digest"), "{error}");

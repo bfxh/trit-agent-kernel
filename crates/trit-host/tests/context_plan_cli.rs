@@ -83,7 +83,11 @@ fn anchors_above_target_refuse_with_exit_one() {
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let report: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
     assert_eq!(report["status"], "refused");
-    assert!(report["error"].as_str().unwrap().contains("refusing"));
+    assert!(
+        report["error"].as_str().unwrap().contains("拒绝"),
+        "{}",
+        report["error"]
+    );
 }
 
 #[test]

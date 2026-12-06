@@ -276,7 +276,7 @@ fn validate_http_mcp_url(spec: &HttpMcpSpec) -> Result<(), AgentError> {
     let host = crate::browser::navigation_host(&lower).unwrap_or_default();
     if host.is_empty() {
         return Err(AgentError::Tool(format!(
-            "HTTP MCP url has no host: {trimmed}"
+            "HTTP MCP url 没有主机：{trimmed}"
         )));
     }
     if matches!(host, "127.0.0.1" | "localhost" | "::1") {
@@ -293,7 +293,7 @@ fn validate_http_mcp_url(spec: &HttpMcpSpec) -> Result<(), AgentError> {
     if crate::browser::is_blocked_navigation_host(host) || crate::browser::resolves_to_blocked(host)
     {
         return Err(AgentError::Tool(format!(
-            "https MCP url points at a loopback, private, link-local or metadata address: {trimmed}"
+            "https MCP url 指向 loopback、私网、链路本地或元数据地址：{trimmed}"
         )));
     }
     Ok(())

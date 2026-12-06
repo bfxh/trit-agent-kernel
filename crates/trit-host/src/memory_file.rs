@@ -43,7 +43,7 @@ struct MemorySnapshot {
 /// 快照摘要：覆盖 `revision` 与全部条目。
 pub fn snapshot_digest(revision: u64, entries: &[MemoryEntry]) -> Result<String, AgentError> {
     let body = serde_json::to_vec(entries).map_err(|error| AgentError::Memory {
-        message: format!("serialize memory entries: {error}"),
+        message: format!("序列化记忆条目：{error}"),
     })?;
     let mut payload = Vec::with_capacity(body.len() + 8);
     payload.extend_from_slice(&revision.to_le_bytes());
@@ -59,7 +59,7 @@ fn archive_digest(
     entry: &MemoryEntry,
 ) -> Result<String, AgentError> {
     let body = serde_json::to_vec(entry).map_err(|error| AgentError::Memory {
-        message: format!("serialize memory entry: {error}"),
+        message: format!("序列化记忆条目：{error}"),
     })?;
     let mut payload = Vec::with_capacity(body.len() + op.len() + 17);
     payload.extend_from_slice(op.as_bytes());
@@ -128,10 +128,7 @@ impl MemoryFile {
         let expected = snapshot_digest(snapshot.revision, &snapshot.entries)?;
         if snapshot.digest != expected {
             return Err(AgentError::Memory {
-                message: format!(
-                    "memory {} digest mismatch: file was rewritten",
-                    file.path.display()
-                ),
+                message: format!("记忆 {} digest 不匹配：文件被改写", file.path.display()),
             });
         }
         file.revision = snapshot.revision;
@@ -228,7 +225,7 @@ impl MemoryFile {
                 .unwrap_or(false)
             {
                 return Err(AgentError::Memory {
-                    message: format!("refusing symlink archive {}", archive.display()),
+                    message: format!("拒绝 symlink 归档 {}", archive.display()),
                 });
             }
             let mut file = OpenOptions::new()
@@ -310,16 +307,13 @@ impl MemoryFile {
         for line in raw.lines().filter(|line| !line.trim().is_empty()) {
             let record: ArchiveRecord =
                 serde_json::from_str(line).map_err(|error| AgentError::Memory {
-                    message: format!("parse archive {}: {error}", archive.display()),
+                    message: format!("解析归档 {}：{error}", archive.display()),
                 })?;
             let expected =
                 archive_digest(&record.op, record.revision, record.at_ms, &record.entry)?;
             if record.digest != expected {
                 return Err(AgentError::Memory {
-                    message: format!(
-                        "archive {} digest mismatch: file was rewritten",
-                        archive.display()
-                    ),
+                    message: format!("归档 {} digest 不匹配：文件被改写", archive.display()),
                 });
             }
             count += 1;

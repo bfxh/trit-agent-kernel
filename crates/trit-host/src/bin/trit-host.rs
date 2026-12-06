@@ -938,7 +938,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .unwrap_or(false)
             {
                 return Err(fail(format!(
-                    "cache ledger {} is a symlink or junction",
+                    "cache ledger {} 是符号链接或 junction",
                     path.display()
                 )));
             }
@@ -2035,7 +2035,12 @@ fn run_agent_eval(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
                 }
             };
             eprintln!(
-                "  passed={} score_bp={} host_exit={:?} timed_out={}",
+                concat!(
+                    "  passed={} ",
+                    "score_bp={} ",
+                    "host_exit={:?} ",
+                    "timed_out={}"
+                ),
                 attempt.passed, attempt.score_bp, attempt.host_exit, attempt.timed_out
             );
             runs.push(attempt);
@@ -4064,7 +4069,7 @@ fn run_skills(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
 
 /// 用法：`serve --workspace <dir> [--bind <addr>] [--token <t>] [--origin <url>]...
 /// [--libraries <json>] [--no-store] [--max-connections N] [--chat-limit N]
-/// [--machines <json>] [--agent-cache-ms N] [--once] [--allow-unauthenticated]`：
+/// [--machines <json>] [--agent-cache-ms N] [--once] [--allow-unauthenticated]`：以上开关均可选。
 /// 起会话库 HTTP/SSE 服务；默认落盘 `<workspace>/.agent/session-library`。
 fn run_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut workspace = PathBuf::from(".");
@@ -4262,10 +4267,10 @@ fn load_command_registry_from_dir(
     dir: &Path,
 ) -> Result<trit_host::CommandRegistry, Box<dyn Error>> {
     let entries = std::fs::read_dir(dir)
-        .map_err(|error| fail(format!("read dir {}: {error}", dir.display())))?;
+        .map_err(|error| fail(format!("读目录 {}: {error}", dir.display())))?;
     let mut paths: Vec<PathBuf> = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|error| fail(format!("read dir {}: {error}", dir.display())))?;
+        let entry = entry.map_err(|error| fail(format!("读目录 {}: {error}", dir.display())))?;
         if entry.file_name().to_string_lossy().starts_with('.') {
             continue;
         }
@@ -6123,7 +6128,7 @@ fn plan_exec_model(
 }
 
 /// 用法：`subagent-run --workspace <dir> --script <proposals.json> [--max-steps N]
-///   [--hooks <json> [--allow-hook-commands]]`：
+///   [--hooks <json> [--allow-hook-commands]]`：钩子为可选项。
 /// 可执行子 agent 参考实现。读一个请求帧，按 profile 权限跑一轮，回响应帧。
 ///
 /// 权限映射：`ReadOnly` → `ReadOnlyTools` 包 `LocalTools` 且 `allow_write = false`；

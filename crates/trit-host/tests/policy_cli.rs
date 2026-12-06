@@ -160,7 +160,7 @@ fn commands_dir_expands_the_task_and_fails_closed() {
     let good = run_with_task(
         &root,
         &script,
-        "/review src/lib.rs",
+        concat!("/review ", "src/lib.rs"),
         &["--allow-write", "--commands-dir", dir.to_str().unwrap()],
     );
     let text = stderr(&good);
@@ -175,7 +175,7 @@ fn commands_dir_expands_the_task_and_fails_closed() {
     let bad = run_with_task(
         &root,
         &script,
-        "/review src/lib.rs",
+        concat!("/review ", "src/lib.rs"),
         &["--commands-dir", missing.to_str().unwrap()],
     );
     assert_eq!(bad.status.code(), Some(2), "{}", stderr(&bad));

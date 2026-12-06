@@ -149,7 +149,7 @@ impl<T> HookTools<T> {
     fn check(&self, event: HookEvent, tool: Option<&str>) -> Result<(), AgentError> {
         let execution = HookExecutor::new(&self.registry).run(event, tool)?;
         for warning in &execution.warnings {
-            eprintln!("hook warning: {warning}");
+            eprintln!("hook 警告：{warning}");
         }
         // 声明式 deny 先短路：已经被拒的调用不再产生命令副作用。
         if let Some(denial) = execution.denial.clone() {
@@ -157,7 +157,7 @@ impl<T> HookTools<T> {
         }
         let report = run_command_hooks(&execution, event, HOOK_COMMAND_TIMEOUT)?;
         for warning in &report.warnings {
-            eprintln!("hook warning: {warning}");
+            eprintln!("hook 警告：{warning}");
         }
         if let Some(denial) = report.denial {
             return Err(deny_error(denial, event, tool));

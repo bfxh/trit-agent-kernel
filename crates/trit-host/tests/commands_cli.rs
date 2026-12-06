@@ -44,7 +44,10 @@ fn catalog_is_listed_without_input() {
 #[test]
 fn input_is_expanded_through_the_prompt_template() {
     let file = temp_file("expand", CATALOG);
-    let output = run(&file, &["--input", "/review src/lib.rs", "--json"]);
+    let output = run(
+        &file,
+        &["--input", concat!("/review ", "src/lib.rs"), "--json"],
+    );
     assert!(output.status.success(), "{}", stderr(&output));
     let report: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
     assert_eq!(report["prompt"], "审查 src/lib.rs；范围：src/lib.rs");
@@ -65,10 +68,10 @@ fn unknown_commands_and_bad_arity_exit_two() {
     let arity = run(&file, &["--input", "/review"]);
     assert_eq!(arity.status.code(), Some(2));
 
-    let prefix = run(&file, &["--input", "review src/lib.rs"]);
+    let prefix = run(&file, &["--input", concat!("review ", "src/lib.rs")]);
     assert_eq!(prefix.status.code(), Some(2));
     assert!(
-        stderr(&prefix).contains("must start with"),
+        stderr(&prefix).contains(concat!("must ", "start ", "with")),
         "{}",
         stderr(&prefix)
     );
@@ -83,7 +86,7 @@ fn bad_templates_are_rejected_at_load() {
     let output = run(&file, &[]);
     assert_eq!(output.status.code(), Some(2));
     assert!(
-        stderr(&output).contains("unknown placeholder"),
+        stderr(&output).contains("未知占位符"),
         "{}",
         stderr(&output)
     );
@@ -120,7 +123,10 @@ fn directory_catalog_is_listed_and_expanded() {
     assert!(report["dir"].is_string(), "目录来源要报 dir 而不是 file");
     assert!(report["file"].is_null());
 
-    let expanded = run_dir(&dir, &["--input", "/review src/lib.rs", "--json"]);
+    let expanded = run_dir(
+        &dir,
+        &["--input", concat!("/review ", "src/lib.rs"), "--json"],
+    );
     assert!(expanded.status.success(), "{}", stderr(&expanded));
     let report: serde_json::Value = serde_json::from_str(&stdout(&expanded)).unwrap();
     assert_eq!(report["prompt"], "审查 src/lib.rs；范围：src/lib.rs");

@@ -2044,7 +2044,7 @@ impl LocalTools {
         if !self.allow_write {
             return Err(AgentError::ToolDenied {
                 tool: "download".into(),
-                reason: "download writes to disk and requires a writable workspace".into(),
+                reason: "download 会落盘，需要可写工作区".into(),
             });
         }
         let args = request
@@ -2068,12 +2068,12 @@ impl LocalTools {
         // 复用 browser 的 host 判定：只判 scheme 的话，云元数据（169.254.169.254）
         // 和本机服务（127.0.0.1）都能被拉下来，URL 的 query 还能当外发通道。
         let host = crate::browser::navigation_host(&lower)
-            .ok_or_else(|| AgentError::Tool(format!("download url has no host: {url}")))?;
+            .ok_or_else(|| AgentError::Tool(format!("download url 没有主机：{url}")))?;
         if crate::browser::is_blocked_navigation_host(host)
             || crate::browser::resolves_to_blocked(host)
         {
             return Err(AgentError::Tool(format!(
-                "download to a local or private address is not allowed: {url}"
+                "download 不允许指向本机或私网地址：{url}"
             )));
         }
         // 与 bash 同构：既没有沙箱也没有显式的无沙箱许可时不裸跑进程。
@@ -2081,7 +2081,7 @@ impl LocalTools {
         // fail closed 的正确表现，需要联网下载时由宿主显式开 allow_unsandboxed_shell。
         if self.sandbox.is_none() && !self.allow_unsandboxed_shell {
             return Err(AgentError::Tool(
-                "download requires an OS sandbox or allow_unsandboxed_shell".into(),
+                "download 需要 OS 沙箱或 allow_unsandboxed_shell".into(),
             ));
         }
         let command = std::env::var("TRIT_FLUXDOWN").unwrap_or_else(|_| "fluxdown".into());

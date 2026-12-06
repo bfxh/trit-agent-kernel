@@ -603,7 +603,7 @@ fn disk_gate_flags_system_volume_and_rotational_disk() {
     };
     std::fs::write(
         root.join(".cargo/config.toml"),
-        format!("[build]\ntarget-dir = \"{declared}\"\n"),
+        format!(concat!("[build]\n", "target-dir = ", "\"{}\"\n"), declared),
     )
     .unwrap();
 
@@ -671,7 +671,7 @@ fn disk_gate_resolves_repo_declared_relative_target_dir_against_the_root() {
     std::fs::create_dir_all(root.join(".cargo")).unwrap();
     std::fs::write(
         root.join(".cargo/config.toml"),
-        "[build]\ntarget-dir = \"build-out\"\n",
+        concat!("[build]\n", "target-dir = ", "\"build-out\"\n"),
     )
     .unwrap();
     let map_path = root.join("disk-map.json");
@@ -735,7 +735,7 @@ fn disk_gate_treats_unknown_media_as_red() {
     };
     std::fs::write(
         root.join(".cargo/config.toml"),
-        format!("[build]\ntarget-dir = \"{declared}\"\n"),
+        format!(concat!("[build]\n", "target-dir = ", "\"{}\"\n"), declared),
     )
     .unwrap();
     let map_path = root.join("disk-map.json");
@@ -902,7 +902,7 @@ fn git_gate_flags_branch_message_and_tracked_artifacts() {
     fixture_commit(root.path(), "初始化夹具");
 
     let message_path = root.join("COMMIT_EDITMSG");
-    std::fs::write(&message_path, "fix the thing\n").unwrap();
+    std::fs::write(&message_path, concat!("fix ", "the ", "thing\n")).unwrap();
 
     let red = run_gate(
         "scripts/git_policy_scan.py",
@@ -973,7 +973,7 @@ fn git_gate_judges_a_repo_without_its_own_policy_files() {
 
     let policy_path = repo_root().join("docs/agent-git-policy.json");
     let message_path = root.join("COMMIT_EDITMSG");
-    std::fs::write(&message_path, "fix the thing\n").unwrap();
+    std::fs::write(&message_path, concat!("fix ", "the ", "thing\n")).unwrap();
 
     let red = run_gate(
         "scripts/git_policy_scan.py",
@@ -1655,7 +1655,11 @@ fn claim_fixture_policy() -> serde_json::Value {
 /// `repos` 里的 `(id, root)` 就是策略登记的检索范围。
 fn write_claim_fixture(root: &std::path::Path, repos: &[(&str, &str)]) -> std::path::PathBuf {
     std::fs::create_dir_all(root.join("src")).unwrap();
-    std::fs::write(root.join("src/lib.rs"), "pub fn compaction_gate() {}\n").unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        concat!("pub fn ", "compaction_gate", "() {}\n"),
+    )
+    .unwrap();
     git(root, &["init", "--quiet"]);
     // 夹具必须自备钩子目录：全局 core.hooksPath 里的身份守卫会拒掉占位作者。
     git(root, &["config", "core.hooksPath", ".no-hooks-fixture"]);

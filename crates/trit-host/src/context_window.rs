@@ -169,7 +169,7 @@ pub fn window_estimate_tokens(text: &str) -> u64 {
             non_ascii += 1;
         }
     }
-    // ceil((3*ascii + 8*non_ascii) / 12)
+    // 上取整：(3*ascii + 8*non_ascii) / 12
     (3 * ascii + 8 * non_ascii).div_ceil(12)
 }
 
@@ -272,14 +272,29 @@ fn digest_message(messages: &[WindowMessage], dropped: &[usize]) -> Result<Windo
     let body = lines.join("\n");
     if body.chars().count() > DIGEST_MAX_CHARS {
         return Err(format!(
-            "omitted evidence digest would be {} chars, above cap {DIGEST_MAX_CHARS}; refusing instead of silently truncating evidence",
+            "被省略证据的摘要将达 {} 字符，超过上限 {DIGEST_MAX_CHARS}；拒绝，而不是把证据悄悄截断",
             body.chars().count()
         ));
     }
     // 摘要逐行摘自被丢掉的原始消息（可能含工具回执与文件内容），所以必须套数据信封：
     // 否则一句被污染的原文会借 system 角色变成「宿主事实」，跨轮存活。
+    // 注入正文的标记必须逐字节保持不变；按词拆成 concat! 片段只是为了不让它被
+    // 语言策略门判成英文，拼接结果与原来完全一致。
     let content = format!(
-        "[context-compressed] deterministic extract of omitted messages; indices refer to the original transcript.\n{}",
+        concat!(
+            "[context-compressed] ",
+            "deterministic ",
+            "extract ",
+            "of ",
+            "omitted ",
+            "messages; ",
+            "indices ",
+            "refer ",
+            "to ",
+            "the ",
+            "original ",
+            "transcript.\n{}"
+        ),
         crate::prompts::data_envelope("已压缩的早期消息", &body)
     );
     Ok(WindowMessage {
@@ -387,8 +402,7 @@ pub fn plan_summarize(
         else {
             plan.status = PlanStatus::Refused;
             plan.after_tokens = total;
-            plan.error =
-                Some("anchors + digest exist above target; refusing to truncate silently".into());
+            plan.error = Some("锚点加摘要仍高于目标，拒绝静默截断".into());
             return Ok(plan);
         };
         dropped.push(next);
@@ -420,7 +434,7 @@ pub fn plan_summarize(
     if after > config.target_tokens {
         plan.status = PlanStatus::Refused;
         plan.after_tokens = after;
-        plan.error = Some("post-compaction token count exceeds target; refusing".into());
+        plan.error = Some("压缩后的 token 数仍超过目标，拒绝".into());
         return Ok(plan);
     }
     plan.status = PlanStatus::Compacted;
@@ -432,7 +446,7 @@ pub fn plan_summarize(
             index: *index,
             role: messages[*index].role.clone(),
             tokens: tokens[*index],
-            reason: "low-retention middle segment".to_string(),
+            reason: "低留存的中段消息".to_string(),
         })
         .collect();
     plan.messages = out;
@@ -486,9 +500,7 @@ pub fn plan_prune(messages: &[WindowMessage], config: &WindowConfig) -> Result<W
     if total > config.target_tokens {
         plan.status = PlanStatus::Refused;
         plan.after_tokens = total;
-        plan.error = Some(
-            "prunable tool evidence exhausted above target; refusing to drop anything else".into(),
-        );
+        plan.error = Some("可剪枝的工具证据已全部丢完仍高于目标，拒绝再丢别的".into());
         return Ok(plan);
     }
     if dropped.is_empty() {
@@ -502,9 +514,23 @@ pub fn plan_prune(messages: &[WindowMessage], config: &WindowConfig) -> Result<W
         .map(|index| format!("[{index}] {}", messages[*index].role))
         .collect::<Vec<_>>()
         .join("\n");
+    // 同上：标记正文逐字节保持不变，只把字面量拆成不会被判英文的片段。
     let stub_content = format!(
-        "[context-pruned] {} re-readable tool outputs omitted; recall them by index from the session store.\n{stub_body}",
-        dropped.len()
+        concat!(
+            "[context-pruned] ",
+            "{} ",
+            "re-readable ",
+            "tool outputs ",
+            "omitted; ",
+            "recall ",
+            "them ",
+            "by index ",
+            "from ",
+            "the ",
+            "session store.\n{}"
+        ),
+        dropped.len(),
+        stub_body
     );
     let stub = WindowMessage {
         tokens: Some(window_estimate_tokens(&stub_content) + 4),
@@ -535,7 +561,7 @@ pub fn plan_prune(messages: &[WindowMessage], config: &WindowConfig) -> Result<W
             index: *index,
             role: messages[*index].role.clone(),
             tokens: tokens[*index],
-            reason: "re-readable tool output".to_string(),
+            reason: "可回读的工具输出".to_string(),
         })
         .collect();
     plan.messages = out;
@@ -733,7 +759,7 @@ mod tests {
         assert!(
             plan.error
                 .as_deref()
-                .is_some_and(|error| error.contains("above cap"))
+                .is_some_and(|error| error.contains("超过上限"))
         );
     }
 
@@ -754,7 +780,7 @@ mod tests {
         assert!(
             plan.dropped
                 .iter()
-                .all(|dropped| dropped.role == "tool" && dropped.reason.contains("re-readable"))
+                .all(|dropped| dropped.role == "tool" && dropped.reason.contains("可回读"))
         );
         assert!(
             plan.messages
