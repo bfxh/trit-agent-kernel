@@ -23,7 +23,7 @@
 
 | 面 | 现状 | 怎么判 / 还缺什么 |
 |---|---|---|
-| 密钥 | 已落地 `scripts/secret_scan.py`：高置信度前缀、行内 `allowlist secret`、路径豁免必须写理由；CI `test` 的 Linux 分片执行 | 提交前 `bash scripts/install-hooks.sh` 装 pre-commit；`python3 scripts/secret_scan.py --root .` 退出码 0 |
+| 密钥 | 已落地 `scripts/secret_scan.py`：高置信度前缀、行内 `allowlist secret`、路径豁免必须写理由；CI `test` 的 Linux 分片先跑 `--self-test` 再跑扫描 | 提交前 `bash scripts/install-hooks.sh` 装 pre-commit；`python3 scripts/secret_scan.py --self-test` 与 `--root .` 退出码都为 0。智谱 bigmodel 的 `<32hex>.<base62>` 无厂商前缀，只能按形状认，边界（越界回看 / 长度前瞻 / 后段含大写）由 `--self-test` 的夹具钉住 |
 | 依赖漏洞 | 未接 `cargo audit` | CI 周任务或改 `Cargo.lock` 时跑；当前没有自动证据 |
 | 许可证 / 来源 | 未接 `cargo deny` | 引入新依赖时按 [RIGHTS.md](docs/RIGHTS.md)、[MERGE-POLICY.md](docs/MERGE-POLICY.md) 人工审 |
 | 产物入库 | `.gitignore` 已挡 `target/` 等；没有提交期 admission | 需要时复用 `repo_admission.py` + `docs/ADMISSION.md` |
@@ -32,6 +32,7 @@
 
 ```bash
 # 本仓库已落地：
+python3 scripts/secret_scan.py --self-test   # 门自己的反证（命中/放行/豁免/接线）
 python3 scripts/secret_scan.py --root .
 bash scripts/install-hooks.sh          # 安装 pre-commit：落点预判 → fmt → 密钥 → clippy → git 规范 → 磁盘落点 → 去重 → 存在性声明
 
