@@ -1070,6 +1070,150 @@ fn git_gate_flags_message_shape() {
     );
 }
 
+/// 读 git 的标准输出：夹具要拿自己的提交号当合并形态的生效点。
+fn git_text(root: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap_or_else(|error| panic!("跑不了 git：{error}"));
+    assert!(
+        output.status.success(),
+        "git {args:?} 失败：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// 合并形态契约必须写全：口径、判据、生效点。没有生效点就判不了「之后有没有人破坏口径」。
+#[test]
+fn git_policy_declares_merge_commit_and_anchor() {
+    let policy = json("docs/agent-git-policy.json");
+    let section = &policy["merge_method"];
+    assert_eq!(
+        section["value"].as_str(),
+        Some("merge-commit"),
+        "PR 只能用 merge commit 合入：{section}"
+    );
+    assert!(
+        nonempty(&section["squash_subject_marker"]),
+        "squash 的判据必须写进策略，不能只写在脚本里：{section}"
+    );
+    let anchor = section["enforced_from_commit"].as_str().unwrap_or_default();
+    assert!(
+        anchor.len() == 40 && anchor.chars().all(|c| c.is_ascii_hexdigit()),
+        "生效点必须是完整提交号，分支名与日期都会随历史漂移：{anchor}"
+    );
+}
+
+#[test]
+fn git_policy_doc_states_the_merge_method() {
+    let text = read("docs/GIT-POLICY.md");
+    assert!(text.contains("merge commit"), "文档必须写明合入形态");
+    assert!(
+        text.contains("gh pr merge"),
+        "文档必须给出可执行的合并命令：{text}"
+    );
+    assert!(
+        text.contains("rebase 合入同样违反"),
+        "机器认不出 rebase 这件事必须写进「人工判定」清单，不许装作判得了"
+    );
+}
+
+/// 反证：主干首父链上出现 squash 合入的 PR 必须点名；同一夹具换成真合并就转绿
+/// （证明红不是「夹具本身不合法」的假红）。
+#[test]
+fn git_gate_flags_a_squashed_pr_merge() {
+    let root = trit_test_support::TempDir::new("git-merge-shape").unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    for rel in [
+        "docs/agent-git-policy.json",
+        "docs/agent-disk-policy.json",
+        "docs/agent-language-policy.json",
+    ] {
+        std::fs::copy(repo_root().join(rel), root.join(rel)).unwrap();
+    }
+    git(root.path(), &["init", "--quiet"]);
+    git(
+        root.path(),
+        &["config", "core.hooksPath", ".no-hooks-fixture"],
+    );
+    git(root.path(), &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    std::fs::write(root.join("note.md"), "夹具主干说明\n").unwrap();
+    git(root.path(), &["add", "-A"]);
+    fixture_commit(root.path(), "初始化夹具");
+    let anchor = git_text(root.path(), &["rev-parse", "HEAD"]);
+
+    let policy_path = root.join("docs/agent-git-policy.json");
+    let set_anchor = || {
+        let mut policy: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&policy_path).unwrap()).unwrap();
+        policy["merge_method"]["enforced_from_commit"] = serde_json::json!(anchor);
+        std::fs::write(&policy_path, serde_json::to_string(&policy).unwrap()).unwrap();
+    };
+    set_anchor();
+
+    std::fs::write(root.join("squashed.md"), "被压缩掉的改动\n").unwrap();
+    git(root.path(), &["add", "-A"]);
+    fixture_commit(root.path(), "批量改动 (#9)");
+
+    let red = run_gate(
+        "scripts/git_policy_scan.py",
+        root.path(),
+        &["--check", "--json"],
+        &[],
+    );
+    assert!(!red.status.success(), "squash 合进主干必须判红");
+    let report = gate_report(&red);
+    assert!(
+        problems_of(&report)
+            .iter()
+            .any(|item| item.contains("squash 合入")),
+        "红的原因必须点名 squash：{report}"
+    );
+
+    git(root.path(), &["reset", "--hard", &anchor]);
+    // reset 会把策略文件还原成仓库里那份（生效点还是本仓的提交号），必须重新钉到夹具的号上。
+    set_anchor();
+    git(root.path(), &["checkout", "-q", "-b", "feat/fixture-side"]);
+    std::fs::write(root.join("side.md"), "分支改动\n").unwrap();
+    git(root.path(), &["add", "-A"]);
+    fixture_commit(root.path(), "夹具分支改动");
+    git(root.path(), &["checkout", "-q", "main"]);
+    git(
+        root.path(),
+        &[
+            "-c",
+            "user.name=git 门夹具",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "merge",
+            "--no-ff",
+            "-q",
+            "-m",
+            "并入夹具分支 (#10)",
+            "feat/fixture-side",
+        ],
+    );
+
+    let green = run_gate(
+        "scripts/git_policy_scan.py",
+        root.path(),
+        &["--check", "--json"],
+        &[],
+    );
+    let report = gate_report(&green);
+    assert_eq!(report["ok"], true, "真合并（两个父提交）不该判红：{report}");
+    assert_eq!(
+        report["checked"]["merge_nodes"].as_u64(),
+        Some(1),
+        "首父链上必须真数到这个合并节点，否则绿是空转出来的：{report}"
+    );
+}
+
 // --------------------------------------------------------------------------- 去重规范
 
 use std::collections::HashSet;

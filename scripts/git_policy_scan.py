@@ -3,7 +3,7 @@
 
 契约在 docs/agent-git-policy.json，人类面说明在 docs/GIT-POLICY.md。
 
-本扫描器只判三件机器能判的事：分支命名、提交信息、被跟踪的构建产物。
+本扫描器只判四件机器能判的事：分支命名、提交信息、被跟踪的构建产物、主干合入形态。
 
 **刻意不判**的三类（判了就是策略分叉）：
 
@@ -200,6 +200,74 @@ def artifact_dirs(root: Path, policy_dir: Path, policy: dict) -> tuple[list[str]
 # --------------------------------------------------------------------------- 主流程
 
 
+def judge_merge_shape(
+    root: Path, policy: dict, branch: str | None
+) -> tuple[list[str], int, list[str]]:
+    """主干合入形态：策略声明 merge-commit 时，squash 合进来的 PR 判红。
+
+    squash 在历史里留得下证据——GitHub 给压缩提交的首行加了 `(#N)` 尾巴，而它只有
+    一个父提交。rebase 合入没有这个尾巴，机器分不清，只能人工判定（见 manual_rules）。
+    生效点之前的历史按当时的口径算，不追溯。
+    """
+    section = policy.get("merge_method") or {}
+    value = section.get("value")
+    if value not in ("merge-commit", "squash", "rebase"):
+        return [f"merge_method.value 是 {value!r}，期望 merge-commit / squash / rebase"], 0, []
+    if value != "merge-commit":
+        return [], 0, [f"策略声明的合并形态是 {value}，本门不判合入形态"]
+
+    # 只在主干上判：功能分支与 cherry-pick 的首行也可能带 (#N)，那是抄来的标题而不是合入动作。
+    trunk = set((policy.get("branch") or {}).get("protected") or [])
+    if branch not in trunk:
+        return [], 0, [f"当前不在主干（{branch or 'detached HEAD'}）：合入形态只在主干历史上判"]
+
+    anchor = str(section.get("enforced_from_commit") or "")
+    if not re.fullmatch(r"[0-9A-Fa-f]{7,40}", anchor):
+        return ["策略缺 merge_method.enforced_from_commit：没有生效点，判不了「之后有没有人破坏」"], 0, []
+
+    if git(root, "rev-parse", "--verify", "--quiet", "HEAD").returncode != 0:
+        # 仓库还没有任何提交（首次 pre-commit 就是这个状态）：没有合入形态可判。
+        # 这不是「把查不到当没问题」——空仓库是可判出来的确定状态。
+        return [], 0, ["本仓还没有任何提交：没有合入形态可判"]
+
+    warnings: list[str] = []
+    if git(root, "cat-file", "-e", f"{anchor}^{{commit}}").returncode != 0:
+        start = ""
+        warnings.append(
+            f"生效点 {anchor} 不在本仓（夹具、浅克隆或另一个项目）："
+            "改判整条可见首父链，不当作「没问题」"
+        )
+    else:
+        start = anchor
+
+    marker = str(section.get("squash_subject_marker") or r"\(#\d+\)\s*$")
+    fmt = f"--format=%H{FIELD}%P{FIELD}%s"
+    rev = f"{start}..HEAD" if start else "HEAD"
+    result = git(root, "log", "--first-parent", fmt, rev)
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", "replace").strip()
+        return [f"读不了首父链 {rev}：{detail or 'git log 失败'}"], 0, warnings
+
+    problems: list[str] = []
+    judged = 0
+    for record in result.stdout.decode("utf-8", "replace").splitlines():
+        if not record.strip():
+            continue
+        parts = record.split(FIELD, 2)
+        if len(parts) < 3:
+            problems.append(f"首父链记录读不出形状：{record[:80]}")
+            continue
+        sha, parents, subject = parts
+        judged += 1
+        if len(parents.split()) >= 2 or not re.search(marker, subject):
+            continue
+        problems.append(
+            f"{sha[:7]}「{subject[:60]}」是 squash 合入的 PR（只有 1 个父提交），"
+            "策略要求 merge commit：压缩掉的那些提交信息是回滚与评审的依据"
+        )
+    return problems, judged, []
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="git 工作流机器门")
     parser.add_argument("--root", default=".", help="仓库根")
@@ -216,7 +284,7 @@ def main(argv: list[str]) -> int:
     )
     problems: list[str] = []
     warnings: list[str] = []
-    checked = {"branch": None, "commits": 0, "artifact_paths": 0}
+    checked = {"branch": None, "commits": 0, "artifact_paths": 0, "merge_nodes": 0}
 
     try:
         policy = read_json(policy_path)
@@ -283,6 +351,13 @@ def main(argv: list[str]) -> int:
             if len(hits) > 20:
                 problems.append(f"……另有 {len(hits) - 20} 个被跟踪的构建产物")
 
+        shape_problems, shape_judged, shape_warnings = judge_merge_shape(
+            root, policy, branch
+        )
+        problems.extend(shape_problems)
+        warnings.extend(shape_warnings)
+        checked["merge_nodes"] = shape_judged
+
     report = {
         "ok": not problems,
         "policy": str(policy_path),
@@ -296,7 +371,8 @@ def main(argv: list[str]) -> int:
         say(f"git 规范门：{'绿' if report['ok'] else '红'}")
         say(
             f"  分支 {checked['branch']}，判了 {checked['commits']} 条提交信息，"
-            f"{checked['artifact_paths']} 个被跟踪的产物路径"
+            f"{checked['artifact_paths']} 个被跟踪的产物路径，"
+            f"生效点后 {checked['merge_nodes']} 个主干合入节点"
         )
         for item in warnings:
             say(f"  警告：{item}")

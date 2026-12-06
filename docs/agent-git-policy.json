@@ -21,6 +21,14 @@
     "locale_required": true,
     "why": "提交信息是唯一会跟着代码活十年的说明文字。写「为什么」而不是「改了什么」——改了什么 diff 已经说了。"
   },
+  "merge_method": {
+    "value": "merge-commit",
+    "rule": "PR 合入主干只能用 merge commit；squash 合入判红。",
+    "enforced_from_commit": "b6b9f12b4efd939e95d723d2fcf7e5fb9b1defad",
+    "squash_subject_marker": "\\(#\\d+\\)\\s*$",
+    "why": "「一个提交只做一件事」的证据就是每条提交信息本身。squash 把几十条「为什么」压成一段，回滚只能整块回，评审也追不回当初的判据。",
+    "detected_by": "scripts/git_policy_scan.py（沿 HEAD 的第一父链找带 (#N) 结尾且只有一个父提交的合入）"
+  },
   "tracked_artifacts": {
     "forbidden": true,
     "dir_list_source": "docs/agent-disk-policy.json#worktree_artifact_dirs",
@@ -56,6 +64,12 @@
       "rule": "提交里不得含密钥、令牌、口令。",
       "why": "进了历史就永远在历史里。",
       "judged_by": "scripts/secret_scan.py（已存在，本策略不重复实现）"
+    },
+    {
+      "id": "merge-method-rebase-not-machine-judged",
+      "rule": "rebase 合入同样违反 merge_method，但机器认不出来。",
+      "why": "rebase 合入的首行是分支里第一条提交的信息，不带 GitHub 加的 (#N) 尾巴，与手工提交无从区分；强行按「首父链上没有合并节点」判会误伤直推与本地实验。",
+      "judged_by": "人工判定：合并那一步由操作者按 merge_method 选 --merge，评审时看主干是否出现合并节点"
     }
   ],
   "enforcement": {
