@@ -19,9 +19,10 @@ fn temp_workspace(tag: &str) -> PathBuf {
     path
 }
 
-fn run_fanout(workspace: &Path, tasks: &Path, extra: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_trit-host"))
-        .arg("subagent-fanout")
+/// 组装一次 `subagent-fanout` 调用；codex 后端由调用方用 `TRIT_SUBAGENT_CODEX_*` 换成探针。
+fn fanout(workspace: &Path, tasks: &Path, extra: &[&str]) -> std::process::Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_trit-host"));
+    cmd.arg("subagent-fanout")
         .arg("--workspace")
         .arg(workspace)
         .arg("--agents")
@@ -31,35 +32,49 @@ fn run_fanout(workspace: &Path, tasks: &Path, extra: &[&str]) -> std::process::O
         .arg("--workers")
         .arg("1")
         .args(extra)
-        // 把 codex 后端换成一个只回写环境变量的 sh，避免依赖真实 CLI。
-        .env("TRIT_SUBAGENT_CODEX_PROGRAM", "/bin/sh")
-        .env("TRIT_SUBAGENT_CODEX_ARGS", "-c")
-        .env("TRIT_SUBAGENT_CODEX_AUTO_ARGS", "")
-        .output()
-        .expect("启动 subagent-fanout")
+        .env("TRIT_SUBAGENT_CODEX_AUTO_ARGS", "");
+    cmd
 }
 
 #[cfg(unix)]
 #[test]
 fn nested_depth_and_agent_identity_reach_the_child_process() {
+    use std::os::unix::fs::PermissionsExt;
+
     let workspace = temp_workspace("env");
     let probe = workspace.join("probe.txt");
-    let prompt = format!(
-        "printf '%s|%s|%s' \"$TRIT_SUBAGENT_DEPTH\" \"$TRIT_AGENT_ALIAS\" \"$TRIT_AGENT_TIER\" > {}",
-        probe.display()
-    );
+    let handed = workspace.join("argv.txt");
+    // 探针写成脚本文件，而不是把一行 shell 当任务原文：内核会把任务包进防注入外壳
+    // （`prompts::subagent_prompt`），子进程 argv 拿到的是外壳全文，它不是合法 shell 命令。
+    let script = workspace.join("probe.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s|%s|%s' \"$TRIT_SUBAGENT_DEPTH\" \"$TRIT_AGENT_ALIAS\" \"$TRIT_AGENT_TIER\" > {}\nprintf '%s' \"$1\" > {}\n",
+            probe.display(),
+            handed.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
     let tasks = workspace.join("tasks.json");
     std::fs::write(
         &tasks,
-        serde_json::json!([{ "id": "t1", "prompt": prompt, "agent": "codex" }]).to_string(),
+        serde_json::json!([{ "id": "t1", "prompt": "把模块名提取出来", "agent": "codex" }])
+            .to_string(),
     )
     .unwrap();
 
-    let output = run_fanout(
+    let output = fanout(
         &workspace,
         &tasks,
         &["--depth", "3", "--min-free-memory-mb", "1"],
-    );
+    )
+    .env("TRIT_SUBAGENT_CODEX_PROGRAM", &script)
+    .env("TRIT_SUBAGENT_CODEX_ARGS", "")
+    .output()
+    .expect("启动 subagent-fanout");
     assert!(
         output.status.success(),
         "fanout failed: {}",
@@ -72,6 +87,17 @@ fn nested_depth_and_agent_identity_reach_the_child_process() {
 
     let seen = std::fs::read_to_string(&probe).expect("子进程必须写出探针文件");
     assert_eq!(seen.trim(), "2|t1|strong");
+
+    // 外壳必须真的送到子进程：拆掉它，异议块契约与越权拦截会静默失效。
+    let prompt = std::fs::read_to_string(&handed).expect("子进程必须写出收到的 prompt");
+    assert!(
+        prompt.contains("外部 CLI 子智能体"),
+        "子进程收到的不是防注入外壳"
+    );
+    assert!(
+        prompt.contains("把模块名提取出来"),
+        "任务原文必须原样留在外壳里"
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -88,7 +114,12 @@ fn impossible_memory_floor_fails_before_spawning() {
     .unwrap();
 
     // 1 GiB 的 1,048,576 倍，远高于任何测试机的可用内存；必须在拉进程前失败。
-    let output = run_fanout(&workspace, &tasks, &["--min-free-memory-mb", "1048576"]);
+    // 探针仍是「一旦被拉起就会写下 marker」的一行 shell：门若失效，marker 就会出现。
+    let output = fanout(&workspace, &tasks, &["--min-free-memory-mb", "1048576"])
+        .env("TRIT_SUBAGENT_CODEX_PROGRAM", "/bin/sh")
+        .env("TRIT_SUBAGENT_CODEX_ARGS", "-c")
+        .output()
+        .expect("启动 subagent-fanout");
     assert!(!output.status.success(), "内存不足时必须失败关闭");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
