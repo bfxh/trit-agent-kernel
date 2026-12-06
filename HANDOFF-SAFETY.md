@@ -33,7 +33,7 @@
 ```bash
 # 本仓库已落地：
 python3 scripts/secret_scan.py --root .
-bash scripts/install-hooks.sh          # 安装 pre-commit：fmt → 密钥 → clippy
+bash scripts/install-hooks.sh          # 安装 pre-commit：落点预判 → fmt → 密钥 → clippy → git 规范 → 磁盘落点 → 去重 → 存在性声明
 
 # 仍未接（在 bfxh/trit 里有现成做法）：
 cargo audit

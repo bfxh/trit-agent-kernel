@@ -41,7 +41,9 @@ jobs:
       - if: runner.os == 'Linux'
         run: python3 scripts/language_policy_scan.py --root . --check --compare-ref origin/main
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      # --no-fail-fast：一个测试二进制失败就停，等于把后面每个二进制的结论都换成
+      # 「再推一次才知道」。一次推送要看见全部失败。
+      - run: cargo test --workspace --no-fail-fast
 
   cross-check:
     # 显式短名：默认名会带上完整 matrix 参数并被 GitHub 截断成 100 字符（含 `...`），

@@ -11,6 +11,9 @@
   但下一次构建就会写到那里。
 - 仓库里显式声明的重定向（`.cargo/config.toml` 的 `build.target-dir`）→ 判红。
 - 主仓库与每个 worktree 里**已经存在**的产物目录 → 判红。
+- 仓库与已登记 worktree 之外**已经存在**的同级负载目录（散落的 `cargo-target-*` 之类）
+  → 警告并逐条点名（`unregistered_load_dirs`）。它们是既成事实，拦本次提交拦不住它，
+  只会在下一次构建时多写一份；把环境体检判成拦截，第二天就有人找绕过开关。
 
 探测不出盘型一律判红。保护措施自身失效导致敞开，比漏检更危险。
 
@@ -23,6 +26,7 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -243,6 +247,87 @@ def worktree_roots(root: Path) -> list[Path]:
     return roots
 
 
+# --------------------------------------------------------------- 未登记的同级负载
+
+
+def sweep_roots(cfg: dict, root: Path, volumes: dict[str, dict]) -> list[Path]:
+    """把 `sweep_roots` 里的占位展开成实际要扫的目录。
+
+    - `<root>` 按仓库根算，`<root>/..` 就是同级目录（散活最常出现的地方）。
+    - `<volume-root>` 展开成盘图里每个卷的根：机器上有几个卷就扫几个，
+      不在策略里钉盘符——换台机器钉住的盘符就是错的。
+    """
+    out: list[Path] = []
+    for raw in cfg.get("sweep_roots", []):
+        if raw == "<volume-root>":
+            for key in volumes:
+                path = Path(f"{key}:/") if re.fullmatch(r"[A-Za-z]:?", str(key)) else Path(str(key))
+                out.append(path.resolve() if path.exists() else path)
+            continue
+        path = Path(os.path.expanduser(raw.replace("<root>", str(root))))
+        resolved = path if path.is_absolute() else (root / path)
+        out.append(resolved.resolve() if resolved.exists() else resolved)
+    seen: list[Path] = []
+    for path in out:
+        if path not in seen:
+            seen.append(path)
+    return seen
+
+
+def looks_like_load(candidate: Path, markers: list[str]) -> tuple[bool, str | None]:
+    """判定一个同名目录是不是「负载」而不是「另一份源码」。
+
+    名字里带 `target` 直接算；否则看它第一层有没有产物目录。只往下看一层——
+    递归整棵树会把机械盘上的残留扫成几十分钟的 IO，而门必须便宜到每次都愿意跑。
+    """
+    if "target" in candidate.name.lower():
+        return True, "名称含 target"
+    try:
+        names = {entry.name for entry in candidate.iterdir()}
+    except OSError as error:
+        return True, f"列目录失败，无法证明它不是负载（{error}）"
+    for marker in markers:
+        if marker in names:
+            return True, f"内含 {marker}"
+    return False, None
+
+
+def sibling_loads(
+    root: Path, policy: dict, volumes: dict[str, dict], registered: list[Path]
+) -> tuple[list[dict], list[str], dict]:
+    cfg = policy.get("unregistered_load_dirs") or {}
+    stats = {"enabled": bool(cfg.get("scan")), "roots": 0, "listed": 0, "matched": 0}
+    if not stats["enabled"]:
+        return [], [], stats
+    patterns = [str(item).replace("<repo-name>", root.name) for item in cfg.get("name_patterns", [])]
+    markers = list(dict.fromkeys(list(cfg.get("load_marker_dirs", [])) + list(policy.get("worktree_artifact_dirs", []))))
+    skip = {root.resolve(), *(path.resolve() for path in registered)}
+    problems: list[str] = []
+    found: list[dict] = []
+    for base in sweep_roots(cfg, root, volumes):
+        if not base.exists():
+            continue
+        stats["roots"] += 1
+        try:
+            entries = sorted(base.iterdir(), key=lambda item: item.name.lower())
+        except OSError as error:
+            problems.append(f"同级扫描读不了 {base}：查不到不等于没有（{error}）")
+            continue
+        for entry in entries:
+            stats["listed"] += 1
+            if not entry.is_dir():
+                continue
+            if entry.resolve() in skip:
+                continue
+            if not any(fnmatch.fnmatchcase(entry.name, pattern) for pattern in patterns):
+                continue
+            stats["matched"] += 1
+            is_load, reason = looks_like_load(entry, markers)
+            if is_load:
+                found.append({"path": entry, "reason": reason})
+    return found, problems, stats
+
+
 def judge(path: Path, volumes: dict[str, dict]) -> tuple[dict, list[str]]:
     key = volume_of(path, volumes)
     if key is None or key not in volumes:
@@ -278,7 +363,13 @@ def collect(root: Path, policy: dict, volumes: dict[str, dict]) -> dict:
     problems: list[str] = []
     warnings: list[str] = []
 
-    def record(source: str, kind: str, path: Path, declared: bool) -> None:
+    def record(
+        source: str,
+        kind: str,
+        path: Path,
+        declared: bool,
+        fallback_note: str = "（未设置，按默认落点）",
+    ) -> None:
         detail, found = judge(path, volumes)
         entry = {"source": source, "kind": kind, "declared": declared, **detail}
         entry["problems"] = found
@@ -286,7 +377,7 @@ def collect(root: Path, policy: dict, volumes: dict[str, dict]) -> dict:
         if declared:
             problems.extend(f"{source}：{item}" for item in found)
         else:
-            warnings.extend(f"{source}（未设置，按默认落点）{item}" for item in found)
+            warnings.extend(f"{source}{fallback_note}{item}" for item in found)
 
     for item in policy.get("env_placements", []):
         name = item["name"]
@@ -321,10 +412,28 @@ def collect(root: Path, policy: dict, volumes: dict[str, dict]) -> dict:
             if target.is_dir():
                 record(f"artifact:{base.name}/{name}", "worktree-artifact", base, True)
 
+    # 登记名单之外的散落负载：`git worktree list` 看不见它们，主仓库与 worktree 的产物
+    # 扫描也就永远碰不到。判成警告但逐条点名——看得见，又不因为本机历史脏而拦住本次提交。
+    siblings, sibling_problems, sibling_stats = sibling_loads(root, policy, volumes, roots)
+    problems.extend(sibling_problems)
+    sibling_stats["flagged"] = 0
+    for item in siblings:
+        record(
+            f"sibling:{item['path'].name}",
+            "unregistered-load",
+            item["path"],
+            False,
+            "（已存在的散落负载）",
+        )
+        placements[-1]["reason"] = item["reason"]
+        if placements[-1]["problems"]:
+            sibling_stats["flagged"] += 1
+
     return {
         "placements": placements,
         "problems": problems,
         "warnings": warnings,
+        "sibling_scan": sibling_stats,
     }
 
 
@@ -358,7 +467,18 @@ def main(argv: list[str]) -> int:
     except Exception as error:  # 探测失败一律判红，不静默放行。
         problems.append(f"盘图不可用：{error}")
 
-    collected = {"placements": [], "problems": [], "warnings": []}
+    collected = {
+        "placements": [],
+        "problems": [],
+        "warnings": [],
+        "sibling_scan": {
+            "enabled": False,
+            "roots": 0,
+            "listed": 0,
+            "matched": 0,
+            "flagged": 0,
+        },
+    }
     if volumes:
         collected = collect(root, policy, volumes)
         problems.extend(collected["problems"])
@@ -372,6 +492,7 @@ def main(argv: list[str]) -> int:
         "policy": str(policy_path),
         "volumes": volumes,
         "placements": collected["placements"],
+        "sibling_scan": collected["sibling_scan"],
         "problems": problems,
         "warnings": collected["warnings"],
     }
@@ -381,8 +502,21 @@ def main(argv: list[str]) -> int:
     else:
         say(f"磁盘落点门：{'绿' if report['ok'] else '红'}")
         for entry in report["placements"]:
-            state = "红" if entry["problems"] else ("声明" if entry["declared"] else "默认")
-            say(f"  [{state}] {entry['source']} → {entry['path']}（卷 {entry['volume']}，{entry['media']}）")
+            if entry["problems"]:
+                state = "红" if entry["declared"] else "警"
+            else:
+                state = "声明" if entry["declared"] else "默认"
+            extra = f"，依据 {entry['reason']}" if entry.get("reason") else ""
+            say(
+                f"  [{state}] {entry['source']} → {entry['path']}"
+                f"（卷 {entry['volume']}，{entry['media']}{extra}）"
+            )
+        scan = report["sibling_scan"]
+        say(
+            f"  同级负载扫描：{scan['roots']} 个扫描根 / 看到 {scan['listed']} 个目录 / "
+            f"命中 {scan['matched']} 个候选 / 认定为负载并点名 {scan['flagged']} 个"
+            f"（启用：{'是' if scan['enabled'] else '否'}）"
+        )
         for item in report["warnings"]:
             say(f"  警告：{item}")
         for item in report["problems"]:

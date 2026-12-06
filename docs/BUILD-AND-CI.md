@@ -19,7 +19,7 @@
 | `cargo fmt --all -- --check` | `test`（ubuntu / windows / macos） | 格式 |
 | `python3 scripts/secret_scan.py --root .` | `test`（Linux 分片） | 高置信度密钥前缀（私钥、GitHub/AWS/Slack/Google/OpenAI 形状） |
 | `cargo clippy --workspace --all-targets -- -D warnings` | `test`（三平台） | lint |
-| `cargo test --workspace` | `test`（三平台） | 单测 + 集成 |
+| `cargo test --workspace --no-fail-fast` | `test`（三平台） | 单测 + 集成；一个二进制失败不影响其它二进制的结论 |
 | `cargo check --workspace --all-targets --target aarch64-unknown-linux-gnu` | `cross-check` | ARM64 整工作区编译 |
 | `cargo check --workspace --exclude trit-host --exclude trit-subagent --all-targets --target loongarch64-unknown-linux-gnu` | `cross-check` | LoongArch 核心 crates 编译 |
 | `cargo test --locked -p trit-orch --test recovery --test durable --test trace_replay -- --test-threads=1` | `stress` | 崩溃点回放 |
@@ -29,10 +29,21 @@
 | `python3 scripts/language_policy_scan.py --root . --check` | 未进 CI | 产物语言策略门：文档硬门 + 代码注释/字符串棘轮（见 [LANGUAGE-POLICY.md](LANGUAGE-POLICY.md) §6.1） |
 | `python3 scripts/cfg_flip_check.py --root . --check` | 未进 CI | cfg 覆盖判据 + 合成平台双编译（见 [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md) §4） |
 | `python3 scripts/git_policy_scan.py --root . --check` | `git-policy-check.yml` → `git 规范门` | 分支命名 / 提交信息 / 被跟踪产物 / 主干合入形态（见 [GIT-POLICY.md](GIT-POLICY.md) §二） |
+| `python3 scripts/disk_policy_scan.py --root . --check` | 未进 CI | 磁盘落点门：环境变量 / 仓库声明 / 已存在产物 / 未登记的同级散落负载（见 [DISK-POLICY.md](DISK-POLICY.md)） |
+| `python3 scripts/dedupe_scan.py --root . --check` | 未进 CI | 重复实现门：同一逻辑的第二处实现（见 [DEDUPE-POLICY.md](DEDUPE-POLICY.md)） |
+| `python3 scripts/claim_scan.py --root . --check` | 未进 CI | 存在性声明门：文档里的「有 / 支持 / 已经」要能指到物件（见 [CLAIM-POLICY.md](CLAIM-POLICY.md)） |
 
-本地一键：`bash scripts/install-hooks.sh` 安装 pre-commit（fmt → 密钥 → clippy → git 规范
-→ 磁盘落点 → 去重 → 存在性声明）；`bash scripts/pre-commit.sh --with-tests` 追加整工作区测试。
-钩子只是把同一组命令提前到提交前，不替代 CI。
+本地一键：`bash scripts/install-hooks.sh` 安装 pre-commit（落点预判 → fmt → 密钥 → clippy
+→ git 规范 → 磁盘落点 → 去重 → 存在性声明）；`bash scripts/pre-commit.sh --with-tests`
+追加整工作区测试。钩子只是把同一组命令提前到提交前，不替代 CI。
+
+第 0 步「落点预判」只决定本机跑不跑 clippy 与测试：`CARGO_TARGET_DIR` 已设置且落点不合格时，
+这两步跳过并打印原因（不静默），避免「为了跑钩子先把几个 GB 写进禁区」。CI 上没有这一步，
+`test` job 仍会跑满；跳过不是放行。
+
+`install-hooks.sh` 用 `git rev-parse --git-path hooks` 取钩子目录（worktree 下 `.git` 是文件，
+写死 `.git/hooks` 会把钩子装到谁也读不到的地方），装完核对全局护栏是否串联本仓钩子，
+串不上就打印「等于没装」——「装了但没门」比没装更危险。
 
 本机 `core.hooksPath` 指向 `~/.githooks`（全局护栏），git 不会看 `.git/hooks/pre-commit`；
 护栏自己会在跑完后串联 `.git/hooks/pre-commit`，所以 `install-hooks.sh` 装的链仍然生效——
@@ -46,8 +57,9 @@
 - 本地没跑 cross-check 时，至少跑 `cargo check --workspace --all-targets`；
   LoongArch 的 `trit-host` 仍受 TLS 依赖限制，不在编译门内。
 - 国产系统的运行时验证不在 CI 覆盖内，见 [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md)。
-- 末两行是**只在本地跑**的门：接进 CI 会给 `test` job 加两遍整工作区编译 / 一次全仓扫描，
-  属于改动 CI 成本，需要单独决定后再加；在那之前它们不构成合并门禁。
+- 表中标「未进 CI」的 5 行是**只在本地跑**的门：接进 CI 会给 `test` job 加两遍整工作区编译 /
+  一次全仓扫描，或者把本机盘图搬到 runner 上（runner 的磁盘拓扑和本机无关，判出来的落点
+  不是本机口径），属于改动 CI 成本，需要单独决定后再加；在那之前它们不构成合并门禁。
 
 ## 4. 不允许的绕法
 
@@ -59,17 +71,37 @@
 
 ## 5. main 的必需状态检查
 
-`main` 的 ruleset（`101`）把下面 9 个 job 设为必需状态检查，未全绿不可合并：
+台账（`.github/required-checks.txt`）列 9 条；**远端实际生效的是前 8 条**——`git 规范门`
+的 ruleset 写入还没落地（见本节末），所以它目前是「服务端跑、事后判红」，还不是拦住合并按钮的
+必需检查。把这一条差异写成「已生效」就是文档漂移，改之前先复算：
+
+```bash
+gh api repos/bfxh/trit-agent-kernel/rulesets/28253801 \
+  --jq '.rules[] | select(.type=="required_status_checks") | .parameters.required_status_checks | length'
+```
 
 - `test (ubuntu-latest, stable)` / `test (windows-latest, stable)` / `test (macos-latest, stable)`
 - `cross-check (aarch64-unknown-linux-gnu)` / `cross-check (loongarch64-unknown-linux-gnu)`
 - `runtime + chaos invariants (repeat)`
 - `bench compile gate`
 - `embedded trit-core K3 specs`（`verified-core`）
-- `git 规范门`（`git-policy-check.yml`）
+- `git 规范门`（`git-policy-check.yml`）← 台账里有、远端还没有
+
+ruleset 的 `name` 是 `101`，数字 id 是 `28253801`——REST 路径只吃 id，拿 `101` 请求会 404，
+而 404 在这里既可能是「id 错」也可能是「令牌没有写权限」，两种成因要分开验（先 `GET /rulesets` 列表）。
 
 同时启用 `strict_required_status_checks_policy`：PR 分支必须与 `main` 同步（up-to-date）
 才能合并，避免“绿在旧 base 上”。
+
+`allowed_merge_methods` 的目标值是 `["merge"]`（主干合入形态只允许 merge commit，见
+[GIT-POLICY.md](GIT-POLICY.md) §二），远端当前仍是 `["merge","squash","rebase"]`：squash 按钮
+还在，`git_policy_scan.py` 只能在合入之后判红。这一条与上一条同因——本机 fine-grained PAT 缺
+`Administration: Read and write`，PATCH 一律 404（GET 正常）。载荷 `E:/tmp/ruleset-101-new.json`、
+回滚点 `E:/tmp/ruleset-101-backup.json`；给令牌补上该权限后重放：
+
+```bash
+gh api -X PATCH repos/bfxh/trit-agent-kernel/rulesets/28253801 --input /e/tmp/ruleset-101-new.json
+```
 
 - 合并前用 `gh pr checks <n>` 确认全部 pass；`gh pr merge --auto` 现在会真正等待这些检查。
 - 不要用管理员权限、`--admin` 或直接 push 绕过；绕过一次就等于门不存在。

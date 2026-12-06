@@ -508,6 +508,273 @@ fn disk_policy_is_well_formed() {
             "enforcement.{key} 指向的 {rel} 必须存在"
         );
     }
+
+    // 同级负载扫描：登记名单之外的散落产物目录必须在口径里，且必须带理由。
+    let siblings = &policy["unregistered_load_dirs"];
+    assert_eq!(
+        siblings["scan"], true,
+        "同级负载扫描关掉就等于门只看得见 git worktree 名单里的目录"
+    );
+    let sweeps = strings(
+        &siblings["sweep_roots"],
+        "unregistered_load_dirs.sweep_roots",
+    );
+    assert!(
+        sweeps.iter().any(|item| item == "<root>/.."),
+        "必须扫仓库的同级目录：散落负载最常出现在那里"
+    );
+    assert!(
+        sweeps.iter().any(|item| item == "<volume-root>"),
+        "必须按盘图扫每个卷根：在策略里钉盘符，换台机器钉住的就是错盘符"
+    );
+    let patterns = strings(
+        &siblings["name_patterns"],
+        "unregistered_load_dirs.name_patterns",
+    );
+    assert!(
+        !patterns.iter().any(|item| item == "*"),
+        "名单里出现裸 `*` 会把整台机器的目录都算成候选：判定要收窄到负载形状"
+    );
+    assert!(
+        patterns.iter().any(|item| item == "<repo-name>*"),
+        "必须按仓库名匹配同级目录，不能把别人项目的源码算成本仓负载"
+    );
+    assert!(
+        !strings(
+            &siblings["load_marker_dirs"],
+            "unregistered_load_dirs.load_marker_dirs"
+        )
+        .is_empty(),
+        "没有产物标记目录可看，就无法区分负载与另一份源码"
+    );
+    for key in ["rule", "why", "detected_by"] {
+        assert!(
+            siblings[key]
+                .as_str()
+                .is_some_and(|text| !text.trim().is_empty()),
+            "unregistered_load_dirs.{key} 必须写明"
+        );
+    }
+}
+
+/// 夹具策略：只改同级扫描的扫描根与名单，让判定落在受控目录上。真实机器上的同级
+/// 目录会变，口径测试不能依赖它。
+fn sibling_policy(root: &std::path::Path, sweeps: &[&str], scan: bool) -> PathBuf {
+    let mut policy = json("docs/agent-disk-policy.json");
+    policy["unregistered_load_dirs"]["sweep_roots"] = serde_json::json!(sweeps);
+    policy["unregistered_load_dirs"]["name_patterns"] =
+        serde_json::json!(["<repo-name>*", "*cargo-target*", "*-build", "*-notes"]);
+    policy["unregistered_load_dirs"]["scan"] = serde_json::json!(scan);
+    let path = root.join("disk-policy-fixture.json");
+    std::fs::write(&path, serde_json::to_string(&policy).unwrap()).unwrap();
+    path
+}
+
+/// 只关掉同级扫描的策略夹具。另外三条测的是「环境变量」与「仓库声明」两条腿，
+/// 拿真实策略跑会把整机目录列一遍（实测 3.3 万个），既慢又让结论随宿主机变。
+fn policy_without_sibling_scan(root: &std::path::Path) -> PathBuf {
+    let mut policy = json("docs/agent-disk-policy.json");
+    policy["unregistered_load_dirs"]["scan"] = serde_json::json!(false);
+    let path = root.join("disk-policy-no-sibling.json");
+    std::fs::write(&path, serde_json::to_string(&policy).unwrap()).unwrap();
+    path
+}
+
+/// 夹具盘图。除了 `C` 与 `/`，还必须带上临时目录**真正**所在的那个卷键：
+/// 把 `TMPDIR` 指到别的盘（本项目交付时就这么干）会让夹具路径归不到卷，
+/// 「认不出所在卷」把红绿两头都污染成红。
+fn sibling_map(root: &std::path::Path, media: &str, rotational: bool, is_system: bool) -> PathBuf {
+    let text = root.display().to_string();
+    let chars: Vec<char> = text.chars().collect();
+    let temp_key = if chars.len() >= 2 && chars[1] == ':' {
+        chars[0].to_ascii_uppercase().to_string()
+    } else {
+        "/".to_owned()
+    };
+    let entry =
+        serde_json::json!({ "media": media, "rotational": rotational, "is_system": is_system });
+    let mut volumes = serde_json::Map::new();
+    for key in ["C", "/", temp_key.as_str()] {
+        volumes.insert(key.to_owned(), entry.clone());
+    }
+    let map = serde_json::Value::Object(serde_json::Map::from_iter([(
+        "volumes".to_owned(),
+        serde_json::Value::Object(volumes),
+    )]));
+    let path = root.join("disk-map.json");
+    std::fs::write(&path, serde_json::to_string(&map).unwrap()).unwrap();
+    path
+}
+
+fn sibling_args<'a>(policy: &'a std::path::Path, map: &'a std::path::Path) -> Vec<&'a str> {
+    vec![
+        "--check",
+        "--json",
+        "--policy",
+        policy.to_str().unwrap(),
+        "--disk-map",
+        map.to_str().unwrap(),
+    ]
+}
+
+/// 反证：仓库之外散落的构建目录落在机械盘 / 系统卷上必须被逐条点名；同一夹具换成
+/// SSD 非系统卷后一条都不该再出现。三点要钉住：
+/// - 「命中名字」与「真是负载」是两步判定——命中名单但装着源码的目录不许点名；
+/// - 仓库根自己不许被重复计入（否则同一条落点算两次，读数说不清是谁判的）；
+/// - 点名走**警告**档、不进 `problems`：既成事实拦不住本次提交，只会逼人找绕过开关。
+#[test]
+fn disk_gate_flags_unregistered_sibling_load() {
+    let outer = trit_test_support::TempDir::new("disk-sibling").unwrap();
+    let root = outer.join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(outer.join("cargo-target-loose")).unwrap();
+    std::fs::create_dir_all(outer.join("repo-build/target")).unwrap();
+    std::fs::create_dir_all(outer.join("repo-notes/src")).unwrap();
+    std::fs::create_dir_all(outer.join("unrelated")).unwrap();
+    // 仓库根就在 `<root>/..` 里，而且带着产物目录：同级扫描必须跳过它，
+    // 否则同一条落点被算两次，读数就说不清是谁判的红。
+    std::fs::create_dir_all(root.join("target")).unwrap();
+
+    let policy_path = sibling_policy(outer.path(), &["<root>/.."], true);
+    let names: Vec<String> = json("docs/agent-disk-policy.json")["env_placements"]
+        .as_array()
+        .expect("env_placements 必须是数组")
+        .iter()
+        .filter_map(|item| item["name"].as_str().map(str::to_owned))
+        .collect();
+
+    let red_map = sibling_map(outer.path(), "HDD", true, true);
+    let red = run_gate(
+        "scripts/disk_policy_scan.py",
+        &root,
+        &sibling_args(&policy_path, &red_map),
+        &names,
+    );
+    let report = gate_report(&red);
+    let warnings = warnings_of(&report);
+    for name in ["cargo-target-loose", "repo-build"] {
+        assert!(
+            warnings.iter().any(|item| item.contains(name)),
+            "同级负载必须被点名 {name}：{warnings:?}"
+        );
+    }
+    assert!(
+        warnings.iter().any(|item| item.contains("机械盘")),
+        "点名要写清坏在哪个盘：{warnings:?}"
+    );
+    assert!(
+        warnings.iter().all(|item| !item.contains("repo-notes")),
+        "只命中名字、装着源码的同级目录不是负载，不许点名：{warnings:?}"
+    );
+    let problems = problems_of(&report);
+    assert!(
+        problems.iter().all(|item| !item.contains("sibling:")),
+        "散落负载是既成事实，拦本次提交只会逼人绕门：{problems:?}"
+    );
+    let flagged: Vec<String> = report["placements"]
+        .as_array()
+        .expect("placements 必须是数组")
+        .iter()
+        .filter(|item| item["kind"] == "unregistered-load")
+        .filter_map(|item| item["source"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        flagged.len(),
+        2,
+        "同级负载只该点两条，且不含仓库根：{flagged:?}"
+    );
+
+    let scan = &report["sibling_scan"];
+    assert_eq!(scan["enabled"], true, "扫描开关状态必须报出来：{report}");
+    assert!(
+        scan["listed"].as_u64().unwrap_or(0) >= 5,
+        "列到的同级目录数不对，扫描可能根本没跑：{scan}"
+    );
+    assert_eq!(
+        scan["matched"], 3,
+        "命中名单的候选应该是 3 个（仓库根已被跳过），少了就是名单没生效：{scan}"
+    );
+    assert_eq!(
+        scan["flagged"], 2,
+        "认定为负载的条数必须与点名条数一致：{scan}"
+    );
+
+    let green_map = sibling_map(outer.path(), "SSD", false, false);
+    let green = run_gate(
+        "scripts/disk_policy_scan.py",
+        &root,
+        &sibling_args(&policy_path, &green_map),
+        &names,
+    );
+    let green_report = gate_report(&green);
+    assert_eq!(
+        green_report["ok"], true,
+        "同一夹具换成 SSD 非系统卷后应转绿：{green_report}"
+    );
+    assert_eq!(
+        green_report["sibling_scan"]["matched"], 3,
+        "转绿必须是因为盘对了，不是因为没扫到：{green_report}"
+    );
+    assert_eq!(
+        green_report["sibling_scan"]["flagged"], 0,
+        "盘对了就不该再点名任何同级目录：{green_report}"
+    );
+}
+
+/// `<volume-root>` 必须真的展开成盘图里的卷。把它当普通路径丢掉，扫描就只剩仓库
+/// 同级一处，卷根上那些 `cargo-target` 永远看不见。
+#[test]
+fn disk_gate_expands_volume_root_placeholder_for_sibling_scan() {
+    let outer = trit_test_support::TempDir::new("disk-volume-root").unwrap();
+    let root = outer.join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let policy_path = sibling_policy(outer.path(), &["<volume-root>"], true);
+    let map = sibling_map(outer.path(), "SSD", false, false);
+    let output = run_gate(
+        "scripts/disk_policy_scan.py",
+        &root,
+        &sibling_args(&policy_path, &map),
+        &[],
+    );
+    let report = gate_report(&output);
+    let scan = &report["sibling_scan"];
+    assert!(
+        scan["roots"].as_u64().unwrap_or(0) >= 1,
+        "卷根必须被展开成可扫的目录：{scan}"
+    );
+    assert!(
+        scan["listed"].as_u64().unwrap_or(0) > 0,
+        "卷根一个目录都没列到，说明展开出来的路径不存在：{scan}"
+    );
+}
+
+/// `scan: false` 必须真的关掉扫描，并在报告里看得见关了多少：把开关当摆设的改动
+/// 与忽略开关的改动都要被抓到。
+#[test]
+fn disk_gate_reports_sibling_scan_as_disabled_when_policy_says_so() {
+    let outer = trit_test_support::TempDir::new("disk-sibling-off").unwrap();
+    let root = outer.join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(outer.join("cargo-target-loose")).unwrap();
+    let policy_path = sibling_policy(outer.path(), &["<root>/.."], false);
+    let map = sibling_map(outer.path(), "HDD", true, true);
+    let output = run_gate(
+        "scripts/disk_policy_scan.py",
+        &root,
+        &sibling_args(&policy_path, &map),
+        &[],
+    );
+    let report = gate_report(&output);
+    assert_eq!(report["sibling_scan"]["enabled"], false, "{report}");
+    assert_eq!(report["sibling_scan"]["matched"], 0, "{report}");
+    assert_eq!(report["sibling_scan"]["flagged"], 0, "{report}");
+    assert!(
+        problems_of(&report)
+            .iter()
+            .chain(warnings_of(&report).iter())
+            .all(|item| !item.contains("cargo-target-loose")),
+        "开关关了就不该再提它：{report}"
+    );
 }
 
 #[test]
@@ -605,9 +872,8 @@ fn disk_gate_flags_system_volume_and_rotational_disk() {
         .iter()
         .filter_map(|item| item["name"].as_str().map(str::to_owned))
         .collect();
-    let policy_path = repo_root().join("docs/agent-disk-policy.json");
-
     let root = trit_test_support::TempDir::new("disk-gate").unwrap();
+    let policy_path = policy_without_sibling_scan(root.path());
     std::fs::create_dir_all(root.join(".cargo")).unwrap();
     // Windows 按盘符归卷，非 Windows 按挂载点归卷；两条路径都要落在夹具的盘图里。
     let declared = if cfg!(windows) {
@@ -680,8 +946,8 @@ fn disk_gate_flags_system_volume_and_rotational_disk() {
 /// 换个目录跑门就得出不同结论——这是实测出来的：别人的仓库会因此被判到不相干的盘上。
 #[test]
 fn disk_gate_resolves_repo_declared_relative_target_dir_against_the_root() {
-    let policy_path = repo_root().join("docs/agent-disk-policy.json");
     let root = trit_test_support::TempDir::new("disk-relative").unwrap();
+    let policy_path = policy_without_sibling_scan(root.path());
     std::fs::create_dir_all(root.join(".cargo")).unwrap();
     std::fs::write(
         root.join(".cargo/config.toml"),
@@ -739,8 +1005,8 @@ fn disk_gate_resolves_repo_declared_relative_target_dir_against_the_root() {
 /// 盘型认不出来必须判红：查不到不等于没问题。
 #[test]
 fn disk_gate_treats_unknown_media_as_red() {
-    let policy_path = repo_root().join("docs/agent-disk-policy.json");
     let root = trit_test_support::TempDir::new("disk-unknown").unwrap();
+    let policy_path = policy_without_sibling_scan(root.path());
     std::fs::create_dir_all(root.join(".cargo")).unwrap();
     let declared = if cfg!(windows) {
         "C:/trit-disk-fixture".to_owned()
@@ -2293,4 +2559,127 @@ fn claim_gate_is_red_when_a_registered_repo_cannot_be_searched() {
             .any(|item| item.contains("路径不存在")),
         "红的原因必须点名不可检索：{report}"
     );
+}
+
+/// 接线断言：夹具证明门脚本本身判得对，证明不了「提交时真的跑了它」。这里判本地钩子链
+/// 与 CI 是否跑到同一组脚本、命令是否逐字一致——少接一行，那一步就静默消失，而文档还在说它有。
+#[test]
+fn local_hook_chain_and_ci_run_the_same_gates() {
+    let hook = read("scripts/pre-commit.sh");
+    for script in [
+        "scripts/secret_scan.py",
+        "scripts/git_policy_scan.py",
+        "scripts/disk_policy_scan.py",
+        "scripts/dedupe_scan.py",
+        "scripts/claim_scan.py",
+    ] {
+        assert!(
+            hook.contains(script),
+            "pre-commit 必须调用 {script}；漏掉就等于这一步只在 CI 上判，而本地文档说它跑过了"
+        );
+    }
+    for cargo_step in [
+        "cargo fmt --all -- --check",
+        "cargo clippy --workspace --all-targets -- -D warnings",
+        "cargo test --workspace --no-fail-fast",
+    ] {
+        assert!(
+            hook.contains(cargo_step),
+            "pre-commit 的 cargo 步骤要和 CI 逐字一致：缺 `{cargo_step}`"
+        );
+    }
+    // 步骤号是跨文档契约：GIT-POLICY.md 用「第 4 步」指 git 规范门，重编号会让那句话指到别处。
+    assert!(
+        hook.contains("[4/7] git 规范门"),
+        "docs/GIT-POLICY.md 按步骤号引用 git 规范门，钩子重编号必须同步改文档"
+    );
+    // worktree 下 `.git` 是文件：写死 .git/COMMIT_EDITMSG 会让这一步在 worktree 里永远
+    // 判不到提交信息——绿是空转出来的。钉的是取值那一行，不是注释里提到的名字。
+    assert!(
+        hook.contains("git rev-parse --git-path COMMIT_EDITMSG"),
+        "待提交信息必须问 git 要路径，否则 worktree 里 git 规范门收不到提交信息"
+    );
+    // 落点预判：钩子最常见的坑不是漏判，是为了跑钩子先把几个 GB 写进禁区。
+    // 钉判定那一行——只查变量名的话，把变量改名也照样"绿"。
+    assert!(
+        hook.contains(r#"disk_policy_scan.py --root . --json"#)
+            && hook.contains(r#"if [[ "$allow_cargo" != yes ]]"#),
+        "pre-commit 必须在跑 cargo 之前预判 CARGO_TARGET_DIR 的落点，并真的据此跳过 clippy / 测试"
+    );
+
+    let installer = read("scripts/install-hooks.sh");
+    assert!(
+        installer.contains("git rev-parse --absolute-git-dir")
+            && installer.contains("git rev-parse --git-common-dir"),
+        "装钩子要问 git 要 worktree 的 git-dir 与公共 git-dir：拼 $root/.git/hooks 在 worktree 里指向不存在的路径，装完照样提交"
+    );
+    assert!(
+        installer.contains(r#"targets+=("$common/hooks")"#),
+        "linked worktree 的 git-dir 是 .git/worktrees/<name>，只装一处会让另一侧没有钩子：两处都要装"
+    );
+    assert!(
+        !installer.contains("git rev-parse --git-path hooks)"),
+        "`git rev-parse --git-path hooks` 尊重 core.hooksPath，本机指到 ~/.githooks；\
+         拿它当安装目录会覆盖全局身份护栏（实测踩过），只许在说明里提，不许用来定位安装点"
+    );
+    assert!(
+        installer.contains("拒绝覆盖非本脚本安装的钩子")
+            && installer.contains("由 scripts/install-hooks.sh 安装"),
+        "安装脚本必须靠标记判断目标是不是自己装的：静默覆盖别人的钩子，和没装一样危险"
+    );
+    assert!(
+        installer.contains("core.hooksPath") && installer.contains("等于没装"),
+        "护栏把 hooksPath 指到别处时，装的钩子只有被护栏串联才会跑；不核对并响亮报出来，就是「读数上有门、实际没门」"
+    );
+
+    let ci = read(".github/workflows/ci.yml");
+    assert!(
+        ci.contains("cargo test --workspace --no-fail-fast"),
+        "CI 少一个 --no-fail-fast，第一个失败的二进制就把后面所有二进制的结论换成「再推一次才知道」"
+    );
+
+    let doc = read("docs/BUILD-AND-CI.md");
+    assert!(
+        doc.contains("落点预判") && doc.contains("--no-fail-fast"),
+        "文档必须跟着门走：BUILD-AND-CI.md 还在描述旧钩子顺序或旧的 CI 命令，就是漂移"
+    );
+}
+
+/// 接线断言：cfg 台账里每个平台的 `evidence` 都必须真被 ci.yml 绑到编译目标，而不是只在
+/// job 名里出现过。`--report` 不双编译（实测 0.3 秒），漂移在 `ci_platforms` 那一步就判红。
+#[test]
+fn cfg_ledger_evidence_is_bound_in_the_ci_matrix() {
+    let output = run_gate(
+        "scripts/cfg_flip_check.py",
+        &repo_root(),
+        &["--report"],
+        &[],
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success(),
+        "cfg 台账与 ci.yml 矩阵漂移了（evidence 读不出绑定行 / 有分支没有平台编到）：{text}"
+    );
+    let ledger = json("docs/cfg-flip-ledger.json");
+    let evidences = ledger["ci_platforms"]
+        .as_array()
+        .unwrap_or_else(|| panic!("ci_platforms 必须是数组"))
+        .iter()
+        .filter_map(|entry| entry["evidence"].as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        evidences.len() >= 3,
+        "台账只剩一两个平台时这条断言就是在空转：{evidences:?}"
+    );
+    let workflow = read(".github/workflows/ci.yml");
+    for evidence in &evidences {
+        assert!(
+            workflow.contains(evidence),
+            "台账声明的 runner {evidence} 在 ci.yml 里根本不存在：{evidences:?}"
+        );
+    }
 }
