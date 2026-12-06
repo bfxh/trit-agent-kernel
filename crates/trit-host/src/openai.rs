@@ -781,6 +781,12 @@ impl Provider for OpenAiProvider {
         mode.apply(&mut body, self.config.protocol);
         let text = self.post_chat(&body)?;
         let mut response = self.config.protocol.parse_body(&text, &request.tools)?;
+        // 模型身份核验落在传输层：解析函数拿不到请求名，而这里是唯一一处
+        // 「请求名与响应体同时在场」的地方。自报缺失只算无从核验，不报错。
+        let observed = self.config.protocol.observed_model(&text);
+        self.config
+            .protocol
+            .verify_model_identity(&self.config.model, observed.as_deref())?;
         attach_context_receipt(&mut response, request, delivery);
         Ok(response)
     }
@@ -854,7 +860,12 @@ impl StreamingProvider for OpenAiProvider {
             }
             Ok(())
         })?;
+        let observed = decoder.observed_model();
         let mut response = decoder.finish(&request.tools)?;
+        // `finish` 消耗 decoder，自报模型名要在它之前取走。
+        self.config
+            .protocol
+            .verify_model_identity(&self.config.model, observed.as_deref())?;
         attach_context_receipt(&mut response, request, delivery);
         Ok(response)
     }

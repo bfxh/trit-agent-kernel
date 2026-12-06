@@ -140,6 +140,8 @@ pub struct OpenAiStreamAssembler {
     prefix: Option<PrefixSignal>,
     saw_done: bool,
     chunks: usize,
+    /// 流里第一个非空的自报模型名；与后续分片不一致即判红。
+    observed_model: Option<String>,
 }
 
 impl OpenAiStreamAssembler {
@@ -161,6 +163,11 @@ impl OpenAiStreamAssembler {
 
     pub fn saw_done(&self) -> bool {
         self.saw_done
+    }
+
+    /// 流里 provider 自报的模型名；分片不带 `model` 时是 `None`（无从核验）。
+    pub fn observed_model(&self) -> Option<&str> {
+        self.observed_model.as_deref()
     }
 
     pub fn push_sse(&mut self, event: &SseEvent) -> Result<Vec<ProviderStreamEvent>, AgentError> {
@@ -189,6 +196,23 @@ impl OpenAiStreamAssembler {
             return Ok(Vec::new());
         }
         self.chunks = self.chunks.saturating_add(1);
+        // 一条回复不可能由两个模型服务：分片之间自报名变了，不需要知道请求名就能判红。
+        if let Some(model) = value
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+        {
+            match &self.observed_model {
+                None => self.observed_model = Some(model.to_owned()),
+                Some(first) if first != model => {
+                    return Err(AgentError::Provider(format!(
+                        "同一条流自报模型从 {first} 变成 {model}：中途换模型不能当同一轮结果执行"
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
         let mut events = Vec::new();
         let choice = value
             .get("choices")

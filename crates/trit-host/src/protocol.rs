@@ -311,6 +311,74 @@ impl Protocol {
         }
     }
 
+    /// provider 在响应体里自报的实际服务模型。各协议字段名不同，读不到就返回 `None`。
+    ///
+    /// `None` 不等于「没换模型」，只等于「这一路没有可核验的自报值」：兼容网关可以省略
+    /// `model`，宿主不能凭猜判红，但也不能因此把请求名当成结论——判定方要区分
+    /// 「核验通过」与「无从核验」，见 [`Protocol::model_identity_issue`] 的返回值。
+    pub fn observed_model(&self, body: &str) -> Option<String> {
+        let value: Value = serde_json::from_str(body).ok()?;
+        let key = match self {
+            // Gemini / Vertex 回的是 `modelVersion`（带快照日期的实际版本）。
+            Self::GeminiGenerateContent | Self::VertexGenerateContent => "modelVersion",
+            // Bedrock Converse 的响应体不带模型名：模型写在请求 URL 的
+            // `/model/{modelId}/converse` 里，这一路没有可供对照的自报值。
+            Self::BedrockConverse => return None,
+            _ => "model",
+        };
+        let observed = value
+            .get(key)
+            .and_then(Value::as_str)
+            // Gemini 的兼容层有时只回 `model`；`modelVersion` 读不到再退一步。
+            .or_else(|| {
+                (key != "model")
+                    .then(|| value.get("model").and_then(Value::as_str))
+                    .flatten()
+            })
+            .map(str::trim)
+            .filter(|model| !model.is_empty())?;
+        Some(observed.to_owned())
+    }
+
+    /// 请求名与自报名不一致时的判定，返回 `Some(原因)` 即不许放行。
+    ///
+    /// 三条放行边界都有代价，逐条写清：
+    /// - 完全相等：常态。
+    /// - `observed` 比 `requested` 多一段「数字开头」的版本后缀（`glm-4-plus` →
+    ///   `glm-4-plus-0207`）：厂商按快照名回，属于同一模型。后缀必须以数字开头，
+    ///   否则 `gpt-4o` → `gpt-4o-mini` 这种降级冒充会被当成同族放行。
+    /// - Azure：路径里已经写死 deployment，响应回的是部署背后的版本名，
+    ///   两者按设计不相等（见 docs/PROTOCOLS.md），不做判定。
+    /// - `observed` 缺失：无从核验，放行但不算证明——不报错也不假装通过。
+    pub fn model_identity_issue(&self, requested: &str, observed: Option<&str>) -> Option<String> {
+        let observed = observed?.trim();
+        let requested = requested.trim();
+        if observed.is_empty() || requested.is_empty() || observed == requested {
+            return None;
+        }
+        if *self == Self::AzureOpenAi {
+            return None;
+        }
+        if is_version_suffix(requested, observed) {
+            return None;
+        }
+        Some(format!(
+            "provider 自报 {observed}，请求的是 {requested}：可能已被换成别的模型"
+        ))
+    }
+
+    /// 核验并在不一致时 fail closed。放在传输层而不是解析层：解析函数拿不到请求名。
+    pub fn verify_model_identity(
+        &self,
+        requested: &str,
+        observed: Option<&str>,
+    ) -> Result<(), AgentError> {
+        match self.model_identity_issue(requested, observed) {
+            Some(issue) => Err(AgentError::Provider(format!("模型身份不一致：{issue}"))),
+            None => Ok(()),
+        }
+    }
+
     /// 流式解码器；各协议的 SSE 事件形状不同，统一产出 `ProviderStreamEvent`。
     pub fn stream_decoder(&self) -> Box<dyn ProtocolStream> {
         match self {
@@ -343,10 +411,36 @@ fn join(base: &str, suffix: &str) -> String {
     format!("{}/{}", base.trim_end_matches('/'), suffix)
 }
 
+/// `observed` 是否是 `requested` 追加一段版本后缀：`-` 之后必须整段都是数字、点或横线。
+/// 数字开头是硬条件——`mini`/`turbo`/`latest` 这类词尾是**另一个模型**，不是版本。
+fn is_version_suffix(requested: &str, observed: &str) -> bool {
+    let Some(tail) = observed.strip_prefix(requested) else {
+        return false;
+    };
+    let Some(suffix) = tail.strip_prefix('-') else {
+        return false;
+    };
+    let mut chars = suffix.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_digit() => {}
+        _ => return false,
+    }
+    suffix
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-'))
+}
+
 /// 流式解码器：把协议原生事件转成内核事件，最后组装成 `ProviderResponse`。
 pub trait ProtocolStream {
     fn push(&mut self, event: &SseEvent) -> Result<Vec<ProviderStreamEvent>, AgentError>;
+
     fn finish(self: Box<Self>, tools: &[ToolSpec]) -> Result<ProviderResponse, AgentError>;
+
+    /// 流里 provider 自报的模型名。SSE 分片不带这个名字时返回 `None`：
+    /// 那是「无从核验」，不是「核验通过」，调用方要分开处理。
+    fn observed_model(&self) -> Option<String> {
+        None
+    }
 }
 
 /// 该协议不支持本轮的 SSE 流式路径：任何事件都直接失败，避免静默降级。
@@ -399,6 +493,10 @@ impl ProtocolStream for OpenAiProtocolStream {
 
     fn finish(self: Box<Self>, tools: &[ToolSpec]) -> Result<ProviderResponse, AgentError> {
         self.assembler.finish(tools)
+    }
+
+    fn observed_model(&self) -> Option<String> {
+        self.assembler.observed_model().map(str::to_owned)
     }
 }
 
@@ -703,6 +801,7 @@ pub struct ResponsesProtocolStream {
     item_index: BTreeMap<String, usize>,
     usage: Option<HostUsage>,
     saw_completed: bool,
+    model: Option<String>,
 }
 
 impl ProtocolStream for ResponsesProtocolStream {
@@ -718,6 +817,16 @@ impl ProtocolStream for ResponsesProtocolStream {
             .as_deref()
             .or_else(|| value.get("type").and_then(Value::as_str))
             .unwrap_or_default();
+        // Responses 的模型名挂在 `response` 对象上（created/completed 都带），只认第一个。
+        if self.model.is_none() {
+            self.model = value
+                .pointer("/response/model")
+                .or_else(|| value.get("model"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .map(str::to_owned);
+        }
         match kind {
             "response.output_text.delta" => {
                 if let Some(delta) = value.get("delta").and_then(Value::as_str)
@@ -841,6 +950,10 @@ impl ProtocolStream for ResponsesProtocolStream {
         Ok(out)
     }
 
+    fn observed_model(&self) -> Option<String> {
+        self.model.clone()
+    }
+
     fn finish(self: Box<Self>, tools: &[ToolSpec]) -> Result<ProviderResponse, AgentError> {
         // 缺终止事件即 fail closed：被截断的流会把残缺调用照常执行。
         if !self.saw_completed {
@@ -898,6 +1011,7 @@ pub struct AnthropicProtocolStream {
     usage: Option<HostUsage>,
     stop_reason: Option<String>,
     saw_stop: bool,
+    model: Option<String>,
 }
 
 impl ProtocolStream for AnthropicProtocolStream {
@@ -915,6 +1029,15 @@ impl ProtocolStream for AnthropicProtocolStream {
             .unwrap_or_default();
         match kind {
             "message_start" => {
+                // `message_start` 是流里唯一带模型名的地方，只取第一个非空值。
+                if self.model.is_none() {
+                    self.model = value
+                        .pointer("/message/model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|model| !model.is_empty())
+                        .map(str::to_owned);
+                }
                 if let Some(usage) = value.pointer("/message/usage") {
                     let usage = anthropic_usage(Some(usage));
                     self.usage = Some(usage);
@@ -1024,6 +1147,10 @@ impl ProtocolStream for AnthropicProtocolStream {
             _ => {}
         }
         Ok(out)
+    }
+
+    fn observed_model(&self) -> Option<String> {
+        self.model.clone()
     }
 
     fn finish(self: Box<Self>, tools: &[ToolSpec]) -> Result<ProviderResponse, AgentError> {
