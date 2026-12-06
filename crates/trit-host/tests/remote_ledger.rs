@@ -1089,26 +1089,35 @@ fn stale_completion_is_aborted_instead_of_returned() {
 
     let node = RemoteServer::bind(
         RemoteServerConfig::new("127.0.0.1:0")
-            .with_sleep_ms(300)
+            .with_sleep_ms(2000)
             .with_ledger(ledger_endpoint.clone())
-            // 配置值再大也会被自校正成 min(配置值, ttl/2).max(50ms)，所以让外部持有者
-            // 抢得到租约的是上面那个低于 50ms 下限的 TTL；节点被抢后不会在执行中途发现，
-            // 要到登记完成时才撞上 403——这条路径正是本用例要钉的。
+            // 配置值再大也会被自校正成 min(配置值, ttl/2).max(50ms)：TTL 只有 10ms，
+            // 所以心跳落在 50ms 下限，占位在两次心跳之间必然过窗，外部持有者才抢得到。
+            // 抢走后节点要么在下一次心跳被取消（那条时序由 lease_loss_aborts_in_flight_execution
+            // 钉），要么撑到执行结束在登记完成时撞上 403——两条路径客户端看到的都是
+            // Aborted + lease_lost + 账本里没有它自己的完成帧，本用例钉的是这个可见结果。
             .with_ledger_renew_interval(Duration::from_secs(30)),
     )
     .unwrap();
     let url = format!("http://{}/run", node.addr().unwrap());
     let server = thread::spawn(move || node.serve_once().unwrap());
+    let started = Instant::now();
     let client =
         thread::spawn(move || run_remote_subagent_reply(&endpoint(&url, None, 10), &request()));
 
-    // node 已开始 300ms 睡眠；TTL 过期后外部持有者接管并写入自己的完成帧。
+    // node 已开始 2000ms 睡眠；TTL 过期后外部持有者接管并写入自己的完成帧。
+    // 余量从 100ms 抬到 1800ms：满载 runner 上这条测试线程能被饿过 100ms，一旦节点先
+    // 登记完成，抢不到租约的就成了测试本身——报的却是「意外完成」。加大睡眠不拖慢用例，
+    // 接管后节点的下一次心跳（≤50ms）就发现租约丢失并取消执行。
     thread::sleep(Duration::from_millis(200));
     let lease = loop {
         match remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap() {
             Claim::New { lease } => break lease,
             Claim::Pending => thread::sleep(Duration::from_millis(5)),
-            Claim::Done(_) => panic!("unexpected completion before takeover"),
+            Claim::Done(_) => panic!(
+                "接管前账本里已有完成帧：节点抢先登记，本用例没判到接管路径（已等 {:?}）",
+                started.elapsed()
+            ),
         }
     };
     let winner = SubagentResponse {
