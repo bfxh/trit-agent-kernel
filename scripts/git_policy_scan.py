@@ -23,6 +23,10 @@
     python scripts/git_policy_scan.py --check --range origin/main..HEAD
     python scripts/git_policy_scan.py --check --message-file .git/COMMIT_EDITMSG
     python scripts/git_policy_scan.py --check --policy ~/bin/agent-policy/policy/agent-git-policy.json
+    python scripts/git_policy_scan.py --check --branch fix/audit-100 --range "$BASE..$HEAD"
+
+CI 上要带 `--branch`：`pull_request` 事件检出的是 detached 的合并 ref，
+`git symbolic-ref` 读不出分支名，不带就等于「分支命名」这一项没有判定对象。
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -56,6 +61,15 @@ def git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         ["git", "-C", str(root), *args], capture_output=True, check=False
     )
+
+
+def range_args(rev_range: str) -> list[str]:
+    """把提交范围拆成 git 参数。
+
+    CI 传的可能是 `HEAD --not --remotes` 这种多段表达式；整段当一个参数交给 git 会解析不了，
+    门就把「判不到」当成「没问题」放过去了。
+    """
+    return [item for item in shlex.split(rev_range) if item]
 
 
 def read_json(path: Path) -> dict:
@@ -146,18 +160,49 @@ def judge_message(policy: dict, label: str, message: str, want_cjk: bool) -> lis
     return problems
 
 
-def commit_messages(root: Path, rev_range: str) -> list[tuple[str, str]]:
-    process = git(root, "log", f"--format=%H{FIELD}%B{RECORD}", rev_range)
+def merge_stub_rule(policy: dict) -> tuple[re.Pattern[str] | None, int, list[str]]:
+    """读出「GitHub 自动生成的合桩提交」豁免规则。
+
+    合桩提交的首行是两条完整 sha，语言与长度都不是人写的：`pull_request` 检出的就是
+    `<n>/merge` 这个 ref。判它等于把平台行为算到提交者头上。豁免只免「提交信息」这一项，
+    合入形态照判；按钮与本地默认生成的那条（首行写分支名）吻合不了该形态，照判。
+    """
+    rules = policy.get("commit_message", {}).get("machine_generated_merge_stub")
+    if not isinstance(rules, dict):
+        return (
+            None,
+            0,
+            [
+                "策略没写 commit_message.machine_generated_merge_stub："
+                "GitHub 自动生成的合桩提交会被判成违规，要豁免就在策略里写明形态"
+            ],
+        )
+    pattern = str(rules.get("subject_pattern") or "")
+    if not pattern:
+        return None, 0, ["machine_generated_merge_stub 没有 subject_pattern：本次不合桩豁免"]
+    try:
+        compiled = re.compile(pattern)
+    except re.error as error:
+        return None, 0, [f"machine_generated_merge_stub.subject_pattern 编译不了（{error}）：本次不合桩豁免"]
+    min_parents = int(rules.get("min_parents", 2) or 0)
+    return compiled, max(min_parents, 2), []
+
+
+def commit_messages(root: Path, rev_range: str) -> list[tuple[str, int, str]]:
+    process = git(
+        root, "log", f"--format=%H{FIELD}%P{FIELD}%B{RECORD}", *range_args(rev_range)
+    )
     if process.returncode != 0:
         detail = process.stderr.decode("utf-8", "replace").strip()
         raise RuntimeError(f"git log {rev_range} 失败：{detail}")
-    out: list[tuple[str, str]] = []
+    out: list[tuple[str, int, str]] = []
     for chunk in process.stdout.decode("utf-8", "replace").split(RECORD):
         chunk = chunk.strip("\n")
         if not chunk:
             continue
-        sha, _, body = chunk.partition(FIELD)
-        out.append((sha[:12], body))
+        sha, _, rest = chunk.partition(FIELD)
+        parents, _, body = rest.partition(FIELD)
+        out.append((sha[:12], len([item for item in parents.split() if item]), body))
     return out
 
 
@@ -275,6 +320,11 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--json", action="store_true", help="只输出 ASCII JSON 报告")
     parser.add_argument("--policy", default="", help="策略文件路径，默认取仓库内的")
     parser.add_argument("--range", default="", help="要检查的提交范围，默认 @{u}..HEAD")
+    parser.add_argument(
+        "--branch",
+        default="",
+        help="覆盖分支名：CI 的 pull_request 检出是 detached HEAD，读不出分支名",
+    )
     parser.add_argument("--message-file", default="", help="只判这一份待提交信息")
     args = parser.parse_args(argv)
 
@@ -302,7 +352,7 @@ def main(argv: list[str]) -> int:
         problems.append(f"{root} 不是 git 仓库：查不到不等于没问题")
 
     if not problems:
-        branch = current_branch(root)
+        branch = args.branch or current_branch(root)
         checked["branch"] = branch
         problems.extend(judge_branch(policy, branch))
 
@@ -321,12 +371,22 @@ def main(argv: list[str]) -> int:
                 checked["commits"] = 1
         else:
             rev_range = args.range or "@{u}..HEAD"
-            probe = git(root, "rev-parse", "--verify", "--quiet", rev_range.split("..")[0])
+            # 探范围要探「整段范围读不读得出来」，不是探起点：CI 传的可能是
+            # `<sha> --not --remotes` 这种多段表达式，只 split("..")[0] 会把合法范围误判成解析不了。
+            probe = git(root, "rev-list", "--max-count=1", *range_args(rev_range))
             if probe.returncode != 0:
-                warnings.append(
-                    f"范围 {rev_range} 解析不了（多半没有上游）：本次不判已有提交，"
-                    "要判就传 --range"
-                )
+                detail = probe.stderr.decode("utf-8", "replace").strip()
+                if args.range:
+                    # 调用方点名要判这段范围（CI 就是这么传的）：读不出来不能只警告着放行。
+                    problems.append(
+                        f"范围 {rev_range} 读不出来（{detail or 'git rev-list 失败'}）："
+                        "本次一条提交信息都没判，这不算「没问题」"
+                    )
+                else:
+                    warnings.append(
+                        f"范围 {rev_range} 解析不了（多半没有上游）：本次不判已有提交，"
+                        "要判就传 --range"
+                    )
             else:
                 try:
                     messages = commit_messages(root, rev_range)
@@ -334,8 +394,24 @@ def main(argv: list[str]) -> int:
                     problems.append(str(error))
                     messages = []
                 checked["commits"] = len(messages)
-                for sha, body in messages:
+                stub_pattern, stub_min_parents, stub_warnings = merge_stub_rule(policy)
+                warnings.extend(stub_warnings)
+                stubs = 0
+                for sha, parents, body in messages:
+                    subject = body.split("\n")[0].strip()
+                    if (
+                        stub_pattern is not None
+                        and parents >= stub_min_parents
+                        and stub_pattern.match(subject)
+                    ):
+                        stubs += 1
+                        warnings.append(
+                            f"{sha} 是 {parents} 父的合桩提交（首行「{subject}」）："
+                            "按策略豁免提交信息判定，合入形态照判"
+                        )
+                        continue
                     problems.extend(judge_message(policy, sha, body, want_cjk))
+                checked["merge_stubs_skipped"] = stubs
 
         dirs, dir_problems = artifact_dirs(root, policy_path.parent, policy)
         problems.extend(dir_problems)

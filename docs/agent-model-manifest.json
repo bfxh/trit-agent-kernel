@@ -482,6 +482,7 @@
       "~/AGENTS.md"
     ],
     "machine_gate": "scripts/git_policy_scan.py",
+    "ci_gate": ".github/workflows/git-policy-check.yml",
     "human_doc": "docs/GIT-POLICY.md",
     "conformance_test": "crates/trit-host/tests/agent_policy.rs"
   },

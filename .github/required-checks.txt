@@ -20,5 +20,10 @@ bench compile gate
 # verified-core.yml → jobs.verify（name: embedded trit-core K3 specs）
 embedded trit-core K3 specs
 
+# git-policy-check.yml → jobs.git-policy（name: git 规范门）
+# 判定者是服务端这一份，不依赖谁本机装了钩子：本地那条链要 `bash scripts/install-hooks.sh`
+# 装上才跑，而全局护栏把 core.hooksPath 指到 ~/.githooks，没装就等于没门。
+git 规范门
+
 # 故意不进台账：bench-nightly.yml → jobs.run（"run all benches"）只在 schedule /
 # workflow_dispatch 上触发，PR 上永远不会上报。写进必需检查会让每个 PR 卡死。
