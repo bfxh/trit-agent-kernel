@@ -163,9 +163,9 @@ def judge_message(policy: dict, label: str, message: str, want_cjk: bool) -> lis
 def merge_stub_rule(policy: dict) -> tuple[re.Pattern[str] | None, int, list[str]]:
     """读出「GitHub 自动生成的合桩提交」豁免规则。
 
-    合桩提交的首行是两条完整 sha，语言与长度都不是人写的：`pull_request` 检出的是
-    `<n>/merge` ref，点「Update branch」也会往分支上推一条同样的合桩。判它等于把平台
-    行为算到提交者头上。豁免只免「提交信息」这一项，合入形态照判。
+    合桩提交的首行是两条完整 sha，语言与长度都不是人写的：`pull_request` 检出的就是
+    `<n>/merge` 这个 ref。判它等于把平台行为算到提交者头上。豁免只免「提交信息」这一项，
+    合入形态照判；按钮与本地默认生成的那条（首行写分支名）吻合不了该形态，照判。
     """
     rules = policy.get("commit_message", {}).get("machine_generated_merge_stub")
     if not isinstance(rules, dict):

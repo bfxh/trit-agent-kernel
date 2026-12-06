@@ -60,12 +60,24 @@ feat|fix|docs|refactor|test|perf|build|ci|chore|revert / <小写 ASCII 描述>
   本规范**不再写一份**「必须中文」，语言策略才是唯一来源。
 - 写**为什么**，不写改了什么：改了什么 diff 已经说了。
 
-**唯一的豁免**：GitHub 自己造的合桩提交（`pull_request` 检出的是 `<n>/merge` ref，点
-「Update branch」也会往分支上推一条）。它的首行是 `Merge <40位sha> into <40位sha>`，
-92 个字符、纯英文——那段文字不是任何人写的，本地也永远复现不出这条红。判定条件是
-**≥2 个父提交且首行吻合**该形态，形态写在 `commit_message.machine_generated_merge_stub`
-里，脚本不硬编码。豁免只免「提交信息」这一项，合入形态照判，且**每一条豁免都在报告里点名**
-（`warnings` + `checked.merge_stubs_skipped`）——静默跳过等于给「借个合桩首行」留门。
+**唯一的豁免**：GitHub 为 `pull_request` 现造的合桩（检出的就是 `<n>/merge` 这个 ref）。它的首行是
+`Merge <40位sha> into <40位sha>`，92 个字符、纯英文——那段文字不是任何人写的，本地也永远复现不出
+这条红。判定条件是**≥2 个父提交且首行吻合**该形态，形态写在
+`commit_message.machine_generated_merge_stub` 里，脚本不硬编码。豁免只免「提交信息」这一项，
+合入形态照判，且**每一条豁免都在报告里点名**（`warnings` + `checked.merge_stubs_skipped`）——
+静默跳过等于给「借个合桩首行」留门。
+
+按钮往分支上推的那条**不在豁免内**：分支落后主干时点「Update branch」，GitHub 生成的是
+`Merge branch 'main' into <分支>`——首行写的是分支名而不是 sha，吻合不了上面的形态；它会随
+merge 合入进入主干历史，英文首行照判红。所以同步主干在本地做，首行自己写：
+
+```bash
+git fetch origin && git merge origin/main -m "合并主干：<为什么合>"
+python scripts/git_policy_scan.py --check --range origin/main..HEAD   # 推之前自己看一遍
+```
+
+仓库开了「PR 必须与主干同步」（ruleset 的 `strict_required_status_checks_policy`）时尤其如此：
+按钮是这条路最顺手的入口，也是最容易把英文首行带进主干的那一步。
 
 ```bash
 python scripts/git_policy_scan.py --check --json | python -c "import json,sys;print(json.load(sys.stdin)['checked'])"

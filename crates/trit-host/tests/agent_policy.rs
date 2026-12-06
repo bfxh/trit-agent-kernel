@@ -1355,7 +1355,7 @@ fn git_gate_fails_closed_only_on_an_explicit_unreadable_range() {
     );
 }
 
-/// GitHub 自动生成的合桩提交（`<n>/merge` ref 与「Update branch」都会造）首行是两条完整
+/// GitHub 为 `pull_request` 现造的合桩（检出的就是 `<n>/merge` ref）首行是两条完整
 /// sha、92 字符、纯英文。判它等于把平台行为算到提交者头上，而这条红本地永远复现不了。
 /// 三条都要钉住：豁免逐条点名、豁免只在策略声明时生效、普通提交不许借形状漏判。
 #[test]

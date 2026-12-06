@@ -22,8 +22,8 @@
     "machine_generated_merge_stub": {
       "subject_pattern": "^Merge [0-9a-f]{7,40} into [0-9a-f]{7,40}$",
       "min_parents": 2,
-      "rule": "GitHub 自动生成的合桩提交（≥2 父且首行是「Merge <sha> into <sha>」）只豁免提交信息判定，合入形态照判；每次豁免都必须在报告里点名。",
-      "why": "pull_request 检出的是 <n>/merge ref，点「Update branch」也会往分支上推一条同样的合桩。首行是两条完整 sha，92 字符、纯英文——那既不是提交者写的文字，也改不掉。判它等于把平台行为算到人头上，而「跳过」若不留名字，就是给绕过留门。",
+      "rule": "GitHub 为 pull_request 现造的合桩（≥2 父且首行是「Merge <sha> into <sha>」）只豁免提交信息判定，合入形态照判；每次豁免都必须在报告里点名。按钮或本地默认生成的那条（首行写分支名）不在豁免内。",
+      "why": "pull_request 检出的是 <n>/merge ref，首行是两条完整 sha，92 字符、纯英文——那既不是提交者写的文字，也改不掉。判它等于把平台行为算到人头上，而「跳过」若不留名字，就是给绕过留门。同步主干要本地 git merge 并自己写首行：按钮推到分支上的那条首行是分支名，会随合入进主干历史，豁免认不了它。",
       "detected_by": "scripts/git_policy_scan.py"
     },
     "why": "提交信息是唯一会跟着代码活十年的说明文字。写「为什么」而不是「改了什么」——改了什么 diff 已经说了。"
