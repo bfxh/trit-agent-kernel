@@ -109,7 +109,7 @@ fn temp_dir(tag: &str) -> trit_test_support::TempDir {
 
 ## 5. 基线与未迁队列（2026-12-07）
 
-量基线用 **debug 档**：`--release` 下另有 6 例沙箱用例红（见 [BUILD-ISSUES.md](BUILD-ISSUES.md) §7），
+量基线用 **debug 档**：`--release` 下另有 6 例沙箱用例红（见 [BUILD-ISSUES.md](../BUILD-ISSUES.md) §7），
 测试自己失败时夹具根本走不到收尾，那批残留不是本门的账。一次量全仓：
 
 ```bash
@@ -122,7 +122,7 @@ python3 scripts/tmp_residue_scan.py --check --isolate --json -- cargo test --wor
 | --- | --- | --- | --- |
 | 迁移前（debug，`--isolate`） | 193 / 182 | 4 例 `peer_link::tests::{approved_control_runs_in_the_sandbox_and_returns_output, approved_control_still_cannot_write_outside_the_control_workspace, data_neither_lands_nor_leaves_without_a_notification, paired_peer_completes_handshake_and_transfers_data}`（`peer_link.rs:1762/1998/2261` 上 `os error 10060`）+ 1 例 `trit-test-support`（该用例随后已删，见下面第 3 项） | `cli_support` 仍是手拼路径 + 调用方各自 `let _ = remove_dir_all` |
 | 迁移后（debug，`--isolate`） | 162 / 153 | 仅 `trit-test-support` 那 1 例 | `trit-cli-*` 整族（27 条）归零；`peer_link` 那 4 例过了 ⇒ 又少 4 条 |
-| `--release` 档（debug 之前试的） | 195 / 184 | 8 条，含 [BUILD-ISSUES.md](BUILD-ISSUES.md) §7 那 6 例沙箱红 | 红用例走不到收尾 ⇒ 基线改在 debug 档重量 |
+| `--release` 档（debug 之前试的） | 195 / 184 | 8 条，含 [BUILD-ISSUES.md](../BUILD-ISSUES.md) §7 那 6 例沙箱红 | 红用例走不到收尾 ⇒ 基线改在 debug 档重量 |
 | 复核轮（析构序修好后，debug，`--isolate`） | **155 / 152** | **无**：整仓 0 例失败 | 与迁移后那轮逐项相同，只有 `session` 15 → 8（第 3 项那 7 条）⇒ 种子取这一轮 |
 
 逐标签（三轮同一算法跑出来的，括号内是与迁移前的差）：
@@ -135,7 +135,7 @@ python3 scripts/tmp_residue_scan.py --check --isolate --json -- cargo test --wor
         tools 10 · remote 9 · trit 8 · .trit 3 · memory 3 · orch 2 · ckpt 1 · fanout 1 · tech 1           = 162（−cli 27, −peer 4）
 ```
 
-`10060` 那 4 例**没进 [BUILD-ISSUES.md](BUILD-ISSUES.md) §6 的 flaky 台账**：它们只在整仓并发压力下现形，
+`10060` 那 4 例**没进 [BUILD-ISSUES.md](../BUILD-ISSUES.md) §6 的 flaky 台账**：它们只在整仓并发压力下现形，
 单跑 `--lib -- peer_link` 复现不了，本轮证据还不够立条目（§7 末尾也记了一笔，免得和 release 档那 2 例
 同名但报 87 的混淆）。但它们能改残留读数，所以写在这儿。
 

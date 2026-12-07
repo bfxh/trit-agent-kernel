@@ -3,6 +3,16 @@
 > 给接手方：这里只记**构建/CI 层面**踩到的问题，每条都有复现命令、
 > 判定与规避方式。代码本身没有构建错误（见 §1 的通过记录）。
 
+判「真红 vs 环境红」的固定三问，新条目要能答完才允许写"已判"：
+
+1. 同一条命令连续跑 2 次以上，结论稳吗？稳 ⇒ 不像抖动。
+2. 换一个无关维度切一刀（profile / 平台 / 过滤到单例 / 少传一个 API 参数），红跟着切吗？
+   跟着切 ⇒ 是那条路径的代码，不是机器。
+3. 判据能不能变成一条命令复算？写不出来就还没判完。
+
+没判完的条目必须写明"未判"并留下下一步要什么证据——把环境红拿去改代码，比那条红本身更贵。
+
+
 ## 1. 结论先行
 
 | 仓库 | `cargo check --all-targets` | 备注 |
@@ -142,6 +152,53 @@ TraceIo { message: "检查点 I/O 失败: Access is denied. (os error 5)" }
 （保住 5 秒语义）；`trace_store.rs` 不再用 `to_string()` 折叠错误类型。
 error 5 的确切来源等复现夹具做出来再单独定，涉及 `trit-schedule` 锁语义，不塞进 #128。
 
+### 2026-12-08 复核：两条已证实缺陷已修；两条写错的读数撤回
+
+**修法已落地**（判据是可读的代码位置，不是"我记得改过"）：
+
+- `crates/trit-schedule/src/checkpoint/lock.rs:134` 的 `lock_dir` 现在把 `try_lock_dir` /
+  `break_stale_dir` 的 `Err` 记进 `last_error` 后**继续循环**，满 5 秒才上抛
+  ⇒ "竞争类 `Io` 绕过 5 秒重试、变成即时失败"这条消失了。
+- `crates/trit-orch/src/trace_store.rs:48` 的 `lock()` 把 `CheckpointError::LockBusy` 映射成
+  `Error::TraceLockBusy`、其余映射成 `Error::TraceLock`，不再双层 `to_string()` 折叠；
+  `crates/trit-orch/tests/trace_event_store.rs` 的 `lock_busy_and_lock_failure_are_reported_distinctly`
+  把两类钉死（`kind()` 分别读 `trace_lock_busy` / `trace_lock`）。
+
+⇒ 2026-11-30 那种"锁层 `Io` 立刻以 `TraceIo` 冒出来"的形态在当前代码上不会照原样重现；
+同一处现在会先重试满 5 秒再以 `TraceLock` 上抛。仍未判的只剩**os error 5 的确切来源**（上面两个候选）。
+
+**撤回两条写错的读数**（它们来自一份重复台账 `docs/BUILD-ISSUES.md`，那份文件已并入本条并删除）：
+
+| 撤回的读数 | 为什么撤回 |
+| --- | --- |
+| "本机已复现：整份 binary 60 轮里红 2 次" | 日志**没有留存**（`grep -rl "concurrent_appends_are_serialized ... FAILED"` 在 `E:\tmp` 与工具输出缓存里都读空）；2026-12-08 用带 `DONE` 标记的循环复跑 **120 轮 0 红**（`/e/tmp/tescap3.log` 末行 `DONE 2026-12-08 03:52:29 rounds=120 red=0`），与本节原有的 140 次零失败一致 |
+| "220 轮 × 2 份并发副本 0 红" | 那条循环**没跑完**：2026-12-08 03:27 它还在后台跑，`tescap.log` / `tescap2.log` 各只有 1 轮。半截读数不能当结论 |
+
+**顺带两条踩坑**（都实测过）：
+
+- 那条没跑完的循环一直占着测试二进制，同时段 `cargo test` 在**链接阶段**报
+  `ld.exe: cannot open output file … Permission denied`。看到链接期 Permission denied 先查遗留测试进程
+  （`tasklist /FI "IMAGENAME eq trace_event_store*"`），别当代码问题。
+- "那次 CI 红只留下 `unwrap() on an Err value`、变体和路径都被吞了"是**错的**：原文在
+  `/e/tmp/b11-run2-failed.log:2817`，变体、路径、os error 三个都在——
+  `TraceIo { path: "C:\Users\RUNNER~1\AppData\Local\Temp\trit-orch-event-store-concurrent-8232-0-….jsonl", message: "检查点 I/O 失败: Access is denied. (os error 5)" }`。
+
+**为下一次红做的准备**：`concurrent_appends_are_serialized` 的 append 失败现在点名
+`trace=` / `kind=` / 原文（已用注入验证消息真的打得出来：把 store 指向父目录 ⇒
+`kind=trace_io 原文=trace io at E:\tmp: 拒绝访问。 (os error 5)`），下次真红时不用再靠猜。
+
+**复算（必须看到 `DONE` 行才算结论）**：
+
+```bash
+out=/e/tmp/tescap3.log; : > "$out"
+for i in $(seq 1 120); do
+  cargo test -p trit-orch --test trace_event_store >> "$out" 2>&1 \
+    && echo "round=$i verdict=green" >> "$out" \
+    || echo "round=$i verdict=RED" >> "$out"
+done
+echo "DONE rounds=120" >> "$out"
+```
+
 ### 为什么判成 flake 而不是放过
 
 近 15 次红 CI 里 `test (windows-latest, stable)` 失败 14 次，分两类：
@@ -205,10 +262,86 @@ cargo test           -p trit-host --lib -- appcontainer::tests::captured_run pee
 所以 §7 的结论只覆盖 **87 这一类 = release 档稳定红**；debug 档过不代表它们永远过。
 这批 10060 没进 §6 的 flaky 台账：只在整仓并发的压力下现形，单跑该模块复现不了，证据还不够立条目。
 
-**尚未证实的成因**（别当结论用）：os error 87 在 `CreateProcessW` 上通常来自
-`lpCurrentDirectory`、`lpEnvironment` 环境块形状、或 `EXTENDED_STARTUPINFO_PRESENT` 下的
-属性列表三处之一（调用点 `appcontainer.rs:576`，环境块在 `appcontainer.rs:804` 用
-`Command::get_envs()` 回显的白名单拼出）。profile 能翻转它，说明是**结构体填充/缓冲区尺寸**
-一类的形态差异，而不是权限（权限是 os error 5）。定它需要一个能单独跑起来的 Win32 夹具，
-涉及沙箱边界，另案处理，不塞进 TMP 残留门这个 PR。
+**成因（2026-12-08 定案，原「尚未证实」作废）**：`UpdateProcThreadAttribute`
+**只记指针、不复制值**，真正读发生在 `CreateProcessW` 内部；原代码里 `inheritable` 是
+`if capturing {}` 块内的临时数组，块结束就没人再读它，优化器有权回收那块存储 ⇒ release 下
+`CreateProcessW` 读到垃圾句柄，报 87。debug 恰好没事只是因为那块栈内存还没被别人用过——
+"看起来偶发"其实是确定的编译器行为。三次 A/B 把这条钉死（同一台中文 Windows）：
+
+| 实验 | 结果 | 说明 |
+| --- | --- | --- |
+| 跳过 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 那次 `UpdateProcThreadAttribute`（属性数降到 1） | release **绿** | 红只在带句柄列表这条路上 |
+| 只把句柄数组换成 `Box::new([...])` | release **仍红** | 不是"栈槽被复用"这么简单 |
+| 同一数组换成 `Box::leak(...)` | release **绿** | 存储必须真正稳定地活到 `CreateProcessW` |
+| 数组上提到函数作用域（`let mut inheritable`，块内赋值） | release **绿** | 采纳的形态：改动最小、不泄漏 |
+
+**修法**：数组声明上提到函数作用域；`CreateProcessW` 之后加一条
+`std::hint::black_box((&capabilities, &inheritable))`。如实记录：单独删掉这条 `black_box`，
+当前代码生成下**仍然绿**（上提本身已足够）；留它是因为"够不够"取决于优化器今天的行为而不是
+任何契约——这条读起来像噪音的语句把"属性值必须活过那次调用"写成代码里可见的约束。
+复算（修前红 4+2 例 / 修后绿，同一条命令）：
+
+```bash
+TMP=/e/tmp/rel cargo test --release -p trit-host --lib appcontainer
+TMP=/e/tmp/rel cargo test --release -p trit-host --lib peer_link::tests::approved_control
+```
+
+**为什么门没拦住**：CI 与 pre-commit 跑的都是 debug（`cargo test --workspace`）。这类"只在优化后
+现形"的红只有 release 跑一遍才看得见；把 release 沙箱门接进 CI 的方案登记在 §9，**要人点头**。
+
+## 8. `bash: 拒绝访问。 (os error 5)`——环境红，本机已不复现
+
+- **出处**：`/e/tmp/precommit4.log`（一次 pre-commit 全量跑的历史日志），
+  `tools::tests::shell_outcome_records_the_real_exit_code` 在 `crates/trit-host/src/tools.rs:2915`
+  `unwrap()` 处抛 `Io("bash: 拒绝访问。 (os error 5)")`。
+- **判定**：环境红 / 历史红，**不改代码**。证据：
+  - 本机 debug 1 次 + release 3 次连续跑同一条测试，全绿（`finished in 0.08s` 量级，不是被过滤掉）；
+  - `C:\WINDOWS\System32\bash.exe` 实跑正常：`GNU bash, version 5.2.37(1)-release (x86_64-pc-linux-gnu)`，
+    退出码 0 ⇒ WSL 入口没坏；
+  - PATH 顺序里 `C:\WINDOWS\System32`（第 19 段）在 Git 的 `bin`（第 56 段）之前 ⇒
+    `bash` 解析到的是 WSL 转发器。AppContainer 里跑 WSL 转发器被拒、宿主直接跑没事，
+    与该测试当时走的是无沙箱 shell 路径（`allow_unsandboxed_shell = true`）合起来解释得通，
+    但**没有留下当次的解析证据**，所以这条只能记成"机制推测 + 现状不复现"。
+- **复算**：
+
+  ```bash
+  for i in 1 2 3; do cargo test --release -p trit-host --lib tools::tests::shell_outcome; done
+  ```
+
+- **要再判的条件**：同一条命令在干净工作树、且 `bash` 解析结果留得下证据的情况下再红一次，
+  就升级成真红重判；只红一次不足以立项改代码。
+
+## 9. 待批：release 沙箱门进 CI
+
+`§7` 那类红 debug 跑看不见。最小的口子是在 windows job 上加一条**过滤到沙箱两族**的 release 测试
+（不是整仓 `--release`：那会把 6 例之外不相干的用例一起拖进构建时间里）。
+代价是 CI 时长与必需检查台账从 9 条往上加，**这条需要单独点头**，本台账只登记方案不动 `ci.yml`。
+
+## 10. `startup_failure`：run 起来了但一个 job 都没有——平台侧，未判
+
+- **现象**：PR #149 分支上 `693d24a` 这一次推送（2026-12-07T19:24Z），`CI`（run `47900385919`）
+  与 `git 规范检查`（run `47900383834`）两条 `pull_request` run 的 conclusion 都是
+  `startup_failure`：`run_started_at == updated_at == 19:24:18`（即起即死），
+  `commits/693d24a/check-runs` 读出**空集合**（0 个 job、0 条检查）。同一分支 30 分钟前那次推送
+  （`c94afc9`，18:53:48Z）四条 workflow 全起来了。必需检查一条都没上报 ⇒ PR 读成
+  `MERGEABLE/BLOCKED`，合并按钮不亮。
+- **判定**：**未判，但已排除"我改坏了 workflow"**。反证三条，都可复算：
+  - `git diff --stat c94afc9 693d24a -- .github/workflows/` = `ci.yml` 1 增 5 删，**逐行都在注释里**；
+  - `git-policy-check.yml` 在这两个 commit 之间**一个字节都没动**，而它 18:53 刚跑成功、19:24 同样判死；
+  - 本地 `yaml.safe_load` 解 5 份 workflow 全 OK（`on.push.branches=["main"]` + 裸 `pull_request`），
+    `actions/checkout@fbc6f39…` / `dtolnay/rust-toolchain@b725ed…` 两个 pin 都还取到 sha。
+- **恢复手段只有一条，且和 §6.1 那类相反**：`gh run rerun` 对 `startup_failure` 回
+  `cannot be rerun; This workflow run cannot be retried`——启动阶段就死的 run 不在可重跑集合里。
+  所以别无选择，只能**往分支再推一次**（通常是同步主干）。这条口径以前没写在任何文档里，
+  容易让人在 rerun 上白耗一轮。
+- **复算**：
+
+  ```bash
+  gh api repos/<仓库>/actions/runs/47900385919 --jq '{conclusion,run_started_at,updated_at,path}'
+  gh api repos/<仓库>/commits/693d24a/check-runs --jq '.check_runs | length'   # 期望 0
+  git diff --stat c94afc9 693d24a -- .github/workflows/
+  gh run rerun 47900385919   # 期望：cannot be rerun
+  ```
+
+
 
