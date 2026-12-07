@@ -34,7 +34,8 @@
 # 本仓库已落地：
 python3 scripts/secret_scan.py --self-test   # 门自己的反证（命中/放行/豁免/接线）
 python3 scripts/secret_scan.py --root .
-bash scripts/install-hooks.sh          # 安装 pre-commit：落点预判 → fmt → 密钥 → clippy → git 规范 → 磁盘落点 → 去重 → 存在性声明
+bash scripts/install-hooks.sh          # 安装 pre-commit 跳板：落点预判 → fmt → 密钥 → clippy → git 规范 → 磁盘落点 → 去重 → 存在性声明 → TMP 残留
+bash scripts/install-hooks.sh --check  # 「装了但没门」的复查：跳板能否接到当前 checkout 的判定文件
 
 # 仍未接（在 bfxh/trit 里有现成做法）：
 cargo audit

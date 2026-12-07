@@ -160,3 +160,55 @@ ruleset 的必需检查汇总会挑中**先完成的那一轮的 FAILURE**。表
 处置：看到红先看 `check-runs` 里同一 `name` 是否有两条不同结论，再决定要不要改代码。
 根治要改 workflow 触发过滤，属改动 CI 行为，需维护者确认后再动。
 
+## 7. `--release` 档下 6 例沙箱用例红（本机，2026-12-07 实测）
+
+**现象**：`cargo test --release -p trit-host --lib` 里 6 例全红，报错都在同一处 Win32 调用：
+
+```
+panicked at crates\trit-host\src\appcontainer.rs:994:88
+called `Result::unwrap()` on an `Err` value: "CreateProcessW 调用失败：参数错误。 (os error 87)"
+```
+
+红的是 `appcontainer::tests::captured_run_*`（4 例）与 `peer_link::tests::approved_control_*`（2 例），
+判定行分别在 `appcontainer.rs:994/1013/1030/1047` 与 `peer_link.rs:2445/2497`。
+
+**复现**（两条都要跑，只跑一条得不出结论）：
+
+```bash
+cargo test --release -p trit-host --lib -- appcontainer::tests::captured_run peer_link::tests::approved_control  # 红
+cargo test           -p trit-host --lib -- appcontainer::tests::captured_run peer_link::tests::approved_control  # 绿
+```
+
+**同提交对拍**（2×2，全部实测，不是推断）：
+
+| 代码 | debug | release |
+| --- | --- | --- |
+| `ecd4e1d`（干净 worktree，`git worktree add --detach D:/trit-headcheck HEAD`） | 6 passed | 6 failed |
+| `ecd4e1d` + 本次 TMP 残留门改动（本工作树） | 6 passed | 6 failed |
+
+⇒ **判红的是编译档，不是改动**。静态证据一致：`appcontainer.rs` / `peer_link.rs` 不在本次
+`git status` 的改动清单里，且这两个文件的测试一次都没引用 `LocalTools` / `TempDir`
+（`grep -n "LocalTools\|TempDir\|trit_test_support" crates/trit-host/src/{appcontainer,peer_link}.rs` 读空）
+⇒ 与被改的 `tools.rs::open_workspace`、`trit-test-support::TempDir` 代码路径不相交。
+
+**与 CI 的关系**：`ci.yml` 跑的是 `cargo test --workspace --no-fail-fast`（debug 档）⇒ 三平台 job
+不受这条影响（#142 的 `test (windows-latest, stable)` 为绿）。它只影响本机用 `--release`
+量东西的场合——TMP 残留门首次量基线时就是用它当"全绿基线"，结果被这 6 例污染，
+所以基线改在 debug 档重量（见 [docs/TMP-POLICY.md](docs/TMP-POLICY.md) §5 基线）。
+
+**别把另一批同名红算到这条头上**：debug 档整仓并发跑时，`peer_link::tests::*` 也有 4 例红过
+（`approved_control_runs_in_the_sandbox_and_returns_output`、`approved_control_still_cannot_write_outside_the_control_workspace`、
+`data_neither_lands_nor_leaves_without_a_notification`、`paired_peer_completes_handshake_and_transfers_data`，
+650 passed / 4 failed，见 [docs/TMP-POLICY.md](docs/TMP-POLICY.md) §5 那张表），
+但报错是 `peer_link.rs:1762/1998/2261` 上的 **os error 10060**（本机 loopback 连接超时），
+不是 `CreateProcessW` 的 87，且复跑即绿 —— 那是负载相关的时序，不是编译档差异。
+所以 §7 的结论只覆盖 **87 这一类 = release 档稳定红**；debug 档过不代表它们永远过。
+这批 10060 没进 §6 的 flaky 台账：只在整仓并发的压力下现形，单跑该模块复现不了，证据还不够立条目。
+
+**尚未证实的成因**（别当结论用）：os error 87 在 `CreateProcessW` 上通常来自
+`lpCurrentDirectory`、`lpEnvironment` 环境块形状、或 `EXTENDED_STARTUPINFO_PRESENT` 下的
+属性列表三处之一（调用点 `appcontainer.rs:576`，环境块在 `appcontainer.rs:804` 用
+`Command::get_envs()` 回显的白名单拼出）。profile 能翻转它，说明是**结构体填充/缓冲区尺寸**
+一类的形态差异，而不是权限（权限是 os error 5）。定它需要一个能单独跑起来的 Win32 夹具，
+涉及沙箱边界，另案处理，不塞进 TMP 残留门这个 PR。
+

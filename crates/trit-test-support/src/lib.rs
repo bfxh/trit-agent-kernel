@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// 创建一个可自动回收的临时目录。
 #[derive(Debug)]
@@ -77,8 +77,35 @@ impl Drop for TempDir {
             return;
         }
         // 测试失败时也照删；需要现场就设置 TRIT_KEEP_TEMP=1。
-        let _ = fs::remove_dir_all(&self.path);
+        if let Err(error) = remove_dir_with_retry(&self.path) {
+            eprintln!("{}", removal_failure("目录", &self.path, &error));
+        }
     }
+}
+
+/// 删不干净时短促重试一次再放弃。
+///
+/// 第一次失败往往是别的东西还压着这个目录（工作线程、子进程），几百毫秒后就松了；
+/// 重试仍失败说明是硬占用（如进程级句柄缓存），那种情况只能靠调用方先释放。
+fn remove_dir_with_retry(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        // 用例自己先删过（比如断言「这个目录该被清掉」）就是正常收尾，不算回收失败。
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(first) => {
+            std::thread::sleep(Duration::from_millis(120));
+            match fs::remove_dir_all(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err(first),
+            }
+        }
+    }
+}
+
+/// 回收失败时的点名文案：路径与系统错误码都要在，否则红了也查不到是谁留的。
+fn removal_failure(what: &str, path: &Path, error: &io::Error) -> String {
+    format!("临时{what}未回收：{}（{error}）", path.display())
 }
 
 /// `TRIT_KEEP_TEMP=1` 时所有 `TempDir` 都不删，便于排查。
@@ -152,7 +179,11 @@ impl Drop for TempFile {
         if self.keep || keep_on_exit() {
             return;
         }
-        let _ = fs::remove_file(&self.path);
+        if let Err(error) = fs::remove_file(&self.path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("{}", removal_failure("文件", &self.path, &error));
+        }
     }
 }
 
@@ -266,5 +297,62 @@ mod tests {
             .into_owned();
         assert!(!name.ends_with('.'), "{name}");
         assert!(name.starts_with("trit-selftest-noext-"), "{name}");
+    }
+
+    #[test]
+    fn already_removed_directory_is_not_reported_as_failure() {
+        // 用例自己先删过（例如断言「这个目录该被清掉」）是正常收尾，
+        // 守卫不许把它报成回收失败——否则真实失败会被这层噪音盖过去。
+        let dir = TempDir::new("selftest-missing").unwrap();
+        let path = dir.path().to_path_buf();
+        fs::remove_dir_all(&path).unwrap();
+        remove_dir_with_retry(&path).unwrap();
+    }
+
+    #[test]
+    fn removal_failure_names_the_path_and_the_os_error() {
+        // 文案本身也是契约：只有"没删掉"四个字等于没报——要能按名字找回是哪个夹具留的。
+        let error = io::Error::from_raw_os_error(32);
+        let text = removal_failure(
+            "目录",
+            Path::new("/tmp/trit-host-fleet-runner-ws-1"),
+            &error,
+        );
+        assert!(text.contains("trit-host-fleet-runner-ws-1"), "{text}");
+        assert!(text.contains("未回收"), "{text}");
+        assert!(text.contains("32"), "{text}");
+    }
+
+    #[test]
+    fn both_drops_report_instead_of_swallowing() {
+        // 接线断言：本机造不出「稳定删不掉」的目录（实测：只读子项、开着的子文件句柄
+        // 都挡不住 std 的 remove_dir_all，它在 Windows 上走 POSIX disposition 还会清只读位），
+        // 所以这里盯代码而不是赌时序——真正「删不掉」的形态（目录自身被开句柄）由
+        // crates/trit-host/tests/workspace_handle.rs 钉。
+        // 锚点按 token 拆着认（"impl " 后面紧跟以 Drop 结尾的名字再跟 for）：写成整串字面量有两个
+        // 毛病——本仓语言门会把它判成英文散文计进棘轮，而且这个测试自己也含那串字面量，数出来 4 条
+        // 而不是 2 条（实测）。拆开后顺带把「实现少了一条」也变成拦得住的事。
+        let src = include_str!("lib.rs");
+        let bodies: Vec<&str> = src
+            .split("impl ")
+            .filter(|block| {
+                let mut words = block.split_whitespace();
+                matches!(words.next(), Some(head) if head.ends_with("Drop"))
+                    && words.next() == Some("for")
+            })
+            .filter_map(|block| block.split("fn drop(").nth(1))
+            .map(|body| body.split("\n}\n").next().unwrap_or(""))
+            .collect();
+        assert_eq!(bodies.len(), 2, "TempDir 与 TempFile 各应有一条 Drop 实现");
+        for body in bodies {
+            assert!(
+                body.contains("removal_failure(") && body.contains("eprintln!"),
+                "删除失败没点名到 stderr：{body}"
+            );
+            assert!(
+                !body.contains("let _ ="),
+                "不许把删除结果丢给 `let _ =`：失败要点名（路径 + os error）",
+            );
+        }
     }
 }

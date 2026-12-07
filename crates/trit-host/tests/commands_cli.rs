@@ -130,8 +130,6 @@ fn directory_catalog_is_listed_and_expanded() {
     assert!(expanded.status.success(), "{}", stderr(&expanded));
     let report: serde_json::Value = serde_json::from_str(&stdout(&expanded)).unwrap();
     assert_eq!(report["prompt"], "审查 src/lib.rs；范围：src/lib.rs");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -152,8 +150,6 @@ fn directory_skips_subdirectories_and_dot_entries() {
         .map(|command| command["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, vec!["clear"]);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -164,20 +160,17 @@ fn directory_fails_closed_on_stray_files_and_name_mismatch() {
     let output = run_dir(&stray, &["--json"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr(&output).contains("*.json"), "{}", stderr(&output));
-    let _ = std::fs::remove_dir_all(&stray);
 
     let mismatch = temp_dir("dir-mismatch");
     command_file(&mismatch, "review", CLEAR);
     let output = run_dir(&mismatch, &["--json"]);
     assert_eq!(output.status.code(), Some(2));
-    let _ = std::fs::remove_dir_all(&mismatch);
 
     let broken = temp_dir("dir-broken");
     std::fs::write(broken.join("clear.json"), "{").unwrap();
     let output = run_dir(&broken, &["--json"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr(&output).contains("parse"), "{}", stderr(&output));
-    let _ = std::fs::remove_dir_all(&broken);
 }
 
 #[test]
@@ -185,10 +178,10 @@ fn directory_fails_closed_on_empty_and_missing_directories() {
     let empty = temp_dir("dir-empty");
     let output = run_dir(&empty, &["--json"]);
     assert_eq!(output.status.code(), Some(2));
-    let _ = std::fs::remove_dir_all(&empty);
 
-    let missing = temp_dir("dir-missing");
-    std::fs::remove_dir_all(&missing).unwrap();
+    // 「缺失目录」用一条从没建出来的路径：先前是 `temp_dir` 建出来再手工删掉，
+    // 换成守卫后那次删除纯属多余（守卫自己会删），直接拿守卫目录下的子路径更直白。
+    let missing = empty.join("never-created");
     let output = run_dir(&missing, &["--json"]);
     assert_eq!(output.status.code(), Some(2));
 }
@@ -211,6 +204,4 @@ fn a_source_is_required_and_file_and_dir_are_exclusive() {
         ],
     );
     assert_eq!(both.status.code(), Some(2));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
