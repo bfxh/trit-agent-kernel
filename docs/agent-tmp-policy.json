@@ -108,6 +108,29 @@
         ],
         "arithmetic": "122 + 4 = 126；余量仍是 seed_basis 登记的那 4 例抖动，未为本次迁移新增口子",
         "platform_caveat": "126 由本机（中文 Windows）整仓读数导出。这 4 个文件里 windows-only / unix-only 用例都有，Linux 与 macOS 的降幅不等于 33；本 PR CI 首轮若某平台 counted_entries 超过 122，按条件 1 改成 max(三平台) + 4——那仍相对 159 是收紧",
+        "ci_readings": [
+          {
+            "os": "windows-latest",
+            "families": 119,
+            "counted_entries": 122,
+            "job": "146813488452",
+            "cross_check": "与本机（中文 Windows，E:/tmp）整仓读数逐项相同：122 / 119"
+          },
+          {
+            "os": "ubuntu-latest",
+            "families": 82,
+            "counted_entries": 85,
+            "job": "146813155393",
+            "note": "取的是同一提交 02a28af 的 push 轮：PR 轮 job 146813488742 的日志端点返回 0 字节，读不出来就换一轮读，不拿旧数字顶"
+          },
+          {
+            "os": "macos-latest",
+            "families": 81,
+            "counted_entries": 84,
+            "job": "146813488816"
+          }
+        ],
+        "caveat_resolved": "2026-12-08 CI 首轮三平台实测 122 / 85 / 84 ⇒ max = 122（仍是 windows），126 = max + 4 成立，条件 1 不需回调；unix 两平台各留 41 / 42 条余量，是它们本来泄漏得少，不是门松了",
         "static_guard": "crates/trit-host/tests/agent_policy.rs::host_tmp_fixtures_go_through_the_temp_dir_guard"
       }
     ]
