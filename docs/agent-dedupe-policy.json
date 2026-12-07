@@ -6570,10 +6570,10 @@
       }
     },
     {
-      "id": "constant-b5a58006d538-70446f",
+      "id": "constant-188dcf132ab2-3da506",
       "group": "constant-divergence",
       "kind": "constant",
-      "fingerprint": "b5a58006d5382447c346690ab98e1ad5da5472de0811eb0a2978b8d55437dd94",
+      "fingerprint": "188dcf132ab2031f2b7202f2165b7b8ab8a42d285bc3568cb09e87ac543ca53f",
       "files": [
         "crates/trit-core/benches/search.rs",
         "crates/trit-core/benches/search_scale.rs",
@@ -6582,7 +6582,8 @@
         "crates/trit-host/benches/search_compare.rs",
         "crates/trit-host/benches/session_scan.rs",
         "crates/trit-host/benches/tech_stack_matrix.rs",
-        "crates/trit-host/benches/tools_batch.rs"
+        "crates/trit-host/benches/tools_batch.rs",
+        "crates/trit-host/benches/walk_compare.rs"
       ],
       "detail": {
         "name": "ROUNDS",
@@ -6594,7 +6595,8 @@
           "crates/trit-host/benches/search_compare.rs": "5",
           "crates/trit-host/benches/session_scan.rs": "5",
           "crates/trit-host/benches/tech_stack_matrix.rs": "5",
-          "crates/trit-host/benches/tools_batch.rs": "5"
+          "crates/trit-host/benches/tools_batch.rs": "5",
+          "crates/trit-host/benches/walk_compare.rs": "5"
         },
         "diverging": true
       }
