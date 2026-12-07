@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 use globset::{Glob, GlobMatcher};
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 use regex::RegexBuilder;
 
 use crate::context_layers::Sensitivity;
@@ -1144,6 +1144,9 @@ impl LocalTools {
         const MAX_SEARCH_BYTES: usize = 256 * 1024 * 1024;
         let mut scanned_files = 0usize;
         let mut scanned_bytes = 0usize;
+        // 保持串行：下面在遍历中就 break（MAX_SEARCH_FILES / max_results），结果集由
+        // 遍历顺序定义。换 build_parallel 会让"截断留下哪些文件"变成非确定——
+        // 顺序敏感的截断必须配顺序确定的遍历。
         for entry in walker.build().flatten() {
             let Some(file_type) = entry.file_type() else {
                 continue;
@@ -1248,28 +1251,46 @@ impl LocalTools {
             .git_global(true)
             .git_exclude(true)
             .follow_links(false);
-        let mut files = Vec::new();
-        for entry in walker.build().flatten() {
-            let Some(file_type) = entry.file_type() else {
-                continue;
-            };
-            if !file_type.is_file() || file_type.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            if self.is_forbidden_absolute(path) {
-                continue;
-            }
-            let Ok(relative) = path.strip_prefix(&self.root) else {
-                continue;
-            };
-            if let Some(include_glob) = &include_glob
-                && !glob_matches(include_glob, relative)
-            {
-                continue;
-            }
-            files.push(relative.to_path_buf());
-        }
+        // 并行走 walker。这里可以并行，是因为遍历阶段不截断：文件全部收完再排序、
+        // 再由下面的 found_count 决定读到哪停。search_code 与 glob 在遍历中就 break，
+        // 结果集由遍历顺序定义，换成 build_parallel 会让"留下哪些文件"变成非确定。
+        walker.threads(walk_threads());
+        let acc = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let shared = std::sync::Arc::clone(&acc);
+        let glob_filter = include_glob.as_ref();
+        walker.build_parallel().run(move || {
+            let acc = std::sync::Arc::clone(&shared);
+            Box::new(move |entry| match entry {
+                Err(_) => WalkState::Continue,
+                Ok(entry) => {
+                    let Some(file_type) = entry.file_type() else {
+                        return WalkState::Continue;
+                    };
+                    if !file_type.is_file() || file_type.is_symlink() {
+                        return WalkState::Continue;
+                    }
+                    let path = entry.path();
+                    if self.is_forbidden_absolute(path) {
+                        return WalkState::Continue;
+                    }
+                    let Ok(relative) = path.strip_prefix(&self.root) else {
+                        return WalkState::Continue;
+                    };
+                    if let Some(matcher) = glob_filter
+                        && !glob_matches(matcher, relative)
+                    {
+                        return WalkState::Continue;
+                    }
+                    // 中毒也要收下结果：这里若走 `if let Ok` 分支，锁一中毒就静默丢文件，
+                    // 表现为"搜索结果莫名少了几条"，比 panic 更难查。
+                    let mut files = acc.lock().unwrap_or_else(|e| e.into_inner());
+                    files.push(relative.to_path_buf());
+                    WalkState::Continue
+                }
+            })
+        });
+        let mut files =
+            std::mem::take(&mut *acc.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
         // 排序保证并行结果与目录遍历顺序无关，输出稳定可复现。
         files.sort();
 
@@ -1386,6 +1407,8 @@ impl LocalTools {
             .git_exclude(true)
             .follow_links(false);
         let mut paths = Vec::new();
+        // 保持串行：`paths.len() >= max_results` 在遍历中截断，末尾 sort 只稳定展示顺序，
+        // 救不了"哪些文件被截进来"。并行会让同一 pattern 两次调用给出不同集合。
         for entry in walker.build().flatten() {
             let Some(file_type) = entry.file_type() else {
                 continue;
@@ -2324,6 +2347,15 @@ fn normalize_absolute(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// 目录遍历的并行度：遍历是"短 CPU + 大量 stat"，超过核数没收益；
+/// 上限与 `session_scan` 的解析 worker 同口径，避免两个阶段互相抢核。
+fn walk_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(4)
+        .clamp(1, 8)
 }
 
 fn glob_matches(matcher: &GlobMatcher, path: &Path) -> bool {
