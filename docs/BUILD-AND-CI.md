@@ -111,3 +111,46 @@ gh api -X PUT repos/bfxh/trit-agent-kernel/rulesets/28253801 --input /e/tmp/rule
 - 合并前用 `gh pr checks <n>` 确认全部 pass；`gh pr merge --auto` 现在会真正等待这些检查。
 - 不要用管理员权限、`--admin` 或直接 push 绕过；绕过一次就等于门不存在。
 - 检查名是稳定契约：改 workflow 的 job 名必须同步更新 ruleset，否则 PR 会一直 BLOCKED。
+
+## 6. CI 自己出 bug：一次推送跑两遍，必需检查读成 cancelled
+
+判据不是「感觉 CI 变慢了」，是同一个 sha 上有两份 CI。复算：
+
+```bash
+gh run list --workflow CI --limit 60 --json headSha,event \
+  --jq 'group_by(.headSha) | map({sha: .[0].headSha[0:7], n: length}) | group_by(.n)
+        | map("每个 sha \(.[0].n) 份 → \(length) 个 sha") | .[]'
+```
+
+2026-12-07 读数：`count_per_sha=2 → 27 个 sha`、`count_per_sha=1 → 6 个 sha`。成对的两份一份
+是 `push`、一份是 `pull_request`——`ci.yml` 写的是裸 `on: push:`，PR 分支推一次同时命中两个
+触发器。一份 CI 的 7 个 job 实测约 27 runner 分钟（`bench compile gate` 3.0 / `test (macos)` 8.5 /
+`test (windows)` 6.8 / `test (ubuntu)` 6.2 / 其余 2.7），双触发就是白烧掉一倍。
+
+白烧分钟还能忍，卡住合并按钮不行：两份都要排队抢 macOS runner，抢输的那份会被判
+`cancelled`。实测 run `47881849154`（push，sha `b84864f`）的 `test (macos-latest, stable)`
+17:41:46 进队列、17:59:12 判 cancelled、`steps: []`（一个 step 都没执行过）；同一 sha 上
+run `47881863254`（pull_request）的同名 job 17:51:20 开跑、17:59:50 绿。两个 check run 同名
+同 sha，后上报的是那份 cancelled，于是 rollup 里 `test (macos-latest, stable)` = CANCELLED。
+它在 `.github/required-checks.txt` 第 8 行是必需检查 ⇒ `mergeStateStatus` 停在 `UNSTABLE`
+（#145 / #146 / #148 三条都是，#147 同期 19 项全绿）。**取消是队列抢占还是并发组下的，没钉死**，
+这里只钉住「同一次推送只跑一份」这个修法。
+
+修法：`ci.yml`、`git-policy-check.yml`、`identity-check.yml` 的 `push:` 都加 `branches: [main]`
+（`verified-core.yml` 本来就是这个写法）。主干直推照旧有门，PR 分支只留 `pull_request` 那份。
+副作用要说清：**没有 PR 的分支推送不再跑 CI**——这类分支本来就既不挡合并也没人看，要它就让 `gh run workflow CI --ref <分支>` 手动起。
+接线由 `cargo test -p trit-host --test agent_policy -- workflows_do_not_trigger_twice_for_one_push` 钉住：
+它扫 `.github/workflows/*.yml`，凡是同时写了 `push` 与 `pull_request` 的都必须给 `push` 带过滤器，
+读不出 `on:` 块的算不合规而不是合规；扫到的 workflow 少于 4 份、认出的双触发少于 3 份都判红——
+不然「全都合规」可能只是扫了个空。解析器自身也要回读钉住：`ci.yml` / `git-policy-check.yml` /
+`verified-core.yml` 的 `push` 必须读成「带过滤器」，裸写的 `pull_request` 必须读成「没过滤器」。
+**第一轮只钉了 ci.yml，漏了一个方向**：ci.yml 的 `pull_request` 是 `on:` 块最后一项，读不到
+「下一行缩进」，把阈值从 `> 2` 写成 `>= 2`（裸写一律放行）照样绿。`verified-core.yml` 的
+`pull_request` 写在 `push` 之前、后面紧跟兄弟键，才抓得住这一类。补上之后 2026-12-08 复算：
+四条缩进变异（`>= 2`、`> 4`、`== 2`、`>= 9`）全部当场判红，把 `ci.yml` 的过滤器删掉这条真实
+回归也判红。写成 `push: { branches: [main] }` 的行内流式会读成「没过滤器」⇒ 判红，这是故意的
+fail-closed：四份 workflow 都是块式，为一种不存在的写法加分支只会留下杀不掉的等价变异。
+
+另记一条本机命令口径的账：`gh run rerun <id>` **默认重跑全部 job**，只补那个被取消的要点名
+`--failed`。2026-12-08 这次就是漏了 `--failed`，在 `b84864f` / `fe5a693` / `b39125b` 三个 sha 上
+各重跑了一整份 7-job 矩阵（≈81 runner 分钟），证据是重跑后 7 个 job 的 `started_at` 全部翻新。

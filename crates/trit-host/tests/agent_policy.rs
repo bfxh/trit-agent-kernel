@@ -1559,6 +1559,148 @@ fn ci_workflow_wires_the_git_gate() {
     );
 }
 
+/// 顶层 `on:` 块的行（缩进 + 去空白后的内容），不含 `on:` 本身；块在下一个顶格键处结束。
+/// 读不出块要由调用方判红——「解析不出来」不等于「没有这个问题」。
+fn on_trigger_block(text: &str) -> Option<Vec<(usize, String)>> {
+    let mut out = Vec::new();
+    let mut inside = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if !inside {
+            if trimmed == "on:" && !line.starts_with(' ') {
+                inside = true;
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(' ') {
+            break;
+        }
+        out.push((line.len() - trimmed.len(), trimmed.to_string()));
+    }
+    inside.then_some(out)
+}
+
+/// 某个触发器有没有带过滤器（`push:` 下面是否还有更深一层）。返回 `None` 表示没写这个触发器。
+/// 只认块式写法：写成 `push: { branches: [main] }` 会读成「没过滤器」⇒ 判红。这是故意 fail-closed，
+/// 仓库里四份 workflow 都是块式，为一种不存在的写法加分支只会留下杀不掉的等价变异。
+fn trigger_is_filtered(block: &[(usize, String)], key: &str) -> Option<bool> {
+    let idx = block.iter().position(|(indent, text)| {
+        *indent == 2 && text.split(':').next().unwrap_or_default().trim() == key
+    })?;
+    Some(match block.get(idx + 1) {
+        Some((next_indent, _)) => *next_indent > 2,
+        None => false,
+    })
+}
+
+/// 一次推送跑两遍 CI：`push:` 不写过滤器时，PR 分支上的同一次推送会同时命中 push 与
+/// pull_request，起两份一模一样的 job。2026-12-07 实测最近 33 个 sha 有 27 个中招，
+/// 一份 CI 约 27 runner 分钟。更要命的是抢 macOS 队列：三个 PR 里 push 那份的
+/// `test (macos-latest, stable)` 排队约 17 分钟后被判 cancelled（0 个 step 执行过），
+/// 而它是必需检查——必需检查读成 cancelled，合并按钮就一直不亮。
+/// 反空转：真正扫到的双触发 workflow 少于 3 份，说明口径没接上，这条不许默默绿。
+#[test]
+fn workflows_do_not_trigger_twice_for_one_push() {
+    let dir = repo_root().join(".github/workflows");
+    let mut files = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("读不到 {}：{e}", dir.display()))
+        .map(|entry| entry.expect("目录项读不出来").path())
+        .filter(|path| {
+            matches!(
+                path.extension().and_then(|s| s.to_str()),
+                Some("yml") | Some("yaml")
+            )
+        })
+        .collect::<Vec<_>>();
+    files.sort();
+    assert!(
+        files.len() >= 4,
+        "只扫到 {} 份 workflow，这条断言就是在空转",
+        files.len()
+    );
+
+    let mut dual_trigger = 0_usize;
+    let mut offenders = Vec::new();
+    // (文件名, push 读成什么, pull_request 读成什么)；回读它才能证明解析器两个方向都判得住。
+    let mut shapes: Vec<(String, Option<bool>, Option<bool>)> = Vec::new();
+    for path in &files {
+        let name = path
+            .file_name()
+            .expect("workflow 文件名读不出来")
+            .to_string_lossy()
+            .into_owned();
+        let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("读不到 {name}：{e}"));
+        let Some(block) = on_trigger_block(&text) else {
+            offenders.push(format!("{name}: 读不出顶层 on: 块，不认的形状不能算合规"));
+            continue;
+        };
+        let push = trigger_is_filtered(&block, "push");
+        let pull_request = trigger_is_filtered(&block, "pull_request");
+        shapes.push((name.clone(), push, pull_request));
+        let Some(push_filtered) = push else { continue };
+        if pull_request.is_none() {
+            continue;
+        }
+        dual_trigger += 1;
+        if !push_filtered {
+            offenders.push(format!(
+                "{name}: push 没写过滤器 → 同一次推送起两份同样的 job"
+            ));
+        }
+    }
+
+    // 解析器自己也得能判红：写松缩进阈值（裸写一律当成带过滤器）会让上面那条门永远绿。
+    // ci.yml 的裸 pull_request 是块里最后一项，读不出「下一行缩进」，抓不住这类写松；
+    // verified-core.yml 的 pull_request 写在 push 之前，后面紧跟兄弟键，才抓得住。
+    let read_shape = |wanted: &str| -> (Option<bool>, Option<bool>) {
+        shapes
+            .iter()
+            .find(|(name, _, _)| name == wanted)
+            .map(|(_, push, pull_request)| (*push, *pull_request))
+            .unwrap_or_else(|| panic!("没扫到 {wanted}，正向判定就是在空转"))
+    };
+    let (ci_push, ci_pull_request) = read_shape("ci.yml");
+    let (git_push, _) = read_shape("git-policy-check.yml");
+    let (vc_push, vc_pull_request) = read_shape("verified-core.yml");
+    assert_eq!(
+        ci_push,
+        Some(true),
+        "解析器读不出 ci.yml 的 push 过滤器，正向判定就是在空转"
+    );
+    assert_eq!(
+        git_push,
+        Some(true),
+        "解析器读不出 git-policy-check.yml 的 push 过滤器：只认一份文件等于没接线"
+    );
+    assert_eq!(
+        vc_push,
+        Some(true),
+        "解析器读不出 verified-core.yml 的 push 过滤器"
+    );
+    assert_eq!(
+        ci_pull_request,
+        Some(false),
+        "ci.yml 的 pull_request 是裸写的；读成带过滤器说明解析器把裸写一律放行"
+    );
+    assert_eq!(
+        vc_pull_request,
+        Some(false),
+        "verified-core.yml 的 pull_request 裸写在 push 之前；读成带过滤器说明缩进阈值被写松了"
+    );
+
+    assert!(
+        dual_trigger >= 3,
+        "只认出 {dual_trigger} 份同时写了 push 与 pull_request 的 workflow，判定口径可能歪了"
+    );
+    assert!(
+        offenders.is_empty(),
+        "双触发白烧一份 CI，还会让必需检查读成 cancelled：{offenders:?}"
+    );
+}
+
 /// 反证：调用方点名要判的范围读不出来时必须判红；没传 `--range`（本机没有上游）
 /// 仍只是警告——否则每个新克隆的第一次提交都会被拦住。
 #[test]
