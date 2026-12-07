@@ -78,24 +78,24 @@ impl Drop for CheckpointLock {
 /// 目录抢占 / owner 记录 / 陈旧恢复语义。
 pub fn try_lock_dir(path: &Path) -> Result<Option<CheckpointLock>, CheckpointError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(io_error)?;
+        fs::create_dir_all(parent).map_err(|error| io_error_at("准备锁目录的父目录", error))?;
     }
     match fs::create_dir(path) {
         Ok(()) => {
             let owner = local_owner();
             match write_owner(path, &owner) {
                 Ok(()) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound
-                    ) =>
-                {
-                    return Ok(None);
-                }
                 Err(error) => {
+                    // 目录是我们刚建的，但陈旧回收与抢锁是并发的：回收方可能已经把目录
+                    // 改名让出，也可能正占着目录句柄在删子项——后一种实测 `exists()`
+                    // 仍读成 `true`、目录里没有 `owner.json`、连新建探测文件都被拒
+                    // （ACCESS_DENIED），而父目录一切正常（见 BUILD-ISSUES.md §6.1）。
+                    let unclaimed = dir_is_unclaimed_and_parent_ok(path);
                     let _ = fs::remove_dir_all(path);
-                    return Err(io_error(error));
+                    if owner_write_is_contended(&error) || unclaimed {
+                        return Ok(None);
+                    }
+                    return Err(io_error_at("写持有者记录", error));
                 }
             }
             if read_owner(path).as_ref() != Some(&owner) {
@@ -107,21 +107,70 @@ pub fn try_lock_dir(path: &Path) -> Result<Option<CheckpointLock>, CheckpointErr
             }))
         }
         Err(error) if treats_as_occupied(&error, path) => Ok(None),
-        Err(error) => Err(io_error(error)),
+        Err(error) => Err(io_error_at("创建锁目录", error)),
     }
+}
+
+/// `write_owner` 失败时，哪些错误本来就只是"锁被并发回收"而不是故障。
+///
+/// `AlreadyExists`：目录被回收后立刻被别人重建，写下去会覆盖新持有者的记录；
+/// `NotFound`：目录已被回收。两种都退让（`Ok(None)`），让调用方按超时重试。
+pub(crate) fn owner_write_is_contended(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound
+    )
+}
+
+/// 锁目录是不是「父目录健康，且目录没人认领」——也就是写不进去只能怪并发。
+///
+/// `create_dir` 刚成功过，所以目录本身不是权限问题；`write_owner` 失败只剩两种
+/// 可能：目录已被回收让出（`!exists`），或目录正被并发的回收/重建占着句柄
+/// （目录里没有 `owner.json`）。两种都要先确认父目录健康——父目录也建不动新目录
+/// 时「目录不存在」只是因为路径根本不通，必须按故障上抛。
+pub(crate) fn dir_is_unclaimed_and_parent_ok(dir: &Path) -> bool {
+    parent_accepts_new_dir(dir) && (!dir.exists() || read_owner(dir).is_none())
 }
 
 /// `create_dir` 失败时，哪些情况其实只是"锁已被占"而不是故障。
 ///
 /// Windows 上锁目录正被别的句柄打开（并发的 `remove_dir_all` / 陈旧探测）时，
 /// `create_dir` 报的是 `ACCESS_DENIED` 而不是 `ALREADY_EXISTS`；把它当故障会让
-/// 一次竞争立刻失败，绕过 [`lock_dir`] 的超时重试。`path` 确实存在才算被占——
-/// 父目录真没权限时路径不存在，仍按故障上抛。
+/// 一次竞争立刻失败，绕过 [`lock_dir`] 的超时重试。
+///
+/// 判据分两档：`path` 确实存在 ⇒ 被占；`path` 读不到时**不能**直接判故障——回收
+/// 窗口里目录进入 delete-pending，`Path::exists()` 已经是 `false`，而 `create_dir`
+/// 仍报 `ACCESS_DENIED`（12 秒压力实测 13 例 error 5 里占 10 例，见
+/// BUILD-ISSUES.md §6.1）。这时用「父目录还建不建得动新目录」区分：父目录探得通
+/// ⇒ 是 `path` 上的瞬时竞争，按被占重试；探不通 ⇒ 父目录真没权限，仍按故障上抛。
 pub(crate) fn treats_as_occupied(error: &std::io::Error, path: &Path) -> bool {
     match error.kind() {
         std::io::ErrorKind::AlreadyExists => true,
-        std::io::ErrorKind::PermissionDenied => path.exists(),
+        std::io::ErrorKind::PermissionDenied => path.exists() || parent_accepts_new_dir(path),
         _ => false,
+    }
+}
+
+/// 父目录里还能不能新建一个唯一名字的目录（探完立刻删掉）。
+///
+/// 只在 `create_dir` 报 `ACCESS_DENIED` 且 `path` 读不到时调用，用来区分
+/// 「`path` 上的瞬时竞争」与「父目录真的没权限」。探针名字带 pid 与纳秒，不会与
+/// 任何锁目录撞名；建完即删，不给 TMP 残留门留账。
+fn parent_accepts_new_dir(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let probe = parent.join(format!(".lock-probe-{}-{nanos}", std::process::id()));
+    match fs::create_dir(&probe) {
+        Ok(()) => {
+            let _ = fs::remove_dir(&probe);
+            true
+        }
+        Err(_) => false,
     }
 }
 
@@ -200,8 +249,9 @@ pub fn break_stale_dir(path: &Path) -> Result<bool, CheckpointError> {
     Ok(true)
 }
 
-fn io_error(error: std::io::Error) -> CheckpointError {
-    CheckpointError::Io(error.to_string())
+/// 带操作名的 I/O 错误：光有「拒绝访问。 (os error 5)」定位不到是哪一步。
+fn io_error_at(what: &str, error: std::io::Error) -> CheckpointError {
+    CheckpointError::Io(format!("{what}失败：{error}"))
 }
 
 /// 当前进程的持有者记录。

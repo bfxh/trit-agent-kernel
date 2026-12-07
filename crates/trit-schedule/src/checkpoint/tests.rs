@@ -329,7 +329,8 @@ mod index_tests {
 #[cfg(test)]
 mod lock_tests {
     use super::super::lock::{
-        LockOwner, local_owner, lock_dir, treats_as_occupied, try_lock_dir, write_owner,
+        LockOwner, dir_is_unclaimed_and_parent_ok, local_owner, lock_dir, owner_write_is_contended,
+        treats_as_occupied, try_lock_dir, write_owner,
     };
     use super::*;
 
@@ -488,11 +489,13 @@ mod lock_tests {
     }
 
     #[test]
-    fn permission_denied_counts_as_occupied_only_when_the_path_exists() {
+    fn permission_denied_counts_as_occupied_unless_the_parent_is_broken() {
         let root = temp_root();
         let existing = root.path().join("taken.lock");
         fs::create_dir_all(&existing).unwrap();
         let missing = root.path().join("missing.lock");
+        let blocker = root.path().join("blocker");
+        fs::write(&blocker, b"not a directory").unwrap();
         let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         let exists = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
         let unrelated = std::io::Error::from(std::io::ErrorKind::InvalidInput);
@@ -502,8 +505,12 @@ mod lock_tests {
             "Windows 上被占的锁目录报 ACCESS_DENIED，路径存在就要按被占重试"
         );
         assert!(
-            !treats_as_occupied(&denied, &missing),
-            "路径不存在说明父目录真没权限，必须按故障上抛"
+            treats_as_occupied(&denied, &missing),
+            "回收窗口里 path 已读不到（delete-pending）却仍报 ACCESS_DENIED：父目录建得动新目录就按被占重试"
+        );
+        assert!(
+            !treats_as_occupied(&denied, &blocker.join("state.lock")),
+            "父目录根本建不了新目录 ⇒ 是真故障，不能伪装成被占"
         );
         assert!(
             treats_as_occupied(&exists, &missing),
@@ -512,6 +519,54 @@ mod lock_tests {
         assert!(
             !treats_as_occupied(&unrelated, &existing),
             "其余类别不是竞争，按故障上抛"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn owner_write_failures_split_into_contention_and_faults() {
+        let already_exists = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
+        let not_found = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+
+        assert!(
+            owner_write_is_contended(&already_exists),
+            "目录被回收后立刻被别人重建：写下去会覆盖新持有者的记录，必须退让"
+        );
+        assert!(owner_write_is_contended(&not_found), "目录已被回收");
+        assert!(
+            !owner_write_is_contended(&denied),
+            "ACCESS_DENIED 光看错误类别判不出来，得再看目录状态（见下一条）"
+        );
+    }
+
+    #[test]
+    fn unclaimed_lock_dirs_are_contention_unless_the_parent_is_broken() {
+        let root = temp_root();
+        let gone = root.path().join("gone.lock");
+        let fresh = root.path().join("fresh.lock");
+        fs::create_dir_all(&fresh).unwrap();
+        let claimed = root.path().join("claimed.lock");
+        fs::create_dir_all(&claimed).unwrap();
+        write_owner(&claimed, &local_owner()).unwrap();
+        let blocker = root.path().join("blocker");
+        fs::write(&blocker, b"not a directory").unwrap();
+
+        assert!(
+            dir_is_unclaimed_and_parent_ok(&gone),
+            "目录已被回收让出 ⇒ 竞争"
+        );
+        assert!(
+            dir_is_unclaimed_and_parent_ok(&fresh),
+            "目录还在但没人认领、父目录健康 ⇒ 是并发回收占着句柄，不是环境坏了"
+        );
+        assert!(
+            !dir_is_unclaimed_and_parent_ok(&claimed),
+            "目录里已有别人的 owner.json ⇒ 不能当无主处理"
+        );
+        assert!(
+            !dir_is_unclaimed_and_parent_ok(&blocker.join("state.lock")),
+            "父目录建不动新目录 ⇒ 真故障，必须上抛"
         );
         let _ = fs::remove_dir_all(&root);
     }
