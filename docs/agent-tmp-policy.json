@@ -58,7 +58,32 @@
         }
       ],
       "arithmetic": "155 + 4 = 159",
-      "margin_meaning": "余量只剩已登记的那 4 例抖动。再往上就是新漏的账：按 findings 的族名找夹具，不是抬上限"
+      "margin_meaning": "余量只剩已登记的那 4 例抖动。再往上就是新漏的账：按 findings 的族名找夹具，不是抬上限",
+      "verify_round": {
+        "sha": "6b83c7d",
+        "note": "收紧后的第一个提交自己就带 159 这条上限，CI 拿它判了第一轮：三平台逐项复现收紧依据里的读数，余量 windows +4 / ubuntu +59 / macos +60",
+        "readings": [
+          {
+            "os": "windows-latest",
+            "families": 152,
+            "counted_entries": 155,
+            "job": "146513987337"
+          },
+          {
+            "os": "ubuntu-latest",
+            "families": 97,
+            "counted_entries": 100,
+            "job": "146513987322"
+          },
+          {
+            "os": "macos-latest",
+            "families": 96,
+            "counted_entries": 99,
+            "job": "146513987614"
+          }
+        ],
+        "self_test": "ubuntu job 146513987322 的门自检：判定 8/8、归一化 1/1、接线 10/10"
+      }
     }
   },
   "known_leaks": [],
