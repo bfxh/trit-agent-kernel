@@ -110,7 +110,7 @@ fn temp_dir(tag: &str) -> trit_test_support::TempDir {
 ## 5. 基线与未迁队列（2026-12-07）
 
 量基线用 **debug 档**（这是口径，不因 release 转绿而改）：`--release` 曾有 6 例沙箱用例红
-（判成真红、已在 #148 修掉，见 [BUILD-ISSUES.md](BUILD-ISSUES.md) §1），
+（判成真红、已在 #148 修掉，见 [BUILD-ISSUES.md](../BUILD-ISSUES.md) §7），
 测试自己失败时夹具根本走不到收尾，那批残留不是本门的账。一次量全仓：
 
 ```bash
@@ -123,7 +123,7 @@ python3 scripts/tmp_residue_scan.py --check --isolate --json -- cargo test --wor
 | --- | --- | --- | --- |
 | 迁移前（debug，`--isolate`） | 193 / 182 | 4 例 `peer_link::tests::{approved_control_runs_in_the_sandbox_and_returns_output, approved_control_still_cannot_write_outside_the_control_workspace, data_neither_lands_nor_leaves_without_a_notification, paired_peer_completes_handshake_and_transfers_data}`（`peer_link.rs:1762/1998/2261` 上 `os error 10060`）+ 1 例 `trit-test-support`（该用例随后已删，见下面第 3 项） | `cli_support` 仍是手拼路径 + 调用方各自 `let _ = remove_dir_all` |
 | 迁移后（debug，`--isolate`） | 162 / 153 | 仅 `trit-test-support` 那 1 例 | `trit-cli-*` 整族（27 条）归零；`peer_link` 那 4 例过了 ⇒ 又少 4 条 |
-| `--release` 档（debug 之前试的） | 195 / 184 | 8 条，含 [BUILD-ISSUES.md](BUILD-ISSUES.md) §1 那 6 例沙箱红（当时未修） | 红用例走不到收尾 ⇒ 基线改在 debug 档重量 |
+| `--release` 档（debug 之前试的） | 195 / 184 | 8 条，含 [BUILD-ISSUES.md](../BUILD-ISSUES.md) §7 那 6 例沙箱红（当时未修） | 红用例走不到收尾 ⇒ 基线改在 debug 档重量 |
 | 复核轮（析构序修好后，debug，`--isolate`） | **155 / 152** | **无**：整仓 0 例失败 | 与迁移后那轮逐项相同，只有 `session` 15 → 8（第 3 项那 7 条）⇒ 种子取这一轮 |
 | `host` 标签族迁进守卫后（2026-12-08，debug，`--isolate`） | **122 / 119** | **无**：195 个测试目标全 `test result: ok` | `trit-host/tests` 的 4 个夹具改用 `TempDir`/`TempFile`；`host` 33 → 0，其余标签逐条不变（见下）|
 
@@ -147,9 +147,9 @@ host 迁后：agent 24 · native 15 · serve 14 · wire 12 · ledger 11 · tools
 迁成守卫后这些族名整批读空（`-p trit-host` 单量：`counted_entries` 153 → 120，`findings` 逐族比对
 `gone` 33 / `new` 0 / 计数变化 0 ⇒ 这 33 条是本次唯一的账）。
 
-`10060` 那 4 例**没进构建问题台账**（`docs/BUILD-ISSUES.md` 由 #148 引入，flaky 一档也还没建）：
+`10060` 那 4 例**没进构建问题台账**（`BUILD-ISSUES.md` 由 #148 引入，flaky 一档也还没建）：
 它们只在整仓并发压力下现形，单跑 `--lib -- peer_link` 复现不了，本轮证据还不够立条目。
-release 档同名那 2 例报的是 87 而不是 10060，已判成真红并修掉（同文件 §1）——两件事别混成一条。
+release 档同名那 2 例报的是 87 而不是 10060，已判成真红并修掉（同文件 §7）——两件事别混成一条。
 但它们能改残留读数，所以写在这儿。
 
 两个标签看着别扭但**是真的**，别去"修标签"：

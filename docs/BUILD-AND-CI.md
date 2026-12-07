@@ -2,7 +2,7 @@
 
 状态：现行。目标不是“本地跑过就算”，也不是“CI 绿就合并”；两边必须跑同一组门，
 差异只允许出现在“CI 有额外平台 / 压力覆盖”这一侧。环境排查见
-[BUILD-ISSUES.md](BUILD-ISSUES.md)。
+[BUILD-ISSUES.md](../BUILD-ISSUES.md)。
 
 ## 1. 工具链
 
@@ -82,8 +82,9 @@ bash scripts/install-hooks.sh --check   # 不写任何东西；「装了但没�
 
 ## 4. 不允许的绕法
 
-- 不用 `#[ignore]`、重试、调大超时掩盖失败；失败要么修，要么在 `BUILD-ISSUES.md` 记成
-  带复现的环境问题。
+- 不用 `#[ignore]`、重试、调大超时掩盖失败；失败要么修，要么在
+  [BUILD-ISSUES.md](../BUILD-ISSUES.md) 记成带复现命令的环境问题（这份台账一度只剩引用、没人能交账：
+  这条规矩写了却没人能交账，2026-12-08 补上）。
 - 不为“让 PR 绿”把门改成只对主分支生效，或跳过 `--all-targets` / `-D warnings`。
 - 不把“CI 绿”当成合并充分条件：公开 API、安全边界、许可变更仍按
   [MERGE-POLICY.md](MERGE-POLICY.md) 的矩阵审批。

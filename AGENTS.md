@@ -45,6 +45,9 @@ cargo test -p trit-orch
 cargo test -p trit-host
 ```
 
+上面全是 debug 口径。一条红是代码真红还是本机/CI 环境红，判法与已判条目记在
+`BUILD-ISSUES.md`——先判再改：用改代码去追环境红，比那条红本身更贵。
+
 ## 6. git 规范
 
 - 机器契约 `docs/agent-git-policy.json`，人类面说明 `docs/GIT-POLICY.md`，
