@@ -330,10 +330,21 @@ TMP=/e/tmp/rel cargo test --release -p trit-host --lib peer_link::tests::approve
   - `git-policy-check.yml` 在这两个 commit 之间**一个字节都没动**，而它 18:53 刚跑成功、19:24 同样判死；
   - 本地 `yaml.safe_load` 解 5 份 workflow 全 OK（`on.push.branches=["main"]` + 裸 `pull_request`），
     `actions/checkout@fbc6f39…` / `dtolnay/rust-toolchain@b725ed…` 两个 pin 都还取到 sha。
+- **第二例独立观测（同一天、另一个 sha、同一形态）**：`fe5a693`（#146 的 head，
+  `docs/audit-round2-status`）在 16:52:51Z 的 `push` 那份里 `CI` 判 `startup_failure`，
+  而**同一事件**里 `提交身份检查` 与 `git 规范检查` 都是 success；30 秒后（16:53:21Z）同一 sha 的
+  `pull_request` 那份四条 workflow **全绿**（含 CI）。近 100 条 run 里 `startup_failure` 共 3 条：
+  两条是 `693d24a`，一条是 `fe5a693`。
+  ⇒ 判据更硬：起死的是"某个 sha 的其中一份 run"，同 sha 同事件的兄弟 workflow 照常成功
+  ⇒ **与 workflow 内容无关**。两例都发生在**重复的那一份**上（`fe5a693` 是 push 那份、
+  `693d24a` 是 pull_request 那份），所以把 §6 末尾那条双触发修掉（PR #149：push 只留主干）
+  同时也压掉了这类暴露面。
 - **恢复手段只有一条，且和 §6.1 那类相反**：`gh run rerun` 对 `startup_failure` 回
   `cannot be rerun; This workflow run cannot be retried`——启动阶段就死的 run 不在可重跑集合里。
   所以别无选择，只能**往分支再推一次**（通常是同步主干）。这条口径以前没写在任何文档里，
   容易让人在 rerun 上白耗一轮。
+  实测：#149 推了一个说明原因的空提交（`08397c2`）后，四条 workflow 重新上报，
+  `startup_failure` 没有复现。
 - **复算**：
 
   ```bash
@@ -341,6 +352,8 @@ TMP=/e/tmp/rel cargo test --release -p trit-host --lib peer_link::tests::approve
   gh api repos/<仓库>/commits/693d24a/check-runs --jq '.check_runs | length'   # 期望 0
   git diff --stat c94afc9 693d24a -- .github/workflows/
   gh run rerun 47900385919   # 期望：cannot be rerun
+  gh api "repos/<仓库>/actions/runs?head_sha=fe5a6938fc566d9abaf5120158fe99c9da755ae7" \
+    --jq '.workflow_runs[] | "\(.created_at) \(.name) [\(.event)] \(.conclusion)"'
   ```
 
 
