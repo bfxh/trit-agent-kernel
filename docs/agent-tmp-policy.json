@@ -17,7 +17,7 @@
     "why": "同一夹具每次运行的 pid/序号/纳秒都不同，不归一就永远命中不了配额"
   },
   "budget": {
-    "max_new_entries": 200,
+    "max_new_entries": 159,
     "note": "棘轮上限：一次整仓测试运行允许留下的 trit* 条目数。只许调小；终点是 0，但一开就设 0 会让每个 PR 因 150 多条历史手拼夹具而红，第二天就有人给门加绕过开关——那比残留更贵。算法与收紧条件见 docs/TMP-POLICY.md §6。",
     "seed_basis": {
       "date": "2026-12-07",
@@ -26,8 +26,39 @@
       "jitter_known": 4,
       "jitter_reason": "peer_link 那 4 例曾因 os error 10060 红过一次（红用例走不到收尾 ⇒ 夹具留在 TMP），本机实测过的抖动",
       "platform_margin": 41,
-      "platform_margin_reason": "本机只量了 Windows；≈25% 是起拍价。CI 首轮拿到三平台各自 counted_entries 后，上限改 max(三平台)+4，这一步没做就等于余量凭空留着",
-      "arithmetic": "155 + 4 + 41 = 200"
+      "platform_margin_reason": "本机只量了 Windows；≈25% 是起拍价。CI 首轮拿到三平台各自 counted_entries 后，上限改 max(三平台)+4 —— 这一步已做，见 budget.tightened",
+      "arithmetic": "155 + 4 + 41 = 200（种子，已被 tightened 压到 159）"
+    },
+    "tightened": {
+      "date": "2026-12-07",
+      "from": 200,
+      "to": 159,
+      "rule": "docs/TMP-POLICY.md §6 收紧条件 1：max(三平台 counted_entries) + 4",
+      "ci_readings": [
+        {
+          "os": "windows-latest",
+          "families": 152,
+          "counted_entries": 155,
+          "job": "146506700854",
+          "cross_check": "上一个提交 a6ef7b5 的同一读数是 152/155，逐项相同"
+        },
+        {
+          "os": "ubuntu-latest",
+          "families": 97,
+          "counted_entries": 100,
+          "job": "146506700837",
+          "cross_check": "同一提交的 push 轮与 PR 轮都是 100"
+        },
+        {
+          "os": "macos-latest",
+          "families": 96,
+          "counted_entries": 99,
+          "job": "146506700865",
+          "cross_check": "上一个提交 a6ef7b5 的同一读数是 96/99，逐项相同"
+        }
+      ],
+      "arithmetic": "155 + 4 = 159",
+      "margin_meaning": "余量只剩已登记的那 4 例抖动。再往上就是新漏的账：按 findings 的族名找夹具，不是抬上限"
     }
   },
   "known_leaks": [],
