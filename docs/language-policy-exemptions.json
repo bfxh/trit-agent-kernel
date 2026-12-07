@@ -1,0 +1,14 @@
+{
+  "schema": "trit.language-policy-exemptions/v1",
+  "note": "语言门 --compare-ref 两条判据（逐文件棘轮 / 基线只能收紧）的带理由豁免台账。粒度：文件 × 面 × 方向 × 增量上限，外加 owner / reason / expires。docs 面硬门不可豁免。空数组是正常状态。字段含义与配套口径见 docs/LANGUAGE-POLICY.md §6.2，判定在 scripts/language_policy_scan.py。",
+  "fields": {
+    "file": "仓库相对路径，/ 分隔；带 * ? [ ] 通配直接判红",
+    "surface": "code_comments | code_strings；写 docs 判红",
+    "direction": "en_up（英文变多）| zh_down（中文变少）；两个方向分开批",
+    "allow": "该方向允许的最大增量条数；聚合放宽按实际免掉的条数记账",
+    "reason": "为什么必须这样；空 = 不算批过",
+    "owner": "谁批的；空 = 不算批过",
+    "expires": "never | YYYY-MM-DD；过期后条目不再认，仍判红"
+  },
+  "exemptions": []
+}
