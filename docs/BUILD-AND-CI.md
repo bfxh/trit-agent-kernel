@@ -112,7 +112,7 @@ gh api -X PUT repos/bfxh/trit-agent-kernel/rulesets/28253801 --input /e/tmp/rule
 - 不要用管理员权限、`--admin` 或直接 push 绕过；绕过一次就等于门不存在。
 - 检查名是稳定契约：改 workflow 的 job 名必须同步更新 ruleset，否则 PR 会一直 BLOCKED。
 
-## 6. CI 自己出 bug：一次推送跑两遍，必需检查读成 cancelled
+## 6. CI 自己出 bug：一次推送跑两遍；macOS 必需检查被取消（成因未定）
 
 判据不是「感觉 CI 变慢了」，是同一个 sha 上有两份 CI。复算：
 
@@ -127,14 +127,22 @@ gh run list --workflow CI --limit 60 --json headSha,event \
 触发器。一份 CI 的 7 个 job 实测约 27 runner 分钟（`bench compile gate` 3.0 / `test (macos)` 8.5 /
 `test (windows)` 6.8 / `test (ubuntu)` 6.2 / 其余 2.7），双触发就是白烧掉一倍。
 
-白烧分钟还能忍，卡住合并按钮不行：两份都要排队抢 macOS runner，抢输的那份会被判
-`cancelled`。实测 run `47881849154`（push，sha `b84864f`）的 `test (macos-latest, stable)`
-17:41:46 进队列、17:59:12 判 cancelled、`steps: []`（一个 step 都没执行过）；同一 sha 上
-run `47881863254`（pull_request）的同名 job 17:51:20 开跑、17:59:50 绿。两个 check run 同名
-同 sha，后上报的是那份 cancelled，于是 rollup 里 `test (macos-latest, stable)` = CANCELLED。
-它在 `.github/required-checks.txt` 第 8 行是必需检查 ⇒ `mergeStateStatus` 停在 `UNSTABLE`
-（#145 / #146 / #148 三条都是，#147 同期 19 项全绿）。**取消是队列抢占还是并发组下的，没钉死**，
-这里只钉住「同一次推送只跑一份」这个修法。
+白烧分钟还能忍，但同一批读数里另有一条会卡住合并按钮：run `47881849154`（push，sha `b84864f`）
+的 `test (macos-latest, stable)` 17:41:46 进队列、17:59:12 判 `cancelled`、`steps: []`（一个 step
+都没执行过）；同一 sha 上 run `47881863254`（pull_request）的同名 job 17:51:20 开跑、17:59:50 绿。
+两份 check run 同名同 sha，后上报的是那份 cancelled，于是 rollup 里 `test (macos-latest, stable)`
+= CANCELLED；它在 `.github/required-checks.txt` 第 8 行是必需检查 ⇒ `mergeStateStatus` 停在
+`UNSTABLE`（#145 / #146 / #148 都中过）。
+
+**本节第一版把这条 cancelled 归因给「两份 run 抢 macOS 队列」，这个因果已撤回**，反证是
+`fix/ci-duplicate-trigger` 这条分支自己：它的 `c94afc9` 只有一份 CI run（10 项检查来自 4 个 run，
+去重确实生效），它的 macOS job 仍 18:53:49 进队列、19:08:50 判 cancelled。已排除的还有 `concurrency` 组
+（push 与 pull_request 的 `github.ref` 不同组，本不该互删）。**取消是谁下的，仍未钉死**——
+三条候选（macOS 池抢占、账户级 macOS 并发上限、runner 掉线）都只靠 API 读数分不出来，
+`cancellation_type` 是 `null`、取消的 job 取日志回 404。所以本节只钉两件事：双触发该去重（省钱，
+与 cancelled 无关），以及**遇到 cancelled 的必需检查怎么处置**：`gh run rerun <id> --failed`
+重跑那一个 job——`b84864f` / `b39125b` 的 attempt 2 因此转绿、`mergeStateStatus` 回到 CLEAN。
+不加 `--failed` 会把整份 7-job 矩阵重跑一遍（这笔账见本节末尾）。
 
 修法：`ci.yml`、`git-policy-check.yml`、`identity-check.yml` 的 `push:` 都加 `branches: [main]`
 （`verified-core.yml` 本来就是这个写法）。主干直推照旧有门，PR 分支只留 `pull_request` 那份。

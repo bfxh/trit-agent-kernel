@@ -3,11 +3,7 @@ name: CI
 on:
   # push 只留给主干：PR 分支上「一次推送」会同时命中 push 与 pull_request，起两份一模一样的
   # 7-job 矩阵（实测 2026-12-07 最近 33 个 sha 有 27 个跑了两遍，一份约 27 runner 分钟）。
-  # 重复不只是花钱：两份都要排队抢 macOS runner，2026-12-07 三个 PR 里 push 那份的
-  # `test (macos-latest, stable)` 在排队约 17 分钟后被判 cancelled（0 个 step 执行过），
-  # 而它是必需检查——必需检查读成 cancelled，合并按钮就一直不亮。pull_request 那份同期是绿的。
-  # 取消由谁下的判定没钉死（队列抢占 / 并发都可能），这里先按「同一次推送只跑一份」修。
-  # 取证与复算命令见 docs/BUILD-AND-CI.md §6。
+  # 判据、撤回掉的错误归因，以及 macOS job 在队列里被取消这件事，都在 docs/BUILD-AND-CI.md §6。
   push:
     branches: [main]
   pull_request:
