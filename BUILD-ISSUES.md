@@ -287,7 +287,8 @@ TMP=/e/tmp/rel cargo test --release -p trit-host --lib peer_link::tests::approve
 ```
 
 **为什么门没拦住**：CI 与 pre-commit 跑的都是 debug（`cargo test --workspace`）。这类"只在优化后
-现形"的红只有 release 跑一遍才看得见；把 release 沙箱门接进 CI 的方案登记在 §9，**要人点头**。
+现形"的红只有 release 跑一遍才看得见；release 沙箱门已于 2026-12-08 接进 CI
+（`ci.yml` → `jobs.release-sandbox`，先作观测位，见 §9）。
 
 ## 8. `bash: 拒绝访问。 (os error 5)`——环境红，本机已不复现
 
@@ -311,11 +312,44 @@ TMP=/e/tmp/rel cargo test --release -p trit-host --lib peer_link::tests::approve
 - **要再判的条件**：同一条命令在干净工作树、且 `bash` 解析结果留得下证据的情况下再红一次，
   就升级成真红重判；只红一次不足以立项改代码。
 
-## 9. 待批：release 沙箱门进 CI
+## 9. release 沙箱门进 CI：已落地为观测位（2026-12-08）
 
-`§7` 那类红 debug 跑看不见。最小的口子是在 windows job 上加一条**过滤到沙箱两族**的 release 测试
-（不是整仓 `--release`：那会把 6 例之外不相干的用例一起拖进构建时间里）。
-代价是 CI 时长与必需检查台账从 9 条往上加，**这条需要单独点头**，本台账只登记方案不动 `ci.yml`。
+`§7` 那类红 debug 跑看不见（成因与修法见 §7：属性值必须活到 `CreateProcessW`）。修完之后仍要有一道门
+保证它不回来，所以按最小口子接进 CI：`ci.yml` → `jobs.release-sandbox`
+（`release sandbox gate (windows-latest)`，60 分钟），**只跑沙箱两族**的 release 测试，不是整仓
+`--release`（那会把不相干的用例一起拖进构建时间）。
+
+判定者是 `scripts/release_sandbox_gate.py`：它不跑测试、只判日志，读不到一律判红。
+
+- 读不到 `running N tests` 或 `test result:` ⇒ 判红（「读不到」不等于「没问题」）；
+- `appcontainer::tests::captured_run` 与 `peer_link::tests::approved_control` 各至少 1 例，且总通过数
+  ≥ `--expect`（默认 6）——过滤串写错、libtest 把两个过滤串当成「与」、用例被改名，都会让门空转，
+  空转必须判红；
+- 有失败用例、`test result:` 不是 ok、`running` 与通过数对不上 ⇒ 判红；
+- cargo 自己的退出码也必须为 0：日志再绿、退出码非 0 同样判红（CI 那一步显式判，不交给门）。
+
+门自身的反证：`python3 scripts/release_sandbox_gate.py --self-test`（13 条夹具 + 「读不到日志」一条，
+含缺结论行、缺 running 行、计数对不上、把失败当通过、跑错族、只跑到一族、通过数不足）；
+变异复算 `python3 scripts/release_sandbox_gate_mutants.py run`（10/10 全杀；本地跑，不进 CI——
+它要往工作树里写变异再还原，和并行的构建/提交抢同一份文件）。
+
+**当前是观测位**：判定步带 `continue-on-error`，红只打 `::warning::`、不拦合并。升为必需检查的条件是
+runner 上量到全绿；量到之后去掉容忍、把 `release sandbox gate (windows-latest)` 写进
+`.github/required-checks.txt` 并同步 ruleset（9 → 10），那一步单独提交。
+本机读数（`ae0e4a4` + 本分支，2026-12-08）：release 档 6 例全绿、门判绿、cargo 退出码 0。
+
+用例增删或改名时要同步改 `--expect` 与门里的 `SANDBOX_FAMILIES`：少一例门会判红（这是有意的，
+fail-closed），改错族名门会空转判红。
+
+复算：
+
+```bash
+cargo test --release --locked -p trit-host --lib -- \
+  appcontainer::tests::captured_run peer_link::tests::approved_control 2>&1 | tee /e/tmp/release-sandbox.log
+python3 scripts/release_sandbox_gate.py --log /e/tmp/release-sandbox.log --expect 6
+python3 scripts/release_sandbox_gate.py --self-test
+python3 scripts/release_sandbox_gate_mutants.py run
+```
 
 ## 10. `startup_failure`：run 起来了但一个 job 都没有——平台侧，未判
 
