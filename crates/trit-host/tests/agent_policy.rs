@@ -2572,6 +2572,7 @@ fn local_hook_chain_and_ci_run_the_same_gates() {
         "scripts/disk_policy_scan.py",
         "scripts/dedupe_scan.py",
         "scripts/claim_scan.py",
+        "scripts/tmp_residue_scan.py",
     ] {
         assert!(
             hook.contains(script),
@@ -2590,7 +2591,7 @@ fn local_hook_chain_and_ci_run_the_same_gates() {
     }
     // 步骤号是跨文档契约：GIT-POLICY.md 用「第 4 步」指 git 规范门，重编号会让那句话指到别处。
     assert!(
-        hook.contains("[4/7] git 规范门"),
+        hook.contains("[4/8] git 规范门"),
         "docs/GIT-POLICY.md 按步骤号引用 git 规范门，钩子重编号必须同步改文档"
     );
     // worktree 下 `.git` 是文件：写死 .git/COMMIT_EDITMSG 会让这一步在 worktree 里永远
@@ -2636,6 +2637,14 @@ fn local_hook_chain_and_ci_run_the_same_gates() {
     assert!(
         ci.contains("cargo test --workspace --no-fail-fast"),
         "CI 少一个 --no-fail-fast，第一个失败的二进制就把后面所有二进制的结论换成「再推一次才知道」"
+    );
+    // TMP 残留门的判定对象是「cargo test 期间新建、结束时仍在」的条目；把它挪到 cargo test
+    // 之前，基线就是终态，门永远判 0——接线了也等于没门。这里钉顺序，不只看有没有出现。
+    let test_at = ci.find("cargo test --workspace --no-fail-fast");
+    let residue_at = ci.find("scripts/tmp_residue_scan.py --check");
+    assert!(
+        test_at.is_some() && residue_at.is_some() && test_at < residue_at,
+        "CI 的 TMP 残留门必须排在 `cargo test` 之后：排在前面时基线即终态，判定恒 0"
     );
 
     let doc = read("docs/BUILD-AND-CI.md");

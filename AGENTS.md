@@ -96,7 +96,19 @@ cargo test -p trit-host
   `--scan-text` 只提醒不判红。
 - 交付前跑 `python scripts/claim_scan.py --check`。
 
-## 11. 上下文压缩
+## 11. 临时目录残留：跑完不许在 TMP 留账
+
+- 机器契约 `docs/agent-tmp-policy.json`，人类面说明 `docs/TMP-POLICY.md`，
+  机器门 `scripts/tmp_residue_scan.py`，本地接线 `scripts/pre-commit.sh` 第 8 步 + CI `test` job。
+- 只判**本次运行期间新建、结束时仍在**的 `trit*` 条目；存量走 `--inventory`，不算这一次的账。
+- 临时路径一律用 `trit_test_support::TempDir` / `TempFile`，不许再手拼 `env::temp_dir()` 加
+  调用方各自 `let _ = remove_dir_all`；守卫删失败要点名（路径 + os error），`let _` 咽掉等于没删。
+- 夹具里守卫与持句柄的对象别塞进同一个元组：局部变量析构顺序不可依赖，struct 字段声明序才可依赖
+  （见 `crates/trit-host/src/session_tool_turn.rs` 的 `Fixture`）。
+- 放行上限是棘轮：`budget.max_new_entries` 与 `known_leaks[].max` 只许调小；每迁走一族就把上限压到新读数。
+- 交付前跑 `python scripts/tmp_residue_scan.py --check`；本机存量另判，两段式口径见 TMP-POLICY.md §3。
+
+## 12. 上下文压缩
 
 - 判定闸门 `trit_orch::compaction_gate`（能不能压）＋ 规划器 `trit_host::context_window`（压多少、压谁），
   人类面说明 `docs/CONTEXT-COMPACTION.md`，审计入口 `trit-host context-plan`。

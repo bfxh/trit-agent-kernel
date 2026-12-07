@@ -32,10 +32,11 @@
 | `python3 scripts/git_policy_scan.py --root . --check` | `git-policy-check.yml` → `git 规范门` | 分支命名 / 提交信息 / 被跟踪产物 / 主干合入形态（见 [GIT-POLICY.md](GIT-POLICY.md) §二） |
 | `python3 scripts/disk_policy_scan.py --root . --check` | 未进 CI | 磁盘落点门：环境变量 / 仓库声明 / 已存在产物 / 未登记的同级散落负载（见 [DISK-POLICY.md](DISK-POLICY.md)） |
 | `python3 scripts/dedupe_scan.py --root . --check` | 未进 CI | 重复实现门：同一逻辑的第二处实现（见 [DEDUPE-POLICY.md](DEDUPE-POLICY.md)） |
+| `python3 scripts/tmp_residue_scan.py --check` | `test`（三平台，紧跟 `cargo test`） | TMP 残留门：本次运行期间新建、结束时仍在的 `trit*` 条目数不得超过策略上限（棘轮，见 [TMP-POLICY.md](TMP-POLICY.md)） |
 | `python3 scripts/claim_scan.py --root . --check` | 未进 CI | 存在性声明门：文档里的「有 / 支持 / 已经」要能指到物件（见 [CLAIM-POLICY.md](CLAIM-POLICY.md)） |
 
 本地一键：`bash scripts/install-hooks.sh` 安装 pre-commit（落点预判 → fmt → 密钥 → clippy
-→ git 规范 → 磁盘落点 → 去重 → 存在性声明）；`bash scripts/pre-commit.sh --with-tests`
+→ git 规范 → 磁盘落点 → 去重 → 存在性声明 → TMP 残留）；`bash scripts/pre-commit.sh --with-tests`
 追加整工作区测试。钩子只是把同一组命令提前到提交前，不替代 CI。
 
 第 0 步「落点预判」只决定本机跑不跑 clippy 与测试：`CARGO_TARGET_DIR` 已设置且落点不合格时，

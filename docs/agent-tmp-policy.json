@@ -1,0 +1,65 @@
+{
+  "schema": "trit.agent-tmp-policy/v1",
+  "note": "临时目录残留契约。本文件是机器判定的依据，人类面说明见 docs/TMP-POLICY.md（本地门与 CI 的逐条对照在 docs/BUILD-AND-CI.md）。门在 scripts/tmp_residue_scan.py。",
+  "scope": {
+    "applies_to": "一次测试/基准运行期间新建、且结束时仍存在的临时目录顶层条目",
+    "excluded": [
+      "跑前就在的存量条目（清理走 --inventory 与本机维护，不算本次的账）",
+      "名字里没有 trit 标记的条目（属于其他程序与系统自身）"
+    ]
+  },
+  "markers": [
+    "trit-",
+    "trit_"
+  ],
+  "family_normalization": {
+    "rule": "连续 12 位以上的十六进制串 → ID，其余连续数字 → N",
+    "why": "同一夹具每次运行的 pid/序号/纳秒都不同，不归一就永远命中不了配额"
+  },
+  "budget": {
+    "max_new_entries": 200,
+    "note": "棘轮上限：一次整仓测试运行允许留下的 trit* 条目数。只许调小；终点是 0，但一开就设 0 会让每个 PR 因 150 多条历史手拼夹具而红，第二天就有人给门加绕过开关——那比残留更贵。算法与收紧条件见 docs/TMP-POLICY.md §6。",
+    "seed_basis": {
+      "date": "2026-12-07",
+      "measured": 155,
+      "profile": "debug，cargo test --workspace --no-fail-fast，--isolate 私有 TMP，整仓 0 例失败",
+      "jitter_known": 4,
+      "jitter_reason": "peer_link 那 4 例曾因 os error 10060 红过一次（红用例走不到收尾 ⇒ 夹具留在 TMP），本机实测过的抖动",
+      "platform_margin": 41,
+      "platform_margin_reason": "本机只量了 Windows；≈25% 是起拍价。CI 首轮拿到三平台各自 counted_entries 后，上限改 max(三平台)+4，这一步没做就等于余量凭空留着",
+      "arithmetic": "155 + 4 + 41 = 200"
+    }
+  },
+  "known_leaks": [],
+  "enforcement": {
+    "local": "scripts/pre-commit.sh 第 8 步（--check，基线为空时只判新写的）",
+    "ci": "ci.yml 的 test job 在 cargo test 之后跑 --check（runner 全新，基线天然为空）",
+    "ratchet": "budget.max_new_entries 与 known_leaks 的 max 都只能调小；调大要在 reason 里写明原因与迁走时间。收紧的触发条件写在 docs/TMP-POLICY.md §6（CI 首轮三平台读数出来就压到 max+4）"
+  },
+  "baseline_observed": {
+    "date": "2026-12-07",
+    "machine": "中文 Windows，TEMP 落在 E:/tmp",
+    "entries_total": 20837,
+    "directories": 14748,
+    "files": 6089,
+    "older_than_7_days": 7373,
+    "largest_families": [
+      {
+        "family": "trit-session-tool-turn-N-N-ID",
+        "count": 1193,
+        "cause": "夹具本来就用 TempDir，删除被 tools.rs 进程级 Dir 句柄缓存钉住（os error 32）",
+        "status": "已修：句柄缓存改为只记忆 canonical 路径。缓存拆掉后该族每轮仍留 7 条，成因是夹具把守卫和持句柄对象放进同一个元组（析构顺序不可依赖），已改为 struct 字段声明序——实测 7 条 → 0 条，见 docs/TMP-POLICY.md §5 第 3 项"
+      },
+      {
+        "family": "trit-prop-mgmt-*-N-N.journal",
+        "count": 832,
+        "cause": "手写临时路径，无 Drop 守卫"
+      },
+      {
+        "family": "trit-agent-tree-N-ID",
+        "count": 280,
+        "cause": "手写临时路径，无 Drop 守卫"
+      }
+    ]
+  }
+}

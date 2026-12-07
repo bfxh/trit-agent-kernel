@@ -42,10 +42,19 @@ jobs:
         run: git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
       - if: runner.os == 'Linux'
         run: python3 scripts/language_policy_scan.py --root . --check --compare-ref origin/main
+      - if: runner.os == 'Linux'
+        # 门自身的反证用例：只判脚本逻辑，一份平台够了；判定步（下面那条 --check）才是三平台都跑。
+        name: TMP 残留门自检
+        run: python3 scripts/tmp_residue_scan.py --self-test
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # --no-fail-fast：一个测试二进制失败就停，等于把后面每个二进制的结论都换成
       # 「再推一次才知道」。一次推送要看见全部失败。
       - run: cargo test --workspace --no-fail-fast
+      # 残留门跑在 cargo test 之后、且不包成 `-- cmd`：测试自己失败时更该看残留，
+      # 别让门的结论盖掉测试的结论。runner 全新 ⇒ 基线天然为空，判到的全是本次运行造出来的；
+      # 放行阈值走 docs/agent-tmp-policy.json 的 budget，种子与未迁队列见 docs/TMP-POLICY.md §5。
+      - name: TMP 残留判定
+        run: python3 scripts/tmp_residue_scan.py --check
 
   cross-check:
     # 显式短名：默认名会带上完整 matrix 参数并被 GitHub 截断成 100 字符（含 `...`），
