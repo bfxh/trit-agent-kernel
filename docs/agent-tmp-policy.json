@@ -17,7 +17,7 @@
     "why": "同一夹具每次运行的 pid/序号/纳秒都不同，不归一就永远命中不了配额"
   },
   "budget": {
-    "max_new_entries": 159,
+    "max_new_entries": 126,
     "note": "棘轮上限：一次整仓测试运行允许留下的 trit* 条目数。只许调小；终点是 0，但一开就设 0 会让每个 PR 因 150 多条历史手拼夹具而红，第二天就有人给门加绕过开关——那比残留更贵。算法与收紧条件见 docs/TMP-POLICY.md §6。",
     "seed_basis": {
       "date": "2026-12-07",
@@ -84,7 +84,56 @@
         ],
         "self_test": "ubuntu job 146513987322 的门自检：判定 8/8、归一化 1/1、接线 10/10"
       }
-    }
+    },
+    "further_tightenings": [
+      {
+        "date": "2026-12-08",
+        "from": 159,
+        "to": 126,
+        "rule": "docs/TMP-POLICY.md §6 收紧条件 2：每迁走一族就压到新读数",
+        "migrated": "crates/trit-host/tests 的 checkpoint.rs / git_checkpoint.rs / session.rs / tools.rs：手拼 std::env::temp_dir() + let _ = remove_dir_all 换成 trit_test_support 的 TempDir / TempFile 守卫",
+        "delta": "host 标签族 33 → 0（逐族比对 gone 33 / new 0 / 计数变化 0）",
+        "readings": [
+          {
+            "scope": "-p trit-host --isolate（debug）",
+            "before": 153,
+            "after": 120
+          },
+          {
+            "scope": "--workspace --isolate（debug，判上限取这条）",
+            "counted_entries": 122,
+            "families": 119,
+            "failures": "195 个测试目标全 test result: ok"
+          }
+        ],
+        "arithmetic": "122 + 4 = 126；余量仍是 seed_basis 登记的那 4 例抖动，未为本次迁移新增口子",
+        "platform_caveat": "126 由本机（中文 Windows）整仓读数导出。这 4 个文件里 windows-only / unix-only 用例都有，Linux 与 macOS 的降幅不等于 33；本 PR CI 首轮若某平台 counted_entries 超过 122，按条件 1 改成 max(三平台) + 4——那仍相对 159 是收紧",
+        "ci_readings": [
+          {
+            "os": "windows-latest",
+            "families": 119,
+            "counted_entries": 122,
+            "job": "146813488452",
+            "cross_check": "与本机（中文 Windows，E:/tmp）整仓读数逐项相同：122 / 119"
+          },
+          {
+            "os": "ubuntu-latest",
+            "families": 82,
+            "counted_entries": 85,
+            "job": "146813155393",
+            "note": "取的是同一提交 02a28af 的 push 轮：PR 轮 job 146813488742 的日志端点返回 0 字节，读不出来就换一轮读，不拿旧数字顶"
+          },
+          {
+            "os": "macos-latest",
+            "families": 81,
+            "counted_entries": 84,
+            "job": "146813488816"
+          }
+        ],
+        "caveat_resolved": "2026-12-08 CI 首轮三平台实测 122 / 85 / 84 ⇒ max = 122（仍是 windows），126 = max + 4 成立，条件 1 不需回调；unix 两平台各留 41 / 42 条余量，是它们本来泄漏得少，不是门松了",
+        "static_guard": "crates/trit-host/tests/agent_policy.rs::host_tmp_fixtures_go_through_the_temp_dir_guard"
+      }
+    ]
   },
   "known_leaks": [],
   "enforcement": {

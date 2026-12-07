@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use trit_host::tools::{LocalTools, WorkspaceConfig};
 use trit_host::{
     AgentError, CheckpointStore, CheckpointingTools, Proposal, RewindScope, ScriptedModel,
@@ -9,28 +7,16 @@ use trit_orch::EvidenceVerdict;
 use trit_reasonix::{
     ClaimRequest, CriterionKind, CriterionRequest, DiffEvidence, HostUsage, TurnSpec,
 };
+use trit_test_support::{TempDir, TempFile};
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "trit-host-ckpt-{tag}-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).unwrap();
-    path
+/// 夹具目录交给 `TempDir` 守卫回收：调用方只要把它绑成局部变量，
+/// 用例失败时也照删（`TRIT_KEEP_TEMP=1` 才留现场）。
+fn temp_dir(tag: &str) -> TempDir {
+    TempDir::new(&format!("host-ckpt-{tag}")).unwrap()
 }
 
-fn temp_file(tag: &str) -> PathBuf {
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "trit-host-ckpt-{tag}-{}-{:?}.jsonl",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_file(&path);
-    path
+fn temp_file(tag: &str) -> TempFile {
+    TempFile::new(&format!("host-ckpt-{tag}"), "jsonl").unwrap()
 }
 
 fn turn() -> TurnSpec {
@@ -74,7 +60,8 @@ fn tools(root: &std::path::Path) -> LocalTools {
 #[test]
 fn checkpointing_tools_snapshot_before_writes_and_rewind_code() {
     let root = temp_dir("tools");
-    let store = CheckpointStore::open(temp_dir("store")).unwrap();
+    let store_dir = temp_dir("store");
+    let store = CheckpointStore::open(store_dir.path()).unwrap();
     let mut tools = CheckpointingTools::new(store.clone(), &root, tools(&root));
 
     tools.begin_turn(0, "first").unwrap();
@@ -101,7 +88,6 @@ fn checkpointing_tools_snapshot_before_writes_and_rewind_code() {
     let report = store.rewind_code(&root, 0).unwrap();
     assert_eq!(report.deleted, ["a.txt"]);
     assert!(!root.join("a.txt").exists());
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -118,7 +104,7 @@ fn session_rewind_restores_code_and_truncates_conversation() {
         &session_path,
     )
     .unwrap()
-    .with_evidence_root(Some(root.clone()));
+    .with_evidence_root(Some(root.to_path_buf()));
     assert!(session.run_turn(&turn()).unwrap().judgment.is_complete());
     assert!(session.run_turn(&turn()).unwrap().judgment.is_complete());
     assert_eq!(session.state().turns.len(), 2);
@@ -145,8 +131,6 @@ fn session_rewind_restores_code_and_truncates_conversation() {
         resumed.state().turns[0].verdict,
         Some(EvidenceVerdict::Proved)
     );
-    let _ = std::fs::remove_file(&session_path);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -167,8 +151,6 @@ fn rewind_out_of_range_fails_closed() {
     .unwrap();
     session.run_turn(&turn()).unwrap();
     assert!(rewind_session(&session_path, &checkpoint_dir, &root, 2, RewindScope::Both).is_err());
-    let _ = std::fs::remove_file(&session_path);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -238,8 +220,6 @@ fn bash_commands_make_rewind_fail_closed() {
     assert_eq!(report.deleted, ["a.txt"]);
     assert!(report.conversation_truncated);
     assert!(!root.join("a.txt").exists());
-    let _ = std::fs::remove_file(&session_path);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
@@ -247,7 +227,8 @@ fn bash_commands_make_rewind_fail_closed() {
 fn rewind_preflight_rejects_symlink_before_mutation() {
     let root = temp_dir("symlink");
     let outside = temp_dir("symlink-outside");
-    let store = CheckpointStore::open(temp_dir("symlink-store")).unwrap();
+    let store_dir = temp_dir("symlink-store");
+    let store = CheckpointStore::open(store_dir.path()).unwrap();
     let mut tools = CheckpointingTools::new(store.clone(), &root, tools(&root));
     tools.begin_turn(0, "write").unwrap();
     tools
@@ -275,14 +256,13 @@ fn rewind_preflight_rejects_symlink_before_mutation() {
         std::fs::read_to_string(outside.join("keep.txt")).unwrap(),
         "keep"
     );
-    let _ = std::fs::remove_dir_all(&root);
-    let _ = std::fs::remove_dir_all(&outside);
 }
 
 #[test]
 fn rewind_rolls_back_applied_files_when_a_later_write_fails() {
     let root = temp_dir("rollback-apply");
-    let store = CheckpointStore::open(temp_dir("rollback-apply-store")).unwrap();
+    let store_dir = temp_dir("rollback-apply-store");
+    let store = CheckpointStore::open(store_dir.path()).unwrap();
     let mut tools = CheckpointingTools::new(store.clone(), &root, tools(&root));
     tools.begin_turn(0, "old").unwrap();
     tools
@@ -311,7 +291,6 @@ fn rewind_rolls_back_applied_files_when_a_later_write_fails() {
 
     if result.is_ok() {
         eprintln!("filesystem allows writing read-only files; skipping rollback assertion");
-        let _ = std::fs::remove_dir_all(&root);
         return;
     }
     assert_eq!(
@@ -323,13 +302,13 @@ fn rewind_rolls_back_applied_files_when_a_later_write_fails() {
         std::fs::read_to_string(root.join("b.txt")).unwrap(),
         "new-b"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn checkpoint_retention_keeps_only_recent_turns() {
     let root = temp_dir("retain");
-    let store = CheckpointStore::open(temp_dir("retain-store")).unwrap();
+    let store_dir = temp_dir("retain-store");
+    let store = CheckpointStore::open(store_dir.path()).unwrap();
     let mut tools = CheckpointingTools::new(store.clone(), &root, tools(&root)).with_retain(2);
     for turn in 0..4 {
         tools.begin_turn(turn, "write").unwrap();
@@ -355,5 +334,4 @@ fn checkpoint_retention_keeps_only_recent_turns() {
     let report = store.rewind_code(&root, 2).unwrap();
     assert_eq!(report.restored, ["a.txt"]);
     assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "v1");
-    let _ = std::fs::remove_dir_all(&root);
 }
