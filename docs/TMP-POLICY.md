@@ -57,7 +57,7 @@
 ## 3. 怎么跑
 
 ```bash
-# 本地：包住一条命令，只算这段时间新建的（用 debug 档，`--release` 另有 6 例沙箱红，见 BUILD-ISSUES.md §7）
+# 本地：包住一条命令，只算这段时间新建的（用 debug 档；`--release` 曾有 6 例沙箱红，见 BUILD-ISSUES.md §1）
 python3 scripts/tmp_residue_scan.py -- cargo test -p trit-host --test fleet_runner
 
 # 两段式（pre-commit 用的就是这个，好把 clippy 等其它步骤的账也一并看着）
@@ -109,7 +109,8 @@ fn temp_dir(tag: &str) -> trit_test_support::TempDir {
 
 ## 5. 基线与未迁队列（2026-12-07）
 
-量基线用 **debug 档**：`--release` 下另有 6 例沙箱用例红（见 [BUILD-ISSUES.md](BUILD-ISSUES.md) §7），
+量基线用 **debug 档**（这是口径，不因 release 转绿而改）：`--release` 曾有 6 例沙箱用例红
+（判成真红、已在 #148 修掉，见 [BUILD-ISSUES.md](BUILD-ISSUES.md) §1），
 测试自己失败时夹具根本走不到收尾，那批残留不是本门的账。一次量全仓：
 
 ```bash
@@ -122,8 +123,9 @@ python3 scripts/tmp_residue_scan.py --check --isolate --json -- cargo test --wor
 | --- | --- | --- | --- |
 | 迁移前（debug，`--isolate`） | 193 / 182 | 4 例 `peer_link::tests::{approved_control_runs_in_the_sandbox_and_returns_output, approved_control_still_cannot_write_outside_the_control_workspace, data_neither_lands_nor_leaves_without_a_notification, paired_peer_completes_handshake_and_transfers_data}`（`peer_link.rs:1762/1998/2261` 上 `os error 10060`）+ 1 例 `trit-test-support`（该用例随后已删，见下面第 3 项） | `cli_support` 仍是手拼路径 + 调用方各自 `let _ = remove_dir_all` |
 | 迁移后（debug，`--isolate`） | 162 / 153 | 仅 `trit-test-support` 那 1 例 | `trit-cli-*` 整族（27 条）归零；`peer_link` 那 4 例过了 ⇒ 又少 4 条 |
-| `--release` 档（debug 之前试的） | 195 / 184 | 8 条，含 [BUILD-ISSUES.md](BUILD-ISSUES.md) §7 那 6 例沙箱红 | 红用例走不到收尾 ⇒ 基线改在 debug 档重量 |
+| `--release` 档（debug 之前试的） | 195 / 184 | 8 条，含 [BUILD-ISSUES.md](BUILD-ISSUES.md) §1 那 6 例沙箱红（当时未修） | 红用例走不到收尾 ⇒ 基线改在 debug 档重量 |
 | 复核轮（析构序修好后，debug，`--isolate`） | **155 / 152** | **无**：整仓 0 例失败 | 与迁移后那轮逐项相同，只有 `session` 15 → 8（第 3 项那 7 条）⇒ 种子取这一轮 |
+| `host` 标签族迁进守卫后（2026-12-08，debug，`--isolate`） | **122 / 119** | **无**：195 个测试目标全 `test result: ok` | `trit-host/tests` 的 4 个夹具改用 `TempDir`/`TempFile`；`host` 33 → 0，其余标签逐条不变（见下）|
 
 逐标签（三轮同一算法跑出来的，括号内是与迁移前的差）：
 
@@ -133,11 +135,22 @@ python3 scripts/tmp_residue_scan.py --check --isolate --json -- cargo test --wor
         tools 10 · remote 9 · trit 8 · peer 4 · .trit 3 · memory 3 · orch 2 · ckpt 1 · fanout 1 · tech 1   = 193
 迁移后：host 33 · agent 24 · native 15 · session 15 · serve 14 · wire 12 · ledger 11
         tools 10 · remote 9 · trit 8 · .trit 3 · memory 3 · orch 2 · ckpt 1 · fanout 1 · tech 1           = 162（−cli 27, −peer 4）
+host 迁后：agent 24 · native 15 · serve 14 · wire 12 · ledger 11 · tools 10 · remote 9 · session 8 · trit 8
+        · .trit 3 · memory 3 · orch 2 · ckpt 1 · fanout 1 · tech 1                                        = 122（−host 33）
 ```
 
-`10060` 那 4 例**没进 [BUILD-ISSUES.md](BUILD-ISSUES.md) §6 的 flaky 台账**：它们只在整仓并发压力下现形，
-单跑 `--lib -- peer_link` 复现不了，本轮证据还不够立条目（§7 末尾也记了一笔，免得和 release 档那 2 例
-同名但报 87 的混淆）。但它们能改残留读数，所以写在这儿。
+`host` 那一族 33 条来自 `crates/trit-host/tests` 的 4 个夹具文件，每条都是**独立族、只留 1 个**，
+名字形如 `trit-host-{tag}-{pid}-{ThreadId(N)}`（线程号结尾，不是守卫的 `-{pid}-{序号}-{纳秒}` 形状）——
+手拼路径 + `let _ = remove_dir_all` 只在用例走到底时才删，断言提前返回、`?` 早退、panic 都留现场。
+按 tag 前缀归属：`ckpt-*` 12 条（`checkpoint.rs`）、`git-*` 8 条（`git_checkpoint.rs`）、
+其余 12 条（`tools.rs` 的 `temp_workspace`）+ `session-recover` 1 条（`session.rs`）= 33。
+迁成守卫后这些族名整批读空（`-p trit-host` 单量：`counted_entries` 153 → 120，`findings` 逐族比对
+`gone` 33 / `new` 0 / 计数变化 0 ⇒ 这 33 条是本次唯一的账）。
+
+`10060` 那 4 例**没进构建问题台账**（`docs/BUILD-ISSUES.md` 由 #148 引入，flaky 一档也还没建）：
+它们只在整仓并发压力下现形，单跑 `--lib -- peer_link` 复现不了，本轮证据还不够立条目。
+release 档同名那 2 例报的是 87 而不是 10060，已判成真红并修掉（同文件 §1）——两件事别混成一条。
+但它们能改残留读数，所以写在这儿。
 
 两个标签看着别扭但**是真的**，别去"修标签"：
 `trit 8` 是 `trit-trit-search-*`（调用方传的 tag 已经带了
@@ -164,8 +177,10 @@ python3 scripts/tmp_residue_scan.py --check --isolate --json -- cargo test --wor
 
 三种账要分开看，混在一起就会把门开成"反正修不完，先放行一大片"：
 
-1. **夹具手拼路径**（大头）。队列是全仓 `698` 处 `let _ = fs::remove_dir_all` / `111` 个文件、
-   `40` 处自建 `fn temp_dir(...)`/`fn temp_file(...)`、`161` 处 `std::env::temp_dir()` 直用。
+1. **夹具手拼路径**（大头）。队列：`639` 处 `let _ = fs::remove_dir_all` / `107` 个文件、
+   `40` 处自建 `fn temp_dir(...)`/`fn temp_file(...)`、`151` 处 `std::env::temp_dir()` 直用
+   （2026-12-08 复算。`host` 族那一步把 `698 → 639`、`111 → 107` 个文件、`157 → 151` 处直用；
+   自建 helper 的**定义数**没变——迁的是函数体，调用方形状不动）。
    复算：`grep -rc "let _ = \(std::\)\?fs::remove_dir_all" --include=*.rs crates | grep -v ":0$"`。
 2. **产品自己写在 TMP 的运行时文件**：`.trit-artifact-cache-*.json`、`.trit-artifact-download-*.lock`、
    `.trit-artifact-parts-*`、`trit-remote-plan-*.json.write.lock`、`trit-ledger-state-*.jsonl.lock`。
@@ -218,6 +233,34 @@ CI 的 `TMP 残留判定` 步（runner 全新、基线天然为空，所以不�
    **已做（2026-12-07，200 → 159）**，出处见 `budget.tightened`。
 2. **每迁走一族就压到新读数**：提交信息里写明少了哪几族、迁前迁后各多少。
    `enforcement.ratchet` 已把"调大"写成需要额外理由的例外，默认**只许调小**。
+   **已做（2026-12-08，159 → 126）**，见下面第二轮收紧。
+
+**收紧第二轮（2026-12-08，条件 2）**：`host` 标签族 33 条迁进守卫（§5 表最后一行与那段归属）。
+
+| 量法（都是 debug、`--isolate`） | 迁前 | 迁后 |
+| --- | --- | --- |
+| `-p trit-host` | 153 | 120（逐族比对：`gone` 33 / `new` 0 / 计数变化 0） |
+| `--workspace`（判上限取这一行） | 155（CI windows，job `146513987337`） | **122 / families 119** |
+
+`126 = 122 + 4`——余量还是 `seed_basis` 里登记的那 4 例抖动，这次没为迁移新留口子。
+122 与 155 差 33，正好等于 `host` 族，说明别的账一条没动。
+
+**126 是本机 Windows 导出的**，上一轮三平台里也是 Windows 最高（155 对 100 / 99），因为
+`#[cfg(windows)]` 那批用例只在它上面跑。这 4 个文件里 windows-only 与 unix-only 用例都有
+（`tools.rs` 各 3 处，`checkpoint.rs` / `git_checkpoint.rs` 各 1 处 unix），所以 Linux / macOS
+的降幅不会正好是 33 —— 本 PR 的 CI 首轮要按条件 1 复核：若某平台 `counted_entries` 超过 122，
+上限改成 `max(三平台) + 4`。那仍是相对 159 的收紧，不是放宽。出处记在 `budget.further_tightenings`。
+
+**CI 首轮已复核（2026-12-08，同提交 `02a28af`，三平台 job 全绿）**：
+
+| 平台 | `counted_entries` / families | job |
+| --- | --- | --- |
+| windows-latest | **122 / 119** | `146813488452`（与本机 E:/tmp 的读数逐项相同） |
+| ubuntu-latest | 85 / 82 | `146813155393`（push 轮：PR 轮 job `146813488742` 的日志端点返回 0 字节，读不到就换一轮读，不拿旧数字顶） |
+| macos-latest | 84 / 81 | `146813488816` |
+
+`max = 122` 仍是 Windows，`126 = max + 4` 成立 ⇒ 条件 1 不需回调。unix 两平台各留 41 / 42 条余量，
+是它们本来泄漏得少（上一轮也是 100 / 99 对 windows 155），不是门松了——上限按最脏的平台定。
 
 `budget.max_new_entries = 0` 仍是终点，但门在到达 0 之前必须先能跑起来：现在设 0，
 CI 每个 PR 都因 150 多条历史手拼夹具而红，第二天的结果一定是有人给门加绕过开关——
