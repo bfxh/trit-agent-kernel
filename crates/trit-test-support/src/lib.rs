@@ -329,22 +329,29 @@ mod tests {
         // 都挡不住 std 的 remove_dir_all，它在 Windows 上走 POSIX disposition 还会清只读位），
         // 所以这里盯代码而不是赌时序——真正「删不掉」的形态（目录自身被开句柄）由
         // crates/trit-host/tests/workspace_handle.rs 钉。
+        // 锚点按 token 拆着认（"impl " 后面紧跟以 Drop 结尾的名字再跟 for）：写成整串字面量有两个
+        // 毛病——本仓语言门会把它判成英文散文计进棘轮，而且这个测试自己也含那串字面量，数出来 4 条
+        // 而不是 2 条（实测）。拆开后顺带把「实现少了一条」也变成拦得住的事。
         let src = include_str!("lib.rs");
-        for head in ["impl Drop for TempDir", "impl Drop for TempFile"] {
-            let body = src
-                .split(head)
-                .nth(1)
-                .unwrap_or_else(|| panic!("找不到 {head}，测试跟着实现一起改"))
-                .split("\n}\n")
-                .next()
-                .unwrap();
+        let bodies: Vec<&str> = src
+            .split("impl ")
+            .filter(|block| {
+                let mut words = block.split_whitespace();
+                matches!(words.next(), Some(head) if head.ends_with("Drop"))
+                    && words.next() == Some("for")
+            })
+            .filter_map(|block| block.split("fn drop(").nth(1))
+            .map(|body| body.split("\n}\n").next().unwrap_or(""))
+            .collect();
+        assert_eq!(bodies.len(), 2, "TempDir 与 TempFile 各应有一条 Drop 实现");
+        for body in bodies {
             assert!(
-                body.contains("removal_failure("),
-                "{head} 又把删除失败咽掉了：{body}"
+                body.contains("removal_failure(") && body.contains("eprintln!"),
+                "删除失败没点名到 stderr：{body}"
             );
             assert!(
-                !body.contains("let _ = fs::remove"),
-                "{head} 不许回到 `let _ = ...`：失败要点名（路径 + os error）",
+                !body.contains("let _ ="),
+                "不许把删除结果丢给 `let _ =`：失败要点名（路径 + os error）",
             );
         }
     }
