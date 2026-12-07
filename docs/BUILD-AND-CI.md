@@ -112,7 +112,7 @@ gh api -X PUT repos/bfxh/trit-agent-kernel/rulesets/28253801 --input /e/tmp/rule
 - 不要用管理员权限、`--admin` 或直接 push 绕过；绕过一次就等于门不存在。
 - 检查名是稳定契约：改 workflow 的 job 名必须同步更新 ruleset，否则 PR 会一直 BLOCKED。
 
-## 6. CI 自己出 bug：一次推送跑两遍；macOS 必需检查被取消（成因未定）
+## 6. CI 自己出 bug：一次推送跑两遍；macOS 必需检查被取消（A 类已判、B 类收窄，见 6.1）
 
 判据不是「感觉 CI 变慢了」，是同一个 sha 上有两份 CI。复算：
 
@@ -139,10 +139,10 @@ gh run list --workflow CI --limit 60 --json headSha,event \
 去重确实生效），它的 macOS job 仍 18:53:49 进队列、19:08:50 判 cancelled。已排除的还有 `concurrency` 组
 （push 与 pull_request 的 `github.ref` 不同组，本不该互删）。**取消是谁下的，仍未钉死**——
 三条候选（macOS 池抢占、账户级 macOS 并发上限、runner 掉线）都只靠 API 读数分不出来，
-`cancellation_type` 是 `null`、取消的 job 取日志回 404。所以本节只钉两件事：双触发该去重（省钱，
-与 cancelled 无关），以及**遇到 cancelled 的必需检查怎么处置**：`gh run rerun <id> --failed`
+`cancellation_type` 是 `null`、取消的 job 取日志回 404。所以本节只钉两件事：双触发该去重，以及**遇到 cancelled 的必需检查怎么处置**：`gh run rerun <id> --failed`
 重跑那一个 job——`b84864f` / `b39125b` 的 attempt 2 因此转绿、`mergeStateStatus` 回到 CLEAN。
 不加 `--failed` 会把整份 7-job 矩阵重跑一遍（这笔账见本节末尾）。
+**「去重与 cancelled 无关」这句在 6.1 被修正**：去重消不掉取消本身，但能消掉把取消变成合并阻塞的放大器。
 
 修法：`ci.yml`、`git-policy-check.yml`、`identity-check.yml` 的 `push:` 都加 `branches: [main]`
 （`verified-core.yml` 本来就是这个写法）。主干直推照旧有门，PR 分支只留 `pull_request` 那份。
@@ -162,3 +162,59 @@ fail-closed：四份 workflow 都是块式，为一种不存在的写法加分�
 另记一条本机命令口径的账：`gh run rerun <id>` **默认重跑全部 job**，只补那个被取消的要点名
 `--failed`。2026-12-08 这次就是漏了 `--failed`，在 `b84864f` / `fe5a693` / `b39125b` 三个 sha 上
 各重跑了一整份 7-job 矩阵（≈81 runner 分钟），证据是重跑后 7 个 job 的 `started_at` 全部翻新。
+更准的是 `gh run rerun <id> --job <job_id>`：直接点名那一个 job，不依赖「cancelled 算不算 failed」
+这层判定（`47907129773` 的 job `146934766052` 就是这么重跑的，attempt 2 的新 job id 是 `146947496782`）。
+
+### 6.1 两类取消分开量：并发替换已判，排队被撤收窄（2026-12-08）
+
+近 60 个 run 里被取消的 macOS job 一共 5 个，按「取消时刻前后 90 秒内，有没有同 ref 的新 run 进同一个
+concurrency 组」切成两类（`started_at` 的口径见下面第 3 条）：
+
+| run | 事件 | 分支 | started_at → 取消 | 时长 | runner_id | 已执行 step | 判成 |
+|---|---|---|---|---|---|---|---|
+| `47905539911` | push | fix/appcontainer-… | 19:56:46 → 20:04:45 | 7.98 分 | 0 | 0 / 0 | A：新 push run `47907117406` 于 20:04:45 创建（同 ref）|
+| `47905551335` | pull_request | fix/appcontainer-… | 19:56:53 → 20:05:09 | 8.27 分 | 1000211353 | 14 / 14 | A：新 PR run `47907129773` 于 20:04:48 创建（同 ref）；**这个是真在跑中被撤** |
+| `47907129773` | pull_request | fix/appcontainer-… | 20:05:10 → 20:20:11 | 15.02 分 | 0 | 0 / 0 | B：±90 秒内无新 run；窗口内另有 2 个 macOS job，最后一个 20:14:53 结束后又空等 5 分 18 秒 |
+| `47896002364` | pull_request | fix/ci-duplicate-trigger | 18:53:49 → 19:08:50 | 15.02 分 | 0 | 0 / 0 | B：±90 秒内无新 run；**窗口内本仓没有任何别的 macOS job 在跑** |
+| `47875056256` | pull_request | feat/language-exemption-ledger | 17:08:21 → 17:24:50 | 16.48 分 | 0 | 0 / 0 | B：±90 秒内无新 run；窗口内另有 3 个 macOS job，最后一个 17:18:21 结束后又空等 6 分 29 秒 |
+
+- **A 类（2/5）是并发组 `cancel-in-progress` 的正常行为**：同一 ref 来了更新的提交，旧 run 的 job 被撤。
+  不是缺陷，只是双触发让它一次撤两份。两行形态还不一样：`47905539911` 是排队中就被撤（`runner_id=0`、
+  0 个 step），`47905551335` 是**已经拿到 runner、14 个 step 全部执行过**才被撤——所以「0 个 step」
+  不是 A/B 的判据，判据只有「同 ref 有没有新 run」这一条。
+- **B 类（3/5）本仓解释不了**：三行都是 `runner_id=0`、0 个 step（一次都没被调度）；取消时刻 ±90 秒内
+  没有同 ref 的新 run（排除并发组）；其中一个窗口里本仓**零**个 macOS job 在跑（排除「本仓槽位被占」），
+  另两个窗口里槽位在取消前 5～6.5 分钟就空了（也不是在等槽位）。仍分不出来的只剩「macOS 池供给 / 账户级
+  配额」——`cancellation_type` 为 `null`、被取消的 job 取日志回 404，API 到此为止。两次恰好 15.02 分钟、
+  第三次 16.48 分钟，说明不是固定阈值，只能写成「排队约 15 分钟后被撤」这一读数，不许升级成机制。
+- **`started_at` 的口径要写清，否则复算会算错时长**：没拿到 runner 的 job（`runner_id=0`），
+  GitHub 仍把 `started_at` 填成**入队时刻**；拿到 runner 的才是真开跑时刻。所以「排队时长」只对
+  `runner_id=0` 的行成立，对 `47905551335` 那行算出来的是「跑了多久」。
+- **去重与 cancelled 的关系改口**：去重消不掉 B 类取消，但双触发让**同一个 sha 上同名 check 有两份**，
+  任何一份被判 cancelled 就盖掉另一份的 SUCCESS。实测 #148 的 `aabd196`：push 份（`47907117406`）macOS =
+  SUCCESS、PR 份（`47907129773`）= CANCELLED，rollup 读成 CANCELLED、`mergeStateStatus` 停在 UNSTABLE，
+  而同 sha 的代码在 macOS 上其实是绿的。#149 之后每个 sha 只剩一份 check run，这种「被自己的副本盖掉」
+  不再发生——这是去重除省钱之外的第二个理由。
+
+复算（两类都靠这两条）：
+
+```bash
+# ① 近 60 个 run 里被取消的 macOS job：入队/开跑时刻、取消时刻、时长、有没有拿到 runner、跑过几个 step
+gh run list --repo bfxh/trit-agent-kernel --limit 60 --json databaseId --jq '.[].databaseId' |
+while read -r id; do
+  gh api "repos/bfxh/trit-agent-kernel/actions/runs/$id/jobs" --jq '
+    .jobs[] | select(.conclusion=="cancelled" and (.name|test("macos")))
+    | "run=\(.run_id) started=\(.started_at) 取消=\(.completed_at) 时长=\((((.completed_at|fromdateiso8601)-(.started_at|fromdateiso8601))/60)|floor)分 runner=\(.runner_id) 已执行step=\([.steps[]|select(.conclusion!=null)]|length)/\(.steps|length)"'
+done
+
+# ② 取消时刻 ±90 秒内创建的 run（A 类会看到同 ref 的新 run，B 类看不到）
+gh api "repos/bfxh/trit-agent-kernel/actions/runs?per_page=100" \
+  --jq '.workflow_runs[] | "\(.id) \(.event) \(.head_branch) \(.created_at)"'
+```
+
+「窗口内本仓还有没有别的 macOS job 在跑」按 ① 的输出逐窗口对：取该窗口 [入队 − 30 分钟, 取消] 内创建的
+run 的 macOS job，看 `started_at` / `completed_at` 与窗口是否重叠。
+
+注意 ① 现在只会打印 4 行：写完这张表之后 `47907129773` 那个被取消的 job 已用 `gh run rerun --job`
+重跑，attempt 2 的新 job（`146947496782`）顶掉了原来那条 `cancelled` 记录，所以它不再出现在
+`conclusion=="cancelled"` 里；它的原始读数就是表里那一行。
