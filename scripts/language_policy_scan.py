@@ -20,6 +20,11 @@
   （基线是同 PR 里的文件，只跟它自己比永远绿）；
 - 逐文件棘轮：一个文件英文变多、中文变少就点名，总数对冲盖不住。
 
+两条都能被 `docs/language-policy-exemptions.json` 的**带理由豁免**接住：粒度是
+「文件 × 面 × 方向 × 增量上限」，每条要填 `reason` / `owner` / `expires`。通配路径、没有额度、
+已过期的条目一律不认；`docs` 面的硬门（每篇文档必须含中文）不可豁免。台账读不出形状 ⇒ 判红，
+不能按"没有豁免"处理——一份读不出来的豁免会让下一个人以为这条已经批过了。
+
 分类器（改它就会让基线对不上，从而逼人复核 —— 这是有意的）：
 - `zh`：含 CJK 字符（U+4E00..U+9FFF）。
 - `en`：不含 CJK、含空白、至少 3 个 ASCII 单词且其中一个长度 ≥ 4（近似"英文句子"）。
@@ -43,9 +48,14 @@ import json
 import re
 import subprocess
 import sys
+from datetime import date
 from pathlib import Path
 
 BASELINE_REL = "docs/language-policy-baseline.json"
+EXEMPTIONS_REL = "docs/language-policy-exemptions.json"
+EXEMPTIONS_SCHEMA = "trit.language-policy-exemptions/v1"
+DIRECTIONS = ("en_up", "zh_down")
+DIRECTION_LABEL = {"en_up": "英文", "zh_down": "中文"}
 CJK = re.compile(r"[\u4e00-\u9fff]")
 WORD = re.compile(r"[A-Za-z]{2,}")
 SEPARATOR_CHARS = set("=-*/# \t")
@@ -400,8 +410,32 @@ def load_ref_baseline(root: Path, ref: str) -> dict:
         raise SystemExit(f"{ref}:{BASELINE_REL} 不是 JSON：{error}") from error
 
 
-def baseline_loosening(current: dict, reference: dict) -> list[str]:
-    """基线自己只能收紧：任何 en 调大 / zh 调小 / 文件数调大都是手工放宽。"""
+def _baseline_reason_on(current: dict, surface: str, kind: str) -> bool:
+    """`--update --allow-regress --reason` 会把放宽记进基线的 `regressions[]`。这里核对它记了没。"""
+    items = current.get("regressions")
+    if not isinstance(items, list):
+        return False
+    for item in items:
+        if (
+            isinstance(item, dict)
+            and item.get("surface") == surface
+            and item.get("kind") == kind
+            and str(item.get("reason", "")).strip()
+        ):
+            return True
+    return False
+
+
+def baseline_loosening(
+    current: dict, reference: dict, claimed: dict[tuple[str, str], int] | None = None
+) -> list[str]:
+    """基线自己只能收紧：任何 en 调大 / zh 调小 / 文件数调大都是手工放宽。
+
+    `claimed` 是本轮逐文件豁免**实际用掉**的额度（`(面, 方向)` → 条数）。放宽要被这些点名到文件
+    的额度盖住，否则就是"把数改大了却说不清是哪个文件为什么"。`files` 与 `schema` 不参与豁免：
+    那两条不是语言账。
+    """
+    claimed = claimed or {}
     problems: list[str] = []
     if current.get("schema") != reference.get("schema"):
         problems.append(
@@ -417,14 +451,26 @@ def baseline_loosening(current: dict, reference: dict) -> list[str]:
         if not isinstance(now, dict) or not isinstance(was, dict):
             problems.append(f"基线 {surface} 计数缺失或形状不对")
             continue
-        if now.get("en", 0) > was.get("en", 0):
-            problems.append(
-                f"基线 {surface} 英文 {was.get('en', 0)} → {now.get('en', 0)}：基线只许收紧"
-            )
-        if now.get("zh", 0) < was.get("zh", 0):
-            problems.append(
-                f"基线 {surface} 中文 {was.get('zh', 0)} → {now.get('zh', 0)}：基线只许收紧"
-            )
+        for direction, kind in (("en_up", "en"), ("zh_down", "zh")):
+            if direction == "en_up":
+                delta = now.get("en", 0) - was.get("en", 0)
+                move = f"{was.get('en', 0)} → {now.get('en', 0)}"
+            else:
+                delta = was.get("zh", 0) - now.get("zh", 0)
+                move = f"{was.get('zh', 0)} → {now.get('zh', 0)}"
+            if delta <= 0:
+                continue
+            label = DIRECTION_LABEL[direction]
+            allowance = claimed.get((surface, direction), 0)
+            if delta <= allowance:
+                if not _baseline_reason_on(current, surface, kind):
+                    problems.append(
+                        f"基线 {surface} {label} {move}：豁免额度够，但基线里没留 --allow-regress"
+                        " 的理由（放宽要写进 regressions[]，不能只落在台账）"
+                    )
+                continue
+            hint = f"（豁免只盖住 {allowance} 条）" if allowance else ""
+            problems.append(f"基线 {surface} {label} {move}：基线只许收紧{hint}")
     return problems
 
 
@@ -465,12 +511,123 @@ def ref_blobs(root: Path, ref: str, names: list[str]) -> dict[str, bytes]:
     return blobs
 
 
-def per_file_regressions(root: Path, ref: str) -> list[str]:
-    """逐文件棘轮：一个文件英文变多、中文变少就要点名，总数对冲盖不住。"""
+def load_exemptions(root: Path, today: str) -> tuple[list[dict], list[str]]:
+    """读豁免台账，顺手把每条的格式判掉。
+
+    缺文件 = 没有豁免（不判红，否则每个新克隆都要先造一个空台账）。但**读不出形状、条目缺字段一律
+    判红**：一份"看着有、其实读不出"的台账会让下一个人以为这条已经批过了，那比没有台账更危险。
+    """
+    path = root / EXEMPTIONS_REL
+    if not path.is_file():
+        return [], []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as error:
+        raise SystemExit(f"豁免台账读不了 {path}: {error}") from error
+    if not isinstance(payload, dict):
+        return [], [f"{EXEMPTIONS_REL} 顶层不是对象：读不出形状，按无豁免处理并判红"]
+    if payload.get("schema") != EXEMPTIONS_SCHEMA:
+        return [], [
+            f"{EXEMPTIONS_REL} schema {payload.get('schema')!r} 不是 {EXEMPTIONS_SCHEMA}"
+            "：口径对不上，一条都不认"
+        ]
+    entries = payload.get("exemptions")
+    if not isinstance(entries, list):
+        return [], [
+            f"{EXEMPTIONS_REL} 的 exemptions 不是数组：读不出形状，按无豁免处理并判红"
+        ]
+    problems: list[str] = []
+    checked: list[dict] = []
+    seen: dict[tuple[str, str, str], int] = {}
+    for index, entry in enumerate(entries):
+        where = f"{EXEMPTIONS_REL} 第 {index + 1} 条"
+        if not isinstance(entry, dict):
+            problems.append(f"{where} 不是对象")
+            continue
+        file_name = str(entry.get("file", "")).strip()
+        surface = str(entry.get("surface", "")).strip()
+        direction = str(entry.get("direction", "")).strip()
+        reason = str(entry.get("reason", "")).strip()
+        owner = str(entry.get("owner", "")).strip()
+        expires = str(entry.get("expires", "")).strip()
+        allow = entry.get("allow")
+        bad = 0
+        if not file_name:
+            problems.append(f"{where} 缺 file")
+            bad += 1
+        elif any(ch in file_name for ch in "*?[]"):
+            problems.append(f"{where} file={file_name} 带通配：一条免掉整棵树，等于把门开了")
+            bad += 1
+        if surface not in RATCHET_SURFACES:
+            problems.append(
+                f"{where} surface={surface or '空'}：只能是 {' / '.join(RATCHET_SURFACES)}，"
+                "docs 面的硬门不可豁免"
+            )
+            bad += 1
+        if direction not in DIRECTIONS:
+            problems.append(
+                f"{where} direction={direction or '空'}：只能是 {' / '.join(DIRECTIONS)}"
+            )
+            bad += 1
+        if isinstance(allow, bool) or not isinstance(allow, int) or allow <= 0:
+            problems.append(f"{where} allow={allow!r}：额度必须是正整数，不能是形容词")
+            bad += 1
+        if not reason:
+            problems.append(f"{where} 没写 reason：豁免的最低代价是说清为什么")
+            bad += 1
+        if not owner:
+            problems.append(f"{where} 没写 owner：没人签的条目不算批过")
+            bad += 1
+        expired = False
+        if expires == "never":
+            pass
+        else:
+            try:
+                expired = date.fromisoformat(expires).isoformat() < today
+            except ValueError:
+                problems.append(f'{where} expires="{expires}"：既不是 never 也不是 YYYY-MM-DD')
+                bad += 1
+        key = (file_name, surface, direction)
+        if bad == 0:
+            if key in seen:
+                problems.append(
+                    f"{where} 与第 {seen[key] + 1} 条同键：file×surface×direction 只能一条，"
+                    "否则额度会叠"
+                )
+            else:
+                seen[key] = index
+                checked.append(
+                    {
+                        "index": index,
+                        "file": file_name,
+                        "surface": surface,
+                        "direction": direction,
+                        "allow": allow,
+                        "reason": reason,
+                        "owner": owner,
+                        "expires": expires,
+                        "expired": expired,
+                    }
+                )
+    return checked, problems
+
+
+def per_file_regressions(
+    root: Path, ref: str, exemptions: list[dict]
+) -> tuple[list[str], list[dict], dict[tuple[str, str], int], list[str]]:
+    """逐文件棘轮：一个文件英文变多、中文变少就要点名，总数对冲盖不住。
+
+    返回 `(判红项, 命中的豁免, 免掉的条数, 警告)`。命中的豁免必须**公示**：悄悄免掉的账，
+    下一轮没人知道它免过，于是额度会变成默认值。
+    """
     paths = list(iter_files(root))
     names = [path.relative_to(root).as_posix() for path in paths]
     blobs = ref_blobs(root, ref, names)
     problems: list[str] = []
+    waived: list[dict] = []
+    waived_delta: dict[tuple[str, str], int] = {}
+    touched: set[int] = set()
+    by_key = {(item["file"], item["surface"], item["direction"]): item for item in exemptions}
     for path, relative in zip(paths, names):
         try:
             text = path.read_text(encoding="utf-8")
@@ -486,15 +643,59 @@ def per_file_regressions(root: Path, ref: str) -> list[str]:
             except UnicodeDecodeError as error:
                 raise SystemExit(f"{ref}:{relative} 不是 UTF-8：{error}") from error
         for surface in RATCHET_SURFACES:
-            if now[surface]["en"] > was[surface]["en"]:
-                problems.append(
-                    f"{relative} {surface} 英文 {was[surface]['en']} → {now[surface]['en']}"
+            for direction, kind in (("en_up", "en"), ("zh_down", "zh")):
+                if direction == "en_up":
+                    delta = now[surface]["en"] - was[surface]["en"]
+                    move = f"{was[surface]['en']} → {now[surface]['en']}"
+                else:
+                    delta = was[surface]["zh"] - now[surface]["zh"]
+                    move = f"{was[surface]['zh']} → {now[surface]['zh']}"
+                if delta <= 0:
+                    continue
+                label = DIRECTION_LABEL[direction]
+                found = f"{relative} {surface} {label} {move}"
+                entry = by_key.get((relative, surface, direction))
+                if entry is None:
+                    problems.append(
+                        f"{found}：总数对冲盖不住（要免就写进 {EXEMPTIONS_REL}，带 reason 与额度）"
+                    )
+                    continue
+                # 键对上了就算"动过"：被拒的条目已经单独点名，别再报一遍"没命中任何恶化"。
+                touched.add(entry["index"])
+                if entry["expired"]:
+                    problems.append(
+                        f"{found}：豁免已过期 {entry['expires']}（{entry['owner']} 批的）"
+                    )
+                    continue
+                if delta > entry["allow"]:
+                    problems.append(
+                        f"{found}：超出豁免额度 allow={entry['allow']}"
+                        f"（还差 {delta - entry['allow']} 条）"
+                    )
+                    continue
+                waived_delta[(surface, direction)] = (
+                    waived_delta.get((surface, direction), 0) + delta
                 )
-            if now[surface]["zh"] < was[surface]["zh"]:
-                problems.append(
-                    f"{relative} {surface} 中文 {was[surface]['zh']} → {now[surface]['zh']}"
+                waived.append(
+                    {
+                        "file": relative,
+                        "surface": surface,
+                        "direction": direction,
+                        "kind": kind,
+                        "delta": delta,
+                        "allow": entry["allow"],
+                        "reason": entry["reason"],
+                        "owner": entry["owner"],
+                        "expires": entry["expires"],
+                    }
                 )
-    return problems
+    unused = [item for item in exemptions if item["index"] not in touched]
+    warnings = [
+        f"豁免没命中任何恶化：{item['file']} {item['surface']} {item['direction']}"
+        f"（{item['owner']}，{item['reason']}）——要么删掉，要么它在等下一次滥用"
+        for item in unused
+    ]
+    return problems, waived, waived_delta, warnings
 
 
 def regressions(result: dict, baseline: dict | None) -> list[dict]:
@@ -609,12 +810,30 @@ def main(argv: list[str]) -> int:
         return 0
 
     problems = judge(result, load_baseline(root))
+    waived: list[dict] = []
+    warnings: list[str] = []
     if args.compare_ref:
+        # 豁免只在 --compare-ref 这一路生效：本地 --check 的聚合口径由 `--update --allow-regress
+        # --reason` 负责，放宽之后才轮到台账说"是哪个文件、为什么、几条"。
+        exemptions, ledger_problems = load_exemptions(root, date.today().isoformat())
+        problems.extend(ledger_problems)
         reference = load_ref_baseline(root, args.compare_ref)
         current = load_baseline(root)
+        file_problems, waived, waived_delta, warnings = per_file_regressions(
+            root, args.compare_ref, exemptions
+        )
+        problems.extend(file_problems)
         if current is not None:
-            problems.extend(baseline_loosening(current, reference))
-        problems.extend(per_file_regressions(root, args.compare_ref))
+            problems.extend(baseline_loosening(current, reference, waived_delta))
+    if not args.json:
+        for item in waived:
+            say(
+                f"  豁免命中：{item['file']} {item['surface']}"
+                f" {DIRECTION_LABEL[item['direction']]} {item['delta']}/{item['allow']} 条"
+                f"（{item['owner']}，{item['reason']}）"
+            )
+        for warning in warnings:
+            say(f"  警告：{warning}")
     if args.json:
         # ensure_ascii：输出纯 ASCII，调用方按 UTF-8 解码也不会被 cp936 咬。
         print(
@@ -625,6 +844,8 @@ def main(argv: list[str]) -> int:
                     "counts": result["counts"],
                     "english_docs": result["english_docs"],
                     "problems": problems,
+                    "waived": waived,
+                    "warnings": warnings,
                 },
                 ensure_ascii=True,
             )

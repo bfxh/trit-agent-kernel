@@ -27,7 +27,7 @@
 | `cargo test --locked -p trit-orch --test tick --test coordination --test claim_gate_parity --test budgets -- --test-threads=1`（再跑一次默认并行度） | `stress` | 并发 / 预算不变量 |
 | `cargo test --locked -p trit-host --test supervisor_cli -- --test-threads=1`（重复 5 轮） | `stress` | supervisor / MCP 握手竞态 |
 | `cargo-verus verify`（在 `bfxh/trit` 验证锚点内替换本仓 `trit-core`） | `verified-core` | K3 形式验证 |
-| `python3 scripts/language_policy_scan.py --root . --check` | 未进 CI | 产物语言策略门：文档硬门 + 代码注释/字符串棘轮（见 [LANGUAGE-POLICY.md](LANGUAGE-POLICY.md) §6.1） |
+| `python3 scripts/language_policy_scan.py --root . --check` | `ci.yml`（**仅 Linux**，跑的是 `--check --compare-ref origin/main`） | 产物语言策略门：文档硬门 + 代码注释/字符串棘轮；`--compare-ref` 再加基线只能收紧与逐文件棘轮，两条都可被 [LANGUAGE-POLICY.md](LANGUAGE-POLICY.md) §6.2 的豁免台账接住（本地这条 `--check` 不带 `--compare-ref`，所以台账不生效） |
 | `python3 scripts/cfg_flip_check.py --root . --check` | 未进 CI | cfg 覆盖判据 + 合成平台双编译（见 [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md) §4） |
 | `python3 scripts/git_policy_scan.py --root . --check` | `git-policy-check.yml` → `git 规范门` | 分支命名 / 提交信息 / 被跟踪产物 / 主干合入形态（见 [GIT-POLICY.md](GIT-POLICY.md) §二） |
 | `python3 scripts/disk_policy_scan.py --root . --check` | 未进 CI | 磁盘落点门：环境变量 / 仓库声明 / 已存在产物 / 未登记的同级散落负载（见 [DISK-POLICY.md](DISK-POLICY.md)） |
@@ -72,11 +72,13 @@ bash scripts/install-hooks.sh --check   # 不写任何东西；「装了但没�
 - 本地没跑 cross-check 时，至少跑 `cargo check --workspace --all-targets`；
   LoongArch 的 `trit-host` 仍受 TLS 依赖限制，不在编译门内。
 - 国产系统的运行时验证不在 CI 覆盖内，见 [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md)。
-- 表中标「未进 CI」的 6 行是**只在本地跑**的门：前 5 行接进 CI 会给 `test` job 加两遍整工作区编译 /
+- 表中标「未进 CI」的 5 行是**只在本地跑**的门：前 4 行接进 CI 会给 `test` job 加两遍整工作区编译 /
   一次全仓扫描，或者把本机盘图搬到 runner 上（runner 的磁盘拓扑和本机无关，判出来的落点
   不是本机口径），属于改动 CI 成本，需要单独决定后再加；在那之前它们不构成合并门禁。
-  第 6 行（变异复算）不一样：它故意往工作树里写变异再还原，和并行的构建/提交抢同一份文件，
+  最后 1 行（变异复算）不一样：它故意往工作树里写变异再还原，和并行的构建/提交抢同一份文件，
   而且它考的是**测试判不判得住**，不是产物合不合格——所以它是复查工具，不接成合并门禁。
+  语言门此前也标在「未进 CI」，但 `ci.yml` 一直在 Linux 上跑它的 `--check --compare-ref origin/main`
+  变体，这行是按实际落点改的（不是新接进门禁）。
 
 ## 4. 不允许的绕法
 

@@ -8,28 +8,15 @@ use trit_host::{
 };
 use trit_orch::{EvidenceVerdict, TokenUsage};
 use trit_reasonix::{ClaimRequest, CriterionKind, CriterionRequest, HostUsage, TurnSpec};
+use trit_test_support::{TempDir, TempFile};
 
-fn temp_workspace(tag: &str) -> PathBuf {
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "trit-host-session-{tag}-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).unwrap();
-    path
+/// 夹具目录/文件由守卫在 Drop 时回收；`SessionLog` 之类持句柄的对象都要在守卫之后绑定。
+fn temp_workspace(tag: &str) -> TempDir {
+    TempDir::new(&format!("host-session-{tag}")).unwrap()
 }
 
-fn temp_file(tag: &str) -> PathBuf {
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "trit-host-session-{tag}-{}-{:?}.jsonl",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_file(&path);
-    path
+fn temp_file(tag: &str) -> TempFile {
+    TempFile::new(&format!("host-session-{tag}"), "jsonl").unwrap()
 }
 
 fn turn() -> TurnSpec {
@@ -106,7 +93,7 @@ fn session_records_turn_and_continues_sequence() {
     let outcome = run_headless(
         turn(),
         ScriptedModel::new(vec![proposal()]),
-        config(&root, Some(path.clone())),
+        config(&root, Some(path.to_path_buf())),
     )
     .unwrap();
     assert_eq!(outcome.judgment.verdict, EvidenceVerdict::Proved);
@@ -145,7 +132,7 @@ fn session_records_turn_and_continues_sequence() {
     run_headless(
         turn(),
         ScriptedModel::new(vec![proposal()]),
-        config(&root, Some(path.clone())),
+        config(&root, Some(path.to_path_buf())),
     )
     .unwrap();
     let records = SessionLog::open(&path).unwrap().load().unwrap();
@@ -153,8 +140,6 @@ fn session_records_turn_and_continues_sequence() {
     for (index, record) in records.iter().enumerate() {
         assert_eq!(record.seq, index as u64 + 1);
     }
-    let _ = std::fs::remove_dir_all(&root);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -170,7 +155,6 @@ fn corrupt_session_reports_the_line() {
         matches!(&error, AgentError::SessionParse { line: 2, .. }),
         "ORCH_SESSION_PARSE: {error:?}"
     );
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -193,7 +177,6 @@ fn session_schema_mismatch_fails_closed() {
         ),
         "ORCH_SESSION_SCHEMA: {error:?}"
     );
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -207,7 +190,7 @@ fn session_recovers_history_and_usage() {
         &path,
     )
     .unwrap()
-    .with_evidence_root(Some(root.clone()));
+    .with_evidence_root(Some(root.to_path_buf()));
     assert!(session.run_turn(&turn()).unwrap().judgment.is_complete());
     assert!(session.run_turn(&turn()).unwrap().judgment.is_complete());
 
@@ -246,7 +229,6 @@ fn session_recovers_history_and_usage() {
     assert_eq!(resumed.state().turns.len(), 3);
     let records = resumed.log().load().unwrap();
     assert!(records.windows(2).all(|pair| pair[0].seq < pair[1].seq));
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -271,12 +253,10 @@ fn unfinished_turn_is_recovered_as_incomplete() {
     assert!(!session.state().turns[0].finished);
     assert!(!session.state().turns[0].complete);
     assert_eq!(session.state().next_turn(), 1);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn reopening_a_session_rebuilds_the_cache_ledger() {
-    let root = temp_workspace("ledger");
     let path = temp_file("ledger");
     let mut proposal = proposal();
     proposal.context_receipt = Some(ContextReceipt {
@@ -315,8 +295,6 @@ fn reopening_a_session_rebuilds_the_cache_ledger() {
         .expect("replayed ledger should contain the prefix");
     assert_eq!(stat.cache_hit_tokens, 80);
     assert_eq!(stat.cache_miss_tokens, 20);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -359,7 +337,7 @@ fn recovery_context_rebuilds_from_session_log() {
         &path,
     )
     .unwrap()
-    .with_evidence_root(Some(root.clone()));
+    .with_evidence_root(Some(root.to_path_buf()));
     session.run_turn(&turn()).unwrap();
 
     let recovery = recovery_context_for_session(&path).unwrap();
@@ -373,8 +351,6 @@ fn recovery_context_rebuilds_from_session_log() {
 
     let live = session.recovery_context().unwrap();
     assert_eq!(live.state.unwrap().turns, 1);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -388,7 +364,7 @@ fn session_exposes_state_layer_and_validation() {
         &path,
     )
     .unwrap()
-    .with_evidence_root(Some(root.clone()));
+    .with_evidence_root(Some(root.to_path_buf()));
     session.run_turn(&turn()).unwrap();
     let state = session.state_layer().unwrap();
     assert_eq!(state.state, trit_host::AgentState::Finished);
@@ -400,8 +376,6 @@ fn session_exposes_state_layer_and_validation() {
         session.validate_state().unwrap().verdict,
         trit_orch::Ternary::True
     );
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -466,7 +440,6 @@ fn resume_turn_extracts_crashed_turn_state() {
             estimated: false,
         }
     );
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -503,7 +476,6 @@ fn resume_turn_reruns_the_step_of_an_unsettled_request() {
     assert!(resume.receipts().is_empty());
     assert_eq!(resume.unsettled().len(), 1);
     assert_eq!(resume.unsettled()[0].call_id, "w2");
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -525,7 +497,6 @@ fn finished_turn_is_not_resumable() {
     drop(log);
     let records = SessionLog::open(&path).unwrap().load().unwrap();
     assert!(trit_host::session::resume_turn(&records).unwrap().is_none());
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -568,7 +539,7 @@ fn headless_resume_continues_without_a_new_turn_start() {
     .unwrap();
     drop(log);
 
-    let mut resumed_config = config(&root, Some(path.clone()));
+    let mut resumed_config = config(&root, Some(path.to_path_buf()));
     resumed_config.resume = true;
     let outcome = run_headless(
         turn(),
@@ -614,8 +585,6 @@ fn headless_resume_continues_without_a_new_turn_start() {
         records.last().unwrap().event,
         SessionEvent::TurnFinished { complete: true, .. }
     ));
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// 记录实际被执行过的工具调用，用来证明恢复不会重放已完成的请求。
@@ -723,7 +692,6 @@ fn resume_from_every_truncation_never_replays_settled_tools() {
 
         let records = SessionLog::open(&path).unwrap().load().unwrap();
         let Some(resume) = trit_host::session::resume_turn(&records).unwrap() else {
-            let _ = std::fs::remove_file(&path);
             continue;
         };
         let settled: Vec<String> = resume
@@ -769,7 +737,6 @@ fn resume_from_every_truncation_never_replays_settled_tools() {
                 "cut={cut}: 已完成的工具 {call_id} 被重放执行"
             );
         }
-        let _ = std::fs::remove_file(&path);
     }
 }
 
@@ -813,7 +780,7 @@ fn resumed_in_doubt_write_conflicts_with_open_journal_entry() {
         .unwrap();
     assert!(journal.report().unwrap().has_in_doubt());
 
-    let mut resuming = config(&root, Some(path.clone()));
+    let mut resuming = config(&root, Some(path.to_path_buf()));
     resuming.resume = true;
     resuming.write_guard = Some(trit_host::permissions::WriteGuard {
         claim: trit_host::permissions::WriteClaim::new(&root, vec![PathBuf::from("a.txt")])
@@ -837,8 +804,6 @@ fn resumed_in_doubt_write_conflicts_with_open_journal_entry() {
         outcome.receipts.iter().any(|outcome| outcome.in_doubt),
         "恢复必须把发出但没回执的写补记为 in_doubt"
     );
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -872,5 +837,4 @@ fn resume_turn_refuses_cancelled_turn() {
         trit_host::session::resume_turn(&records).unwrap().is_none(),
         "取消即收口，不得续跑"
     );
-    let _ = std::fs::remove_file(&path);
 }
