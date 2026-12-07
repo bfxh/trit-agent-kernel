@@ -1,0 +1,11 @@
+{
+  "schema": "trit.agent-inventory/v1",
+  "note": "CI 用的检索范围：runner 上只有本次 checkout，跨仓检索留在本机。",
+  "repos": [
+    {
+      "id": "trit-kernel",
+      "root": ".",
+      "role": "本仓（trit-agent-kernel）"
+    }
+  ]
+}

@@ -43,6 +43,19 @@ jobs:
       - if: runner.os == 'Linux'
         run: python3 scripts/language_policy_scan.py --root . --check --compare-ref origin/main
       - if: runner.os == 'Linux'
+        # 重复实现门：整仓扫一次，纯 Python、不编译；棘轮基线在仓里（已知 276，新增必须为 0）。
+        run: python3 scripts/dedupe_scan.py --root . --check
+      - if: runner.os == 'Linux'
+        # 存在性声明门：runner 上只有本次 checkout，跨仓检索留在本机，
+        # 所以给它一份只含本仓的清单（docs/agent-inventory.ci.json）。
+        run: python3 scripts/claim_scan.py --root . --check --inventory docs/agent-inventory.ci.json
+      - if: runner.os == 'Linux'
+        # 磁盘落点门先只**观测**：runner 是单卷、没有本机那些同级散落负载，直接判红没有意义。
+        # 这一步把报告打出来、不判红，攒够读数再决定接不接成门（口径见 docs/BUILD-AND-CI.md §3）。
+        name: 磁盘落点观测（不判定）
+        continue-on-error: true
+        run: python3 scripts/disk_policy_scan.py --root . --json
+      - if: runner.os == 'Linux'
         # 门自身的反证用例：只判脚本逻辑，一份平台够了；判定步（下面那条 --check）才是三平台都跑。
         name: TMP 残留门自检
         run: python3 scripts/tmp_residue_scan.py --self-test
@@ -133,3 +146,30 @@ jobs:
         with:
           toolchain: ${{ env.RUST_CHANNEL }}
       - run: cargo bench --workspace --no-run --locked
+
+  # cfg 双编译门：CI 从来不编译的第三平台分支（foreign / wasm32）在这里翻出来编一遍
+  # （判据见 scripts/cfg_flip_check.py 与 docs/PLATFORM-SUPPORT.md §4）。它要两遍整工作区
+  # `cargo check`，塞进 test job 会顶掉那条腿 30 分钟的上限，所以单开一条。
+  #
+  # 现在是**观测位**：判定步带 continue-on-error，红只打 ::warning::、不拦合并，先量 runner 上的
+  # 时长与读数。量到全绿之后才去掉容忍、写进 .github/required-checks.txt 并同步 ruleset。
+  cfg-flip:
+    name: cfg 双编译门 (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: ${{ env.RUST_CHANNEL }}
+      - name: cfg 覆盖 + 合成平台双编译
+        continue-on-error: true
+        run: |
+          set +e
+          python3 scripts/cfg_flip_check.py --root . --check
+          rc=$?
+          set -e
+          if [[ "$rc" -ne 0 ]]; then
+            echo "::warning::cfg 双编译门判红（退出码 $rc）：观测位，暂不拦合并"
+            exit 1
+          fi

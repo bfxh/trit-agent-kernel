@@ -27,3 +27,7 @@ git 规范门
 
 # 故意不进台账：bench-nightly.yml → jobs.run（"run all benches"）只在 schedule /
 # workflow_dispatch 上触发，PR 上永远不会上报。写进必需检查会让每个 PR 卡死。
+
+# 故意不进台账（暂时）：ci.yml → jobs.cfg-flip（"cfg 双编译门 (ubuntu-latest)"）现在是观测位——
+# 判定步带 continue-on-error，红不拦合并。升为必需检查前必须先在 runner 上量到全绿，去掉容忍后
+# 再写进上面那张表并同步 ruleset。
