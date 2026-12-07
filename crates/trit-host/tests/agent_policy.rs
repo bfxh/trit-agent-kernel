@@ -2632,6 +2632,34 @@ fn local_hook_chain_and_ci_run_the_same_gates() {
         installer.contains("core.hooksPath") && installer.contains("等于没装"),
         "护栏把 hooksPath 指到别处时，装的钩子只有被护栏串联才会跑；不核对并响亮报出来，就是「读数上有门、实际没门」"
     );
+    // 装跳板而不是整份副本：副本把门冻在安装那天（实测主工作树那份副本里没有 TMP 残留门，
+    // 本分支的门里有）。--check 是不写东西的复查口径，判红即退出码非 0。
+    assert!(
+        installer.contains("scripts/pre-commit-entry.sh") && installer.contains("mode=check"),
+        "install-hooks.sh 要装跳板并提供 --check 复查：只 cp 判定本体等于「已安装」的读数骗人"
+    );
+    // linked worktree 的 git-dir 在工作树目录之外（.git/worktrees/<name>）。边界只认工作树
+    // 会让安装直接拒绝，而这次事故的另一半就在这里。
+    assert!(
+        installer.contains(r#""$root"/* | "$common"/*"#),
+        "钩子目录的合法边界要含仓库自己的 .git：只允许工作树内，linked worktree 就永远装不上"
+    );
+    assert!(
+        installer.contains("是整份副本"),
+        "已装的整份副本必须被点名成过期，而不是当成「装好了」——否则新加的步骤永远不会跑"
+    );
+    let entry = read("scripts/pre-commit-entry.sh");
+    assert!(
+        entry.contains("由 scripts/install-hooks.sh 安装")
+            && entry.contains("TRIT_HOOK_PROBE")
+            && entry.contains("BASH:-/bin/bash")
+            && entry.contains("pre-commit.sh"),
+        "跳板要带身份证标记（防静默覆盖）、接线探针（--check 靠它判定），并且不许靠 PATH 找 bash"
+    );
+    assert!(
+        entry.contains("拒绝提交"),
+        "跳板找不到工作树根或判定文件时必须拦下提交，静默放行等于把门换成没有门"
+    );
 
     let ci = read(".github/workflows/ci.yml");
     assert!(
@@ -2651,6 +2679,197 @@ fn local_hook_chain_and_ci_run_the_same_gates() {
     assert!(
         doc.contains("落点预判") && doc.contains("--no-fail-fast"),
         "文档必须跟着门走：BUILD-AND-CI.md 还在描述旧钩子顺序或旧的 CI 命令，就是漂移"
+    );
+}
+
+fn gate_stub(marker: &str) -> String {
+    read("crates/trit-host/tests/fixtures/hook/gate-stub.sh").replace("{marker}", marker)
+}
+
+/// 路径喂给 git 配置之前先换成正斜杠：git config 读值时会解 `\n` 之类的转义，
+/// Windows 上的反斜杠路径进去就成了乱码目录。
+fn slash(path: &std::path::Path) -> String {
+    path.display().to_string().replace('\\', "/")
+}
+
+struct Ran {
+    ok: bool,
+    text: String,
+}
+
+fn take(output: std::process::Output) -> Ran {
+    Ran {
+        ok: output.status.success(),
+        text: format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    }
+}
+
+fn run_bash(dir: &std::path::Path, args: &[&str]) -> Ran {
+    let mut command = std::process::Command::new(posix_bash());
+    command.current_dir(dir).args(args);
+    match command.output() {
+        Ok(output) => take(output),
+        Err(error) => panic!("跑不了 bash：{error}"),
+    }
+}
+
+/// 找一个真 GNU bash。Windows 上直接 `Command::new("bash")` 会先撞上
+/// `C:\Windows\System32\bash.exe`（WSL 转发桩）——实测整条脚本被喂给不认 `pipefail`
+/// 的 shell，红的是夹具而不是被测物。Git for Windows 的 bash 由 `git --exec-path` 反推：
+/// `<git>/mingw64/libexec/git-core` 往上三层就是 `<git>/usr/bin/bash.exe`。
+fn posix_bash() -> std::path::PathBuf {
+    let output = std::process::Command::new("git")
+        .arg("--exec-path")
+        .output()
+        .unwrap_or_else(|error| panic!("跑不了 git：{error}"));
+    let exec_path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    for up in 1..=4 {
+        let candidate = std::path::Path::new(&exec_path)
+            .ancestors()
+            .nth(up)
+            .map(|base| base.join("usr").join("bin").join("bash.exe"));
+        if let Some(path) = candidate
+            && path.is_file()
+        {
+            return path;
+        }
+    }
+    std::path::PathBuf::from("bash")
+}
+
+fn git_capture(dir: &std::path::Path, args: &[&str]) -> Ran {
+    let mut command = std::process::Command::new("git");
+    command.current_dir(dir).args(args);
+    match command.output() {
+        Ok(output) => take(output),
+        Err(error) => panic!("跑不了 git：{error}"),
+    }
+}
+
+/// 接线断言：在 **linked worktree** 里装完钩子，`git commit` 必须真跑到**该 checkout 自己**的
+/// 判定文件，而且判定文件的退出码得能把提交拦下来。
+///
+/// 三段正向 + 三段反证，各钉一个 2026-12-07 实测过的失效面：worktree 的 git-dir 落在工作树目录
+/// 之外，旧安装脚本按「目录必须在工作树内」直接拒绝 ⇒ 装不上；装整份副本会把门冻在安装那天 ⇒
+/// 所以两个工作树各自改门、提交时必须各跑各的；退出码要真传到 `git commit` ⇒ 拦不住的门只是多打
+/// 一行字。反证钉「判定文件没了要拦」「副本形状要被判出来」「git 执行的那份不串联要判红」，
+/// 缺一条这三问就是空转。
+/// 本机那个全局护栏（`~/.githooks`）不在仓库里、CI 也读不到，所以夹具自己把 `core.hooksPath`
+/// 钉到公共 `.git/hooks`：被考的跳板仍是仓库真件，只是链路头一段由夹具提供。
+#[test]
+fn installed_hooks_reach_the_gate_of_each_worktree() {
+    let root = trit_test_support::TempDir::new("hook-chain").unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join("scripts")).unwrap();
+    for rel in ["scripts/install-hooks.sh", "scripts/pre-commit-entry.sh"] {
+        std::fs::write(repo.join(rel), read(rel)).unwrap();
+    }
+    std::fs::write(repo.join("scripts/pre-commit.sh"), gate_stub("MAIN-GATE")).unwrap();
+
+    git(&repo, &["init", "-q", "-b", "main"]);
+    // 行尾由夹具钉死：宿主机 `core.autocrlf=true`（本机实测就是）会把检出的脚本换成 CRLF，
+    // 判定就成了跟着机器跑而不是跟着代码跑。
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    git(&repo, &["config", "user.name", "fixture"]);
+    git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+    // 把 hooksPath 钉到公共 `.git/hooks`（此刻那目录还是空的，首次提交不会被拦）：
+    // 两个工作树之后共用同一个已装跳板，各跑各的门才说明门没被副本冻住。
+    git(
+        &repo,
+        &["config", "core.hooksPath", &slash(&repo.join(".git/hooks"))],
+    );
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "夹具初始化"]);
+
+    let wt = root.join("wt");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "wt", &slash(&wt), "HEAD"],
+    );
+    std::fs::write(wt.join("scripts/pre-commit.sh"), gate_stub("WT-GATE")).unwrap();
+
+    let install = run_bash(&wt, &["scripts/install-hooks.sh"]);
+    assert!(
+        install.ok && install.text.contains("串联确认"),
+        "从 linked worktree 装钩子必须成功并打印串联确认，实际：{}",
+        install.text
+    );
+    for dir in [
+        repo.join(".git/hooks"),
+        repo.join(".git/worktrees/wt/hooks"),
+    ] {
+        let hook = dir.join("pre-commit");
+        let text = std::fs::read_to_string(&hook)
+            .unwrap_or_else(|error| panic!("缺已装钩子 {}：{error}", hook.display()));
+        assert!(
+            text.contains("由 scripts/install-hooks.sh 安装"),
+            "{} 没带身份证标记",
+            hook.display()
+        );
+    }
+
+    for (dir, marker, other) in [
+        (repo.as_path(), "MAIN-GATE", "WT-GATE"),
+        (wt.as_path(), "WT-GATE", "MAIN-GATE"),
+    ] {
+        let commit = git_capture(dir, &["commit", "--allow-empty", "-m", "钩子自检"]);
+        assert!(
+            !commit.ok && commit.text.contains(marker),
+            "{marker}：提交该跑到本工作树的门并被它拦下，实际 ok={} 输出：{}",
+            commit.ok,
+            commit.text
+        );
+        assert!(
+            !commit.text.contains(other),
+            "{marker}：跑成了另一个工作树的门（整份副本就会这样冻住）：{}",
+            commit.text
+        );
+    }
+
+    // 反证一：判定文件没了（换到没有门的分支）时，跳板必须拦下提交而不是静默放行。
+    std::fs::remove_file(wt.join("scripts/pre-commit.sh")).unwrap();
+    let orphan = git_capture(&wt, &["commit", "--allow-empty", "-m", "跳板找不到门"]);
+    assert!(
+        !orphan.ok && orphan.text.contains("找不到判定文件"),
+        "判定文件缺失却提交成功，等于把门换成没有门：{}",
+        orphan.text
+    );
+    std::fs::write(wt.join("scripts/pre-commit.sh"), gate_stub("WT-GATE")).unwrap();
+
+    // 反证二：把公共那一份改回「整份副本」的形状，--check 必须判红，否则这条复查是空转的。
+    std::fs::write(
+        repo.join(".git/hooks/pre-commit"),
+        "#!/usr/bin/env bash\n# 由 scripts/install-hooks.sh 安装\n# cargo clippy\necho 副本桩\n",
+    )
+    .unwrap();
+    let check = run_bash(&wt, &["scripts/install-hooks.sh", "--check"]);
+    assert!(
+        !check.ok && check.text.contains("是整份副本"),
+        "副本形状没被判出来，--check 等于没判：{}",
+        check.text
+    );
+
+    // 反证三：git 真正执行的那一份（`core.hooksPath`）不串联仓库钩子 —— 本机实测过的「装了但没门」。
+    // 此时两处安装点都有可用跳板，只有**探 git 会跑的那一份**才判得出来；把探针换成「文件存在」
+    // 就在这一步假绿。
+    let guard = wt.join("guard");
+    std::fs::create_dir_all(&guard).unwrap();
+    std::fs::write(
+        guard.join("pre-commit"),
+        read("crates/trit-host/tests/fixtures/hook/guard-no-chain.sh"),
+    )
+    .unwrap();
+    git(&repo, &["config", "core.hooksPath", &slash(&guard)]);
+    let uncoupled = run_bash(&wt, &["scripts/install-hooks.sh", "--check"]);
+    assert!(
+        !uncoupled.ok && uncoupled.text.contains("等于没装"),
+        "护栏不串联时 --check 必须判红，实际 ok={} 输出：{}",
+        uncoupled.ok,
+        uncoupled.text
     );
 }
 

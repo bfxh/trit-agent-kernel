@@ -43,14 +43,26 @@
 这两步跳过并打印原因（不静默），避免「为了跑钩子先把几个 GB 写进禁区」。CI 上没有这一步，
 `test` job 仍会跑满；跳过不是放行。
 
-`install-hooks.sh` 用 `git rev-parse --git-path hooks` 取钩子目录（worktree 下 `.git` 是文件，
-写死 `.git/hooks` 会把钩子装到谁也读不到的地方），装完核对全局护栏是否串联本仓钩子，
-串不上就打印「等于没装」——「装了但没门」比没装更危险。
+`install-hooks.sh` 问 git 要 `--absolute-git-dir` 与 `--git-common-dir`，两处都装（worktree 下
+`.git` 是文件，写死 `.git/hooks` 会把钩子装到谁也读不到的地方；而 linked worktree 的 git-dir 在
+`.git/worktrees/<name>`，只装一处会让另一侧没有钩子）。装的是 `scripts/pre-commit-entry.sh`
+**跳板**，不是判定本体的副本——副本会把门冻在安装那一天：2026-12-07 实测主工作树那份副本里没有
+TMP 残留门，之后新加的步骤在这台机器上一次都没跑过，而"已安装"的读数看着一切正常。
+同一天又现场复现一次：在主工作树（还是旧脚本）跑一遍 `install-hooks.sh`，公共 `.git/hooks/pre-commit`
+立刻被换成不含第 8 步的副本，而它打印的仍然是「已安装 pre-commit」。跳板没有这个失效面：
+它在提交时才去执行当前 checkout 的 `scripts/pre-commit.sh`，所以门跟着分支走。
 
-本机 `core.hooksPath` 指向 `~/.githooks`（全局护栏），git 不会看 `.git/hooks/pre-commit`；
-护栏自己会在跑完后串联 `.git/hooks/pre-commit`，所以 `install-hooks.sh` 装的链仍然生效——
-但前提是**装过**。没装钩子的机器上这条链一次都不会跑，主干口径靠 `git 规范门` 这个服务端
-必需检查兜。
+本机 `core.hooksPath` 指向 `~/.githooks`（全局护栏），git 不会看仓库钩子目录；护栏跑完身份检查后
+串联仓库那份跳板。**两处都可能断**（实测两个独立成因）：护栏只看 `--git-dir`，在 linked worktree 里
+找不到装在公共 `.git/hooks` 的那份；安装脚本又曾以「目录必须在工作树内」拒掉 worktree。
+所以判定不靠读护栏写了什么，而是带 `TRIT_HOOK_PROBE=1` 真跑一遍护栏，看它是否打印
+`pre-commit 入口：<本工作树>/scripts/pre-commit.sh`。装完与平时刻都可以复查：
+
+```bash
+bash scripts/install-hooks.sh --check   # 不写任何东西；「装了但没门」直接判红退出
+```
+
+没装钩子的机器上这条链一次都不会跑，主干口径靠 `git 规范门` 这个服务端必需检查兜。
 
 ## 3. 本地环境注意
 

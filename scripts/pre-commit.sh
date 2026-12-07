@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 由 scripts/install-hooks.sh 安装：本文件被逐字节复制到仓库 hooks/pre-commit，
-# 那行标记就是它的身份证——安装脚本靠标记判断目标是不是自己装的，绝不做静默覆盖。
+# 判定本体：由 scripts/pre-commit-entry.sh（由 scripts/install-hooks.sh 装到钩子目录的跳板）
+# 在**当前 checkout** 里执行。装整份副本会把门冻在安装那一天，所以装的从来不是这份文件本身。
 # 本地提交门：落点预判 → 格式 → 密钥 → lint → git 规范 → 磁盘落点 → 去重 → 存在性声明 → TMP 残留；
 # `--with-tests` 追加整工作区测试。第 0 步先拍临时目录快照，第 8 步只判这期间新增的条目。
 # 与 CI 的对应关系见 docs/BUILD-AND-CI.md；判红口径见 HANDOFF-SAFETY.md。
