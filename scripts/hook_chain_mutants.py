@@ -38,19 +38,10 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PENDING_MARK = "trit-hook-mutants"
 GATE_TEST = "installed_hooks_reach_the_gate_of_each_worktree"
-CARGO_ARGS = [
-    "cargo",
-    "test",
-    "-p",
-    "trit-host",
-    "--test",
-    "agent_policy",
-    "--",
-    GATE_TEST,
-    "--exact",
-]
+BRACE_TEST = "shell_variables_before_non_ascii_are_braced"
+CARGO_BASE = ["cargo", "test", "-p", "trit-host", "--test", "agent_policy", "--"]
 
-# id / 相对路径 / 锚点 / 改成什么 / 这条想骗过什么 / 被哪条断言抓住
+# id / 相对路径 / 锚点 / 改成什么 / 这条想骗过什么 / 被哪条断言抓住 / 考哪条测试（默认门链接线）
 MUTANTS: list[dict[str, str]] = [
     {
         "id": "M3",
@@ -96,6 +87,16 @@ MUTANTS: list[dict[str, str]] = [
         "new": "if false; then",
         "why": "整份副本的形状不再被认出来 —— 门被冻在安装那一天",
         "caught_by": "反证二：副本形状的 --check 必须点名「是整份副本」",
+    },
+    {
+        "id": "M9",
+        "status": "live",
+        "file": "scripts/install-hooks.sh",
+        "old": "${entry}（${why}）→ $gate",
+        "new": "$entry（${why}）→ $gate",
+        "why": "把一处花括号退回原样：全角括号紧跟标识符",
+        "caught_by": "静态判据 shell_variables_before_non_ascii_are_braced（macos job 实测判红）",
+        "test": BRACE_TEST,
     },
     {
         "id": "E1",
@@ -169,11 +170,13 @@ def recover(pending: Path) -> None:
         say(f"还原未完成的变异：{rel}（上次运行没走到还原）")
 
 
-def run_gate_test(mutant_id: str) -> str:
+def run_gate_test(mutant: dict[str, str]) -> str:
     """返回 抓住 / 存活 / 无法判定。读不到结论一律算失败，不当成通过。"""
+    mutant_id = mutant["id"]
+    args = CARGO_BASE + [mutant.get("test", GATE_TEST), "--exact"]
     try:
         proc = subprocess.run(
-            CARGO_ARGS,
+            args,
             cwd=REPO_ROOT,
             capture_output=True,
             encoding="utf-8",
@@ -218,7 +221,7 @@ def cmd_run(ids: list[str]) -> int:
         say(f"[{mutant['id']}] {mutant['file']}：{mutant['why']}")
         try:
             apply_mutant(mutant, pending)
-            verdict = run_gate_test(mutant["id"])
+            verdict = run_gate_test(mutant)
         except RuntimeError as error:
             say(f"  施变失败：{error}")
             verdict = "无法判定"

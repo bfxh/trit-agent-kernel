@@ -2874,6 +2874,84 @@ fn installed_hooks_reach_the_gate_of_each_worktree() {
     );
 }
 
+/// `$标识符` 后面紧跟非 ASCII 字符 ⇒ 判红。成因是平台差异而不是风格：macOS 自带的 bash 3.2
+/// 按字节认变量名，实测 `echo "串联确认：git 执行 $entry（$why）"` 在 macos runner 上炸成
+/// `entry\ufffd: unbound variable`，`set -u` 让整条 `--check` 当场停下；Linux / Windows 的
+/// bash 5 在 UTF-8 locale 下不把全角括号当名字的一部分，所以这条只在三平台 CI 上才现形。
+/// 写法统一成 `${var}`：注释也一视同仁——`${}` 永不错，不为区分注释再开一个漏判面。
+#[test]
+fn shell_variables_before_non_ascii_are_braced() {
+    let mut checked = 0_usize;
+    let mut offenders: Vec<String> = Vec::new();
+    for dir in ["scripts", "crates/trit-host/tests/fixtures/hook"] {
+        let entries = std::fs::read_dir(repo_root().join(dir))
+            .unwrap_or_else(|error| panic!("读不出 {dir}/：{error}"));
+        for entry in entries {
+            let path = entry.expect("目录项读不出").path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("sh") {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(repo_root())
+                .unwrap_or(path.as_path())
+                .display()
+                .to_string()
+                .replace('\\', "/");
+            checked += 1;
+            for (no, line) in read(&rel).lines().enumerate() {
+                let Some(col) = unbraced_expansion_before_non_ascii(line) else {
+                    continue;
+                };
+                let snippet: String = line[col..].chars().take(28).collect();
+                offenders.push(format!("{rel}:{}: {snippet}", no + 1));
+            }
+        }
+    }
+    assert!(
+        checked >= 6,
+        "只扫到 {checked} 个 shell 脚本（含夹具），这条判据等于空转"
+    );
+    assert!(
+        offenders.is_empty(),
+        "这些 `$var` 紧跟非 ASCII，bash 3.2（macOS）会把它们连字节一起吃进变量名：\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// 返回第一个「`$标识符` 紧跟非 ASCII 字节」的 `$` 偏移；`${...}` 是正确写法，跳过整段。
+fn unbraced_expansion_before_non_ascii(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        if bytes[i] != b'$' {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        if j < bytes.len() && bytes[j] == b'{' {
+            while j < bytes.len() && bytes[j] != b'}' {
+                j += 1;
+            }
+            i = j + 1;
+            continue;
+        }
+        let start = j;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+            j += 1;
+        }
+        if j == start {
+            // `$$` / `$?` / `$(…)`：不是标识符，往后一格接着找。
+            i += 1;
+            continue;
+        }
+        if j < bytes.len() && bytes[j] >= 0x80 {
+            return Some(i);
+        }
+        i = j;
+    }
+    None
+}
+
 /// 接线断言：cfg 台账里每个平台的 `evidence` 都必须真被 ci.yml 绑到编译目标，而不是只在
 /// job 名里出现过。`--report` 不双编译（实测 0.3 秒），漂移在 `ci_platforms` 那一步就判红。
 #[test]

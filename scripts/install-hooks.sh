@@ -27,7 +27,7 @@ for arg in "$@"; do
   case "$arg" in
     --force) force=--force ;;
     --check | --verify) mode=check ;;
-    *) echo "未知参数：$arg（只认 --force / --check）" >&2; exit 2 ;;
+    *) echo "未知参数：${arg}（只认 --force / --check）" >&2; exit 2 ;;
   esac
 done
 
@@ -130,22 +130,22 @@ else
 fi
 
 if [[ -z "$entry" || ! -f "$entry" ]]; then
-  echo "警告：$why，而 git 会看的钩子不存在（${entry:-两处安装点都没有}）⇒ 这台机器上等于没装。" >&2
+  echo "警告：${why}，而 git 会看的钩子不存在（${entry:-两处安装点都没有}）⇒ 这台机器上等于没装。" >&2
   echo "      要么把它装上（本脚本不带 --check 就是安装），要么 \`git config --unset core.hooksPath\`" >&2
   echo "      （后者会同时关掉身份护栏，慎用）。" >&2
   exit 1
 fi
 probe=$(TRIT_HOOK_PROBE=1 "${BASH:-/bin/bash}" "$entry" 2>&1 || true)
 if [[ "$probe" == *"pre-commit 入口：$gate"* ]]; then
-  echo "串联确认：git 执行 $entry（$why）→ $gate"
+  echo "串联确认：git 执行 ${entry}（${why}）→ $gate"
 else
-  echo "警告：$why ⇒ git 执行的是 $entry，而它没把提交接到 $gate ⇒ 等于没装。" >&2
+  echo "警告：$why ⇒ git 执行的是 ${entry}，而它没把提交接到 $gate ⇒ 等于没装。" >&2
   echo "      探针输出：${probe:-（无输出，多半是护栏没串联仓库钩子，或这份钩子是另一条分支装的整份副本）}" >&2
   exit 1
 fi
 
 if [[ "$mode" == check ]]; then
-  echo "钩子链：通过（提交会跑到 $gate）"
+  echo "钩子链：通过（提交会跑到 ${gate}）"
 else
   for target in "${installed[@]}"; do echo "卸载：rm \"$target\""; done
 fi
