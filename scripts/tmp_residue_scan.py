@@ -364,6 +364,31 @@ def run_self_test() -> int:
             problems.append("[接线] 路径不存在时 _remove_tree 返回了空原因，等于永远报成功")
         else:
             wire += 1
+        # 打印不许在 cp1252 流上丢字：另起一个子进程，逼它的 stdout 用 cp1252（GitHub 的
+        # windows runner 就是这个默认），读回来必须还是原字。缺这条重配，这里就是 `?????`。
+        child = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--check",
+                "--tmp-dir",
+                str(tmp2),
+                "--policy",
+                str(policy),
+                "--baseline",
+                str(snap),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env={**os.environ, "PYTHONIOENCODING": "cp1252"},
+            check=False,
+        )
+        if "临时目录" not in child.stdout or "?" in child.stdout:
+            problems.append(f"[接线] cp1252 下中文打印丢了字：{child.stdout.strip()[:120]!r}")
+        else:
+            wire += 1
 
     for problem in problems:
         print(f"FAIL {problem}", file=sys.stderr)
@@ -372,7 +397,7 @@ def run_self_test() -> int:
         return 1
     say(
         "tmp_residue_scan self-test: ok（判定 "
-        f"{green}/8、归一化 {collapse}/1、接线 {wire}/9）"
+        f"{green}/8、归一化 {collapse}/1、接线 {wire}/10）"
     )
     return 0
 
@@ -392,6 +417,14 @@ def _capture(argv: list[str]) -> tuple[int, str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # 打印落点先钉死：Windows runner 的 stdout 是 cp1252，`say()` 的降级只能把中文换成
+    # `?????`（实测 PR #143 的 windows job：`????? trit* ???152 ??????? 155`）——判定走退出码
+    # 不受影响，但红了就查不到文案说的到底是哪条。重配成 UTF-8 后 CI 日志与本机重定向都是原字。
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     argv = list(sys.argv[1:] if argv is None else argv)
     # `--` 之后的东西整段当成被包裹的命令：argparse 对 `--` 的处理在不同小版本上不一致，
     # 宁可在解析前手动切一刀，也不把判定挂在一个不确定的分隔符语义上。
