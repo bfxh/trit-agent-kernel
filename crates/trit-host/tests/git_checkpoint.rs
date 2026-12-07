@@ -1,5 +1,4 @@
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use trit_host::tools::{LocalTools, WorkspaceConfig};
@@ -10,28 +9,15 @@ use trit_host::{
 use trit_reasonix::{
     ClaimRequest, CriterionKind, CriterionRequest, DiffEvidence, HostUsage, TurnSpec,
 };
+use trit_test_support::{TempDir, TempFile};
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "trit-host-git-{tag}-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).unwrap();
-    path
+/// 夹具目录/文件由守卫在 Drop 时回收，用例不必再手写 `remove_dir_all` 收尾。
+fn temp_dir(tag: &str) -> TempDir {
+    TempDir::new(&format!("host-git-{tag}")).unwrap()
 }
 
-fn temp_file(tag: &str) -> PathBuf {
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "trit-host-git-{tag}-{}-{:?}.jsonl",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_file(&path);
-    path
+fn temp_file(tag: &str) -> TempFile {
+    TempFile::new(&format!("host-git-{tag}"), "jsonl").unwrap()
 }
 
 fn git_available() -> bool {
@@ -167,7 +153,6 @@ fn git_checkpoint_rewinds_workspace_changes() {
     let status = store.rewind_status().unwrap();
     assert_eq!(status.completed, 2, "{status:?}");
     assert!(!status.has_in_doubt(), "{status:?}");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -241,8 +226,6 @@ fn git_rewind_journal_recovers_from_crash_and_blocks_until_recovered() {
     let report = store.rewind(0).unwrap();
     assert!(report.deleted.contains(&"a.txt".into()), "{report:?}");
     assert!(!root.join("a.txt").exists());
-    let _ = std::fs::remove_dir_all(&root);
-    let _ = std::fs::remove_dir_all(&store_dir);
 }
 
 #[test]
@@ -262,7 +245,7 @@ fn git_checkpoint_commands_fail_closed_and_allow_override() {
     let wrapped = GitCheckpointingTools::new(store, LocalTools::new(config).unwrap());
     let mut session = Session::open(ScriptedModel::new(vec![proposal()]), wrapped, &session_path)
         .unwrap()
-        .with_evidence_root(Some(root.clone()));
+        .with_evidence_root(Some(root.to_path_buf()));
     assert!(session.run_turn(&turn()).unwrap().judgment.is_complete());
     assert!(root.join("a.txt").exists());
     let audit = checkpoint_dir.join("commands-00000000.json");
@@ -292,8 +275,6 @@ fn git_checkpoint_commands_fail_closed_and_allow_override() {
     assert!(report.deleted.contains(&"a.txt".into()), "{report:?}");
     assert!(report.conversation_truncated);
     assert!(!root.join("a.txt").exists());
-    let _ = std::fs::remove_file(&session_path);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -303,13 +284,13 @@ fn git_checkpoint_rerun_clears_command_audit() {
         return;
     }
     let root = temp_dir("audit");
-    let store = GitCheckpointStore::open(temp_dir("audit-store"), &root).unwrap();
+    let store_dir = temp_dir("audit-store");
+    let store = GitCheckpointStore::open(store_dir.path(), &root).unwrap();
     store.snapshot(0, "first").unwrap();
     store.record_commands(0, &["echo hi".into()]).unwrap();
     assert_eq!(store.commands_since(0).unwrap(), ["echo hi"]);
     store.record_commands(0, &[]).unwrap();
     assert!(store.commands_since(0).unwrap().is_empty());
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -323,8 +304,6 @@ fn git_checkpoint_rejects_foreign_directory() {
         std::fs::read_to_string(dir.join("keep.txt")).unwrap(),
         "user data"
     );
-    let _ = std::fs::remove_dir_all(&root);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -369,11 +348,11 @@ fn git_checkpoint_rejects_nested_repository() {
         let status = Command::new("git").args(args).status().unwrap();
         assert!(status.success());
     }
-    let store = GitCheckpointStore::open(temp_dir("nested-store"), &root).unwrap();
+    let store_dir = temp_dir("nested-store");
+    let store = GitCheckpointStore::open(store_dir.path(), &root).unwrap();
     let error = store.snapshot(0, "nested").unwrap_err();
     assert!(error.to_string().contains("nested repositories"), "{error}");
     assert!(store.turns().unwrap().is_empty());
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -383,7 +362,8 @@ fn git_checkpoint_rejects_directory_collision_before_mutation() {
         return;
     }
     let root = temp_dir("dir-collision");
-    let store = GitCheckpointStore::open(temp_dir("dir-collision-store"), &root).unwrap();
+    let store_dir = temp_dir("dir-collision-store");
+    let store = GitCheckpointStore::open(store_dir.path(), &root).unwrap();
     store.snapshot(0, "empty").unwrap();
     std::fs::write(root.join("a.txt"), "v1").unwrap();
     store.snapshot(1, "file").unwrap();
@@ -398,7 +378,6 @@ fn git_checkpoint_rejects_directory_collision_before_mutation() {
         std::fs::read_to_string(root.join("a.txt/child.txt")).unwrap(),
         "child"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
@@ -409,7 +388,8 @@ fn git_checkpoint_preserves_symlinks() {
         return;
     }
     let root = temp_dir("symlink");
-    let store = GitCheckpointStore::open(temp_dir("symlink-store"), &root).unwrap();
+    let store_dir = temp_dir("symlink-store");
+    let store = GitCheckpointStore::open(store_dir.path(), &root).unwrap();
     store.snapshot(0, "empty").unwrap();
     std::fs::write(root.join("a.txt"), "v1").unwrap();
     std::os::unix::fs::symlink("a.txt", root.join("link")).unwrap();
@@ -424,7 +404,6 @@ fn git_checkpoint_preserves_symlinks() {
         std::fs::read_link(root.join("link")).unwrap(),
         std::path::Path::new("a.txt")
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -470,7 +449,6 @@ fn git_checkpoint_rejects_ignored_path_collision() {
         "user-data",
         "fail-closed rewind must not overwrite ignored files"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -480,7 +458,8 @@ fn git_checkpoint_retention_prunes_refs() {
         return;
     }
     let root = temp_dir("retain");
-    let store = GitCheckpointStore::open(temp_dir("retain-store"), &root).unwrap();
+    let store_dir = temp_dir("retain-store");
+    let store = GitCheckpointStore::open(store_dir.path(), &root).unwrap();
     for turn in 0..4 {
         if turn > 0 {
             std::fs::write(root.join("a.txt"), format!("v{turn}")).unwrap();
@@ -496,5 +475,4 @@ fn git_checkpoint_retention_prunes_refs() {
     let report = store.rewind(2).unwrap();
     assert!(report.restored.contains(&"a.txt".into()), "{report:?}");
     assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "v2");
-    let _ = std::fs::remove_dir_all(&root);
 }

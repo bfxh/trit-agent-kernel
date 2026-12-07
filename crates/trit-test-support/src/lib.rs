@@ -71,6 +71,14 @@ impl AsRef<Path> for TempDir {
     }
 }
 
+/// 宿主侧构造签名多为 `impl Into<PathBuf>`；缺这条 `AsRef<OsStr>`，
+/// `&TempDir` 就进不去，夹具只能到处 `.to_path_buf()` 而把守卫的绑定顺序写散。
+impl AsRef<std::ffi::OsStr> for TempDir {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.path.as_os_str()
+    }
+}
+
 impl Drop for TempDir {
     fn drop(&mut self) {
         if self.keep || keep_on_exit() {
@@ -174,6 +182,13 @@ impl AsRef<Path> for TempFile {
     }
 }
 
+/// 同 `TempDir`：`Session::open(impl Into<PathBuf>)` 这类签名要吃 `&TempFile`。
+impl AsRef<std::ffi::OsStr> for TempFile {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.path.as_os_str()
+    }
+}
+
 impl Drop for TempFile {
     fn drop(&mut self) {
         if self.keep || keep_on_exit() {
@@ -260,12 +275,18 @@ mod tests {
     #[test]
     fn deref_and_as_ref_expose_the_same_path() {
         let dir = TempDir::new("selftest-deref").unwrap();
-        assert_eq!(dir.path(), dir.as_ref());
+        let as_path: &Path = dir.as_ref();
+        assert_eq!(dir.path(), as_path);
         assert_eq!(dir.path(), &*dir);
+        // 夹具里大量签名是 `impl Into<PathBuf>`：缺 AsRef<OsStr> 时这条进不去，
+        // 用例只能到处 .to_path_buf()，守卫的绑定顺序就被写散。
+        assert_eq!(PathBuf::from(as_path), PathBuf::from(&dir));
 
         let file = TempFile::new("selftest-deref", "tmp").unwrap();
-        assert_eq!(file.path(), file.as_ref());
+        let as_path: &Path = file.as_ref();
+        assert_eq!(file.path(), as_path);
         assert_eq!(file.path(), &*file);
+        assert_eq!(PathBuf::from(as_path), PathBuf::from(&file));
     }
 
     #[test]

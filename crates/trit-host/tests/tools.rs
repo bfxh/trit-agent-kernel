@@ -8,17 +8,11 @@ use trit_host::{
 };
 use trit_orch::EvidenceVerdict;
 use trit_reasonix::{ClaimRequest, CriterionKind, CriterionRequest, HostUsage, TurnSpec};
+use trit_test_support::{TempDir, TempFile};
 
-fn temp_workspace(tag: &str) -> PathBuf {
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "trit-host-{tag}-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).unwrap();
-    path
+/// 工作区根交给 `TempDir` 守卫：`LocalTools` 在守卫之后绑定，句柄先放、目录后删。
+fn temp_workspace(tag: &str) -> TempDir {
+    TempDir::new(&format!("host-{tag}")).unwrap()
 }
 
 fn make_tools(root: &std::path::Path, allow_write: bool, allow_shell: bool) -> LocalTools {
@@ -57,7 +51,6 @@ fn write_and_read_stay_inside_the_workspace() {
 
     let read = tools.execute(&ToolRequest::read("r1", "a.txt")).unwrap();
     assert_eq!(read.output, "hello");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -82,7 +75,6 @@ fn path_escape_and_forbidden_paths_are_rejected() {
         matches!(&error, AgentError::Tool(message) if message.contains("forbidden")),
         "ORCH_AGENT_FORBIDDEN: {error:?}"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -111,7 +103,6 @@ fn writes_and_shell_require_explicit_permission() {
         .unwrap();
     assert!(outcome.passed);
     assert!(outcome.output.to_lowercase().contains("hello"));
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -205,7 +196,6 @@ fn native_search_and_glob_work_without_shell() {
     assert!(outcome.output.contains("src/a.rs"));
     assert!(outcome.output.contains("src/nested/c.rs"));
     assert!(!outcome.output.contains("README.md"));
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 fn shell_session_available() -> bool {
@@ -268,7 +258,6 @@ fn shell_does_not_inherit_provider_keys() {
         "provider key leaked: {}",
         outcome.output
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -292,7 +281,6 @@ fn persistent_shell_keeps_cwd_and_environment() {
     assert!(check.passed, "{}", check.output);
     assert!(check.output.contains("KEEP=42"), "{}", check.output);
     assert!(check.output.contains("sub"), "{}", check.output);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -329,7 +317,7 @@ fn headless_run_writes_and_proves_from_local_receipts() {
             write_guard: None,
             resume: false,
             cancel: None,
-            evidence_root: Some(root.clone()),
+            evidence_root: Some(root.to_path_buf()),
         },
     )
     .unwrap();
@@ -343,7 +331,6 @@ fn headless_run_writes_and_proves_from_local_receipts() {
         std::fs::read_to_string(root.join("a.txt")).unwrap(),
         "hello"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -377,17 +364,12 @@ fn headless_run_rejects_escape_before_writing() {
         "ORCH_AGENT_HEADLESS_ESCAPE: {error:?}"
     );
     assert!(!root.parent().unwrap().join("evil.txt").exists());
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn hardlinked_files_are_rejected() {
     let root = temp_workspace("hardlink");
-    let outside = root.parent().unwrap().join(format!(
-        "trit-host-outside-{}-{:?}.txt",
-        std::process::id(),
-        std::thread::current().id()
-    ));
+    let outside = TempFile::new("host-outside", "txt").unwrap();
     std::fs::write(&outside, "secret").unwrap();
     std::fs::hard_link(&outside, root.join("linked.txt")).unwrap();
 
@@ -399,8 +381,6 @@ fn hardlinked_files_are_rejected() {
         matches!(&error, AgentError::Tool(message) if message.contains("hardlinked")),
         "ORCH_AGENT_HARDLINK: {error:?}"
     );
-    let _ = std::fs::remove_file(&outside);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
@@ -409,11 +389,7 @@ fn symlinks_are_rejected() {
     use std::os::unix::fs::symlink;
 
     let root = temp_workspace("symlink");
-    let outside = root.parent().unwrap().join(format!(
-        "trit-host-symlink-outside-{}-{:?}.txt",
-        std::process::id(),
-        std::thread::current().id()
-    ));
+    let outside = TempFile::new("host-symlink-outside", "txt").unwrap();
     std::fs::write(&outside, "secret").unwrap();
     symlink(&outside, root.join("link.txt")).unwrap();
 
@@ -425,8 +401,6 @@ fn symlinks_are_rejected() {
         matches!(&error, AgentError::Tool(message) if message.contains("symlink")),
         "ORCH_AGENT_SYMLINK: {error:?}"
     );
-    let _ = std::fs::remove_file(&outside);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -454,17 +428,12 @@ fn shell_requires_a_sandbox_or_explicit_unsandboxed_opt_in() {
     assert_eq!(&args[2..], ["cmd", "/C", "echo hello"]);
     #[cfg(unix)]
     assert_eq!(&args[2..], ["sh", "-c", "echo hello"]);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn writes_through_hardlinks_are_rejected() {
     let root = temp_workspace("hardlink-write");
-    let outside = root.parent().unwrap().join(format!(
-        "trit-host-hardlink-write-{}-{:?}.txt",
-        std::process::id(),
-        std::thread::current().id()
-    ));
+    let outside = TempFile::new("host-hardlink-write-target", "txt").unwrap();
     std::fs::write(&outside, "original").unwrap();
     std::fs::hard_link(&outside, root.join("linked.txt")).unwrap();
 
@@ -482,8 +451,6 @@ fn writes_through_hardlinks_are_rejected() {
         "ORCH_AGENT_HARDLINK_WRITE: {error:?}"
     );
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "original");
-    let _ = std::fs::remove_file(&outside);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
@@ -492,13 +459,7 @@ fn writes_through_symlinks_and_symlinked_dirs_are_rejected() {
     use std::os::unix::fs::symlink;
 
     let root = temp_workspace("symlink-write");
-    let outside_dir = root.parent().unwrap().join(format!(
-        "trit-host-symlink-dir-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&outside_dir);
-    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_dir = TempDir::new("host-symlink-dir").unwrap();
     let outside_file = outside_dir.join("secret.txt");
     std::fs::write(&outside_file, "original").unwrap();
     symlink(&outside_file, root.join("link.txt")).unwrap();
@@ -531,8 +492,6 @@ fn writes_through_symlinks_and_symlinked_dirs_are_rejected() {
         "ORCH_AGENT_SYMLINK_DIR: {error:?}"
     );
     assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "original");
-    let _ = std::fs::remove_dir_all(&outside_dir);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -550,7 +509,6 @@ fn local_tools_move_path_moves_file() {
         std::fs::read_to_string(root.join("sub/b.txt")).unwrap(),
         "hello"
     );
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -570,7 +528,6 @@ fn local_tools_move_path_requires_two_paths_and_write() {
         matches!(&error, AgentError::ToolDenied { tool, .. } if tool == "move_path"),
         "read-only move must be a policy denial: {error:?}"
     );
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[cfg(target_os = "linux")]
@@ -595,7 +552,6 @@ fn builtin_sandbox_wraps_workspace_with_bwrap() {
     assert_eq!(tail[2], "sh");
     assert_eq!(tail[1], "-c");
     assert_eq!(tail[0], "echo hi");
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[cfg(target_os = "macos")]
@@ -616,7 +572,6 @@ fn builtin_sandbox_wraps_workspace_with_sandbox_exec() {
     assert_eq!(tail[2], "sh");
     assert_eq!(tail[1], "-c");
     assert_eq!(tail[0], "echo hi");
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -628,7 +583,6 @@ fn builtin_sandbox_is_rejected_off_unix() {
         error.to_string().contains("only available on Linux"),
         "{error}"
     );
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[cfg(windows)]
@@ -645,7 +599,6 @@ fn builtin_sandbox_uses_appcontainer_run() {
     assert_eq!(tail[2], "cmd");
     assert_eq!(tail[1], "/C");
     assert_eq!(tail[0], "echo hi");
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -676,7 +629,6 @@ fn cancelled_turn_stops_before_any_tool_runs() {
     .unwrap_err();
     assert!(matches!(error, AgentError::Cancelled), "{error:?}");
     assert!(!root.join("a.txt").exists(), "取消后不得执行写工具");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -712,7 +664,6 @@ fn duplicate_call_id_cannot_reuse_an_old_receipt() {
         matches!(&error, AgentError::DuplicateCallId { call_id } if call_id == "call-0"),
         "{error:?}"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -751,7 +702,6 @@ fn text_only_turn_is_not_an_empty_proposal() {
     .unwrap();
     assert_eq!(outcome.text.as_deref(), Some("完成"));
     assert_eq!(outcome.steps, 2, "文本回合应继续而不是被当成空提案");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -784,7 +734,7 @@ fn observer_receives_events_even_without_a_session() {
     let tools = make_tools(&root, true, false);
     let mut host = AgentHost::new(model, tools)
         .with_observer(Some(observer))
-        .with_evidence_root(Some(root.clone()));
+        .with_evidence_root(Some(root.to_path_buf()));
     let outcome = host.run_turn(&turn()).unwrap();
     assert_eq!(outcome.judgment.verdict, EvidenceVerdict::Proved);
     let seen = seen.lock().unwrap();
@@ -792,7 +742,6 @@ fn observer_receives_events_even_without_a_session() {
     assert!(seen.contains(&"proposal"), "{seen:?}");
     assert!(seen.contains(&"tool_requested"), "{seen:?}");
     assert!(seen.contains(&"tool_completed"), "{seen:?}");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 fn event_kind(event: &trit_host::session::SessionEvent) -> &'static str {
@@ -848,7 +797,6 @@ fn cancelled_turn_records_turn_cancelled_in_session() {
             .any(|record| matches!(record.event, SessionEvent::TurnCancelled { .. })),
         "取消必须收口为 turn_cancelled"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// 模型返回后立刻取消：不再下发任何工具请求，回合以 `turn_cancelled` 收口。
@@ -915,7 +863,6 @@ fn cancel_after_model_response_stops_before_any_tool() {
             .any(|record| matches!(record.event, SessionEvent::TurnCancelled { .. })),
         "取消必须收口为 turn_cancelled"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// 首条工具执行完毕后取消：保留该条回执，后续请求不再下发。
@@ -993,5 +940,4 @@ fn cancel_between_serial_tools_keeps_first_receipt_only() {
             .any(|record| matches!(record.event, SessionEvent::TurnCancelled { .. })),
         "取消必须收口为 turn_cancelled"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
