@@ -34,6 +34,7 @@
 | `python3 scripts/dedupe_scan.py --root . --check` | 未进 CI | 重复实现门：同一逻辑的第二处实现（见 [DEDUPE-POLICY.md](DEDUPE-POLICY.md)） |
 | `python3 scripts/tmp_residue_scan.py --check` | `test`（三平台，紧跟 `cargo test`） | TMP 残留门：本次运行期间新建、结束时仍在的 `trit*` 条目数不得超过策略上限（棘轮，见 [TMP-POLICY.md](TMP-POLICY.md)） |
 | `python3 scripts/claim_scan.py --root . --check` | 未进 CI | 存在性声明门：文档里的「有 / 支持 / 已经」要能指到物件（见 [CLAIM-POLICY.md](CLAIM-POLICY.md)） |
+| `python3 scripts/hook_chain_mutants.py run` | 未进 CI | 钩子链防线的变异复算：把「装了但没门」的每条失效形状写进工作树，`installed_hooks_reach_the_gate_of_each_worktree` 必须判红；台账 `list`（含登记为等价的盲区），中断后 `status` / `revert` 续还原 |
 
 本地一键：`bash scripts/install-hooks.sh` 安装 pre-commit（落点预判 → fmt → 密钥 → clippy
 → git 规范 → 磁盘落点 → 去重 → 存在性声明 → TMP 残留）；`bash scripts/pre-commit.sh --with-tests`
@@ -71,9 +72,11 @@ bash scripts/install-hooks.sh --check   # 不写任何东西；「装了但没�
 - 本地没跑 cross-check 时，至少跑 `cargo check --workspace --all-targets`；
   LoongArch 的 `trit-host` 仍受 TLS 依赖限制，不在编译门内。
 - 国产系统的运行时验证不在 CI 覆盖内，见 [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md)。
-- 表中标「未进 CI」的 5 行是**只在本地跑**的门：接进 CI 会给 `test` job 加两遍整工作区编译 /
+- 表中标「未进 CI」的 6 行是**只在本地跑**的门：前 5 行接进 CI 会给 `test` job 加两遍整工作区编译 /
   一次全仓扫描，或者把本机盘图搬到 runner 上（runner 的磁盘拓扑和本机无关，判出来的落点
   不是本机口径），属于改动 CI 成本，需要单独决定后再加；在那之前它们不构成合并门禁。
+  第 6 行（变异复算）不一样：它故意往工作树里写变异再还原，和并行的构建/提交抢同一份文件，
+  而且它考的是**测试判不判得住**，不是产物合不合格——所以它是复查工具，不接成合并门禁。
 
 ## 4. 不允许的绕法
 

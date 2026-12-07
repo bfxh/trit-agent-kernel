@@ -2760,6 +2760,7 @@ fn git_capture(dir: &std::path::Path, args: &[&str]) -> Ran {
 /// 缺一条这三问就是空转。
 /// 本机那个全局护栏（`~/.githooks`）不在仓库里、CI 也读不到，所以夹具自己把 `core.hooksPath`
 /// 钉到公共 `.git/hooks`：被考的跳板仍是仓库真件，只是链路头一段由夹具提供。
+/// 这三条反证各对应一条可复算的变异：`python scripts/hook_chain_mutants.py run`。
 #[test]
 fn installed_hooks_reach_the_gate_of_each_worktree() {
     let root = trit_test_support::TempDir::new("hook-chain").unwrap();
