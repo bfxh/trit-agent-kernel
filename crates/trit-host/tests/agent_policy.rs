@@ -444,6 +444,189 @@ fn language_policy_baseline_may_only_tighten() {
     assert_eq!(report["ok"], true, "还原紧基线后应转绿：{report}");
 }
 
+/// `--compare-ref` 的两条判据此前**没有任何出口**：协议字段必须写英文、新文件天然全英文，
+/// CI 只能红着——而红到没法解释的门，第二天就有人整体注释掉。这里钉住豁免台账的粒度与下限：
+/// 「文件 × 面 × 方向 × 增量上限」四样外加 owner / reason / expires，缺一样就不算批过；
+/// 通配、过期、额度不足都判红，命中必须公示（悄悄免掉的账下一轮没人知道它免过）。
+#[test]
+fn language_policy_regressions_need_a_reasoned_exemption() {
+    let root = trit_test_support::TempDir::new("lang-exempt").unwrap();
+    std::fs::create_dir_all(root.join("crates")).unwrap();
+    std::fs::write(root.join("README.md"), "这份说明是中文的。\n").unwrap();
+    let fixture = root.join("crates/x.rs");
+    let clean = "// 中文注释一句。\nfn main() {\n}\n";
+    let english = "    let a = \"the quick brown fox jumps over\";\n\
+                   let b = \"jumps over the lazy dog again\";\n";
+    std::fs::write(&fixture, clean).unwrap();
+    assert!(
+        run_language_gate(root.path(), &["--update"])
+            .status
+            .success(),
+        "夹具应能建基线"
+    );
+    git(root.path(), &["init", "--quiet"]);
+    // 同 language_policy_baseline_may_only_tighten：夹具自备空钩子目录，绕开全局身份守卫，
+    // 否则装了全局 core.hooksPath 的机器上这条测试必然红在无关的地方。
+    git(
+        root.path(),
+        &["config", "core.hooksPath", ".no-hooks-fixture"],
+    );
+    git(root.path(), &["add", "-A"]);
+    git(
+        root.path(),
+        &[
+            "-c",
+            "user.name=语言门夹具",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "夹具",
+        ],
+    );
+    git(
+        root.path(),
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+
+    // 造恶化：两条英文字符串，并把基线放宽（这一步正是台账要交叉核对的 --allow-regress 记录）。
+    std::fs::write(
+        &fixture,
+        clean.replacen("fn main() {\n", &format!("fn main() {{\n{english}"), 1),
+    )
+    .unwrap();
+    assert!(
+        run_language_gate(
+            root.path(),
+            &[
+                "--update",
+                "--allow-regress",
+                "--reason",
+                "夹具：外部协议要求原文"
+            ]
+        )
+        .status
+        .success(),
+        "给了 --allow-regress --reason 就该允许放宽基线"
+    );
+
+    let ledger = root.join("docs/language-policy-exemptions.json");
+    let entry = |file: &str, allow: i64, expires: &str, reason: &str| -> String {
+        format!(
+            "{{\"schema\":\"trit.language-policy-exemptions/v1\",\"exemptions\":[{{\
+\"file\":\"{file}\",\"surface\":\"code_strings\",\"direction\":\"en_up\",\"allow\":{allow},\
+\"reason\":\"{reason}\",\"owner\":\"bfxh\",\"expires\":\"{expires}\"}}]}}\n"
+        )
+    };
+    let judged = |body: Option<&str>| -> (bool, serde_json::Value) {
+        match body {
+            Some(text) => std::fs::write(&ledger, text).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(&ledger);
+            }
+        }
+        let output = run_language_gate(
+            root.path(),
+            &["--check", "--json", "--compare-ref", "origin/main"],
+        );
+        (output.status.success(), gate_report(&output))
+    };
+
+    let (green_exit, report) = judged(Some(&entry("crates/x.rs", 5, "never", "外部协议要求原文")));
+    assert!(green_exit, "额度够、字段齐 ⇒ 应转绿：{report}");
+    assert_eq!(report["ok"], true, "台账命中后 ok 必须为真：{report}");
+    let waived = report["waived"].as_array().expect("waived 必须是数组");
+    assert_eq!(waived.len(), 1, "命中必须公示出来：{report}");
+    assert_eq!(waived[0]["file"], "crates/x.rs");
+    assert_eq!(waived[0]["delta"], 2, "免掉的条数要按实际增量记账");
+    assert!(
+        waived[0]["reason"].as_str().unwrap_or("").contains("协议"),
+        "理由要跟着读数一起公示：{waived:?}"
+    );
+
+    // 反空转：把台账撤掉，同一份恶化必须重新判红，且点名的是逐文件那条。
+    let (exit_no_ledger, report) = judged(None);
+    assert!(!exit_no_ledger, "没有台账时恶化必须判红：{report}");
+    let problems = report["problems"].as_array().expect("problems 必须是数组");
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.as_str().unwrap_or("").contains("crates/x.rs")),
+        "红必须点名到文件：{report}"
+    );
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.as_str().unwrap_or("").contains("基线只许收紧")),
+        "基线放宽也要拦住，否则只免逐文件等于没免：{report}"
+    );
+
+    let mut refused = 0_usize;
+    for (name, body, needle) in [
+        (
+            "额度不足",
+            entry("crates/x.rs", 1, "never", "外部协议要求原文"),
+            "超出豁免额度",
+        ),
+        (
+            "已过期",
+            entry("crates/x.rs", 5, "2020-01-01", "外部协议要求原文"),
+            "已过期",
+        ),
+        (
+            "通配路径",
+            entry("crates/*", 5, "never", "外部协议要求原文"),
+            "通配",
+        ),
+        ("缺 reason", entry("crates/x.rs", 5, "never", ""), "reason"),
+        (
+            "面写错（想免 docs 硬门）",
+            entry("crates/x.rs", 5, "never", "docs 面不可豁免")
+                .replace("\"surface\":\"code_strings\"", "\"surface\":\"docs\""),
+            "docs 面的硬门不可豁免",
+        ),
+    ] {
+        let (exit, report) = judged(Some(body.as_str()));
+        refused += usize::from(
+            !exit
+                && report["problems"]
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .any(|p| p.as_str().unwrap_or("").contains(needle))
+                    })
+                    .unwrap_or(false),
+        );
+        assert!(!exit, "{name}：这种豁免不许认，必须判红：{report}");
+        assert!(
+            report["problems"]
+                .as_array()
+                .unwrap_or(&Vec::new())
+                .iter()
+                .any(|p| p.as_str().unwrap_or("").contains(needle)),
+            "{name}：红的理由必须点名到原因（找「{needle}」）：{report}"
+        );
+    }
+    assert_eq!(refused, 5, "五类拒批要各判各的红，凑在一起算一条就是空转");
+
+    // 键对上了就不许再报"没命中任何恶化"——被拒的条目已单独点名，重复警告会淹掉真信息。
+    let (_, report) = judged(Some(
+        entry("crates/x.rs", 1, "never", "外部协议要求原文").as_str(),
+    ));
+    assert!(
+        report["warnings"]
+            .as_array()
+            .map(|items| items.is_empty())
+            .unwrap_or(false),
+        "被拒的豁免不该再算「没命中」：{}",
+        report["warnings"]
+    );
+}
+
 // --------------------------------------------------------------------------- 磁盘落点
 
 #[test]
