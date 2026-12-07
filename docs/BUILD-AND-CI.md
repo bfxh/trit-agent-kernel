@@ -2,7 +2,7 @@
 
 状态：现行。目标不是“本地跑过就算”，也不是“CI 绿就合并”；两边必须跑同一组门，
 差异只允许出现在“CI 有额外平台 / 压力覆盖”这一侧。环境排查见
-[BUILD-ISSUES.md](../BUILD-ISSUES.md)。
+[BUILD-ISSUES.md](BUILD-ISSUES.md)。
 
 ## 1. 工具链
 

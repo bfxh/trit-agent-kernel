@@ -3173,3 +3173,41 @@ fn cfg_ledger_evidence_is_bound_in_the_ci_matrix() {
         );
     }
 }
+
+/// TMP 棘轮这次能从 159 压到 126，靠的是 `trit-host` 这 4 个夹具不再手搓临时目录：
+/// 守卫在 `Drop` 里删，用例 panic 也删；手搓的那份只在「跑完之后」被残留门数到，
+/// 同一次运行里新泄漏的永远不进本轮账（`host` 标签族从 33 到 0 就是这么关的账）。
+/// 反空转：同一段文本必须还读得到守卫调用，删掉 4 行 import 也就能骗绿这条。
+#[test]
+fn host_tmp_fixtures_go_through_the_temp_dir_guard() {
+    let mut guard_sites = 0_usize;
+    let mut offenders: Vec<String> = Vec::new();
+    for rel in [
+        "crates/trit-host/tests/checkpoint.rs",
+        "crates/trit-host/tests/git_checkpoint.rs",
+        "crates/trit-host/tests/session.rs",
+        "crates/trit-host/tests/tools.rs",
+    ] {
+        for (no, line) in read(rel).lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if line.contains("std::env::temp_dir()") {
+                offenders.push(format!("{rel}:{}: {trimmed}", no + 1));
+            }
+            if line.contains("TempDir::new(") || line.contains("TempFile::new(") {
+                guard_sites += 1;
+            }
+        }
+    }
+    assert!(
+        guard_sites >= 4,
+        "只认到 {guard_sites} 处守卫调用，这条接线断言在空转"
+    );
+    assert!(
+        offenders.is_empty(),
+        "这些夹具又手搓临时目录了（无 Drop，泄漏不进本轮残留账）：\n{}",
+        offenders.join("\n")
+    );
+}
