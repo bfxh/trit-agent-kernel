@@ -35,7 +35,7 @@
 | `python3 scripts/tmp_residue_scan.py --check` | `test`（三平台，紧跟 `cargo test`） | TMP 残留门：本次运行期间新建、结束时仍在的 `trit*` 条目数不得超过策略上限（棘轮，见 [TMP-POLICY.md](TMP-POLICY.md)） |
 | `python3 scripts/claim_scan.py --root . --check` | 未进 CI | 存在性声明门：文档里的「有 / 支持 / 已经」要能指到物件（见 [CLAIM-POLICY.md](CLAIM-POLICY.md)） |
 | `python3 scripts/hook_chain_mutants.py run` | 未进 CI | 钩子链防线的变异复算：把「装了但没门」的每条失效形状写进工作树，`installed_hooks_reach_the_gate_of_each_worktree` 必须判红；台账 `list`（含登记为等价的盲区），中断后 `status` / `revert` 续还原 |
-| `cargo test --release --locked -p trit-host --lib -- appcontainer::tests::captured_run peer_link::tests::approved_control` 后 `python3 scripts/release_sandbox_gate.py --log <日志> --expect 6` | `release-sandbox`（windows，**观测位**） | release 档沙箱门：debug 档看不见的那类红（[BUILD-ISSUES.md](../BUILD-ISSUES.md) §7）；读不到结论行、有一族一例都没跑到、通过数不足都判红。当前容忍失败、不拦合并 |
+| `cargo test --release --locked -p trit-host --lib -- appcontainer::tests::captured_run peer_link::tests::approved_control` 后 `python3 scripts/release_sandbox_gate.py --log <日志> --expect 6` | `release-sandbox`（windows，**必需检查**） | release 档沙箱门：debug 档看不见的那类红（[BUILD-ISSUES.md](../BUILD-ISSUES.md) §7）；读不到结论行、有一族一例都没跑到、通过数不足都判红。2026-12-08 去掉容忍、红就拦合并 |
 | `python3 scripts/release_sandbox_gate.py --self-test` | `release-sandbox`（windows） | 门自身的反证：缺结论行、缺 running 行、把失败当通过、过滤串写错、全绿但族为空、通过数不足 —— 逐条判红 |
 | `python3 scripts/release_sandbox_gate_mutants.py run` | 未进 CI | release 沙箱门的变异复算：把「空转也绿」的每种形状写进脚本再还原，必须全被杀；复查工具，不接成合并门禁 |
 
@@ -109,9 +109,9 @@ gh api repos/bfxh/trit-agent-kernel/rulesets/28253801 \
 - `bench compile gate`
 - `embedded trit-core K3 specs`（`verified-core`）
 - `git 规范门`（`git-policy-check.yml`）← 2026-12-06 补上，台账与远端逐条对齐（9/9）
-- 另有 `release sandbox gate (windows-latest)`（`ci.yml` → `jobs.release-sandbox`）**故意不在台账里**：
-  它现在是观测位（判定步容忍失败），升为必需检查的条件与读数见
-  [BUILD-ISSUES.md](../BUILD-ISSUES.md) §9。台账仍是 9 条，与远端逐条对齐。
+- `release sandbox gate (windows-latest)`（`ci.yml` → `jobs.release-sandbox`）← 2026-12-08 由观测位
+  升为必需检查（runner 读数与升门口径见 [BUILD-ISSUES.md](../BUILD-ISSUES.md) §9）。
+  台账 10 条，与远端逐条对齐（10/10）。
 
 ruleset 的 `name` 是 `101`，数字 id 是 `28253801`——REST 路径只吃 id，拿 `101` 请求会 404。
 404 在这里有三种成因，要分开验，别一律当成「没权限」：① id 错（`GET /rulesets` 列表核对）；

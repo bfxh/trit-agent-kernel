@@ -288,7 +288,7 @@ TMP=/e/tmp/rel cargo test --release -p trit-host --lib peer_link::tests::approve
 
 **为什么门没拦住**：CI 与 pre-commit 跑的都是 debug（`cargo test --workspace`）。这类"只在优化后
 现形"的红只有 release 跑一遍才看得见；release 沙箱门已于 2026-12-08 接进 CI
-（`ci.yml` → `jobs.release-sandbox`，先作观测位，见 §9）。
+（`ci.yml` → `jobs.release-sandbox`，已升为必需检查，见 §9）。
 
 ## 8. `bash: 拒绝访问。 (os error 5)`——环境红，本机已不复现
 
@@ -312,7 +312,7 @@ TMP=/e/tmp/rel cargo test --release -p trit-host --lib peer_link::tests::approve
 - **要再判的条件**：同一条命令在干净工作树、且 `bash` 解析结果留得下证据的情况下再红一次，
   就升级成真红重判；只红一次不足以立项改代码。
 
-## 9. release 沙箱门进 CI：已落地为观测位（2026-12-08）
+## 9. release 沙箱门进 CI：已落地并升为必需检查（2026-12-08）
 
 `§7` 那类红 debug 跑看不见（成因与修法见 §7：属性值必须活到 `CreateProcessW`）。修完之后仍要有一道门
 保证它不回来，所以按最小口子接进 CI：`ci.yml` → `jobs.release-sandbox`
@@ -333,10 +333,23 @@ TMP=/e/tmp/rel cargo test --release -p trit-host --lib peer_link::tests::approve
 变异复算 `python3 scripts/release_sandbox_gate_mutants.py run`（10/10 全杀；本地跑，不进 CI——
 它要往工作树里写变异再还原，和并行的构建/提交抢同一份文件）。
 
-**当前是观测位**：判定步带 `continue-on-error`，红只打 `::warning::`、不拦合并。升为必需检查的条件是
-runner 上量到全绿；量到之后去掉容忍、把 `release sandbox gate (windows-latest)` 写进
-`.github/required-checks.txt` 并同步 ruleset（9 → 10），那一步单独提交。
-本机读数（`ae0e4a4` + 本分支，2026-12-08）：release 档 6 例全绿、门判绿、cargo 退出码 0。
+**已升为必需检查（2026-12-08）**：判定步去掉了 `continue-on-error`，红就拦合并；
+`release sandbox gate (windows-latest)` 已写进 `.github/required-checks.txt`，ruleset 101 同步到 10 条。
+
+升门前的 runner 读数（PR #153 推送那次，job `147077460227`，整条腿 2 分 49 秒）：
+
+- `running 6 tests` → 6 例 `... ok`，`test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 651 filtered out`；
+- 门自己判绿：`通过 6 例 / 失败 0 例（要求至少 6 例）`，`appcontainer::tests::captured_run：4 例通过`，
+  `peer_link::tests::approved_control：2 例通过`；
+- `cargo_rc='0'`，判定步没有走 `::warning::` 分支。
+
+本机读数（`ae0e4a4` + 本分支，2026-12-08）同样：release 档 6 例全绿、门判绿、cargo 退出码 0。
+复算 runner 读数：
+
+```bash
+gh api repos/bfxh/trit-agent-kernel/actions/jobs/147077460227/logs --allow-escape-sequences \
+  | tr -d '\033' | grep -E "running [0-9]+ tests|test result:|沙箱门|cargo_rc"
+```
 
 用例增删或改名时要同步改 `--expect` 与门里的 `SANDBOX_FAMILIES`：少一例门会判红（这是有意的，
 fail-closed），改错族名门会空转判红。
