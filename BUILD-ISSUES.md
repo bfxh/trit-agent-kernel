@@ -119,38 +119,83 @@ TraceIo { message: "检查点 I/O 失败: Access is denied. (os error 5)" }
 
 ### 已经证实的部分
 
-- 报错前缀 `检查点 I/O 失败` 只存在于 `crates/trit-schedule/src/checkpoint/mod.rs:46`
+- 报错前缀 `检查点 I/O 失败` 只存在于 `crates/trit-schedule/src/checkpoint/mod.rs`
   （`CheckpointError::Io`）⇒ 失败来自 `TraceEventStore::lock()` → `lock_dir`
-  （`crates/trit-orch/src/trace_store.rs:45`、`crates/trit-schedule/src/checkpoint/lock.rs:115`），
+  （`crates/trit-orch/src/trace_store.rs`、`crates/trit-schedule/src/checkpoint/lock.rs`），
   **不是** `append` 的写文件或 `checkpoint` 的 `fs::rename`。
 - `lock_dir` 里 `try_lock_dir(path)?` 与 `break_stale_dir(path)?` 两处都用 `?` 上抛
   ⇒ 只要这两步返回 `Io`，**5 秒超时重试被完全绕过**，本该是 `LockBusy` 的竞争变成即时失败。
-  这条与平台无关，是逻辑缺陷。
-- 双层字符串化：`trace_store.rs:47` 先 `error.to_string()` 再塞进 `std::io::Error::other(...)`，
+  这条与平台无关，是逻辑缺陷，**已在 #129 修掉**：现在竞争类错误记进 `last_error` 继续等，
+  超时后才上抛最后一条。
+- 双层字符串化：`trace_store.rs` 先 `error.to_string()` 再塞进 `std::io::Error::other(...)`，
   `LockBusy`（锁被占）和 `Io`（文件系统坏了）到 trace 侧塌成同一个 `TraceIo`，读日志分不出成因。
+  **同样在 #129 修掉**（锁错误分级）。
 - 本机（同为 Windows）**复现不出来**：`cargo test -p trit-orch --test trace_event_store` 20 轮全绿，
   再直接拿测试二进制以 `--test-threads=8` 压 `concurrent_appends` 120 轮也全绿（合计 140 次零失败）
   ⇒ 低概率竞争，不是必现。（顺带一条踩坑：测试二进制在
   `debug/build/trit-orch/<hash>/out/`，不在 `debug/deps/`；按 `deps/trace_event_store-*.exe` 找会拿到空路径，
   循环 150 轮"全红"其实是一次都没跑起来。）
 
-### 尚未证实、已排除的一个猜测
+### error 5 的来源：已定位（2026-12-08 实测）
 
-我第一版在这里写的是"Windows 上名字被占时 `create_dir` 报 os error 5 而非 already exists"。
-**这条已自我推翻**：实测 `CreateDirectoryW` 撞已存在的**文件**名与撞已存在的**目录**名，
-两种情形都返回 `winerror=183`（`ERROR_ALREADY_EXISTS`，errno 17），会正常走
-`lock.rs:109` 的"被占 ⇒ `Ok(None)` 重试"分支。所以 error 5 另有来源。
+第一版在这里写的是"Windows 上名字被占时 `create_dir` 报 os error 5 而非 already exists"，
+**这条已自我推翻**：实测 `CreateDirectoryW` 撞已存在的**文件**名与撞已存在的**目录**名都返回
+`winerror=183`（`ERROR_ALREADY_EXISTS`），会正常走"被占 ⇒ `Ok(None)` 重试"分支。
 
-剩下两个候选（要复现出来才能定，别当结论用）：其一，锁目录被另一线程 `remove_dir_all`
-（`Drop for CheckpointLock` 或 `break_stale_dir`）时，同进程另一线程正往该目录里
-`write_owner` —— Windows 删开着的东西正是 `ACCESS_DENIED` 的典型来源；其二，父目录权限/瞬时状态。
-定它需要能稳定复现的夹具（本机 20/20 绿说明得加压力或加 `FILE_SHARE_DELETE` 取证）。
+真正来源是**回收方（`remove_dir_all`）与抢锁方（`create_dir` / `write_owner`）的并发**，
+不是锁与锁之间的竞争，也不是父目录权限。两个候选猜到这里都验完了，夹具在仓里：
+`crates/trit-schedule/tests/lock_error5_matrix.rs`（`#![cfg(windows)]`）。
 
-### 修法
+**确定性矩阵**（默认跑，每格一个独立目录）：
 
-不分大小写平台，先把两条已证实的缺陷修掉：`lock_dir` 的竞争类错误继续循环、其余才上抛
-（保住 5 秒语义）；`trace_store.rs` 不再用 `to_string()` 折叠错误类型。
-error 5 的确切来源等复现夹具做出来再单独定，涉及 `trit-schedule` 锁语义，不塞进 #128。
+| 形状 | 实测 | 结论 |
+| --- | --- | --- |
+| 目录已存在再 `create_dir` | `AlreadyExists`（183） | 不是 5 |
+| 目录句柄带 `FILE_SHARE_DELETE` | `RemoveDirectoryW` = 0 | 让出删除权限就删得掉 |
+| 目录句柄**不带** `FILE_SHARE_DELETE` | `RemoveDirectoryW` = 32 | 共享冲突，不是拒绝访问 |
+| 子文件句柄带 `FILE_SHARE_DELETE` | `remove_dir_all` = ok | — |
+| 子文件句柄**不带** `FILE_SHARE_DELETE` | `remove_dir_all` raw = 32 | 同上 |
+| 目录设只读属性 | `RemoveDirectoryW` = 5 | 唯一能**确定**造出 5 的形状；锁目录从不设只读 |
+| 进程 CWD = 该目录 | `RemoveDirectoryW` = 32 | **排除**「CWD 占着目录导致 os error 5」这个猜测 |
+
+**压力复现**（`--ignored`，1 个抢锁线程 + 1 个 `remove_dir_all` 线程 + 1 个探测线程，2 秒一轮）：
+
+| 读数 | 修前 | 修后（连跑 5 轮） |
+| --- | --- | --- |
+| 抢锁轮数 | 1177 | 757 ～ 1046 |
+| 造出的 `ACCESS_DENIED` | 1157 | 787 ～ 1157 |
+| 上抛成 `Io` 的 os error 5 | **245** | **0** |
+
+写持有者记录那一档的状态实测（instrumented 一轮，读完即回滚）：
+`exists=true is_dir=true owner=false probe_file=false parent_probe=true kind=PermissionDenied`
+——目录还在、没人认领、连新建探测文件都被拒，父目录却一切正常。所以判据是
+「父目录健康 ∧ 目录没人认领」，不是「目录还在就是故障」。
+
+### 修法（本次）
+
+`crates/trit-schedule/src/checkpoint/lock.rs`：
+
+1. `treats_as_occupied`：`PermissionDenied` 不再只看 `path.exists()`——回收窗口里目录进入
+   delete-pending，`exists()` 已经读成 `false` 而 `create_dir` 仍报 5（实测占 error 5 的一半以上）。
+   加一条父目录探针 `parent_accepts_new_dir`（建一个唯一名字的兄弟目录再删掉）：探得通 ⇒ 竞争，
+   按被占重试；探不通 ⇒ 父目录真没权限，仍按故障上抛。
+2. `try_lock_dir` 写 `owner.json` 失败：`owner_write_is_contended(error) || dir_is_unclaimed_and_parent_ok(path)`
+   ⇒ 退让（`Ok(None)`）；父目录建不动新目录才上抛。
+3. `CheckpointError::Io` 现在带操作名（`创建锁目录失败：…` / `写持有者记录失败：…` /
+   `准备锁目录的父目录失败：…`）。原来只有一句「拒绝访问。 (os error 5)」，定位不到是哪一步。
+
+复算命令：
+
+```bash
+cargo test -p trit-schedule --test lock_error5_matrix             # 确定性矩阵
+cargo test -p trit-schedule --test lock_error5_matrix -- --ignored # 压力复现（修后必须 0）
+# 修前对拍：把 treats_as_occupied 的 PermissionDenied 判据改回 path.exists()、
+# 把 dir_is_unclaimed_and_parent_ok 改成恒 false，再跑上面那条 ⇒ 2 秒内上抛 245 次
+```
+
+CI：`ci.yml` 的 `test` job 在 Windows 那条腿上加一步跑 `--ignored` 压力复现（默认不跑，
+因为它靠竞争造窗口）；压力那条自己判红"一次 ACCESS_DENIED 都没造出来"，
+夹具没复现缺陷类时不算绿。
 
 ### 2026-12-08 复核：两条已证实缺陷已修；两条写错的读数撤回
 
