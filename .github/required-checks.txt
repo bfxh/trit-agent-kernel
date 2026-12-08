@@ -25,6 +25,11 @@ embedded trit-core K3 specs
 # 装上才跑，而全局护栏把 core.hooksPath 指到 ~/.githooks，没装就等于没门。
 git 规范门
 
+# ci.yml → jobs.release-sandbox（name: release sandbox gate (windows-latest)）
+# 2026-12-08 由观测位升为必需检查：runner 上量到全绿（6 例全过、门判绿、cargo 退出码 0，
+# 整条腿 2 分 49 秒，job 147077460227）之后才去掉判定步的 continue-on-error。
+release sandbox gate (windows-latest)
+
 # 故意不进台账：bench-nightly.yml → jobs.run（"run all benches"）只在 schedule /
 # workflow_dispatch 上触发，PR 上永远不会上报。写进必需检查会让每个 PR 卡死。
 
