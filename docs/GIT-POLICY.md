@@ -41,6 +41,19 @@ python scripts/git_policy_scan.py --check --branch fix/audit-100 --range "$BASE.
 判定提前到提交前。CI 上 `HEAD` 通常是 detached（PR 检出的是合并 ref），分支名要由工作流
 用 `--branch` 逐字喂进去——不然「分支命名」这一项没有判定对象，绿是空转出来的。
 
+CI 上判的范围只有两种，混了就会「同一次推送两轮结论不同」：
+
+| 事件 | 范围 | 口径 |
+| --- | --- | --- |
+| `pull_request` | `origin/<base>..<PR 合桩 sha>` | 从 base 起算，天然不含主干提交 |
+| `push` 到主干 | `<before>..<sha>` | 整段都判；读不到 before 判红，不留静默放行 |
+
+分支推送**不再**触发这个工作流（#149：push 只留主干，一次推送只起一份判定）——于是不存在「分支
+push 轮把同步进来的主干提交再判一遍」这种事：主干提交由主干那次推送判，分支自己的提交由 PR 那一份
+判。原先「没有可信起点」时退回的 `--not --remotes` 也去掉了：它在 `fetch-depth: 0` 的 runner 上会把
+刚推的 ref 自己也排除干净 ⇒ 一条都不判、永远绿；现在读不到 before 直接判红。成因与读数见
+[BUILD-ISSUES.md](../BUILD-ISSUES.md) §11。
+
 ### 1. 分支命名
 
 ```text
@@ -108,6 +121,11 @@ python scripts/git_policy_scan.py --check          # 顺带判合入形态
 正文第一行是 **PR 标题**。于是两条隐性口径要盯住——分支名很长时首行会顶破 72 字符，PR 标题写成英文
 就会让「没有任何中文」红在主干 push 上。本仓库不为这两种形状加豁免（豁免只有一条 sha 形态的合桩），
 做法是把分支名和 PR 标题都按本规范写。—— 人工判定：开 PR 时看标题，合并后主干若因此判红，改标题重开。
+
+「改标题重开」对**已经合进主干**的提交不成立（本规范第二条：不改写已推送的历史）。主干上现有
+`ae0e4a4`（#148 的合并提交，首行 `Merge pull request #148 from bfxh/fix/appcontainer-attribute-value-lifetime`
+= 75 字符）就是这样留下的债：主干那次 push 轮判红，但主干 push 是事后判红，拦不住已经落地的提交。
+读数、复算命令与为什么分支推送不再重判主干提交，见 [BUILD-ISSUES.md](../BUILD-ISSUES.md) §11。
 
 ## 三、机器判不了、必须人判的六条
 
