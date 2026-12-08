@@ -67,6 +67,11 @@ jobs:
       # --no-fail-fast：一个测试二进制失败就停，等于把后面每个二进制的结论都换成
       # 「再推一次才知道」。一次推送要看见全部失败。
       - run: cargo test --workspace --no-fail-fast
+      - if: runner.os == 'Windows'
+        # 锁目录 os error 5 的压力复现（默认 #[ignore]，因为窗口要靠并发回收造出来）。
+        # 夹具自己判红「一次 ACCESS_DENIED 都没造出来」：没复现缺陷类时不算绿。
+        name: 锁目录 ACCESS_DENIED 压力复现
+        run: cargo test -p trit-schedule --test lock_error5_matrix -- --ignored
       # 残留门跑在 cargo test 之后、且不包成 `-- cmd`：测试自己失败时更该看残留，
       # 别让门的结论盖掉测试的结论。runner 全新 ⇒ 基线天然为空，判到的全是本次运行造出来的；
       # 放行阈值走 docs/agent-tmp-policy.json 的 budget，种子与未迁队列见 docs/TMP-POLICY.md §5。
