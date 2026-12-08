@@ -43,6 +43,7 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
           HEAD_REF: ${{ github.head_ref }}
           REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           BEFORE_SHA: ${{ github.event.before }}
           HEAD_SHA: ${{ github.sha }}
         run: |
@@ -60,11 +61,32 @@ jobs:
             args+=(--range "origin/$BASE_REF..$HEAD_SHA")
           else
             args+=(--branch "$REF_NAME")
-            if [ -n "$BEFORE_SHA" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
-              args+=(--range "$BEFORE_SHA..$HEAD_SHA")
+            if [ "$REF_NAME" = "$DEFAULT_BRANCH" ]; then
+              # 主干推送：整段都判，直推主干照拦。读不到可信起点就判红——
+              # 强推主干本来就被 ruleset 的 non_fast_forward 拦住，这里只是不留静默放行的口子。
+              if [ -n "$BEFORE_SHA" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+                args+=(--range "$BEFORE_SHA..$HEAD_SHA")
+              else
+                echo "::error::主干推送读不到可信起点（before=$BEFORE_SHA）：判不了这次推送改了什么，这不算「没问题」"
+                exit 1
+              fi
             else
-              # 新分支或强推：没有可信起点，就把「远端还没有的提交」全判掉。
-              args+=(--range "$HEAD_SHA --not --remotes")
+              # 分支推送只判本分支自己的提交：同步主干带进来的那些，主干那次推送已经判过
+              # （判红过就红过，见 BUILD-ISSUES.md §11），在这里再判一遍会让每个同步主干的分支
+              # 永久红——而 ruleset 的 strict_required_status_checks_policy 恰恰要求分支与主干同步。
+              # 这不是给主干上的违规加豁免：主干自己的推送仍然整段判。
+              if ! git rev-parse --verify --quiet "origin/$DEFAULT_BRANCH" >/dev/null; then
+                echo "::error::读不到 origin/$DEFAULT_BRANCH：分不清哪些提交是本分支自己的，这不算「没问题」"
+                exit 1
+              fi
+              if [ -n "$BEFORE_SHA" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+                args+=(--range "$BEFORE_SHA..$HEAD_SHA --not origin/$DEFAULT_BRANCH")
+              else
+                # 新分支或强推：没有可信起点，就把本分支相对主干的全部提交判掉。
+                # 原来这里写的是 `--not --remotes`：runner 上 fetch-depth: 0 已经把刚推的分支
+                # 取回来了，这条范围会把自己排除干净 ⇒ 一条都不判、永远绿。
+                args+=(--range "$HEAD_SHA --not origin/$DEFAULT_BRANCH")
+              fi
             fi
           fi
           echo "判定参数：${args[*]}"
