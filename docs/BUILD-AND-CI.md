@@ -27,29 +27,46 @@
 | `cargo test --locked -p trit-orch --test tick --test coordination --test claim_gate_parity --test budgets -- --test-threads=1`（再跑一次默认并行度） | `stress` | 并发 / 预算不变量 |
 | `cargo test --locked -p trit-host --test supervisor_cli -- --test-threads=1`（重复 5 轮） | `stress` | supervisor / MCP 握手竞态 |
 | `cargo-verus verify`（在 `bfxh/trit` 验证锚点内替换本仓 `trit-core`） | `verified-core` | K3 形式验证 |
-| `python3 scripts/language_policy_scan.py --root . --check` | 未进 CI | 产物语言策略门：文档硬门 + 代码注释/字符串棘轮（见 [LANGUAGE-POLICY.md](LANGUAGE-POLICY.md) §6.1） |
+| `python3 scripts/language_policy_scan.py --root . --check` | `ci.yml`（**仅 Linux**，跑的是 `--check --compare-ref origin/main`） | 产物语言策略门：文档硬门 + 代码注释/字符串棘轮；`--compare-ref` 再加基线只能收紧与逐文件棘轮，两条都可被 [LANGUAGE-POLICY.md](LANGUAGE-POLICY.md) §6.2 的豁免台账接住（本地这条 `--check` 不带 `--compare-ref`，所以台账不生效） |
 | `python3 scripts/cfg_flip_check.py --root . --check` | 未进 CI | cfg 覆盖判据 + 合成平台双编译（见 [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md) §4） |
 | `python3 scripts/git_policy_scan.py --root . --check` | `git-policy-check.yml` → `git 规范门` | 分支命名 / 提交信息 / 被跟踪产物 / 主干合入形态（见 [GIT-POLICY.md](GIT-POLICY.md) §二） |
 | `python3 scripts/disk_policy_scan.py --root . --check` | 未进 CI | 磁盘落点门：环境变量 / 仓库声明 / 已存在产物 / 未登记的同级散落负载（见 [DISK-POLICY.md](DISK-POLICY.md)） |
 | `python3 scripts/dedupe_scan.py --root . --check` | 未进 CI | 重复实现门：同一逻辑的第二处实现（见 [DEDUPE-POLICY.md](DEDUPE-POLICY.md)） |
+| `python3 scripts/tmp_residue_scan.py --check` | `test`（三平台，紧跟 `cargo test`） | TMP 残留门：本次运行期间新建、结束时仍在的 `trit*` 条目数不得超过策略上限（棘轮，见 [TMP-POLICY.md](TMP-POLICY.md)） |
 | `python3 scripts/claim_scan.py --root . --check` | 未进 CI | 存在性声明门：文档里的「有 / 支持 / 已经」要能指到物件（见 [CLAIM-POLICY.md](CLAIM-POLICY.md)） |
+| `python3 scripts/hook_chain_mutants.py run` | 未进 CI | 钩子链防线的变异复算：把「装了但没门」的每条失效形状写进工作树，`installed_hooks_reach_the_gate_of_each_worktree` 必须判红；台账 `list`（含登记为等价的盲区），中断后 `status` / `revert` 续还原 |
+| `cargo test --release --locked -p trit-host --lib -- appcontainer::tests::captured_run peer_link::tests::approved_control` 后 `python3 scripts/release_sandbox_gate.py --log <日志> --expect 6` | `release-sandbox`（windows，**必需检查**） | release 档沙箱门：debug 档看不见的那类红（[BUILD-ISSUES.md](../BUILD-ISSUES.md) §7）；读不到结论行、有一族一例都没跑到、通过数不足都判红。2026-12-08 去掉容忍、红就拦合并 |
+| `python3 scripts/release_sandbox_gate.py --self-test` | `release-sandbox`（windows） | 门自身的反证：缺结论行、缺 running 行、把失败当通过、过滤串写错、全绿但族为空、通过数不足 —— 逐条判红 |
+| `python3 scripts/release_sandbox_gate_mutants.py run` | 未进 CI | release 沙箱门的变异复算：把「空转也绿」的每种形状写进脚本再还原，必须全被杀；复查工具，不接成合并门禁 |
 
 本地一键：`bash scripts/install-hooks.sh` 安装 pre-commit（落点预判 → fmt → 密钥 → clippy
-→ git 规范 → 磁盘落点 → 去重 → 存在性声明）；`bash scripts/pre-commit.sh --with-tests`
+→ git 规范 → 磁盘落点 → 去重 → 存在性声明 → TMP 残留）；`bash scripts/pre-commit.sh --with-tests`
 追加整工作区测试。钩子只是把同一组命令提前到提交前，不替代 CI。
 
 第 0 步「落点预判」只决定本机跑不跑 clippy 与测试：`CARGO_TARGET_DIR` 已设置且落点不合格时，
 这两步跳过并打印原因（不静默），避免「为了跑钩子先把几个 GB 写进禁区」。CI 上没有这一步，
 `test` job 仍会跑满；跳过不是放行。
 
-`install-hooks.sh` 用 `git rev-parse --git-path hooks` 取钩子目录（worktree 下 `.git` 是文件，
-写死 `.git/hooks` 会把钩子装到谁也读不到的地方），装完核对全局护栏是否串联本仓钩子，
-串不上就打印「等于没装」——「装了但没门」比没装更危险。
+`install-hooks.sh` 问 git 要 `--absolute-git-dir` 与 `--git-common-dir`，两处都装（worktree 下
+`.git` 是文件，写死 `.git/hooks` 会把钩子装到谁也读不到的地方；而 linked worktree 的 git-dir 在
+`.git/worktrees/<name>`，只装一处会让另一侧没有钩子）。装的是 `scripts/pre-commit-entry.sh`
+**跳板**，不是判定本体的副本——副本会把门冻在安装那一天：2026-12-07 实测主工作树那份副本里没有
+TMP 残留门，之后新加的步骤在这台机器上一次都没跑过，而"已安装"的读数看着一切正常。
+同一天又现场复现一次：在主工作树（还是旧脚本）跑一遍 `install-hooks.sh`，公共 `.git/hooks/pre-commit`
+立刻被换成不含第 8 步的副本，而它打印的仍然是「已安装 pre-commit」。跳板没有这个失效面：
+它在提交时才去执行当前 checkout 的 `scripts/pre-commit.sh`，所以门跟着分支走。
 
-本机 `core.hooksPath` 指向 `~/.githooks`（全局护栏），git 不会看 `.git/hooks/pre-commit`；
-护栏自己会在跑完后串联 `.git/hooks/pre-commit`，所以 `install-hooks.sh` 装的链仍然生效——
-但前提是**装过**。没装钩子的机器上这条链一次都不会跑，主干口径靠 `git 规范门` 这个服务端
-必需检查兜。
+本机 `core.hooksPath` 指向 `~/.githooks`（全局护栏），git 不会看仓库钩子目录；护栏跑完身份检查后
+串联仓库那份跳板。**两处都可能断**（实测两个独立成因）：护栏只看 `--git-dir`，在 linked worktree 里
+找不到装在公共 `.git/hooks` 的那份；安装脚本又曾以「目录必须在工作树内」拒掉 worktree。
+所以判定不靠读护栏写了什么，而是带 `TRIT_HOOK_PROBE=1` 真跑一遍护栏，看它是否打印
+`pre-commit 入口：<本工作树>/scripts/pre-commit.sh`。装完与平时刻都可以复查：
+
+```bash
+bash scripts/install-hooks.sh --check   # 不写任何东西；「装了但没门」直接判红退出
+```
+
+没装钩子的机器上这条链一次都不会跑，主干口径靠 `git 规范门` 这个服务端必需检查兜。
 
 ## 3. 本地环境注意
 
@@ -58,14 +75,19 @@
 - 本地没跑 cross-check 时，至少跑 `cargo check --workspace --all-targets`；
   LoongArch 的 `trit-host` 仍受 TLS 依赖限制，不在编译门内。
 - 国产系统的运行时验证不在 CI 覆盖内，见 [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md)。
-- 表中标「未进 CI」的 5 行是**只在本地跑**的门：接进 CI 会给 `test` job 加两遍整工作区编译 /
+- 表中标「未进 CI」的 6 行是**只在本地跑**的门：前 4 行接进 CI 会给 `test` job 加两遍整工作区编译 /
   一次全仓扫描，或者把本机盘图搬到 runner 上（runner 的磁盘拓扑和本机无关，判出来的落点
   不是本机口径），属于改动 CI 成本，需要单独决定后再加；在那之前它们不构成合并门禁。
+  最后 2 行（变异复算）不一样：它们故意往工作树里写变异再还原，和并行的构建/提交抢同一份文件，
+  而且考的是**测试判不判得住**，不是产物合不合格——所以它们是复查工具，不接成合并门禁。
+  语言门此前也标在「未进 CI」，但 `ci.yml` 一直在 Linux 上跑它的 `--check --compare-ref origin/main`
+  变体，这行是按实际落点改的（不是新接进门禁）。
 
 ## 4. 不允许的绕法
 
-- 不用 `#[ignore]`、重试、调大超时掩盖失败；失败要么修，要么在 `BUILD-ISSUES.md` 记成
-  带复现的环境问题。
+- 不用 `#[ignore]`、重试、调大超时掩盖失败；失败要么修，要么在
+  [BUILD-ISSUES.md](../BUILD-ISSUES.md) 记成带复现命令的环境问题（这份台账一度只剩引用、没人能交账：
+  这条规矩写了却没人能交账，2026-12-08 补上）。
 - 不为“让 PR 绿”把门改成只对主分支生效，或跳过 `--all-targets` / `-D warnings`。
 - 不把“CI 绿”当成合并充分条件：公开 API、安全边界、许可变更仍按
   [MERGE-POLICY.md](MERGE-POLICY.md) 的矩阵审批。
@@ -87,6 +109,9 @@ gh api repos/bfxh/trit-agent-kernel/rulesets/28253801 \
 - `bench compile gate`
 - `embedded trit-core K3 specs`（`verified-core`）
 - `git 规范门`（`git-policy-check.yml`）← 2026-12-06 补上，台账与远端逐条对齐（9/9）
+- `release sandbox gate (windows-latest)`（`ci.yml` → `jobs.release-sandbox`）← 2026-12-08 由观测位
+  升为必需检查（runner 读数与升门口径见 [BUILD-ISSUES.md](../BUILD-ISSUES.md) §9）。
+  台账 10 条，与远端逐条对齐（10/10）。
 
 ruleset 的 `name` 是 `101`，数字 id 是 `28253801`——REST 路径只吃 id，拿 `101` 请求会 404。
 404 在这里有三种成因，要分开验，别一律当成「没权限」：① id 错（`GET /rulesets` 列表核对）；

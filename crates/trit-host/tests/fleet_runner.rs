@@ -17,15 +17,11 @@ use trit_orch::{
 };
 use trit_reasonix::{ClaimRequest, CriterionKind, CriterionRequest, DiffEvidence, HostUsage};
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "trit-host-fleet-runner-{tag}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).unwrap();
-    path
+/// 带 Drop 守卫的临时目录。原写法只在进入时删同名旧目录、退出时不删，实测跑一次
+/// `--test fleet_runner`（18 个用例全绿）就在 TMP 留下 12 个空目录；且目录名只带 pid，
+/// 同一二进制内并行跑的两个同 tag 用例会把对方的现场清掉。
+fn temp_dir(tag: &str) -> trit_test_support::TempDir {
+    trit_test_support::TempDir::new(&format!("host-fleet-runner-{tag}")).unwrap()
 }
 
 fn spec(id: &str, deps: Vec<Dependency>, file: &str) -> TaskSpec {
@@ -143,7 +139,7 @@ fn fleet_runner_executes_real_headless_turns_with_isolated_sessions() {
         CancelToken::new(),
         HeadlessFleetRunner::new(
             workspace(&workspace_dir),
-            session_dir.as_path(),
+            session_dir.path(),
             |task: &TaskSpec| {
                 ScriptedModel::new(vec![proposal(
                     &task.task.id,
@@ -165,9 +161,6 @@ fn fleet_runner_executes_real_headless_turns_with_isolated_sessions() {
     assert!(report.references()["a"].starts_with("a@0#"));
     assert!(report.references()["b"].starts_with("b@0#"));
     assert!(report.reusable("a"));
-
-    let _ = std::fs::remove_dir_all(&workspace_dir);
-    let _ = std::fs::remove_dir_all(&session_dir);
 }
 
 #[test]
@@ -189,7 +182,7 @@ fn fleet_runner_auto_plans_skills_from_the_task_objective() {
         CancelToken::new(),
         HeadlessFleetRunner::new(
             workspace(&workspace_dir),
-            session_dir.as_path(),
+            session_dir.path(),
             |_task: &TaskSpec| ScriptedModel::new(vec![proposal("a", "a.txt")]),
         )
         .with_skills(scan, Vec::new()),
@@ -207,10 +200,6 @@ fn fleet_runner_auto_plans_skills_from_the_task_objective() {
         session.contains("--- skill: writer ---"),
         "技能标记必须可审计: {session}"
     );
-
-    let _ = std::fs::remove_dir_all(&workspace_dir);
-    let _ = std::fs::remove_dir_all(&session_dir);
-    let _ = std::fs::remove_dir_all(&skill_dir);
 }
 
 #[test]
@@ -232,7 +221,7 @@ fn fleet_runner_skill_tool_whitelist_blocks_unlisted_writes() {
         CancelToken::new(),
         HeadlessFleetRunner::new(
             workspace(&workspace_dir),
-            session_dir.as_path(),
+            session_dir.path(),
             |_task: &TaskSpec| ScriptedModel::new(vec![proposal("a", "a.txt")]),
         )
         .with_skills(scan, Vec::new()),
@@ -251,10 +240,6 @@ fn fleet_runner_skill_tool_whitelist_blocks_unlisted_writes() {
         session.contains("not allowed by this profile"),
         "必须留下技能白名单回执: {session}"
     );
-
-    let _ = std::fs::remove_dir_all(&workspace_dir);
-    let _ = std::fs::remove_dir_all(&session_dir);
-    let _ = std::fs::remove_dir_all(&skill_dir);
 }
 
 #[test]
@@ -271,7 +256,7 @@ fn empty_write_set_is_read_only_even_with_a_writable_workspace() {
         CancelToken::new(),
         HeadlessFleetRunner::new(
             workspace(&workspace_dir),
-            session_dir.as_path(),
+            session_dir.path(),
             |_task: &TaskSpec| ScriptedModel::new(vec![proposal("a", "a.txt")]),
         ),
     )
@@ -291,9 +276,6 @@ fn empty_write_set_is_read_only_even_with_a_writable_workspace() {
         session.contains("write claim does not allow"),
         "必须是工具层写声明拦截: {session}"
     );
-
-    let _ = std::fs::remove_dir_all(&workspace_dir);
-    let _ = std::fs::remove_dir_all(&session_dir);
 }
 
 #[test]
@@ -308,7 +290,7 @@ fn declared_write_set_blocks_unlisted_paths_at_the_tool_layer() {
         CancelToken::new(),
         HeadlessFleetRunner::new(
             workspace(&workspace_dir),
-            session_dir.as_path(),
+            session_dir.path(),
             |_task: &TaskSpec| {
                 let mut proposal = proposal("a", "a.txt");
                 proposal.tool_calls.push(ToolRequest::write(
@@ -334,9 +316,6 @@ fn declared_write_set_blocks_unlisted_paths_at_the_tool_layer() {
         session.contains("write claim does not allow"),
         "session 里要留下阻塞回执: {session}"
     );
-
-    let _ = std::fs::remove_dir_all(&workspace_dir);
-    let _ = std::fs::remove_dir_all(&session_dir);
 }
 
 #[test]
@@ -358,7 +337,7 @@ fn fleet_runner_maps_exhausted_model_to_failure_and_defers_downstream() {
         CancelToken::new(),
         HeadlessFleetRunner::new(
             workspace(&workspace_dir),
-            session_dir.as_path(),
+            session_dir.path(),
             |_task: &TaskSpec| ScriptedModel::new(vec![]),
         ),
     )
@@ -376,9 +355,6 @@ fn fleet_runner_maps_exhausted_model_to_failure_and_defers_downstream() {
     // 失败任务的 session 仍然落盘，便于复盘。
     assert!(session_dir.join("a.jsonl").is_file());
     assert!(!workspace_dir.join("b.txt").exists());
-
-    let _ = std::fs::remove_dir_all(&workspace_dir);
-    let _ = std::fs::remove_dir_all(&session_dir);
 }
 
 #[test]
@@ -400,7 +376,7 @@ fn fleet_runner_refuses_unproved_completion_and_defers_downstream() {
         CancelToken::new(),
         HeadlessFleetRunner::new(
             workspace(&workspace_dir),
-            session_dir.as_path(),
+            session_dir.path(),
             |_task: &TaskSpec| ScriptedModel::new(vec![manual_proposal()]),
         ),
     )
@@ -421,9 +397,6 @@ fn fleet_runner_refuses_unproved_completion_and_defers_downstream() {
     // 轮次本身跑完了，session 仍落盘供复盘。
     assert!(session_dir.join("a.jsonl").is_file());
     assert!(!workspace_dir.join("b.txt").exists());
-
-    let _ = std::fs::remove_dir_all(&workspace_dir);
-    let _ = std::fs::remove_dir_all(&session_dir);
 }
 
 #[test]
@@ -549,8 +522,8 @@ fn readonly_workspace_blocks_writes_and_fails_the_task() {
         FleetConfig::new(1),
         CancelToken::new(),
         HeadlessFleetRunner::new(
-            WorkspaceConfig::new(&workspace_dir),
-            session_dir.as_path(),
+            WorkspaceConfig::new(workspace_dir.path()),
+            session_dir.path(),
             |task: &TaskSpec| {
                 ScriptedModel::new(vec![proposal(
                     &task.task.id,
@@ -570,9 +543,6 @@ fn readonly_workspace_blocks_writes_and_fails_the_task() {
     assert_eq!(report.deferred, vec!["b"]);
     assert!(!workspace_dir.join("a.txt").exists());
     assert!(!workspace_dir.join("b.txt").exists());
-
-    let _ = std::fs::remove_dir_all(&workspace_dir);
-    let _ = std::fs::remove_dir_all(&session_dir);
 }
 
 #[test]
@@ -595,7 +565,7 @@ fn three_task_chain_runs_in_its_own_sessions() {
         CancelToken::new(),
         HeadlessFleetRunner::new(
             workspace(&workspace_dir),
-            session_dir.as_path(),
+            session_dir.path(),
             |task: &TaskSpec| {
                 ScriptedModel::new(vec![proposal(
                     &task.task.id,
@@ -612,9 +582,6 @@ fn three_task_chain_runs_in_its_own_sessions() {
         assert!(session_dir.join(format!("{id}.jsonl")).is_file(), "{id}");
         assert!(report.references().contains_key(id), "{id}");
     }
-
-    let _ = std::fs::remove_dir_all(&workspace_dir);
-    let _ = std::fs::remove_dir_all(&session_dir);
 }
 
 #[test]
@@ -629,7 +596,7 @@ fn max_steps_is_respected_by_the_headless_runner() {
         CancelToken::new(),
         HeadlessFleetRunner::new(
             workspace(&workspace_dir),
-            session_dir.as_path(),
+            session_dir.path(),
             |_task: &TaskSpec| ScriptedModel::new(vec![proposal("a", "a.txt")]),
         )
         .with_max_steps(1),
@@ -641,9 +608,6 @@ fn max_steps_is_respected_by_the_headless_runner() {
     let session = std::fs::read_to_string(session_dir.join("a.jsonl")).unwrap();
     assert!(session.contains("turn_started"), "{session}");
     assert!(session.contains("max_steps"), "{session}");
-
-    let _ = std::fs::remove_dir_all(&workspace_dir);
-    let _ = std::fs::remove_dir_all(&session_dir);
 }
 
 #[test]
@@ -666,7 +630,7 @@ fn independent_tasks_run_concurrently_and_stay_isolated() {
         CancelToken::new(),
         HeadlessFleetRunner::new(
             workspace(&workspace_dir),
-            session_dir.as_path(),
+            session_dir.path(),
             |task: &TaskSpec| {
                 ScriptedModel::new(vec![proposal(
                     &task.task.id,
@@ -681,9 +645,6 @@ fn independent_tasks_run_concurrently_and_stay_isolated() {
     for id in ["a", "b", "c"] {
         assert!(workspace_dir.join(format!("{id}.txt")).is_file(), "{id}");
     }
-
-    let _ = std::fs::remove_dir_all(&workspace_dir);
-    let _ = std::fs::remove_dir_all(&session_dir);
 }
 
 struct ConcurrencyProbe {
@@ -714,7 +675,7 @@ fn runner_rejects_task_from_a_different_workspace_before_tools_run() {
 
     let runner = HeadlessFleetRunner::new(
         workspace(&workspace_dir),
-        session_dir.as_path(),
+        session_dir.path(),
         |_task: &TaskSpec| ScriptedModel::new(vec![proposal("a", "a.txt")]),
     );
     let error = runner.run(&task, &CancelToken::new()).unwrap_err();
@@ -722,9 +683,6 @@ fn runner_rejects_task_from_a_different_workspace_before_tools_run() {
     assert_eq!(error.kind, FailureKind::Policy, "{error:?}");
     assert!(error.message.contains("workspace"), "{error:?}");
     assert!(!workspace_dir.join("a.txt").exists());
-
-    let _ = std::fs::remove_dir_all(&workspace_dir);
-    let _ = std::fs::remove_dir_all(&session_dir);
 }
 
 #[test]
@@ -736,7 +694,7 @@ fn runner_accepts_task_bound_to_its_workspace() {
 
     let runner = HeadlessFleetRunner::new(
         workspace(&workspace_dir),
-        session_dir.as_path(),
+        session_dir.path(),
         |_task: &TaskSpec| ScriptedModel::new(vec![proposal("a", "a.txt")]),
     )
     .with_workspace_id("repo-a");
@@ -744,9 +702,6 @@ fn runner_accepts_task_bound_to_its_workspace() {
 
     assert!(output.proved);
     assert!(workspace_dir.join("a.txt").is_file());
-
-    let _ = std::fs::remove_dir_all(&workspace_dir);
-    let _ = std::fs::remove_dir_all(&session_dir);
 }
 
 #[test]

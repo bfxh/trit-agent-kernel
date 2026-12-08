@@ -483,6 +483,9 @@ fn spawn_in_container(
 
     // 捕获模式的三根管道；`OwnedHandles` 保证任何早退路径都会把它们关掉。
     let mut owned = OwnedHandles::new();
+    // 句柄白名单数组声明在 `if capturing` 外面：它必须活到 `CreateProcessW`，见那里之后
+    // 的 `black_box`。非捕获模式下三格全空，也不会进属性列表。
+    let mut inheritable: [HANDLE; 3] = [null_mut(); 3];
     if capturing {
         owned.0[STDIN] = null_input()?;
         let (read, write) = create_pipe()?;
@@ -491,10 +494,10 @@ fn spawn_in_container(
         let (read, write) = create_pipe()?;
         owned.0[STDERR_READ] = read;
         owned.0[STDERR_WRITE] = write;
-        let inheritable = [owned.0[STDIN], owned.0[STDOUT_WRITE], owned.0[STDERR_WRITE]];
+        inheritable = [owned.0[STDIN], owned.0[STDOUT_WRITE], owned.0[STDERR_WRITE]];
         // 只让这三根句柄被继承：bInheritHandles 一开，宿主进程里其它可继承句柄
         // （包括对端连接用的 socket）会一并落进沙箱子进程，等于把宿主的能力送出去。
-        // SAFETY: 三个句柄都有效且带继承位；数组在调用期间有效。
+        // SAFETY: 三个句柄都有效且带继承位；数组活到 CreateProcessW（见其后的 `black_box`）。
         let listed = unsafe {
             UpdateProcThreadAttribute(
                 list,
@@ -586,6 +589,13 @@ fn spawn_in_container(
             &mut process,
         )
     };
+    // 属性值是**指针**不是副本：`UpdateProcThreadAttribute` 只记址，真正读发生在
+    // `CreateProcessW` 内部。这两个对象在调用之后没有任何读取，优化器就有权回收它们的存储——
+    // release 实测沙箱子进程拿到垃圾句柄，`CreateProcessW` 直接「参数错误 (os error 87)」，
+    // 同一段代码 debug 恰好没事（栈槽没被复用）。`inheritable` 上提到函数作用域是本轮判红的
+    // 直接解法；这行 black_box 不改变今天的代码生成（单独删掉它仍绿），它把「属性值必须活过
+    // 这次调用」写成机器读得到的约束，免得下一次优化把同一个坑再挖一遍。
+    std::hint::black_box((&capabilities, &inheritable));
     // SAFETY：list 来自 InitializeProcThreadAttributeList。
     unsafe { DeleteProcThreadAttributeList(list) };
     if ok == 0 {

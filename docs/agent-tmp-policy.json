@@ -1,0 +1,170 @@
+{
+  "schema": "trit.agent-tmp-policy/v1",
+  "note": "临时目录残留契约。本文件是机器判定的依据，人类面说明见 docs/TMP-POLICY.md（本地门与 CI 的逐条对照在 docs/BUILD-AND-CI.md）。门在 scripts/tmp_residue_scan.py。",
+  "scope": {
+    "applies_to": "一次测试/基准运行期间新建、且结束时仍存在的临时目录顶层条目",
+    "excluded": [
+      "跑前就在的存量条目（清理走 --inventory 与本机维护，不算本次的账）",
+      "名字里没有 trit 标记的条目（属于其他程序与系统自身）"
+    ]
+  },
+  "markers": [
+    "trit-",
+    "trit_"
+  ],
+  "family_normalization": {
+    "rule": "连续 12 位以上的十六进制串 → ID，其余连续数字 → N",
+    "why": "同一夹具每次运行的 pid/序号/纳秒都不同，不归一就永远命中不了配额"
+  },
+  "budget": {
+    "max_new_entries": 126,
+    "note": "棘轮上限：一次整仓测试运行允许留下的 trit* 条目数。只许调小；终点是 0，但一开就设 0 会让每个 PR 因 150 多条历史手拼夹具而红，第二天就有人给门加绕过开关——那比残留更贵。算法与收紧条件见 docs/TMP-POLICY.md §6。",
+    "seed_basis": {
+      "date": "2026-12-07",
+      "measured": 155,
+      "profile": "debug，cargo test --workspace --no-fail-fast，--isolate 私有 TMP，整仓 0 例失败",
+      "jitter_known": 4,
+      "jitter_reason": "peer_link 那 4 例曾因 os error 10060 红过一次（红用例走不到收尾 ⇒ 夹具留在 TMP），本机实测过的抖动",
+      "platform_margin": 41,
+      "platform_margin_reason": "本机只量了 Windows；≈25% 是起拍价。CI 首轮拿到三平台各自 counted_entries 后，上限改 max(三平台)+4 —— 这一步已做，见 budget.tightened",
+      "arithmetic": "155 + 4 + 41 = 200（种子，已被 tightened 压到 159）"
+    },
+    "tightened": {
+      "date": "2026-12-07",
+      "from": 200,
+      "to": 159,
+      "rule": "docs/TMP-POLICY.md §6 收紧条件 1：max(三平台 counted_entries) + 4",
+      "ci_readings": [
+        {
+          "os": "windows-latest",
+          "families": 152,
+          "counted_entries": 155,
+          "job": "146506700854",
+          "cross_check": "上一个提交 a6ef7b5 的同一读数是 152/155，逐项相同"
+        },
+        {
+          "os": "ubuntu-latest",
+          "families": 97,
+          "counted_entries": 100,
+          "job": "146506700837",
+          "cross_check": "同一提交的 push 轮与 PR 轮都是 100"
+        },
+        {
+          "os": "macos-latest",
+          "families": 96,
+          "counted_entries": 99,
+          "job": "146506700865",
+          "cross_check": "上一个提交 a6ef7b5 的同一读数是 96/99，逐项相同"
+        }
+      ],
+      "arithmetic": "155 + 4 = 159",
+      "margin_meaning": "余量只剩已登记的那 4 例抖动。再往上就是新漏的账：按 findings 的族名找夹具，不是抬上限",
+      "verify_round": {
+        "sha": "6b83c7d",
+        "note": "收紧后的第一个提交自己就带 159 这条上限，CI 拿它判了第一轮：三平台逐项复现收紧依据里的读数，余量 windows +4 / ubuntu +59 / macos +60",
+        "readings": [
+          {
+            "os": "windows-latest",
+            "families": 152,
+            "counted_entries": 155,
+            "job": "146513987337"
+          },
+          {
+            "os": "ubuntu-latest",
+            "families": 97,
+            "counted_entries": 100,
+            "job": "146513987322"
+          },
+          {
+            "os": "macos-latest",
+            "families": 96,
+            "counted_entries": 99,
+            "job": "146513987614"
+          }
+        ],
+        "self_test": "ubuntu job 146513987322 的门自检：判定 8/8、归一化 1/1、接线 10/10"
+      }
+    },
+    "further_tightenings": [
+      {
+        "date": "2026-12-08",
+        "from": 159,
+        "to": 126,
+        "rule": "docs/TMP-POLICY.md §6 收紧条件 2：每迁走一族就压到新读数",
+        "migrated": "crates/trit-host/tests 的 checkpoint.rs / git_checkpoint.rs / session.rs / tools.rs：手拼 std::env::temp_dir() + let _ = remove_dir_all 换成 trit_test_support 的 TempDir / TempFile 守卫",
+        "delta": "host 标签族 33 → 0（逐族比对 gone 33 / new 0 / 计数变化 0）",
+        "readings": [
+          {
+            "scope": "-p trit-host --isolate（debug）",
+            "before": 153,
+            "after": 120
+          },
+          {
+            "scope": "--workspace --isolate（debug，判上限取这条）",
+            "counted_entries": 122,
+            "families": 119,
+            "failures": "195 个测试目标全 test result: ok"
+          }
+        ],
+        "arithmetic": "122 + 4 = 126；余量仍是 seed_basis 登记的那 4 例抖动，未为本次迁移新增口子",
+        "platform_caveat": "126 由本机（中文 Windows）整仓读数导出。这 4 个文件里 windows-only / unix-only 用例都有，Linux 与 macOS 的降幅不等于 33；本 PR CI 首轮若某平台 counted_entries 超过 122，按条件 1 改成 max(三平台) + 4——那仍相对 159 是收紧",
+        "ci_readings": [
+          {
+            "os": "windows-latest",
+            "families": 119,
+            "counted_entries": 122,
+            "job": "146813488452",
+            "cross_check": "与本机（中文 Windows，E:/tmp）整仓读数逐项相同：122 / 119"
+          },
+          {
+            "os": "ubuntu-latest",
+            "families": 82,
+            "counted_entries": 85,
+            "job": "146813155393",
+            "note": "取的是同一提交 02a28af 的 push 轮：PR 轮 job 146813488742 的日志端点返回 0 字节，读不出来就换一轮读，不拿旧数字顶"
+          },
+          {
+            "os": "macos-latest",
+            "families": 81,
+            "counted_entries": 84,
+            "job": "146813488816"
+          }
+        ],
+        "caveat_resolved": "2026-12-08 CI 首轮三平台实测 122 / 85 / 84 ⇒ max = 122（仍是 windows），126 = max + 4 成立，条件 1 不需回调；unix 两平台各留 41 / 42 条余量，是它们本来泄漏得少，不是门松了",
+        "static_guard": "crates/trit-host/tests/agent_policy.rs::host_tmp_fixtures_go_through_the_temp_dir_guard"
+      }
+    ]
+  },
+  "known_leaks": [],
+  "enforcement": {
+    "local": "scripts/pre-commit.sh 第 8 步（--check，基线为空时只判新写的）",
+    "ci": "ci.yml 的 test job 在 cargo test 之后跑 --check（runner 全新，基线天然为空）",
+    "ratchet": "budget.max_new_entries 与 known_leaks 的 max 都只能调小；调大要在 reason 里写明原因与迁走时间。收紧的触发条件写在 docs/TMP-POLICY.md §6（CI 首轮三平台读数出来就压到 max+4）"
+  },
+  "baseline_observed": {
+    "date": "2026-12-07",
+    "machine": "中文 Windows，TEMP 落在 E:/tmp",
+    "entries_total": 20837,
+    "directories": 14748,
+    "files": 6089,
+    "older_than_7_days": 7373,
+    "largest_families": [
+      {
+        "family": "trit-session-tool-turn-N-N-ID",
+        "count": 1193,
+        "cause": "夹具本来就用 TempDir，删除被 tools.rs 进程级 Dir 句柄缓存钉住（os error 32）",
+        "status": "已修：句柄缓存改为只记忆 canonical 路径。缓存拆掉后该族每轮仍留 7 条，成因是夹具把守卫和持句柄对象放进同一个元组（析构顺序不可依赖），已改为 struct 字段声明序——实测 7 条 → 0 条，见 docs/TMP-POLICY.md §5 第 3 项"
+      },
+      {
+        "family": "trit-prop-mgmt-*-N-N.journal",
+        "count": 832,
+        "cause": "手写临时路径，无 Drop 守卫"
+      },
+      {
+        "family": "trit-agent-tree-N-ID",
+        "count": 280,
+        "cause": "手写临时路径，无 Drop 守卫"
+      }
+    ]
+  }
+}
