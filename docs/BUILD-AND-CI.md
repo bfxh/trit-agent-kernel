@@ -28,12 +28,12 @@
 | `cargo test --locked -p trit-host --test supervisor_cli -- --test-threads=1`（重复 5 轮） | `stress` | supervisor / MCP 握手竞态 |
 | `cargo-verus verify`（在 `bfxh/trit` 验证锚点内替换本仓 `trit-core`） | `verified-core` | K3 形式验证 |
 | `python3 scripts/language_policy_scan.py --root . --check` | `ci.yml`（**仅 Linux**，跑的是 `--check --compare-ref origin/main`） | 产物语言策略门：文档硬门 + 代码注释/字符串棘轮；`--compare-ref` 再加基线只能收紧与逐文件棘轮，两条都可被 [LANGUAGE-POLICY.md](LANGUAGE-POLICY.md) §6.2 的豁免台账接住（本地这条 `--check` 不带 `--compare-ref`，所以台账不生效） |
-| `python3 scripts/cfg_flip_check.py --root . --check` | 未进 CI | cfg 覆盖判据 + 合成平台双编译（见 [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md) §4） |
+| `python3 scripts/cfg_flip_check.py --root . --check` | `cfg-flip`（ubuntu，**观测位**） | cfg 覆盖判据 + 合成平台双编译（见 [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md) §4）；两遍整工作区 `cargo check` 单独一条腿，判定步当前容忍失败 |
 | `python3 scripts/git_policy_scan.py --root . --check` | `git-policy-check.yml` → `git 规范门` | 分支命名 / 提交信息 / 被跟踪产物 / 主干合入形态（见 [GIT-POLICY.md](GIT-POLICY.md) §二） |
-| `python3 scripts/disk_policy_scan.py --root . --check` | 未进 CI | 磁盘落点门：环境变量 / 仓库声明 / 已存在产物 / 未登记的同级散落负载（见 [DISK-POLICY.md](DISK-POLICY.md)） |
-| `python3 scripts/dedupe_scan.py --root . --check` | 未进 CI | 重复实现门：同一逻辑的第二处实现（见 [DEDUPE-POLICY.md](DEDUPE-POLICY.md)） |
+| `python3 scripts/disk_policy_scan.py --root . --check` | `test`（Linux，**只观测**：跑 `--json` 打印报告、不判定） | 磁盘落点门：环境变量 / 仓库声明 / 已存在产物 / 未登记的同级散落负载（见 [DISK-POLICY.md](DISK-POLICY.md)）；本机口径依赖多卷与同级散落负载，runner 上没有这些，所以先只攒读数 |
+| `python3 scripts/dedupe_scan.py --root . --check` | `test`（Linux） | 重复实现门：同一逻辑的第二处实现（见 [DEDUPE-POLICY.md](DEDUPE-POLICY.md)）；纯 Python 整仓扫描，不编译 |
 | `python3 scripts/tmp_residue_scan.py --check` | `test`（三平台，紧跟 `cargo test`） | TMP 残留门：本次运行期间新建、结束时仍在的 `trit*` 条目数不得超过策略上限（棘轮，见 [TMP-POLICY.md](TMP-POLICY.md)） |
-| `python3 scripts/claim_scan.py --root . --check` | 未进 CI | 存在性声明门：文档里的「有 / 支持 / 已经」要能指到物件（见 [CLAIM-POLICY.md](CLAIM-POLICY.md)） |
+| `python3 scripts/claim_scan.py --root . --check` | `test`（Linux，带 `--inventory docs/agent-inventory.ci.json`） | 存在性声明门：文档里的「有 / 支持 / 已经」要能指到物件（见 [CLAIM-POLICY.md](CLAIM-POLICY.md)）；runner 上只有本次 checkout，跨仓检索留在本机，所以给一份只含本仓的清单 |
 | `python3 scripts/hook_chain_mutants.py run` | 未进 CI | 钩子链防线的变异复算：把「装了但没门」的每条失效形状写进工作树，`installed_hooks_reach_the_gate_of_each_worktree` 必须判红；台账 `list`（含登记为等价的盲区），中断后 `status` / `revert` 续还原 |
 | `cargo test --release --locked -p trit-host --lib -- appcontainer::tests::captured_run peer_link::tests::approved_control` 后 `python3 scripts/release_sandbox_gate.py --log <日志> --expect 6` | `release-sandbox`（windows，**必需检查**） | release 档沙箱门：debug 档看不见的那类红（[BUILD-ISSUES.md](../BUILD-ISSUES.md) §7）；读不到结论行、有一族一例都没跑到、通过数不足都判红。2026-12-08 去掉容忍、红就拦合并 |
 | `python3 scripts/release_sandbox_gate.py --self-test` | `release-sandbox`（windows） | 门自身的反证：缺结论行、缺 running 行、把失败当通过、过滤串写错、全绿但族为空、通过数不足 —— 逐条判红 |
@@ -75,11 +75,13 @@ bash scripts/install-hooks.sh --check   # 不写任何东西；「装了但没�
 - 本地没跑 cross-check 时，至少跑 `cargo check --workspace --all-targets`；
   LoongArch 的 `trit-host` 仍受 TLS 依赖限制，不在编译门内。
 - 国产系统的运行时验证不在 CI 覆盖内，见 [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md)。
-- 表中标「未进 CI」的 6 行是**只在本地跑**的门：前 4 行接进 CI 会给 `test` job 加两遍整工作区编译 /
-  一次全仓扫描，或者把本机盘图搬到 runner 上（runner 的磁盘拓扑和本机无关，判出来的落点
-  不是本机口径），属于改动 CI 成本，需要单独决定后再加；在那之前它们不构成合并门禁。
-  最后 2 行（变异复算）不一样：它们故意往工作树里写变异再还原，和并行的构建/提交抢同一份文件，
-  而且考的是**测试判不判得住**，不是产物合不合格——所以它们是复查工具，不接成合并门禁。
+- 表里标「未进 CI」的只剩**变异复算**那几行：它们故意往工作树里写变异再还原，和并行的构建/提交抢
+  同一份文件，而且考的是**测试判不判得住**，不是产物合不合格——所以是复查工具，不接成合并门禁。
+- 磁盘落点门**故意不接成门**：本机口径依赖多卷与同级散落负载（`sibling:*`），runner 上没有这些，
+  判出来的「落点不合格」与本机无关。CI 上只跑一条观测步（`--json` 打印报告、不判定）攒读数；
+  真要接成门得先给 runner 一份盘图，那是改判定口径，不是加一步。
+- cfg 双编译门接进了 `cfg-flip` 腿，但**先作观测位**：它要两遍整工作区 `cargo check`，量到全绿之前
+  不升为必需检查。
   语言门此前也标在「未进 CI」，但 `ci.yml` 一直在 Linux 上跑它的 `--check --compare-ref origin/main`
   变体，这行是按实际落点改的（不是新接进门禁）。
 
@@ -94,8 +96,9 @@ bash scripts/install-hooks.sh --check   # 不写任何东西；「装了但没�
 
 ## 5. main 的必需状态检查
 
-台账（`.github/required-checks.txt`）列 9 条，**远端生效的也是这 9 条**——`git 规范门` 已于
-2026-12-06 写进 ruleset，它不再只是「服务端跑、事后判红」，而是拦住合并按钮的必需检查。
+台账（`.github/required-checks.txt`）列 10 条，**远端生效的也是这 10 条**——`git 规范门` 已于
+2026-12-06 写进 ruleset，`release sandbox gate (windows-latest)` 于 2026-12-08 补上；它们不再只是
+「服务端跑、事后判红」，而是拦住合并按钮的必需检查。
 这句话不许凭记忆写，改之前先复算：
 
 ```bash
@@ -108,10 +111,12 @@ gh api repos/bfxh/trit-agent-kernel/rulesets/28253801 \
 - `runtime + chaos invariants (repeat)`
 - `bench compile gate`
 - `embedded trit-core K3 specs`（`verified-core`）
-- `git 规范门`（`git-policy-check.yml`）← 2026-12-06 补上，台账与远端逐条对齐（9/9）
+- `git 规范门`（`git-policy-check.yml`）← 2026-12-06 补上（当时台账与远端 9/9 对齐）
 - `release sandbox gate (windows-latest)`（`ci.yml` → `jobs.release-sandbox`）← 2026-12-08 由观测位
   升为必需检查（runner 读数与升门口径见 [BUILD-ISSUES.md](../BUILD-ISSUES.md) §9）。
   台账 10 条，与远端逐条对齐（10/10）。
+- 另有 `cfg 双编译门 (ubuntu-latest)`（`ci.yml` → `jobs.cfg-flip`）**故意不在台账里**：它现在是
+  观测位（判定步容忍失败），升为必需检查前必须先在 runner 上量到全绿。
 
 ruleset 的 `name` 是 `101`，数字 id 是 `28253801`——REST 路径只吃 id，拿 `101` 请求会 404。
 404 在这里有三种成因，要分开验，别一律当成「没权限」：① id 错（`GET /rulesets` 列表核对）；

@@ -62,11 +62,15 @@ jobs:
             args+=(--range "origin/$BASE_REF..$HEAD_SHA")
           else
             args+=(--branch "$REF_NAME")
+            # push 事件只留给主干（#149）：分支上的提交由 pull_request 那一份判，这里不重复判。
+            # 主干推送整段都判，直推主干照拦；读不到可信起点就判红，不留静默放行的口子
+            # （原来这里退回 `--not --remotes`，在 fetch-depth: 0 的 runner 上会把刚推的
+            #  ref 自己也排除干净 ⇒ 一条都不判、永远绿）。
             if [ -n "$BEFORE_SHA" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
               args+=(--range "$BEFORE_SHA..$HEAD_SHA")
             else
-              # 新分支或强推：没有可信起点，就把「远端还没有的提交」全判掉。
-              args+=(--range "$HEAD_SHA --not --remotes")
+              echo "::error::主干推送读不到可信起点（before=$BEFORE_SHA）：判不了这次推送改了什么，这不算「没问题」"
+              exit 1
             fi
           fi
           echo "判定参数：${args[*]}"
