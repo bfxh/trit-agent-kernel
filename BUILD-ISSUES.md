@@ -495,3 +495,37 @@ python3 scripts/release_sandbox_gate_mutants.py run
 
 
 
+## 12. `cfg 双编译门`：观测位的 job「success」不证明门判绿——已升为必需检查（2026-12-08）
+
+`ci.yml` → `jobs.cfg-flip`（`cfg 双编译门 (ubuntu-latest)`）自 #155 起在跑，但判定步带
+`continue-on-error: true`：**job 显示 success 只说明容忍生效，不说明门判了什么**。红的时候它照样
+上报 success、只打一条 `::warning::`，合并按钮不受影响——把这种检查写进必需检查台账，等于给合并
+加了一个永远绿的章。所以升门前先把「绿」换成日志里的判决行来判。
+
+- **读数（5 轮，全绿）**：逐字 `cfg 双编译门：绿`，整条腿 1 分 05 秒～1 分 30 秒。
+
+  | job | 来源 | 判决行时间戳 | 腿时长 |
+  |---|---|---|---|
+  | 147116170007 | #155 PR 轮（run 47958951852，head `9e0451a`） | 01:03:16Z | 1m10s |
+  | 147121981893 | #151 PR 轮（run 47960687026，head `b7c7fd2`） | 01:14:23Z | 1m05s |
+  | 147122249080 | #150 PR 轮（run 47960766723，head `b615bb2`） | 01:15:12Z | 1m13s |
+  | 147128409237 | #150 PR 轮（run 47962573487，head `9045dd2`） | 01:28:10Z | 1m17s |
+  | 147134118699 | 主干 push（run 47964265872，head `d05f638`） | 01:40:06Z | 1m30s |
+
+  前四条都是 `pull_request` 轮、最后一条是主干 `push` 轮——升门要的正是「PR 上就判」，只拿 push
+  读数会把合并路径上的判定漏掉。
+
+  复算（同一条命令换 job id 逐个跑）：
+
+  ```bash
+  gh api repos/bfxh/trit-agent-kernel/actions/jobs/147134118699/logs --allow-escape-sequences \
+    | tr -d '\033' | grep -a "cfg 双编译门"
+  ```
+
+  主干那轮的完整输出里还有 `只有合成平台会编到的分支 13 条`——门真在判定，不是空转。
+
+- **改动**：判定步去掉 `continue-on-error`；`cfg 双编译门 (ubuntu-latest)` 写进
+  `.github/required-checks.txt`（台账 10 → 11 条）并同步 ruleset 101。
+- **顺带补的 fail-closed 口子**：这一步现在把输出 `tee` 到 `$RUNNER_TEMP/cfg-flip.log`，日志里读不到
+  `cfg 双编译门：` 判决行就直接判红（脚本崩在中途、退出码 0 却什么都没判，过去会被当成绿），
+  退出码非 0 或判决行是「红」同样判红。口径与 §9 的 release 沙箱门一致：读不到 ≠ 没问题。

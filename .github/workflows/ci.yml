@@ -160,8 +160,10 @@ jobs:
   # （判据见 scripts/cfg_flip_check.py 与 docs/PLATFORM-SUPPORT.md §4）。它要两遍整工作区
   # `cargo check`，塞进 test job 会顶掉那条腿 30 分钟的上限，所以单开一条。
   #
-  # 现在是**观测位**：判定步带 continue-on-error，红只打 ::warning::、不拦合并，先量 runner 上的
-  # 时长与读数。量到全绿之后才去掉容忍、写进 .github/required-checks.txt 并同步 ruleset。
+  # 2026-12-08 起是**必需检查**（写进 .github/required-checks.txt 并同步 ruleset 101）：观测位攒到的
+  # 5 轮 runner 读数全绿（job 147116170007 / 147121981893 / 147122249080 / 147128409237 /
+  # 147134118699，各 1 分 05 秒～1 分 30 秒，判决行逐字是 `cfg 双编译门：绿`），所以去掉容忍。
+  # 判定步还额外要求日志里真出现判决行——脚本崩在中途、退出码 0 却什么都没判，不算绿。
   cfg-flip:
     name: cfg 双编译门 (ubuntu-latest)
     runs-on: ubuntu-latest
@@ -172,14 +174,18 @@ jobs:
         with:
           toolchain: ${{ env.RUST_CHANNEL }}
       - name: cfg 覆盖 + 合成平台双编译
-        continue-on-error: true
+        shell: bash
         run: |
           set +e
-          python3 scripts/cfg_flip_check.py --root . --check
-          rc=$?
+          python3 scripts/cfg_flip_check.py --root . --check 2>&1 | tee "$RUNNER_TEMP/cfg-flip.log"
+          gate_rc=${PIPESTATUS[0]}
           set -e
-          if [[ "$rc" -ne 0 ]]; then
-            echo "::warning::cfg 双编译门判红（退出码 $rc）：观测位，暂不拦合并"
+          if ! grep -q "cfg 双编译门：" "$RUNNER_TEMP/cfg-flip.log"; then
+            echo "::error::cfg 双编译门读不到判决行（退出码 $gate_rc）：没判就不算绿"
+            exit 1
+          fi
+          if [[ "$gate_rc" -ne 0 ]] || ! grep -q "cfg 双编译门：绿" "$RUNNER_TEMP/cfg-flip.log"; then
+            echo "::error::cfg 双编译门判红（退出码 $gate_rc）：红就拦合并"
             exit 1
           fi
 

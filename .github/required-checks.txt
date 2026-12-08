@@ -30,9 +30,11 @@ git 规范门
 # 整条腿 2 分 49 秒，job 147077460227）之后才去掉判定步的 continue-on-error。
 release sandbox gate (windows-latest)
 
+# ci.yml → jobs.cfg-flip（name: cfg 双编译门 (ubuntu-latest)）
+# 2026-12-08 由观测位升为必需检查：runner 上量到 5 轮全绿（判决行逐字 `cfg 双编译门：绿`，
+# 每条 1 分 05 秒～1 分 30 秒，job 147116170007 / 147121981893 / 147122249080 /
+# 147128409237 / 147134118699）之后才去掉判定步的 continue-on-error，并加上「读不到判决行就判红」。
+cfg 双编译门 (ubuntu-latest)
+
 # 故意不进台账：bench-nightly.yml → jobs.run（"run all benches"）只在 schedule /
 # workflow_dispatch 上触发，PR 上永远不会上报。写进必需检查会让每个 PR 卡死。
-
-# 故意不进台账（暂时）：ci.yml → jobs.cfg-flip（"cfg 双编译门 (ubuntu-latest)"）现在是观测位——
-# 判定步带 continue-on-error，红不拦合并。升为必需检查前必须先在 runner 上量到全绿，去掉容忍后
-# 再写进上面那张表并同步 ruleset。

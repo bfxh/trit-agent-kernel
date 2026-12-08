@@ -28,7 +28,7 @@
 | `cargo test --locked -p trit-host --test supervisor_cli -- --test-threads=1`（重复 5 轮） | `stress` | supervisor / MCP 握手竞态 |
 | `cargo-verus verify`（在 `bfxh/trit` 验证锚点内替换本仓 `trit-core`） | `verified-core` | K3 形式验证 |
 | `python3 scripts/language_policy_scan.py --root . --check` | `ci.yml`（**仅 Linux**，跑的是 `--check --compare-ref origin/main`） | 产物语言策略门：文档硬门 + 代码注释/字符串棘轮；`--compare-ref` 再加基线只能收紧与逐文件棘轮，两条都可被 [LANGUAGE-POLICY.md](LANGUAGE-POLICY.md) §6.2 的豁免台账接住（本地这条 `--check` 不带 `--compare-ref`，所以台账不生效） |
-| `python3 scripts/cfg_flip_check.py --root . --check` | `cfg-flip`（ubuntu，**观测位**） | cfg 覆盖判据 + 合成平台双编译（见 [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md) §4）；两遍整工作区 `cargo check` 单独一条腿，判定步当前容忍失败 |
+| `python3 scripts/cfg_flip_check.py --root . --check` | `cfg-flip`（ubuntu，**必需检查**） | cfg 覆盖判据 + 合成平台双编译（见 [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md) §4）；两遍整工作区 `cargo check` 单独一条腿。2026-12-08 去掉容忍、红就拦合并，且日志里读不到判决行也判红 |
 | `python3 scripts/git_policy_scan.py --root . --check` | `git-policy-check.yml` → `git 规范门` | 分支命名 / 提交信息 / 被跟踪产物 / 主干合入形态（见 [GIT-POLICY.md](GIT-POLICY.md) §二） |
 | `python3 scripts/disk_policy_scan.py --root . --check` | `test`（Linux，**只观测**：跑 `--json` 打印报告、不判定） | 磁盘落点门：环境变量 / 仓库声明 / 已存在产物 / 未登记的同级散落负载（见 [DISK-POLICY.md](DISK-POLICY.md)）；本机口径依赖多卷与同级散落负载，runner 上没有这些，所以先只攒读数 |
 | `python3 scripts/dedupe_scan.py --root . --check` | `test`（Linux） | 重复实现门：同一逻辑的第二处实现（见 [DEDUPE-POLICY.md](DEDUPE-POLICY.md)）；纯 Python 整仓扫描，不编译 |
@@ -80,8 +80,9 @@ bash scripts/install-hooks.sh --check   # 不写任何东西；「装了但没�
 - 磁盘落点门**故意不接成门**：本机口径依赖多卷与同级散落负载（`sibling:*`），runner 上没有这些，
   判出来的「落点不合格」与本机无关。CI 上只跑一条观测步（`--json` 打印报告、不判定）攒读数；
   真要接成门得先给 runner 一份盘图，那是改判定口径，不是加一步。
-- cfg 双编译门接进了 `cfg-flip` 腿，但**先作观测位**：它要两遍整工作区 `cargo check`，量到全绿之前
-  不升为必需检查。
+- cfg 双编译门接进了 `cfg-flip` 腿，2026-12-08 由观测位升为**必需检查**：它要两遍整工作区
+  `cargo check`，runner 上量到 5 轮全绿（读数与口径见 [BUILD-ISSUES.md](../BUILD-ISSUES.md) §12）
+  之后才去掉判定步的 `continue-on-error`。
   语言门此前也标在「未进 CI」，但 `ci.yml` 一直在 Linux 上跑它的 `--check --compare-ref origin/main`
   变体，这行是按实际落点改的（不是新接进门禁）。
 
@@ -96,9 +97,9 @@ bash scripts/install-hooks.sh --check   # 不写任何东西；「装了但没�
 
 ## 5. main 的必需状态检查
 
-台账（`.github/required-checks.txt`）列 10 条，**远端生效的也是这 10 条**——`git 规范门` 已于
-2026-12-06 写进 ruleset，`release sandbox gate (windows-latest)` 于 2026-12-08 补上；它们不再只是
-「服务端跑、事后判红」，而是拦住合并按钮的必需检查。
+台账（`.github/required-checks.txt`）列 11 条，**远端生效的也是这 11 条**——`git 规范门` 已于
+2026-12-06 写进 ruleset，`release sandbox gate (windows-latest)` 与 `cfg 双编译门 (ubuntu-latest)`
+于 2026-12-08 补上；它们不再只是「服务端跑、事后判红」，而是拦住合并按钮的必需检查。
 这句话不许凭记忆写，改之前先复算：
 
 ```bash
@@ -114,9 +115,10 @@ gh api repos/bfxh/trit-agent-kernel/rulesets/28253801 \
 - `git 规范门`（`git-policy-check.yml`）← 2026-12-06 补上（当时台账与远端 9/9 对齐）
 - `release sandbox gate (windows-latest)`（`ci.yml` → `jobs.release-sandbox`）← 2026-12-08 由观测位
   升为必需检查（runner 读数与升门口径见 [BUILD-ISSUES.md](../BUILD-ISSUES.md) §9）。
-  台账 10 条，与远端逐条对齐（10/10）。
-- 另有 `cfg 双编译门 (ubuntu-latest)`（`ci.yml` → `jobs.cfg-flip`）**故意不在台账里**：它现在是
-  观测位（判定步容忍失败），升为必需检查前必须先在 runner 上量到全绿。
+- `cfg 双编译门 (ubuntu-latest)`（`ci.yml` → `jobs.cfg-flip`）← 2026-12-08 由观测位升为必需检查：
+  5 轮 runner 读数全绿、判决行逐字 `cfg 双编译门：绿`（1 分 05 秒～1 分 30 秒），去掉了 `continue-on-error`，
+  并补了「日志里读不到判决行就判红」——观测位那阵 job 显示 success 只说明容忍生效，不说明门判了什么。
+  台账 11 条，与远端逐条对齐（11/11）。
 
 ruleset 的 `name` 是 `101`，数字 id 是 `28253801`——REST 路径只吃 id，拿 `101` 请求会 404。
 404 在这里有三种成因，要分开验，别一律当成「没权限」：① id 错（`GET /rulesets` 列表核对）；
