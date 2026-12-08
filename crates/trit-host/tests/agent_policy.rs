@@ -3316,6 +3316,68 @@ fn cfg_ledger_evidence_is_bound_in_the_ci_matrix() {
     }
 }
 
+/// 取 `jobs:` 下某个 job 的原文块（从 `  <job>:` 到下一个同级键或顶格键为止）。
+/// 读不出块返回 `None`，由调用方判红——「解析不出来」不等于「没有这个问题」。
+fn job_body(workflow: &str, job: &str) -> Option<String> {
+    let header = format!("\n  {job}:\n");
+    let at = workflow.find(&header)?;
+    let rest = &workflow[at + header.len()..];
+    let mut out = String::from(header.trim_matches('\n'));
+    out.push('\n');
+    for line in rest.lines() {
+        if !line.trim().is_empty() && !line.starts_with(' ') {
+            break; // 顶格键：jobs: 块结束
+        }
+        if line.starts_with("  ") && !line.starts_with("   ") {
+            break; // 同级键：下一个 job
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// cfg 双编译门 2026-12-08 由观测位升为必需检查，这里钉住升门的三件事：判定步不许再带
+/// `continue-on-error`（带了之后 job 的 success 只说明容忍生效，不说明门判了什么——那条腿
+/// 判红也照样上报绿），必须真跑 `--check`，以及必须有「日志里读不到判决行就判红」那道
+/// fail-closed 断言（脚本崩在中途、退出码 0 却什么都没判，不算绿）。台账少那一行同样判红：
+/// job 名是稳定契约，改名要连 `.github/required-checks.txt` 与远端 ruleset 一起改。
+#[test]
+fn cfg_flip_gate_is_required_and_intolerant() {
+    let workflow = read(".github/workflows/ci.yml");
+    let body = job_body(&workflow, "cfg-flip")
+        .expect("ci.yml 里读不到 jobs.cfg-flip：必需检查的判定者消失了");
+    assert!(
+        body.contains("name: cfg 双编译门 (ubuntu-latest)"),
+        "job 名是稳定契约，改名必须同步台账与 ruleset：{body}"
+    );
+    assert!(
+        !body.contains("continue-on-error"),
+        "cfg-flip 已是必需检查，判定步再带容忍就是假绿：{body}"
+    );
+    assert!(
+        body.contains("cfg_flip_check.py") && body.contains("--check"),
+        "CI 必须跑 cfg 门本体且带 --check（不带就只报告不拦人）：{body}"
+    );
+    assert!(
+        body.contains("cfg 双编译门：\"") && body.contains("cfg 双编译门：绿"),
+        "判决行守卫不许削弱：既要判「读不到判决行」（裸前缀，红也算读到），也要判「绿」。\
+         只留后者就等于把红当成没读到，只留前者就放行了判红的运行：{body}"
+    );
+    assert!(
+        body.contains("tee") && body.contains("cfg-flip.log"),
+        "判定输出要先落到文件，才谈得上「读不到判决行就判红」：{body}"
+    );
+    let ledger = read(".github/required-checks.txt");
+    assert!(
+        ledger
+            .lines()
+            .map(str::trim)
+            .any(|line| line == "cfg 双编译门 (ubuntu-latest)"),
+        "job 名必须逐字进必需检查台账：{ledger}"
+    );
+}
+
 /// TMP 棘轮这次能从 159 压到 126，靠的是 `trit-host` 这 4 个夹具不再手搓临时目录：
 /// 守卫在 `Drop` 里删，用例 panic 也删；手搓的那份只在「跑完之后」被残留门数到，
 /// 同一次运行里新泄漏的永远不进本轮账（`host` 标签族从 33 到 0 就是这么关的账）。
