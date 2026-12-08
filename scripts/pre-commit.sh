@@ -48,17 +48,15 @@ tmp_snap_native=$(cygpath -m "$tmp_snap" 2>/dev/null || printf '%s' "$tmp_snap")
 cleanup_snap() { rm -f "$tmp_snap"; }
 trap cleanup_snap EXIT
 "$python_bin" scripts/tmp_residue_scan.py --snapshot-out "$tmp_snap_native" >/dev/null || true
-case "$allow_cargo" in
-  yes) ;;
-  bad-placement)
+if [[ "$allow_cargo" != yes ]]; then
+  if [[ "$allow_cargo" == bad-placement ]]; then
     echo "  预判：CARGO_TARGET_DIR 的落点不合格 ⇒ 跳过 clippy 与 --with-tests"
     echo "        先 export CARGO_TARGET_DIR=<SSD 上的非系统卷>，否则第一次编译就把产物写进禁区"
-    ;;
-  *)
+  else
     echo "  预判：读不到磁盘落点报告（磁盘门没产出 JSON）⇒ 跳过 clippy 与 --with-tests"
     echo "        这一步与落点无关，别照着上面那条去改 CARGO_TARGET_DIR；先看磁盘门自己报什么"
-    ;;
-esac
+  fi
+fi
 
 echo "[1/8] cargo fmt --all -- --check"
 RUSTC_WRAPPER= cargo fmt --all -- --check
