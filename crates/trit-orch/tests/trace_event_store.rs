@@ -245,19 +245,33 @@ fn load_rejects_oversized_trace_file() {
 fn concurrent_appends_are_serialized() {
     let path = temp_path("concurrent");
     let store = TraceEventStore::new(path.path());
+    // 2026-11-30 那次 CI 红是 `TraceIo`——当时锁竞争与文件系统故障还塌成同一个变体
+    // （台账 BUILD-ISSUES.md §6.1）。现在锁那两类已拆成 `TraceLock` / `TraceLockBusy`，
+    // 所以下一次红必须一眼分得出是哪一类：路径与 kind 是最小证据集，
+    // 不许只留 `unwrap() on an Err value` 给下一个再猜一轮的人。
+    let trace = path.path().to_path_buf();
     let mut handles = Vec::new();
     for base in [0u64, 1000u64] {
         let store = store.clone();
+        let trace = trace.clone();
         handles.push(std::thread::spawn(move || {
             for index in 0..20u64 {
                 let event =
                     TraceEvent::new("t1", base + index, TraceEventKind::TaskSelected, "c", 1);
-                store.append(&event).unwrap();
+                store.append(&event).unwrap_or_else(|error| {
+                    panic!(
+                        "并发 append 判红：trace={} kind={} 原文={error}",
+                        trace.display(),
+                        error.kind()
+                    )
+                });
             }
         }));
     }
     for handle in handles {
-        handle.join().unwrap();
+        handle
+            .join()
+            .expect("append 线程 panic，成因已在上面那条消息里点名");
     }
     let loaded = TraceEventStore::new(path.path()).load().unwrap();
     assert_eq!(loaded.len(), 40, "并发 append 不能丢事件");

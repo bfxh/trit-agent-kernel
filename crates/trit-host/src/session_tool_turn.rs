@@ -98,9 +98,27 @@ mod tests {
         }
     }
 
-    fn runner(
-        proposals: Vec<Proposal>,
-    ) -> (SessionToolTurnRunner<ScriptedModel, LocalTools>, TempDir) {
+    /// 夹具：`runner` 必须声明在 `root` 之前。
+    ///
+    /// 结构体字段按声明序析构 ⇒ `LocalTools` 握着的工作区句柄先释放，`TempDir` 守卫后删。
+    /// 写成元组 `(runner, root)` 时这两个绑定的析构顺序不可依赖，实测每轮漏 7 个目录，
+    /// 守卫报的是 os error 32（目录自身还被句柄钉着），见 `docs/TMP-POLICY.md` §5。
+    struct Fixture {
+        runner: SessionToolTurnRunner<ScriptedModel, LocalTools>,
+        root: TempDir,
+    }
+
+    impl Fixture {
+        fn run_turn(&self, objective: &str) -> Result<ToolTurnReport, String> {
+            self.runner.run_turn(objective)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            self.root.path()
+        }
+    }
+
+    fn fixture(proposals: Vec<Proposal>) -> Fixture {
         let root = TempDir::new("session-tool-turn").unwrap();
         let mut config = WorkspaceConfig::new(root.path());
         config.allow_write = true;
@@ -112,28 +130,31 @@ mod tests {
         )
         .unwrap()
         .with_evidence_root(Some(root.path().to_path_buf()));
-        (SessionToolTurnRunner::new(session), root)
+        Fixture {
+            runner: SessionToolTurnRunner::new(session),
+            root,
+        }
     }
 
     #[test]
     fn completed_turn_reports_text_and_tool_calls() {
-        let (runner, root) = runner(vec![proposal("v1", Some("已改完 a.txt"))]);
-        let report = runner.run_turn("write a.txt").unwrap();
+        let fx = fixture(vec![proposal("v1", Some("已改完 a.txt"))]);
+        let report = fx.run_turn("write a.txt").unwrap();
 
         assert_eq!(report.text, "已改完 a.txt");
         assert_eq!(report.steps, 1);
         assert!(report.completed);
         assert_eq!(report.tool_calls, 1);
         assert_eq!(
-            std::fs::read_to_string(root.path().join("a.txt")).unwrap(),
+            std::fs::read_to_string(fx.path().join("a.txt")).unwrap(),
             "v1"
         );
     }
 
     #[test]
     fn turn_without_text_keeps_empty_text() {
-        let (runner, _root) = runner(vec![proposal("v1", None)]);
-        let report = runner.run_turn("write a.txt").unwrap();
+        let fx = fixture(vec![proposal("v1", None)]);
+        let report = fx.run_turn("write a.txt").unwrap();
 
         assert!(report.text.is_empty());
         assert!(report.completed);
@@ -142,25 +163,25 @@ mod tests {
 
     #[test]
     fn exhausted_model_surfaces_error() {
-        let (runner, _root) = runner(Vec::new());
-        assert!(runner.run_turn("write a.txt").is_err());
+        let fx = fixture(Vec::new());
+        assert!(fx.run_turn("write a.txt").is_err());
     }
 
     #[test]
     fn max_tokens_is_clamped_to_at_least_one() {
-        let (runner, _root) = runner(vec![proposal("v1", None)]);
-        assert_eq!(runner.with_max_tokens(0).max_tokens, 1);
+        let fx = fixture(vec![proposal("v1", None)]);
+        assert_eq!(fx.runner.with_max_tokens(0).max_tokens, 1);
     }
 
     #[test]
     fn positive_max_tokens_is_preserved() {
-        let (runner, _root) = runner(vec![proposal("v1", None)]);
-        assert_eq!(runner.with_max_tokens(7).max_tokens, 7);
+        let fx = fixture(vec![proposal("v1", None)]);
+        assert_eq!(fx.runner.with_max_tokens(7).max_tokens, 7);
     }
 
     #[test]
     fn unmet_criterion_reports_an_incomplete_turn() {
-        let (runner, root) = runner(vec![Proposal {
+        let fx = fixture(vec![Proposal {
             tool_calls: vec![ToolRequest::write("w1", "write_file", "a.txt", "v1")],
             completion: Some(ClaimRequest {
                 criteria: vec![CriterionRequest {
@@ -174,11 +195,11 @@ mod tests {
             usage: HostUsage::default(),
             ..Proposal::default()
         }]);
-        let report = runner.run_turn("write a.txt").unwrap();
+        let report = fx.run_turn("write a.txt").unwrap();
 
         // 工具确实执行了，但判据未满足，不能对外宣称完成。
         assert_eq!(
-            std::fs::read_to_string(root.path().join("a.txt")).unwrap(),
+            std::fs::read_to_string(fx.path().join("a.txt")).unwrap(),
             "v1"
         );
         assert_eq!(report.tool_calls, 1);
@@ -187,7 +208,7 @@ mod tests {
 
     #[test]
     fn every_tool_call_in_a_turn_is_counted() {
-        let (runner, root) = runner(vec![Proposal {
+        let fx = fixture(vec![Proposal {
             tool_calls: vec![
                 ToolRequest::write("w1", "write_file", "a.txt", "one"),
                 ToolRequest::write("w2", "write_file", "a.txt", "two"),
@@ -208,20 +229,20 @@ mod tests {
             usage: HostUsage::default(),
             ..Proposal::default()
         }]);
-        let report = runner.run_turn("write a.txt twice").unwrap();
+        let report = fx.run_turn("write a.txt twice").unwrap();
 
         assert_eq!(report.tool_calls, 2);
         assert!(report.completed);
         assert!(report.facts().contains("工具调用=2"));
         assert_eq!(
-            std::fs::read_to_string(root.path().join("a.txt")).unwrap(),
+            std::fs::read_to_string(fx.path().join("a.txt")).unwrap(),
             "two"
         );
     }
 
     #[test]
     fn empty_completion_claim_is_not_reported_as_completed() {
-        let (runner, root) = runner(vec![Proposal {
+        let fx = fixture(vec![Proposal {
             tool_calls: vec![ToolRequest::write("w1", "write_file", "a.txt", "v1")],
             completion: Some(ClaimRequest {
                 criteria: Vec::new(),
@@ -230,10 +251,10 @@ mod tests {
             text: Some("都做完了".into()),
             ..Proposal::default()
         }]);
-        let report = runner.run_turn("write a.txt").unwrap();
+        let report = fx.run_turn("write a.txt").unwrap();
 
         assert_eq!(
-            std::fs::read_to_string(root.path().join("a.txt")).unwrap(),
+            std::fs::read_to_string(fx.path().join("a.txt")).unwrap(),
             "v1"
         );
         assert_eq!(report.text, "都做完了");
@@ -243,22 +264,22 @@ mod tests {
 
     #[test]
     fn sequential_turns_share_one_session() {
-        let (runner, root) = runner(vec![
+        let fx = fixture(vec![
             proposal("v1", Some("第一轮")),
             proposal("v2", Some("第二轮")),
         ]);
-        let first = runner.run_turn("write a.txt").unwrap();
+        let first = fx.run_turn("write a.txt").unwrap();
         assert_eq!(first.text, "第一轮");
         assert_eq!(
-            std::fs::read_to_string(root.path().join("a.txt")).unwrap(),
+            std::fs::read_to_string(fx.path().join("a.txt")).unwrap(),
             "v1"
         );
 
-        let second = runner.run_turn("write a.txt again").unwrap();
+        let second = fx.run_turn("write a.txt again").unwrap();
         assert_eq!(second.text, "第二轮");
         assert!(second.completed);
         assert_eq!(
-            std::fs::read_to_string(root.path().join("a.txt")).unwrap(),
+            std::fs::read_to_string(fx.path().join("a.txt")).unwrap(),
             "v2"
         );
     }

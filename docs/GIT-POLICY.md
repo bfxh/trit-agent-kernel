@@ -34,7 +34,7 @@ python scripts/git_policy_scan.py --check --branch fix/audit-100 --range "$BASE.
 | 判定者 | 何时跑 | 拦不住什么 |
 |---|---|---|
 | `.github/workflows/git-policy-check.yml`（必需检查 `git 规范门`） | 每次 push 与每个 PR | PR 合入之后再 squash 历史（那已经在主干上了） |
-| 本地 `scripts/pre-commit.sh` 第 4 步 | 装了钩子才跑：`bash scripts/install-hooks.sh` | 没装钩子的机器、API 直接创建的提交 |
+| 本地 `scripts/pre-commit.sh` 第 4 步 | 装了钩子才跑：`bash scripts/install-hooks.sh`，复查 `--check` | 没装钩子的机器、API 直接创建的提交 |
 | 契约测试 `crates/trit-host/tests/agent_policy.rs` | 每次 CI | 这个仓库的真实历史——夹具只证明扫描器判得对 |
 
 只有 CI 那一处不依赖任何人的本机状态，所以它是主干口径的执行点；本地钩子只是把同一组

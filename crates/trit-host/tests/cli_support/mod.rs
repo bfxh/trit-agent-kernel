@@ -5,32 +5,22 @@
 
 #![allow(dead_code)]
 
-use std::path::PathBuf;
 use std::process::{Command, Output};
+use trit_test_support::{TempDir, TempFile};
 
-/// 写一个带进程与线程标识的临时 JSON 文件，避免并行用例互相覆盖。
-pub fn temp_file(tag: &str, content: &str) -> PathBuf {
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "trit-cli-{tag}-{}-{:?}.json",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    std::fs::write(&path, content).unwrap();
-    path
+/// 写一个临时 JSON 文件；回收由守卫负责（口径见 `docs/TMP-POLICY.md`）。
+///
+/// 之前这里是 `std::env::temp_dir()` 手拼路径 + 调用方各自 `let _ = remove_dir_all`：
+/// 删失败被 `let _` 吞掉，跑一次涨一批。名字仍带 `cli-<tag>` 前缀，残留台账才对得上。
+pub fn temp_file(tag: &str, content: &str) -> TempFile {
+    let file = TempFile::new(&format!("cli-{tag}"), "json").unwrap();
+    std::fs::write(file.path(), content).unwrap();
+    file
 }
 
-/// 建一个空的临时目录（带进程与线程标识，避免并行用例互相覆盖）。
-pub fn temp_dir(tag: &str) -> PathBuf {
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "trit-cli-{tag}-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).unwrap();
-    path
+/// 建一个空临时目录，同样由守卫回收。
+pub fn temp_dir(tag: &str) -> TempDir {
+    TempDir::new(&format!("cli-{tag}")).unwrap()
 }
 
 /// 跑 `trit-host <subcommand> [args...]`（不追加 `--file`，给 `--dir` 之类的用例用）。

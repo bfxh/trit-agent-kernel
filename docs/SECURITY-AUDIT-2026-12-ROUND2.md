@@ -103,6 +103,11 @@
 
 利用：策略规则写 `read_only == true → Allow`（配合 N-A7 的 `on_false` 默认 Allow），模型每个写请求都带 `read_only: true`。
 
+> **已修（2026-12-08 复算）**：`runtime_policy.rs:113-116` 改取 `permissions::request_is_host_read_only(request)`，
+> 判定依据是宿主静态表 `permissions.rs:133-149` `HOST_READ_ONLY_TOOLS`；`permissions.rs:106-111`、
+> `ChannelApprover::approve`（`permissions.rs:282`）、`TerminalApprover`（`:364`）、claim 侧（`:703`）同一口径。
+> 上面引用的 `runtime_policy.rs:111` 与 `request.read_only` 都已不成立。
+
 #### N-A6 [P2] 空 `allowed_tools` = 不过滤；仓库 `SKILL.md` 声明 `tools:["*"]` 可整层关掉白名单
 
 `tool_policy.rs:96-104 filter_catalog`：`allowed_tools.is_empty() => return catalog`；`tool_policy.rs:77` 空表时也不包 `ToolWhitelist`。`skills.rs:687-705`：frontmatter `tools: ["*"]` ⇒ `unrestricted=true` ⇒ `SkillPlan.tools = Vec::new()` ⇒ `bin/trit-host.rs:5213-5217 restrict_tools` 变 no-op。
@@ -112,6 +117,11 @@
 #### N-A7 [P2] 策略规则 `on_false` 默认 `Allow`
 
 `trit-policy/src/ast.rs:241-250`：`#[serde(default = "default_allow")] pub on_false`。只写 `on_true` 的规则对 false 分支静默放行一切。与 F8（空策略 = Allow）同类但位置不同。（`on_unknown` 默认 `Defer` 是安全的。）
+
+> **已修（2026-12-08 复算）**：`ast.rs:245` 的 `on_false` 已去掉 serde 默认、成为必填字段，缺字段在解析期
+> 判错（`ast.rs:271` 逐支 `validate()`）；求值侧 `eval.rs:28` 走 `Ternary::False => rule.on_false`。
+> 回归用例：`crates/trit-policy/tests/certificate.rs:96` `omitted_on_false_fails_at_load_time`。
+> `default_allow` 这个函数在本仓已读不到。
 
 #### N-A8 [P2] 沙箱读权限覆盖整个文件系统
 
@@ -336,23 +346,39 @@
 
 ## 七、修复优先级
 
-| 序 | 条目 | 理由 |
-|---|---|---|
-| 1 | N-A1 `memory.archive.jsonl` symlink | 唯一「模型可直接触发 + 越出 workspace 根 + 绕过 claim 与 journal」的写路径，~10 行，`journal.rs:808-813` 有现成先例 |
-| 2 | N-C1 `resolve_program("git")` | 1 行，唯一能同时骗过两道 alignment 门的 P1 |
-| 3 | N-B2 `acquire_lock_files` 拒绝越界锁路径 | ~10 行，把 F3 从理论变不可利用 |
-| 4 | N-A5 + N-A7 策略 `read_only` 取宿主判定、`on_false` 默认 Deny | ~6 行，堵死「模型自报 read_only 绕过策略」整类 |
-| 5 | N-A2 `mcp__*` 入门 + 缺省 claim 层 | ~15 行 |
-| 6 | N-B1 `serve` 强制 token | 一处改动，堵住本机任意进程读全部 transcript + 刷预算 |
-| 7 | N-B3 快照大小上限 + `role=system` 只信任 `ReviewInject` | ~15 行，堵住仓库 → system prompt 注入与启动 OOM |
-| 8 | N-C3 `delivery.rs` `create_new` + `sync_data` | ~10 行，宿主侧任意文件覆盖 |
-| 9 | N-A6 `tools:["*"]` 与「未加载技能」可区分 | ~8 行（**不要**改成空表全拒） |
-| 10 | N-B4 `complete` 单帧 token 上限 | ~5 行，恢复预算的护栏语义 |
-| 11 | N-C2 预算按宿主侧 usage 计费 | 跨机成本失控直接止血 |
-| 12 | N-A10 + N-A11 脱敏接入三处写路径 + 孤儿 ACE | ~25 行 |
-| 13 | N-A4 browser host 校验缺口 | ~20 行 |
-| 14 | F3 信任根移出 workspace（签名 / 锚点） | 结构性，工作量最大 |
-| 15 | 其余 P2 / P3 | 按影响收敛 |
+状态列是 2026-12-08 对 `fix/hook-chain-in-worktree`（HEAD `73ff75d`）逐条回读代码得出的，不是记忆；
+每条都要能指到物件，未修的一侧写清还缺什么。审计当时的行号已随修复漂移，下表给的是**当前**位置。
+统计：**已修 10 · 部分修 2 · 未修 3**（按条目计，12 行合并了 N-A10/N-A11 与 N-A8/N-A9）。
+
+| 序 | 条目 | 理由 | 状态（2026-12-08 复算） |
+|---|---|---|---|
+| 1 | N-A1 `memory.archive.jsonl` symlink | 唯一「模型可直接触发 + 越出 workspace 根 + 绕过 claim 与 journal」的写路径，~10 行，`journal.rs:808-813` 有现成先例 | **已修**：`memory_file.rs:222-232` 归档路径先 `symlink_metadata` + `is_reparse_point` 再拒；`:269-274` 中转文件走 `create_new`。先例已漂到 `journal.rs:868`。**缺**：没有按编号命名的回归用例 |
+| 2 | N-C1 `resolve_program("git")` | 1 行，唯一能同时骗过两道 alignment 门的 P1 | **已修**：入口收敛到 `git_read.rs:174`（`:172` 写明 Windows `CreateProcess` 会在当前目录搜可执行文件），`trit-host.rs` 内已无裸 `Command::new("git")` |
+| 3 | N-B2 `acquire_lock_files` 拒绝越界锁路径 | ~10 行，把 F3 从理论变不可利用 | **已修**：`lease.rs:112` 起只收 `.agent/leases/*.lock` 与 root lease，否则 `:133` 打「拒绝 … 之外的租约锁」；调用点 `journal.rs:711`。**缺**：越界锁路径的用例（`lease.rs:700` 只测了活租约冲突） |
+| 4 | N-A5 + N-A7 策略 `read_only` 取宿主判定、`on_false` 默认 Deny | ~6 行，堵死「模型自报 read_only 绕过策略」整类 | **已修**，见 §4.1 两条的复算注（`runtime_policy.rs:113-116` + `permissions.rs:133-149`；`ast.rs:245` 必填 + `certificate.rs:96`）。当初估的 6 行实际铺开成白名单 + 四处调用点 |
+| 5 | N-A2 `mcp__*` 入门 + 缺省 claim 层 | ~15 行 | **部分修**：`permissions.rs:936` `tool_may_write` 已把 `mcp__` 归入写工具，`mcp_tools.rs:246/262` 无 `--allow-write` 直接拒（用例 `:898` 附近）。**仍缺**：`trit-host.rs` 空 claim 时 `write_guard` 仍为 `None`、`supervisor.rs` 子进程仍裸 spawn、MCP 结果侧没有来源标记 |
+| 6 | N-B1 `serve` 强制 token | 一处改动，堵住本机任意进程读全部 transcript + 刷预算 | **已修**：`serve.rs:126` `validate()` 里无 token 且未显式 `allow_unauthenticated` 即 `forbidden`，`authorize` 首行调用它；环境变量口径 `trit-host.rs:4159`。用例 `tests/serve.rs:39`、`tests/serve_cli.rs:244` |
+| 7 | N-B3 快照大小上限 + `role=system` 只信任 `ReviewInject` | ~15 行，堵住仓库 → system prompt 注入与启动 OOM | **已修**：`session_library_store.rs:24` `MAX_SNAPSHOT_BYTES = 4 MiB`、`:150` 超限拒、`:141` 附近拒 reparse；`system` 角色只在 `ReviewInject` 信任，否则降级为 `Tool` |
+| 8 | N-C3 `delivery.rs` `create_new` + `sync_data` | ~10 行，宿主侧任意文件覆盖 | **已修**：`delivery.rs:132-149` 临时名带 pid + 纳秒、`create_new(true)`、`sync_data()`，rename 失败先备份再回滚（注释写明了旧写法的丢账路径） |
+| 9 | N-A6 `tools:["*"]` 与「未加载技能」可区分 | ~8 行（**不要**改成空表全拒） | **已修**：`skills.rs:694-697` 只有显式 `*` 置 `unrestricted`（字段 `:582`），空表不再等价；`tool_policy.rs:53` `is_unrestricted()` 区分两条路径（`:28` 注释即为此写）；`trit-host.rs:509` 打告警。`filter_catalog` 的空白名单语义按注保持不动 |
+| 10 | N-B4 `complete` 单帧 token 上限 | ~5 行，恢复预算的护栏语义 | **已修**：`remote_ledger.rs:102` `MAX_FRAME_TOKENS = 10_000_000`，`:611` 超限回 400。**缺**：没有覆盖该上限的用例 |
+| 11 | N-C2 预算按宿主侧 usage 计费 | 跨机成本失控直接止血 | **未修**：四处生产构造仍 `model: None`（`trit-subagent/src/main.rs:137`、`remote_serve.rs:2510`、`trit-host.rs:5087/7491`），`remote_ledger.rs:833` 缺 model 即按 `0.0` 计；只补齐了 usage 半边（`main.rs:138`） |
+| 12 | N-A10 + N-A11 脱敏接入三处写路径 + 孤儿 ACE | ~25 行 | **未修 / 部分修**：`redact_secrets` 仍只在 `diagnostics.rs:300`，`journal.rs` 的 `record_*` 未接脱敏，`git_checkpoint.rs` 的 exclude 仍只排 checkpoint 目录；孤儿 ACE 一侧 `appcontainer.rs:222` 已拒 symlink 清单、SID 先派生再删可按名撤销，但空 profile 无条件写入与失败项丢失仍在 |
+| 13 | N-A4 browser host 校验缺口 | ~20 行 | **已修（rebinding 除外）**：`browser.rs:74` DNS 失败改 fail-closed、`:92` 去尾点、`:119` 挡 `metadata.google.internal`、`:143` 覆盖 `::127.0.0.1`、`:153` 解 NAT64；`Fetch.enable "*"` 让页内请求逐条过 `blocked_request_url`（`:100`）。**仍缺**：解析 pin / proxy 口径，校验与连接仍是两次解析 |
+| 14 | F3 信任根移出 workspace（签名 / 锚点） | 结构性，工作量最大 | **未修**：`journal.rs` 的链仍是工作区内自封自验 sha256，无外部密钥或锚点；仓内唯一出仓信任根在 `peer_trust.rs:189`（`~/.local/state/trit/`），与账本无关 |
+| 15 | 其余 P2 / P3 | 按影响收敛 | **部分收敛**：附带核实 N-A14 的 `move_path` 已修——`tools.rs:701` `reject_reserved` 覆盖 `.git`/`.agent`，`move_path` 两侧都调（`:1543` 起）。其余 P2/P3 未逐条复算 |
+
+复算方法（不许凭读结论，改任何一行都要重跑）：
+
+```bash
+# 逐条按符号定位，而不是按当年的行号
+grep -n "is_reparse_point\|create_new" crates/trit-host/src/memory_file.rs
+grep -n "resolve_program" crates/trit-host/src/git_read.rs
+grep -n "之外的租约锁" crates/trit-host/src/lease.rs
+grep -n "request_is_host_read_only" crates/trit-host/src/{runtime_policy,permissions}.rs
+grep -n "on_false" crates/trit-policy/src/ast.rs crates/trit-policy/tests/certificate.rs
+grep -rn "default_allow" crates/          # 应为读空
+```
 
 ---
 

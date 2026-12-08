@@ -208,15 +208,9 @@ fn scan_sessions_inner(
     let mut pending: Vec<(usize, PathBuf, u64, u64)> = Vec::new();
     let mut dirty = false;
     // 先串行处理缓存命中，未命中的会话收集起来并行解析。
-    for (index, path) in files.iter().enumerate() {
+    for (index, (path, size, modified_ms)) in files.iter().enumerate() {
         let key = path.display().to_string();
-        let metadata = fs::metadata(path).ok();
-        let size = metadata.as_ref().map_or(0, |metadata| metadata.len());
-        let modified_ms = metadata
-            .as_ref()
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |duration| duration.as_millis() as u64);
+        let (size, modified_ms) = (*size, *modified_ms);
         if let Some(cached) = cache.files.get(&key)
             && cached.size == size
             && cached.modified_ms == modified_ms
@@ -313,10 +307,15 @@ fn scan_sessions_inner(
     })
 }
 
+/// 会话文件 + 遍历时就取到的 (size, mtime) 戳。
+/// Windows 上 `FindFirstFile` 枚举目录项时已把 size 与 mtime 一并返回，
+/// 所以这些值是"顺带"拿到的；再按路径 `fs::metadata` 打开一次才是纯浪费的开销。
+type Stamped = (PathBuf, u64, u64);
+
 fn collect_session_files(
     dir: &Path,
     depth: usize,
-    out: &mut Vec<PathBuf>,
+    out: &mut Vec<Stamped>,
     warnings: &mut Vec<String>,
 ) -> Result<(), AgentError> {
     if depth > MAX_DEPTH {
@@ -334,7 +333,9 @@ fn collect_session_files(
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let metadata = match fs::symlink_metadata(&path) {
+        // DirEntry 自带信息，不重新按路径打开。Windows 上它的语义等于
+        // `symlink_metadata`（不跟随链接），与下面的 reparse 判定一致。
+        let metadata = match entry.metadata() {
             Ok(metadata) => metadata,
             Err(_) => continue,
         };
@@ -359,7 +360,12 @@ fn collect_session_files(
         } else if metadata.is_file() && is_session_file(&path) {
             // 设备/FIFO 的 len() 是 0，会绕过 MAX_SESSION_BYTES 上限，
             // 让后面的 fs::read 阻塞或无界读进内存。
-            out.push(path);
+            let modified_ms = metadata
+                .modified()
+                .ok()
+                .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |duration| duration.as_millis() as u64);
+            out.push((path, metadata.len(), modified_ms));
         }
     }
     Ok(())

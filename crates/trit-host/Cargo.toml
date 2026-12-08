@@ -64,5 +64,9 @@ harness = false
 name = "runtime_contract"
 harness = false
 
+[[bench]]
+name = "walk_compare"
+harness = false
+
 [dev-dependencies]
 trit-test-support.workspace = true

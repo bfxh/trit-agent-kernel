@@ -46,10 +46,19 @@ jobs:
         run: git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
       - if: runner.os == 'Linux'
         run: python3 scripts/language_policy_scan.py --root . --check --compare-ref origin/main
+      - if: runner.os == 'Linux'
+        # 门自身的反证用例：只判脚本逻辑，一份平台够了；判定步（下面那条 --check）才是三平台都跑。
+        name: TMP 残留门自检
+        run: python3 scripts/tmp_residue_scan.py --self-test
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # --no-fail-fast：一个测试二进制失败就停，等于把后面每个二进制的结论都换成
       # 「再推一次才知道」。一次推送要看见全部失败。
       - run: cargo test --workspace --no-fail-fast
+      # 残留门跑在 cargo test 之后、且不包成 `-- cmd`：测试自己失败时更该看残留，
+      # 别让门的结论盖掉测试的结论。runner 全新 ⇒ 基线天然为空，判到的全是本次运行造出来的；
+      # 放行阈值走 docs/agent-tmp-policy.json 的 budget，种子与未迁队列见 docs/TMP-POLICY.md §5。
+      - name: TMP 残留判定
+        run: python3 scripts/tmp_residue_scan.py --check
 
   cross-check:
     # 显式短名：默认名会带上完整 matrix 参数并被 GitHub 截断成 100 字符（含 `...`），
@@ -128,3 +137,47 @@ jobs:
         with:
           toolchain: ${{ env.RUST_CHANNEL }}
       - run: cargo bench --workspace --no-run --locked
+
+  # release 档才现形的沙箱红（BUILD-ISSUES.md §7：`CreateProcessW` 报 os error 87）debug 档
+  # 看不见，所以单开一条腿；只跑沙箱两族，不跑整仓 `--release`（那会把不相干的用例一起拖进
+  # 构建时间）。判定交给 scripts/release_sandbox_gate.py：读不到 `test result:`、两族里有一族
+  # 一例都没跑到、通过数少于 6 —— 一律判红，空转不算绿。
+  #
+  # 2026-12-08 起是**必需检查**（已写进 .github/required-checks.txt 并同步 ruleset 101）：
+  # 判定步不再容忍失败。升门前在 runner 上量过——PR #153 那次推送的 job 147077460227：
+  # 6 例全过、门判绿、cargo 退出码 0，整条腿 2 分 49 秒。口径见 BUILD-ISSUES.md §9。
+  release-sandbox:
+    name: release sandbox gate (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: ${{ env.RUST_CHANNEL }}
+      - name: 门自检
+        run: python3 scripts/release_sandbox_gate.py --self-test
+      # cargo 在用例失败时退出码非 0，而判定要读完整日志，所以这一腿先落日志、把退出码存进
+      # output，不在这里失败。
+      - name: 跑沙箱两族（release 档）
+        id: sandbox
+        shell: bash
+        run: |
+          set +e
+          cargo test --release --locked -p trit-host --lib -- \
+            appcontainer::tests::captured_run peer_link::tests::approved_control \
+            2>&1 | tee "$RUNNER_TEMP/release-sandbox.log"
+          echo "cargo_rc=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+          exit 0
+      - name: 判定 release 沙箱门
+        shell: bash
+        run: |
+          set +e
+          python3 scripts/release_sandbox_gate.py --log "$RUNNER_TEMP/release-sandbox.log" --expect 6
+          gate_rc=$?
+          set -e
+          cargo_rc='${{ steps.sandbox.outputs.cargo_rc }}'
+          if [[ "$gate_rc" -ne 0 || "$cargo_rc" -ne 0 ]]; then
+            echo "::error::release 沙箱门判红（门=$gate_rc cargo=$cargo_rc）"
+            exit 1
+          fi

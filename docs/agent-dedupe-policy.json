@@ -6528,35 +6528,38 @@
       }
     },
     {
-      "id": "constant-5714d766586b-06c642",
+      "id": "constant-96ef8f7a430f-ed04dd",
       "group": "constant-divergence",
       "kind": "constant",
-      "fingerprint": "5714d766586bb9bd7cc752e4141f9cd532cb0b2b245cc168afa4647f5936dc15",
+      "fingerprint": "96ef8f7a430f15a61bf87d703610edfae35b7f156756f59200c0834365e84d4c",
       "files": [
         "scripts/dedupe_scan.py",
         "scripts/disk_policy_scan.py",
-        "scripts/git_policy_scan.py"
+        "scripts/git_policy_scan.py",
+        "scripts/tmp_residue_scan.py"
       ],
       "detail": {
         "name": "POLICY_REL",
         "values": {
           "scripts/dedupe_scan.py": "\"docs/agent-dedupe-policy.json\"",
           "scripts/disk_policy_scan.py": "\"docs/agent-disk-policy.json\"",
-          "scripts/git_policy_scan.py": "\"docs/agent-git-policy.json\""
+          "scripts/git_policy_scan.py": "\"docs/agent-git-policy.json\"",
+          "scripts/tmp_residue_scan.py": "\"docs/agent-tmp-policy.json\""
         },
         "diverging": true
       }
     },
     {
-      "id": "constant-8420a0220812-bf1564",
+      "id": "constant-a67c7ca94f1c-6f83ab",
       "group": "constant-divergence",
       "kind": "constant",
-      "fingerprint": "8420a022081252badfce861b218dae523ab982bcf4c34043c8f416aeca9854a8",
+      "fingerprint": "a67c7ca94f1c6d546f6de7ee184edb4add0cae2e98c2c2c697ea8900b9490c54",
       "files": [
         "crates/trit-policy/src/lib.rs",
         "scripts/dedupe_scan.py",
         "scripts/disk_policy_scan.py",
-        "scripts/git_policy_scan.py"
+        "scripts/git_policy_scan.py",
+        "scripts/tmp_residue_scan.py"
       ],
       "detail": {
         "name": "POLICY_SCHEMA",
@@ -6564,16 +6567,17 @@
           "crates/trit-policy/src/lib.rs": "\"trit.policy/1\"",
           "scripts/dedupe_scan.py": "\"trit.agent-dedupe-policy/v1\"",
           "scripts/disk_policy_scan.py": "\"trit.agent-disk-policy/v1\"",
-          "scripts/git_policy_scan.py": "\"trit.agent-git-policy/v1\""
+          "scripts/git_policy_scan.py": "\"trit.agent-git-policy/v1\"",
+          "scripts/tmp_residue_scan.py": "\"trit.agent-tmp-policy/v1\""
         },
         "diverging": true
       }
     },
     {
-      "id": "constant-b5a58006d538-70446f",
+      "id": "constant-188dcf132ab2-3da506",
       "group": "constant-divergence",
       "kind": "constant",
-      "fingerprint": "b5a58006d5382447c346690ab98e1ad5da5472de0811eb0a2978b8d55437dd94",
+      "fingerprint": "188dcf132ab2031f2b7202f2165b7b8ab8a42d285bc3568cb09e87ac543ca53f",
       "files": [
         "crates/trit-core/benches/search.rs",
         "crates/trit-core/benches/search_scale.rs",
@@ -6582,7 +6586,8 @@
         "crates/trit-host/benches/search_compare.rs",
         "crates/trit-host/benches/session_scan.rs",
         "crates/trit-host/benches/tech_stack_matrix.rs",
-        "crates/trit-host/benches/tools_batch.rs"
+        "crates/trit-host/benches/tools_batch.rs",
+        "crates/trit-host/benches/walk_compare.rs"
       ],
       "detail": {
         "name": "ROUNDS",
@@ -6594,7 +6599,8 @@
           "crates/trit-host/benches/search_compare.rs": "5",
           "crates/trit-host/benches/session_scan.rs": "5",
           "crates/trit-host/benches/tech_stack_matrix.rs": "5",
-          "crates/trit-host/benches/tools_batch.rs": "5"
+          "crates/trit-host/benches/tools_batch.rs": "5",
+          "crates/trit-host/benches/walk_compare.rs": "5"
         },
         "diverging": true
       }
