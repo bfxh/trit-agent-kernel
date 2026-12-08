@@ -448,5 +448,50 @@ python3 scripts/release_sandbox_gate_mutants.py run
     --jq '.workflow_runs[] | "\(.created_at) \(.name) [\(.event)] \(.conclusion)"'
   ```
 
+## 11. `git 规范门`：分支 push 轮判红、PR 轮判绿——同一个必需检查两轮结论不同（2026-12-08）
+
+- **现象**：#151（head `a0af276`）与 #150（head `df5a3bc`）的 `git 规范检查`，
+  `pull_request` 轮 success（run `47955535763` / `47956288130`），
+  `push` 轮 failure（run `47955527919` / `47956276649`，job `147104396995` / `147106937530`）。
+  两个 PR 都读成 `MERGEABLE/BLOCKED`、`git 规范门` FAILURE——同一个 head sha 上有**两份**同名
+  check run，红的那份把合并按钮按住了。
+- **判定**：**真红，不是环境问题**。push 轮判的范围是 `BEFORE..HEAD`；分支同步主干之后，这段范围里
+  带进了主干提交，而主干上有 `ae0e4a469156`（`Merge pull request #148 from
+  bfxh/fix/appcontainer-attribute-value-lifetime`，首行 **75 字符 > 72**）。本机复算（不靠读日志）：
+
+  ```bash
+  # 红：判 15 条提交信息，问题点名 ae0e4a4（rc=1）
+  python scripts/git_policy_scan.py --root . --check --branch fix/lock-transient-access-denied \
+    --range "8cea70ab0bd00bafd47f5dec52bbdcc409a2080d..a0af276d04322b6cf8e01111cfbb9db3c431a166"
+  # 诊断：只判本分支自己那 1 条时是绿的（rc=0）——红完全来自被带进来的主干提交
+  python scripts/git_policy_scan.py --root . --check --branch fix/lock-transient-access-denied \
+    --range "8cea70ab0bd00bafd47f5dec52bbdcc409a2080d..a0af276d04322b6cf8e01111cfbb9db3c431a166 --not origin/main"
+  ```
+
+- **主干那条债**：`ae0e4a4` 的首行由 GitHub 生成，分支名太长顶破了 72。
+  [GIT-POLICY.md](docs/GIT-POLICY.md) §二.4 写的补救是「改标题重开」，对**已经合进主干**的提交
+  不成立（本规范第二条：不改写已推送的历史）。主干那次 push 轮确实判红了，但主干 push 是**事后
+  判红**，拦不住已经落地的提交——这是「服务端判定者对主干没有阻断力」的又一例。
+- **修法**（两步，缺一不可）：
+  - **#149 把 push 限到主干**（`push: branches: [main]`）：分支 push 轮不再存在，「同一个 head sha 上
+    两份同名检查、一红一绿」这种形状随之消失——分支自己的提交由 PR 那一份判，主干提交由主干那次
+    推送判。
+  - **本 PR 把主干那条 fail-closed 化**：没有可信 before 时原来退回 `--not --remotes`，在
+    `fetch-depth: 0` 的 runner 上会把刚推的 ref 自己也排除干净 ⇒ **一条都不判、永远绿**；现在读不到
+    before 直接判红。（本 PR 中途曾把分支推送收紧成 `<before>..<sha> --not origin/<主干>` 当保险，
+    #149 落地后那条路径不存在，随之删掉——不留死代码。）
+  - **没有给 `Merge pull request #N from …` 加豁免**：豁免仍只有 sha 形态的合桩一条；主干推送照判
+    （复算：`--range 769e2d801ff273fa96b5a5ccb77a41b8044c0cb4..ae0e4a469156ca9f264ac526abb6be92b4bd38e3`
+    仍 `rc=1`，问题行仍是「75 个字符，超过上限 72」）。
+- **runner 侧复算**：
+
+  ```bash
+  gh api repos/bfxh/trit-agent-kernel/actions/jobs/147104396995/logs --allow-escape-sequences \
+    | tr -d '\033' | grep -E "判定参数|git 规范门|问题"
+  ```
+
+- **遗留**：`ae0e4a4` 仍在主干历史里，删不掉也不该删；只能保证不再新增——合并一律自己写首行：
+  `gh pr merge <n> --merge --subject "<中文，≤72 字符>"`。
+
 
 
