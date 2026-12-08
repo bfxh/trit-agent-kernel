@@ -41,19 +41,17 @@ python scripts/git_policy_scan.py --check --branch fix/audit-100 --range "$BASE.
 判定提前到提交前。CI 上 `HEAD` 通常是 detached（PR 检出的是合并 ref），分支名要由工作流
 用 `--branch` 逐字喂进去——不然「分支命名」这一项没有判定对象，绿是空转出来的。
 
-CI 上判的范围分三种，混了就会「同一次推送两轮结论不同」：
+CI 上判的范围只有两种，混了就会「同一次推送两轮结论不同」：
 
 | 事件 | 范围 | 口径 |
 | --- | --- | --- |
 | `pull_request` | `origin/<base>..<PR 合桩 sha>` | 从 base 起算，天然不含主干提交 |
 | `push` 到主干 | `<before>..<sha>` | 整段都判；读不到 before 判红，不留静默放行 |
-| `push` 到分支 | `<before>..<sha> --not origin/<主干>` | 只判本分支自己的提交 |
 
-分支那一行不是给主干上的违规开口子：同步主干带进来的提交，主干那次推送已经判过（判红过就
-红过），在分支上再判一遍会让**每个**同步主干的分支永久红——而 ruleset 的
-`strict_required_status_checks_policy` 恰恰要求分支与主干同步。新分支第一次推送没有可信起点，
-就判「本分支相对主干的全部提交」；这里原本写的是 `--not --remotes`，在 `fetch-depth: 0` 的
-runner 上会把刚推的分支自己也排除干净 ⇒ 一条都不判、永远绿。成因与读数见
+分支推送**不再**触发这个工作流（#149：push 只留主干，一次推送只起一份判定）——于是不存在「分支
+push 轮把同步进来的主干提交再判一遍」这种事：主干提交由主干那次推送判，分支自己的提交由 PR 那一份
+判。原先「没有可信起点」时退回的 `--not --remotes` 也去掉了：它在 `fetch-depth: 0` 的 runner 上会把
+刚推的 ref 自己也排除干净 ⇒ 一条都不判、永远绿；现在读不到 before 直接判红。成因与读数见
 [BUILD-ISSUES.md](../BUILD-ISSUES.md) §11。
 
 ### 1. 分支命名

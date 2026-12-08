@@ -418,7 +418,7 @@ python3 scripts/release_sandbox_gate_mutants.py run
   # 红：判 15 条提交信息，问题点名 ae0e4a4（rc=1）
   python scripts/git_policy_scan.py --root . --check --branch fix/lock-transient-access-denied \
     --range "8cea70ab0bd00bafd47f5dec52bbdcc409a2080d..a0af276d04322b6cf8e01111cfbb9db3c431a166"
-  # 绿：只判本分支自己那 1 条（rc=0）
+  # 诊断：只判本分支自己那 1 条时是绿的（rc=0）——红完全来自被带进来的主干提交
   python scripts/git_policy_scan.py --root . --check --branch fix/lock-transient-access-denied \
     --range "8cea70ab0bd00bafd47f5dec52bbdcc409a2080d..a0af276d04322b6cf8e01111cfbb9db3c431a166 --not origin/main"
   ```
@@ -427,14 +427,14 @@ python3 scripts/release_sandbox_gate_mutants.py run
   [GIT-POLICY.md](docs/GIT-POLICY.md) §二.4 写的补救是「改标题重开」，对**已经合进主干**的提交
   不成立（本规范第二条：不改写已推送的历史）。主干那次 push 轮确实判红了，但主干 push 是**事后
   判红**，拦不住已经落地的提交——这是「服务端判定者对主干没有阻断力」的又一例。
-- **修法**（`.github/workflows/git-policy-check.yml` 的 push 那一支）：
-  - 主干推送仍是 `<before>..<sha>` 整段判；读不到 before 就判红，不留静默放行。
-  - 分支推送改成 `<before>..<sha> --not origin/<主干>`：主干提交已由主干那次推送判过，不在分支上
-    重判。读不到 `origin/<主干>` 就判红。ruleset 的 `strict_required_status_checks_policy` 要求分支
-    与主干同步，不改这一条的话，每个同步主干的分支都会永久红。
-  - 新分支/强推（没有可信 before）原来写 `--not --remotes`：`fetch-depth: 0` 的 runner 已经把刚推的
-    分支取回来了，这条范围会把自己排除干净 ⇒ **一条都不判、永远绿**。改成 `--not origin/<主干>`，
-    判本分支相对主干的全部提交。
+- **修法**（两步，缺一不可）：
+  - **#149 把 push 限到主干**（`push: branches: [main]`）：分支 push 轮不再存在，「同一个 head sha 上
+    两份同名检查、一红一绿」这种形状随之消失——分支自己的提交由 PR 那一份判，主干提交由主干那次
+    推送判。
+  - **本 PR 把主干那条 fail-closed 化**：没有可信 before 时原来退回 `--not --remotes`，在
+    `fetch-depth: 0` 的 runner 上会把刚推的 ref 自己也排除干净 ⇒ **一条都不判、永远绿**；现在读不到
+    before 直接判红。（本 PR 中途曾把分支推送收紧成 `<before>..<sha> --not origin/<主干>` 当保险，
+    #149 落地后那条路径不存在，随之删掉——不留死代码。）
   - **没有给 `Merge pull request #N from …` 加豁免**：豁免仍只有 sha 形态的合桩一条；主干推送照判
     （复算：`--range 769e2d801ff273fa96b5a5ccb77a41b8044c0cb4..ae0e4a469156ca9f264ac526abb6be92b4bd38e3`
     仍 `rc=1`，问题行仍是「75 个字符，超过上限 72」）。
