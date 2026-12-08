@@ -8,7 +8,9 @@ name: git 规范检查
 # 契约在 docs/agent-git-policy.json，人类面说明在 docs/GIT-POLICY.md。
 
 on:
+  # 与 ci.yml 同一个成因（见 docs/BUILD-AND-CI.md §6），一份判定就够：push 只留主干，PR 分支走 pull_request。
   push:
+    branches: [main]
   pull_request:
 
 permissions:
