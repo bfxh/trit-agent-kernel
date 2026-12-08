@@ -11,24 +11,32 @@
 检索不到不等于不存在：任何一个注册仓库不可检索（路径不存在、不是 git 仓库、git 跑不起来）
 一律判红，因为「查不到」和「没有」不是一回事。
 
+同一口径还覆盖文档里的相对链接：`[文字](路径)` 指向的文件不存在，或者指到仓库外面去，
+都是「文档说这里有东西」而实际没有，`--check` 一并判红。URL、纯锚点、围栏代码块与行内代码
+里的写法不算声明，不参与判定。
+
 用法：
     python scripts/claim_scan.py --verify "compaction_gate" --kind symbol
     python scripts/claim_scan.py --assert-absent "compaction_gate" --kind symbol \
         --claim "本仓没有上下文自动压缩" --by <agent>
     python scripts/claim_scan.py --check
     python scripts/claim_scan.py --check --json
+    python scripts/claim_scan.py --self-test
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import hashlib
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 
 CLAIM_POLICY_REL = "docs/agent-claim-policy.json"
@@ -326,6 +334,85 @@ def iter_text_claims(root: Path, policy: dict) -> list[dict]:
     return claims
 
 
+LINK_SKIP_DIRS = {".git", "target", "node_modules", "__pycache__"}
+LINK_PATTERN = re.compile(r"!?\[[^\]\n]*\]\(\s*(<[^>\n]*>|[^)\s]+)(?:\s+[^)]*)?\)")
+LINK_INLINE_CODE = re.compile(r"`[^`\n]*`")
+LINK_FENCE = re.compile(r"^\s{0,3}(```|~~~)")
+LINK_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+
+
+def link_target(target: str) -> str | None:
+    """把链接目标归一成「必须存在的路径」；不是路径（URL / 纯锚点 / 空）返回 None。"""
+    raw = target.strip()
+    if raw.startswith("<") and raw.endswith(">"):
+        raw = raw[1:-1].strip()
+    if not raw or raw.startswith("#") or raw.startswith("//") or LINK_SCHEME.match(raw):
+        return None
+    raw = raw.split("#", 1)[0].split("?", 1)[0]
+    if not raw:
+        return None
+    return urllib.parse.unquote(raw)
+
+
+def iter_relative_links(root: Path) -> list[dict]:
+    """扫全部 Markdown 里的相对链接，记下目标、解析后的路径、是否存在、是否落在仓库内。"""
+    links: list[dict] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(name for name in dirnames if name not in LINK_SKIP_DIRS)
+        for name in sorted(filenames):
+            if not name.endswith(".md"):
+                continue
+            path = Path(dirpath) / name
+            relative = path.relative_to(root).as_posix()
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as error:
+                links.append({"file": relative, "line": 0, "target": None, "error": str(error)})
+                continue
+            fenced = False
+            for number, line in enumerate(text.splitlines(), start=1):
+                if LINK_FENCE.match(line):
+                    fenced = not fenced
+                    continue
+                if fenced:
+                    continue
+                for match in LINK_PATTERN.finditer(LINK_INLINE_CODE.sub(" ", line)):
+                    target = link_target(match.group(1))
+                    if target is None:
+                        continue
+                    base = root if target.startswith("/") else path.parent
+                    resolved = Path(os.path.normpath(base / target.lstrip("/")))
+                    links.append(
+                        {
+                            "file": relative,
+                            "line": number,
+                            "target": target,
+                            "resolved": str(resolved),
+                            "inside": resolved == root or root in resolved.parents,
+                            "exists": resolved.exists(),
+                        }
+                    )
+    return links
+
+
+def link_problems(root: Path) -> tuple[list[str], dict]:
+    links = iter_relative_links(root)
+    problems: list[str] = []
+    dangling = 0
+    outside = 0
+    for item in links:
+        if item.get("error"):
+            problems.append(f"读不到 {item['file']}：{item['error']}（读不到不等于没问题）")
+            continue
+        if not item["inside"]:
+            outside += 1
+            problems.append(f"相对链接指向仓库外：{item['file']}:{item['line']} → {item['target']}")
+        elif not item["exists"]:
+            dangling += 1
+            problems.append(f"悬空相对链接：{item['file']}:{item['line']} → {item['target']}")
+    return problems, {"links": len(links), "dangling": dangling, "outside": outside}
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     problems: list[str] = []
@@ -410,6 +497,9 @@ def cmd_check(args: argparse.Namespace) -> int:
                 f"认知错误：声明「{claim.get('claim')}」，但 {subject} 检索到 {describe_matches(found)}"
             )
 
+    link_issues, link_stats = link_problems(root)
+    problems.extend(link_issues)
+
     report = {
         "ok": not problems,
         "policy": str(policy_path),
@@ -420,6 +510,9 @@ def cmd_check(args: argparse.Namespace) -> int:
         "rechecked": rechecked,
         "text_claims": len(text_claims),
         "text_subjects": len(distinct),
+        "links": link_stats["links"],
+        "links_dangling": link_stats["dangling"],
+        "links_outside": link_stats["outside"],
         "problems": problems,
         "warnings": warnings,
     }
@@ -430,6 +523,10 @@ def cmd_check(args: argparse.Namespace) -> int:
         say(f"  注册仓库：{', '.join(report['repos']) or '无'}")
         say(f"  台账声明：{report['claims']}（已复核 {rechecked}）")
         say(f"  文档缺席声明：{report['text_claims']} 行 / {report['text_subjects']} 个主体")
+        say(
+            f"  文档相对链接：{link_stats['links']} 条"
+            f"（悬空 {link_stats['dangling']}，指向仓库外 {link_stats['outside']}）"
+        )
         for item in warnings:
             say(f"  警告：{item}")
         for item in problems:
@@ -439,6 +536,117 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0 if report["ok"] else 1
 
 
+def run_self_test() -> int:
+    """门的反证：夹具里造悬空链接与指向仓库外的链接，门必须判红并逐条点名；修好后必须转绿。"""
+    import tempfile
+
+    problems: list[str] = []
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw).resolve()
+        docs = root / "docs"
+        docs.mkdir()
+        (docs / "target.md").write_text("# 目标\n", encoding="utf-8")
+        (docs / "good.md").write_text(
+            "# 夹具\n"
+            "- 正例：[目标](target.md)\n"
+            "- 仓库根相对：[目标](/docs/target.md)\n"
+            "- 带锚点：[目标](target.md#小节)\n"
+            "- 带查询：[目标](target.md?v=1)\n"
+            "- 尖括号：[目标](<target.md>)\n"
+            "- 外链：[站点](https://example.invalid/x)\n"
+            "- 邮件：[邮](mailto:a@example.invalid)\n"
+            "- 纯锚点：[顶部](#夹具)\n"
+            "- 行内代码：`[假](nope-inline.md)`\n",
+            encoding="utf-8",
+        )
+        bad = docs / "bad.md"
+        bad.write_text(
+            "# 坏例\n- 悬空：[缺](missing-file.md)\n- 仓库外：[外](../../outside.md)\n",
+            encoding="utf-8",
+        )
+        (docs / "fenced.md").write_text(
+            "# 围栏\n```\n[围栏里的假链接](fenced-missing.md)\n```\n", encoding="utf-8"
+        )
+        (docs / "agent-claim-policy.json").write_text(
+            json.dumps(
+                {
+                    "schema": CLAIM_POLICY_SCHEMA,
+                    "inventory": "agent-inventory.json",
+                    "ledger": "agent-claims.json",
+                    "search": {},
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (docs / "agent-inventory.json").write_text(
+            json.dumps(
+                {
+                    "schema": INVENTORY_SCHEMA,
+                    "repos": [{"id": "夹具", "root": str(root), "role": "self-test"}],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (docs / "agent-claims.json").write_text(
+            json.dumps({"schema": LEDGER_SCHEMA, "claims": []}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        # 夹具自己钉死钩子与身份：不钉的话会跑进本机全局钩子，门的自测结果就不由门决定了。
+        for command in (
+            ["git", "init", "-q"],
+            ["git", "config", "core.hooksPath", ".no-hooks"],
+            ["git", "config", "user.name", "夹具"],
+            ["git", "config", "user.email", "fixture@example.invalid"],
+            ["git", "commit", "-q", "--allow-empty", "-m", "夹具"],
+        ):
+            result = subprocess.run(command, cwd=root, capture_output=True)
+            if result.returncode != 0:
+                say(
+                    "claim_scan self-test: 夹具仓库建不起来："
+                    + result.stderr.decode("utf-8", "replace").strip()
+                )
+                return 1
+
+        def run_check() -> tuple[int, dict]:
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                code = main(["--root", str(root), "--check", "--json"])
+            return code, json.loads(buffer.getvalue())
+
+        code, report = run_check()
+        if code != 1:
+            problems.append(f"夹具里有悬空链接，门却返回 {code}（应当判红）")
+        if report.get("links") != 7:
+            problems.append(f"应当扫到 7 条相对链接，实际 {report.get('links')} 条（空转也是绿）")
+        if report.get("links_dangling") != 1 or report.get("links_outside") != 1:
+            problems.append(
+                f"悬空 / 仓库外计数应为 1 / 1，实际 {report.get('links_dangling')} / {report.get('links_outside')}"
+            )
+        joined = "\n".join(report.get("problems", []))
+        for expected in ("docs/bad.md:2", "missing-file.md", "docs/bad.md:3", "../../outside.md"):
+            if expected not in joined:
+                problems.append(f"判红没有点名 {expected}")
+        for unexpected in ("nope-inline.md", "fenced-missing.md", "example.invalid", "target.md"):
+            if unexpected in joined:
+                problems.append(f"不该判红的链接被点名：{unexpected}")
+
+        bad.write_text("# 坏例\n- 已修：[目标](target.md)\n", encoding="utf-8")
+        code, report = run_check()
+        if code != 0:
+            problems.append(f"修好之后门仍返回 {code}：{report.get('problems')}")
+        if report.get("links") != 6:
+            problems.append(f"修好后应当扫到 6 条相对链接，实际 {report.get('links')} 条")
+
+    if problems:
+        for item in problems:
+            say(f"claim_scan self-test: 判红（{item}）")
+        return 1
+    say("claim_scan self-test: ok（悬空 1 / 仓库外 1 判红并点名；URL、锚点、行内代码、围栏豁免；修好转绿）")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="存在性声明机器门")
     parser.add_argument("--root", default=".")
@@ -446,6 +654,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--inventory", default=None)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--self-test", action="store_true", help="跑门自身的反证用例")
     parser.add_argument(
         "--scan-text",
         action="store_true",
@@ -459,6 +668,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--by", default=None)
     args = parser.parse_args(argv)
 
+    if args.self_test:
+        return run_self_test()
     if args.verify:
         args.subject = args.verify
         return cmd_verify(args)
