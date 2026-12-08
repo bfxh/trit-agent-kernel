@@ -8,7 +8,13 @@ name: 提交身份检查
 # 本机可用 ~/bin/copyright-guard/install-workflow.sh <repo> 安装。
 
 on:
+  # 同 ci.yml：PR 分支的一次推送会起 push 与 pull_request 两份（成因与取证见 docs/BUILD-AND-CI.md §6）。
+  # 本文件可由 ~/bin/copyright-guard/install-workflow.sh <repo> 安装。实测（2026-12-08）：那份模板
+  # 自己已经是 `push: branches: [main]`，而安装脚本在目标文件已存在且与模板不同时只打印
+  # 「已存在自定义版本，不覆盖」并跳过（install-workflow.sh:23-25，`cmp -s` 比对）——
+  # 所以重跑安装脚本不会把这里改回双触发，仓外模板也不需要再打补丁。
   push:
+    branches: [main]
   pull_request:
 
 jobs:

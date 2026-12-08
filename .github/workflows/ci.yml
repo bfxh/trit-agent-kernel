@@ -1,7 +1,11 @@
 name: CI
 
 on:
+  # push 只留给主干：PR 分支上「一次推送」会同时命中 push 与 pull_request，起两份一模一样的
+  # 7-job 矩阵（实测 2026-12-07 最近 33 个 sha 有 27 个跑了两遍，一份约 27 runner 分钟）。
+  # 判据、撤回掉的错误归因，以及 macOS job 在队列里被取消这件事，都在 docs/BUILD-AND-CI.md §6。
   push:
+    branches: [main]
   pull_request:
 
 permissions:
