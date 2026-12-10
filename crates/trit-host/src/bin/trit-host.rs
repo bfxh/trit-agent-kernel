@@ -1857,7 +1857,7 @@ fn write_report(
 
 /// 追加一条审计事件到 session JSONL；`--session` 未给时调用方不调用。
 fn append_session_event(path: &Path, event: trit_host::SessionEvent) -> Result<(), Box<dyn Error>> {
-    let mut log = trit_host::SessionLog::open(path)
+    let mut log = trit_host::SessionLog::open_for_append(path)
         .map_err(|error| fail(format!("open session {}: {error}", path.display())))?;
     log.append(event)
         .map_err(|error| fail(format!("append session {}: {error}", path.display())))?;
@@ -2476,7 +2476,7 @@ fn run_session_status(mut args: impl Iterator<Item = String>) -> Result<(), Box<
         }
     }
     let session = session.ok_or_else(|| fail("--session is required"))?;
-    let records = trit_host::SessionLog::open(&session)?.load()?;
+    let (_, records) = trit_host::SessionLog::open_loaded(&session)?;
     let state = trit_host::recover(&records)?;
     let latest = state.gate_chains.last();
     let blocked = latest.is_some_and(|record| !record.passed());

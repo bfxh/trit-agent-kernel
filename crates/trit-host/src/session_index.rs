@@ -203,7 +203,7 @@ impl SessionIndex {
 }
 
 fn build(session: &Path, index: &Path) -> Result<IndexSummary, AgentError> {
-    let records = SessionLog::open(session)?.load()?;
+    let (_, records) = SessionLog::open_loaded(session)?;
     let mut conn = Connection::open(index).map_err(|error| AgentError::SessionIo {
         path: index.display().to_string(),
         message: format!("session index: open: {error}"),
