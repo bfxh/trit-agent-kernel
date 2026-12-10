@@ -1847,7 +1847,7 @@ fn write_report(
 
 /// 追加一条审计事件到 session JSONL；`--session` 未给时调用方不调用。
 fn append_session_event(path: &Path, event: trit_host::SessionEvent) -> Result<(), Box<dyn Error>> {
-    let mut log = trit_host::SessionLog::open(path)
+    let mut log = trit_host::SessionLog::open_for_append(path)
         .map_err(|error| fail(format!("open session {}: {error}", path.display())))?;
     log.append(event)
         .map_err(|error| fail(format!("append session {}: {error}", path.display())))?;
