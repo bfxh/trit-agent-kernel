@@ -15,20 +15,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ci/perf-apply-v2
+          ref: main
       - name: Download patch
         run: curl -fsSL https://aka.doubaocdn.com/s/V8WwvIiJSg -o perf.patch
       - name: Apply patch
         run: |
           git apply --check perf.patch
           git apply perf.patch
-      - name: Commit and push
+      - name: Commit and update PR head
         run: |
           git config user.name "bfxh"
           git config user.email "bfxh@users.noreply.github.com"
           git add -A
-          git rm -f .github/workflows/apply-perf-v2.yml
-          rm -f perf.patch
-          git add -A
           git commit -m "perf(host): 会话追加只读尾记录，小只读批改串行" -m "SessionLog::open_for_append 只扫尾部记录续 seq；open_loaded 供本来就要历史的路径一次读完。tools_batch 对小体量 read_file 批串行，避免每请求一线程。新增追加/单读/批字节回归。"
-          git push origin HEAD:perf/sessionlog-append-v2
+          git push --force origin HEAD:perf/sessionlog-append-batch
