@@ -249,6 +249,16 @@ pub struct ToolOutcome {
     pub output: String,
 }
 
+impl ToolOutcome {
+    /// `normalize_tool_result` 生成的策略拒绝回执前缀；两侧共用同一个常量。
+    pub const POLICY_DENIED_PREFIX: &'static str = "策略拒绝：";
+
+    /// 这条回执是否由工具层的策略/权限拒绝产生。
+    pub fn is_policy_denied(&self) -> bool {
+        self.output.starts_with(Self::POLICY_DENIED_PREFIX)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Proposal {
     #[serde(default)]
@@ -2237,6 +2247,7 @@ pub mod memory_file;
 pub mod model_catalog;
 pub mod model_routes;
 pub mod openai;
+pub mod path_safety;
 pub mod peer_identity;
 pub mod peer_link;
 pub mod peer_notify;
@@ -2288,6 +2299,7 @@ pub mod skills;
 pub mod state_layer;
 pub mod step_budget;
 pub mod subagent_cli;
+pub mod subagent_echo;
 pub mod subagent_process;
 pub mod supervisor;
 pub mod tech_stack;
@@ -2346,9 +2358,9 @@ pub use context_tools::{
     ContextReadRecord, ContextReadTools, LowHitPolicy,
 };
 pub use context_window::{
-    DIGEST_LINE_CHARS, DIGEST_MAX_CHARS, DroppedMessage, PlanStatus,
-    SCHEMA as CONTEXT_WINDOW_SCHEMA, WindowConfig, WindowMessage, WindowPlan, auto_compact,
-    message_tokens, plan_prune, plan_summarize, prunable_tokens, window_estimate_tokens,
+    CONTEXT_WINDOW_SCHEMA, DIGEST_LINE_CHARS, DIGEST_MAX_CHARS, DroppedMessage, PlanStatus,
+    WindowConfig, WindowMessage, WindowPlan, auto_compact, message_tokens, plan_prune,
+    plan_summarize, prunable_tokens, window_estimate_tokens,
 };
 pub use credit_feed::{
     CreditFeed, CreditFeedConfig, CreditRecord, CreditSummary, PolicyAdvantage, TurnCredit,
@@ -2486,7 +2498,9 @@ pub use session_fleet_run::{
     FleetRunOptions, FleetRunOutcome, SESSION_FLEET_RUN_SCHEMA, build_plan, execute_fleet,
     execute_fleet_with_routes,
 };
-pub use session_index::{INDEX_SCHEMA, IndexSummary, RebuildReport, SessionIndex, VerifyReport};
+pub use session_index::{
+    INDEX_SCHEMA, IndexStatus, IndexSummary, RebuildReport, SessionIndex, VerifyReport,
+};
 pub use session_library::{
     AttendStatus, AuditEntry, ChatMessage, Conflict, ConflictLevel, ConflictType, ContextMissItem,
     LibraryError, LibraryEvent, LibraryRef, LibraryTask, MessageLabel, MessageRole, ReviewPlan,

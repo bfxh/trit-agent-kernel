@@ -39,10 +39,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-POLICY_REL = "docs/agent-git-policy.json"
-POLICY_SCHEMA = "trit.agent-git-policy/v1"
+GIT_POLICY_REL = "docs/agent-git-policy.json"
+GIT_POLICY_SCHEMA = "trit.agent-git-policy/v1"
 LANGUAGE_POLICY_REL = "docs/agent-language-policy.json"
-DISK_POLICY_REL = "docs/agent-disk-policy.json"
 FIELD = "\x1f"
 RECORD = "\x1e"
 CJK = re.compile(r"[\u4e00-\u9fff]")
@@ -330,7 +329,7 @@ def main(argv: list[str]) -> int:
 
     root = Path(args.root).resolve()
     policy_path = (
-        Path(args.policy).resolve() if args.policy else root / POLICY_REL
+        Path(args.policy).resolve() if args.policy else root / GIT_POLICY_REL
     )
     problems: list[str] = []
     warnings: list[str] = []
@@ -345,8 +344,8 @@ def main(argv: list[str]) -> int:
         else:
             say(f"git 规范门：红 —— {report['problems'][0]}")
         return 1
-    if policy.get("schema") != POLICY_SCHEMA:
-        problems.append(f"策略 schema 是 {policy.get('schema')}，期望 {POLICY_SCHEMA}")
+    if policy.get("schema") != GIT_POLICY_SCHEMA:
+        problems.append(f"策略 schema 是 {policy.get('schema')}，期望 {GIT_POLICY_SCHEMA}")
 
     if not git(root, "rev-parse", "--git-dir").returncode == 0:
         problems.append(f"{root} 不是 git 仓库：查不到不等于没问题")

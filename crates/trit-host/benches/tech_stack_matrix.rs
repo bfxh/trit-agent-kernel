@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use trit_host::tech_stack::{is_test_path, shell_write_targets, validate_write_path, violations};
 
-const ROUNDS: usize = 5;
+const TECH_STACK_MATRIX_ROUNDS: usize = 5;
 
 fn timed(mut run: impl FnMut() -> usize) -> (Duration, usize) {
     let mut count = run();
     let mut best = Duration::MAX;
-    for _ in 0..ROUNDS {
+    for _ in 0..TECH_STACK_MATRIX_ROUNDS {
         let started = Instant::now();
         count = run();
         best = best.min(started.elapsed());

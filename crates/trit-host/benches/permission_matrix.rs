@@ -15,7 +15,7 @@ use trit_host::permissions::{
     PermissionDecision, PermissionMode, PermissionPolicy, PermissionRule,
 };
 
-const ROUNDS: usize = 5;
+const PERMISSION_MATRIX_ROUNDS: usize = 5;
 
 fn request(tool: &str, command: Option<&str>, paths: &[&str]) -> ToolRequest {
     ToolRequest {
@@ -34,7 +34,7 @@ fn request(tool: &str, command: Option<&str>, paths: &[&str]) -> ToolRequest {
 fn timed(mut run: impl FnMut()) -> Duration {
     run();
     let mut best = Duration::MAX;
-    for _ in 0..ROUNDS {
+    for _ in 0..PERMISSION_MATRIX_ROUNDS {
         let started = Instant::now();
         run();
         best = best.min(started.elapsed());

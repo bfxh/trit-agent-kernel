@@ -8,11 +8,9 @@
 //!
 //! 每个用例输出一行 JSON（`case` / `bytes` / `us` / `mib_per_s` / `hits` 等）。
 
-use std::time::{Duration, Instant};
-
 use trit_core::{MatchVerdict, Ternary, TritSearcher};
 
-const ROUNDS: usize = 3;
+const SEARCH_SCALE_ROUNDS: usize = 3;
 const SCALES: [usize; 3] = [1, 8, 32];
 
 struct Corpus {
@@ -53,25 +51,9 @@ impl Corpus {
     }
 }
 
-fn measure(mut f: impl FnMut() -> usize) -> (Duration, usize) {
-    std::hint::black_box(f());
-    let mut best = Duration::MAX;
-    let mut checksum = 0usize;
-    for _ in 0..ROUNDS {
-        let started = Instant::now();
-        checksum = std::hint::black_box(f());
-        best = best.min(started.elapsed());
-    }
-    (best, checksum)
-}
+mod support;
 
-fn report(case: &str, bytes: usize, elapsed: Duration, hits: usize) {
-    let us = elapsed.as_micros().max(1);
-    let mib_per_s = bytes as f64 / (1024.0 * 1024.0) / (us as f64 / 1_000_000.0);
-    println!(
-        "{{\"case\":\"{case}\",\"bytes\":{bytes},\"us\":{us},\"mib_per_s\":{mib_per_s:.2},\"hits\":{hits}}}"
-    );
-}
+use support::{measure, report};
 
 fn main() {
     let jobs = std::thread::available_parallelism()
@@ -86,7 +68,7 @@ fn main() {
 
         // 稀有字面量：预过滤收益最大的一类。
         let rare = TritSearcher::new("fn open", false).expect("rare literal");
-        let (elapsed, hits) = measure(|| {
+        let (elapsed, hits) = measure(1, SEARCH_SCALE_ROUNDS, || {
             rare.find_all(&hay, 0)
                 .into_iter()
                 .filter(|(_, verdict)| *verdict == MatchVerdict::Match)
@@ -96,7 +78,7 @@ fn main() {
 
         // 常见字面量：几乎每行都命中，预过滤帮助有限。
         let common = TritSearcher::new("let", false).expect("common literal");
-        let (elapsed, hits) = measure(|| {
+        let (elapsed, hits) = measure(1, SEARCH_SCALE_ROUNDS, || {
             common
                 .find_all(&hay, 0)
                 .into_iter()
@@ -112,7 +94,7 @@ fn main() {
 
         // 通配：三值判定（Unknown 必须交给调用方复核）。
         let wildcard = TritSearcher::new("fn ?pen", false).expect("wildcard");
-        let (elapsed, hits) = measure(|| {
+        let (elapsed, hits) = measure(1, SEARCH_SCALE_ROUNDS, || {
             wildcard
                 .find_all(&hay, 0)
                 .into_iter()
@@ -123,7 +105,7 @@ fn main() {
 
         // 大小写敏感与不敏感：验证不敏感路径没有退化成逐行 lower()。
         let sensitive = TritSearcher::new("File::open", true).expect("case sensitive");
-        let (elapsed, hits) = measure(|| {
+        let (elapsed, hits) = measure(1, SEARCH_SCALE_ROUNDS, || {
             sensitive
                 .find_all(&hay, 0)
                 .into_iter()
@@ -138,7 +120,7 @@ fn main() {
         );
 
         let insensitive = TritSearcher::new("file::open", false).expect("case insensitive");
-        let (elapsed, hits) = measure(|| {
+        let (elapsed, hits) = measure(1, SEARCH_SCALE_ROUNDS, || {
             insensitive
                 .find_all(&hay, 0)
                 .into_iter()
@@ -153,7 +135,7 @@ fn main() {
         );
 
         // 逐行判定：串行 vs 并行。断言两者一致，否则基准没有意义。
-        let (elapsed, hits) = measure(|| {
+        let (elapsed, hits) = measure(1, SEARCH_SCALE_ROUNDS, || {
             rare.judge_lines(&lines, 1)
                 .into_iter()
                 .filter(|verdict| *verdict == Ternary::True)
@@ -161,7 +143,7 @@ fn main() {
         });
         report(&format!("judge_serial/{mib}mib"), hay.len(), elapsed, hits);
 
-        let (elapsed, hits) = measure(|| {
+        let (elapsed, hits) = measure(1, SEARCH_SCALE_ROUNDS, || {
             rare.judge_lines(&lines, jobs)
                 .into_iter()
                 .filter(|verdict| *verdict == Ternary::True)
@@ -182,7 +164,7 @@ fn main() {
 
         // Unicode 语料：多字节字符不能按字节边界随意切。
         let unicode = TritSearcher::new("温度=三进制", false).expect("unicode literal");
-        let (elapsed, hits) = measure(|| {
+        let (elapsed, hits) = measure(1, SEARCH_SCALE_ROUNDS, || {
             unicode
                 .find_all(&hay, 0)
                 .into_iter()

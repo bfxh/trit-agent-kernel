@@ -6,17 +6,17 @@ use std::sync::{Arc, Mutex};
 use trit_host::tools::{LocalTools, SandboxCommand, WorkspaceConfig};
 use trit_host::{
     AgentContext, AgentContextPlanner, AgentContextTools, AgentHost, CacheLedger,
-    CachePressurePolicy, CacheWindow, CheckpointStore, CheckpointingTools, ClaimingTools,
-    ContextPolicy, ContextRequest, ExecutorSetup, FleetModelRoutes, GitCheckpointStore,
-    GitCheckpointingTools, HeadlessConfig, InMemoryContext, LowHitPolicy, McpToolExecutor, Model,
-    ModelProfile, MutationJournal, OpenAiConfig, OpenAiProvider, OpenAiSamplingHandler,
-    OperationLease, PlanExecuteConfig, Proposal, Protocol, ProviderModel, ReasoningEffort,
-    ReasonixWireProvider, RecoveryContext, ResolvedContext, RewindScope, SamplingHandler,
-    ScriptedModel, SearchOrder, SelectionPressure, Sensitivity, Session, SupervisorConfig,
-    SupervisorRuntime, TaskModelRoute, ToolCatalog, ToolExecutor, ToolSpec, WireEvent, WriteClaim,
-    WriteGuard, default_tools, parse_wire_events, planner_catalog_specs,
-    recovery_context_for_session, rewind_session_git_with_policy, rewind_session_with_policy,
-    run_plan_then_execute_with,
+    CachePressurePolicy, CacheWindow, CheckpointStore, CheckpointingTools, ContextPolicy,
+    ContextRequest, ExecutorSetup, FleetModelRoutes, GitCheckpointStore, GitCheckpointingTools,
+    HeadlessConfig, InMemoryContext, LowHitPolicy, McpToolExecutor, Model, ModelProfile,
+    MutationJournal, OpenAiConfig, OpenAiProvider, OpenAiSamplingHandler, OperationLease,
+    PlanExecuteConfig, Proposal, Protocol, ProviderModel, ReasoningEffort, ReasonixWireProvider,
+    RecoveryContext, ResolvedContext, RewindScope, SamplingHandler, ScriptedModel, SearchOrder,
+    SelectionPressure, Sensitivity, Session, SupervisorConfig, SupervisorRuntime, TaskModelRoute,
+    ToolCatalog, ToolExecutor, ToolSpec, WireEvent, WriteClaim, WriteGuard, default_tools,
+    parse_wire_events, planner_catalog_specs, recovery_context_for_session,
+    rewind_session_git_with_policy, rewind_session_with_policy, run_plan_then_execute_with,
+    wrap_claim,
 };
 use trit_orch::alignment::AlignmentOptions;
 use trit_orch::gate_chain::{
@@ -214,6 +214,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut sandbox_args: Vec<String> = Vec::new();
     let mut allow_unsandboxed_shell = false;
     let mut allow_hardlinks = false;
+    let mut forbid: Vec<PathBuf> = Vec::new();
+    let mut forbid_globs: Vec<String> = Vec::new();
+    let mut forbid_tools: Vec<String> = Vec::new();
+    let mut forbid_commands: Vec<String> = Vec::new();
     let mut write_claim_paths: Vec<PathBuf> = Vec::new();
     let mut write_lease_owner: Option<String> = None;
     let mut write_journal = false;
@@ -309,6 +313,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             "--sandbox-arg" => sandbox_args.push(next(&mut args, "--sandbox-arg")?),
             "--allow-unsandboxed-shell" => allow_unsandboxed_shell = true,
             "--allow-hardlinks" => allow_hardlinks = true,
+            "--forbid" => forbid.push(PathBuf::from(next(&mut args, "--forbid")?)),
+            "--forbid-glob" => forbid_globs.push(next(&mut args, "--forbid-glob")?),
+            "--forbid-tool" => forbid_tools.push(next(&mut args, "--forbid-tool")?),
+            "--forbid-command" => forbid_commands.push(next(&mut args, "--forbid-command")?),
             "--output-format" => {
                 output_format = match next(&mut args, "--output-format")?.as_str() {
                     "md" | "markdown" => "md".into(),
@@ -809,6 +817,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         None => None,
     };
     workspace.forbid_hardlinks = !allow_hardlinks;
+    workspace.forbid = forbid;
+    workspace.forbid_globs = forbid_globs;
+    workspace.forbid_tools = forbid_tools;
+    workspace.forbid_commands = forbid_commands;
     let session_path = session.clone();
     let cancel = trit_orch::CancelToken::new();
     // Ctrl-C 只做协作式取消；安装失败（例如已安装）不阻止执行。
@@ -1040,7 +1052,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             ),
             None => tools,
         };
-        let tools = tool_policy.apply(apply_write_guard(tools, write_guard.take()));
+        let tools = tool_policy.apply(wrap_claim(tools, write_guard.take()));
         let mut session = Session::open(model, tools, &path)?
             .with_max_steps(max_steps)
             .with_context(context)
@@ -1080,7 +1092,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             ),
             None => Box::new(tools),
         };
-        let tools = tool_policy.apply(apply_write_guard(tools, write_guard.take()));
+        let tools = tool_policy.apply(wrap_claim(tools, write_guard.take()));
         if let Some(path) = config.session.as_ref() {
             let mut session = Session::open(model, tools, path)?
                 .with_max_steps(max_steps)
@@ -1116,10 +1128,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         if let Some(client) = mcp_tool_client.as_ref() {
             let local = LocalTools::new(config.workspace.clone())?;
             let tools = McpToolExecutor::new(client.clone(), local).with_write_consent(allow_write);
-            let tools = tool_policy.apply(apply_write_guard(
-                Box::new(tools),
-                config.write_guard.take(),
-            ));
+            let tools = tool_policy.apply(wrap_claim(Box::new(tools), config.write_guard.take()));
             if let Some(path) = config.session.as_ref() {
                 let mut session = Session::open(model, tools, path)?
                     .with_max_steps(max_steps)
@@ -1372,25 +1381,6 @@ fn parse_task_model_arg(raw: String, flag: &str) -> Result<(String, String), Box
         return Err(fail(format!("{flag} 必须是 <task-id>=<value>")));
     }
     Ok((task.to_owned(), value.to_owned()))
-}
-
-fn apply_write_guard(
-    tools: Box<dyn ToolExecutor>,
-    guard: Option<WriteGuard>,
-) -> Box<dyn ToolExecutor> {
-    match guard {
-        Some(guard) => {
-            let mut claiming = ClaimingTools::new(tools, guard.claim);
-            if let Some(lease) = guard.lease {
-                claiming = claiming.with_lease(lease);
-            }
-            if let Some(journal) = guard.journal {
-                claiming = claiming.with_journal(journal);
-            }
-            Box::new(claiming)
-        }
-        None => tools,
-    }
 }
 
 /// hook 包在工具执行器最外层，保证读工具和写工具都受 `pre_tool` 约束。
@@ -2115,7 +2105,7 @@ fn usage() {
          [--max-steps N] [--allow-write] [--session <jsonl>] [--resume] \\\n    \
          [--checkpoint-dir <dir> [--checkpoint-backend files|git] [--checkpoint-retain N]] \\\n    \
          [--allow-shell (--sandbox <program> [--sandbox-arg <arg>...] | --allow-unsandboxed-shell)] \\\n    \
-         [--allow-hardlinks] [--write-claim <path>]... [--write-lease <owner>] \\\n    \
+         [--allow-hardlinks] [--forbid <path>]... [--forbid-glob <glob>]... [--forbid-tool <name>]... [--forbid-command <text>]... [--write-claim <path>]... [--write-lease <owner>] \\\n    \
          [--output-format md|json] \\\n    \
          [--write-journal [--write-journal-rollback]] \\\n    \
          [--context-receipts N] [--context-chars N] [--context-output N] \\\n    \
@@ -2133,7 +2123,7 @@ fn usage() {
          [--approval auto|ask|yolo|deny] [--permission-policy <json>]\n\n\
          trit-host plan-exec --task <text> --workspace <dir> \\\n    \
          --planner-script <proposals.json> --script <proposals.json> \\\n    \
-         [--allow-write [--write-journal]] [--hooks <json> [--allow-hook-commands]] [--commands <json> | --commands-dir <dir>] \\\n    \
+         [--allow-write [--write-journal]] [--forbid <path>]... [--forbid-glob <glob>]... [--forbid-tool <name>]... [--forbid-command <text>]... [--hooks <json> [--allow-hook-commands]] [--commands <json> | --commands-dir <dir>] \\\n    \
          [--skill <name> [--skill <name> ...]] [--skills-dir <dir>] \\\n    \
          [--max-plan-steps N] [--max-exec-steps N] [--capsule-budget N] \\\n    \
          [--protocol <name>] [--output-format md|json]\n\n\
@@ -2180,6 +2170,7 @@ fn usage() {
          --protocol overrides the protocol otherwise inferred from --provider;\n\
          TRIT_PROTOCOL / TRIT_API_KEY / TRIT_MODEL / TRIT_BASE_URL work for any protocol.\n\
          Writes are disabled unless --allow-write; links are rejected unless --allow-hardlinks.\n\
+         --forbid: workspace-relative path (or absolute path) that tools must reject; repeatable.\n\
          --output-format: md (default) renders a Markdown turn report; json keeps TurnOutcome.\n\
          --repo-identity: fail closed unless .agent/repo.json is valid; --repo-expected\n\
          additionally pins owner/repo, and agent tasks require owns_agent_runtime=true.\n\
@@ -2251,8 +2242,10 @@ fn usage() {
          roots automatically and changes emit roots/list_changed.\n\n\
          session commands accept repeated --root <dir>; multiple roots merge into one\n\
          report (root = first, roots[] = all).\n\n\
-         session-status: trit-host session-status --session <jsonl>\n\
-         prints turn count and the latest gate-chain verdict; exits 1 when blocked.\n\
+         session-status: trit-host session-status --session <jsonl> [--db <index.db>]\n\
+         prints turn count and the latest gate-chain verdict from a SQLite projection;\n\
+         creates <session>.index.db on first use, then consumes only appended JSONL;\n\
+         exits 1 when the latest gate chain is blocked.\n\
          session-archive: trit-host session-archive --root <dir> [--root ...]\n\
          [--archive <dir>] [--keep-days N] [--cache <path>] [--apply] [--compact]\n\
          summarizes sessions (counts, bytes, tasks, open turns, in-doubt, corrupt lines)\n\
@@ -2437,8 +2430,9 @@ fn usage() {
          remote-ledger: trit-host remote-ledger [--bind <addr>] [--token <t>] \\\n\
          [--pending-ttl-ms N] [--max-entries N] [--max-state-bytes N] [--state <path>] \\\n\
          [--max-connections N] [--request-read-timeout-ms N] [--token-budget N] \\\n\
-         [--cny-budget F] [--once]\n\
+         [--cny-budget F] [--pricing-model <name>] [--once]\n\
          shared idempotency ledger: POST /claim, /renew and /complete coordinate retries across nodes;\n\
+         --pricing-model: host-side model for USD budget; falls back to the frame's model.\n\
          prints {{\"bind\":\"127.0.0.1:PORT\"}} before accepting.\n\n\
          remote-exec: trit-host remote-exec [--bind <addr>] [--token <t>] \\\n\
          (--workspace <dir> | --workspace-root <dir>) --script <proposals.json> \\\n\
@@ -2464,40 +2458,61 @@ fn usage() {
     );
 }
 
-/// `session-status --session <jsonl>`：只读输出 turn 数与最新门链裁决。
+/// `session-status --session <jsonl> [--db <index.db>]`：从 SQLite 投影输出
+/// turn 数与最新门链裁决。投影缺失时自动重建；之后只消费 JSONL 追加段。
 ///
 /// 退出码：`0` 正常（最新门链未阻塞），`1` 最新门链阻塞，`2` 参数/读取错误。
 fn run_session_status(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let mut session = None;
+    let mut db = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--session" => session = Some(PathBuf::from(next(&mut args, "--session")?)),
+            "--db" => db = Some(PathBuf::from(next(&mut args, "--db")?)),
             other => return Err(fail(format!("session-status 未知参数：{other}"))),
         }
     }
     let session = session.ok_or_else(|| fail("--session is required"))?;
-    let records = trit_host::SessionLog::open(&session)?.load()?;
-    let state = trit_host::recover(&records)?;
-    let latest = state.gate_chains.last();
-    let blocked = latest.is_some_and(|record| !record.passed());
+    let index = db.unwrap_or_else(|| default_session_index_path(&session));
+    let indexed = if session.exists() {
+        trit_host::SessionIndex::sync(&session, &index)?;
+        trit_host::SessionIndex::open(&index).status()?
+    } else {
+        trit_host::IndexStatus::default()
+    };
+    let latest = indexed
+        .latest_gate
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|error| fail(error.to_string()))?;
     let status = serde_json::json!({
         "session": session.display().to_string(),
-        "turns": state.turns.len(),
-        "latest_metrics": state.turns.last().and_then(|turn| turn.metrics.clone()),
+        "turns": indexed.turns,
+        "latest_metrics": indexed.latest_metrics,
         "gate_chains": {
-            "history": state.gate_chains.len(),
+            "history": indexed.gate_chains,
             "latest": latest,
-            "blocked": blocked,
+            "blocked": indexed.blocked,
         },
     });
     println!(
         "{}",
         serde_json::to_string_pretty(&status).map_err(|error| fail(error.to_string()))?
     );
-    if blocked {
+    if indexed.blocked {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// 默认投影路径：`<session>.index.db`。
+fn default_session_index_path(session: &Path) -> PathBuf {
+    let name = session.file_name().map_or_else(
+        || "session.jsonl".into(),
+        |name| name.to_string_lossy().to_string(),
+    );
+    session.with_file_name(format!("{name}.index.db"))
 }
 
 /// 用法：`session-fleet-run --root <dir> [--workers N] [--workspace <dir>] [--max-steps N] [--apply]`：
@@ -5084,7 +5099,7 @@ fn run_subagent_echo(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
         status,
         content: request.task.as_bytes().to_vec(),
         tokens: 1,
-        model: None,
+        model: trit_host::cost::model_from_env(),
         usage: None,
         dissent: None,
     };
@@ -5542,6 +5557,7 @@ fn run_remote_ledger(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
     let mut config = trit_host::LedgerServerConfig::new("127.0.0.1:0");
     let mut once = false;
     let mut request_read_timeout_ms: Option<u64> = None;
+    let mut pricing_model = trit_host::cost::model_from_env();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--bind" => config.bind = next(&mut args, "--bind")?,
@@ -5579,6 +5595,7 @@ fn run_remote_ledger(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
                 }
                 config = config.with_usd_budget(cny / trit_host::cost::usd_cny_rate());
             }
+            "--pricing-model" => pricing_model = Some(next(&mut args, "--pricing-model")?),
             "--once" => once = true,
             other => return Err(fail(format!("remote-ledger 未知参数：{other}"))),
         }
@@ -5587,6 +5604,9 @@ fn run_remote_ledger(mut args: impl Iterator<Item = String>) -> Result<(), Box<d
         config = config.with_request_read_timeout(std::time::Duration::from_millis(ms));
     }
     config = config.with_prices(trit_host::cost::PriceTable::from_env().map_err(fail)?);
+    if let Some(model) = pricing_model {
+        config = config.with_pricing_model(model);
+    }
     // token 走 argv 会出现在进程列表/scrollback；允许用环境变量提供。
     if config.token.is_none() {
         config.token = std::env::var("TRIT_LEDGER_TOKEN")
@@ -5817,6 +5837,10 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     let mut skill_names: Vec<String> = Vec::new();
     let mut skills_dir = PathBuf::from(".");
     let mut skills_dir_set = false;
+    let mut forbid: Vec<PathBuf> = Vec::new();
+    let mut forbid_globs: Vec<String> = Vec::new();
+    let mut forbid_tools: Vec<String> = Vec::new();
+    let mut forbid_commands: Vec<String> = Vec::new();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -5835,6 +5859,10 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             "--allow-write" => allow_write = true,
             "--allow-secret-memory" => allow_secret_memory = true,
             "--write-journal" => write_journal = true,
+            "--forbid" => forbid.push(PathBuf::from(next(&mut args, "--forbid")?)),
+            "--forbid-glob" => forbid_globs.push(next(&mut args, "--forbid-glob")?),
+            "--forbid-tool" => forbid_tools.push(next(&mut args, "--forbid-tool")?),
+            "--forbid-command" => forbid_commands.push(next(&mut args, "--forbid-command")?),
             "--max-plan-steps" => {
                 plan_max_steps = next(&mut args, "--max-plan-steps")?
                     .parse()
@@ -5974,6 +6002,10 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     let mut planner_config = WorkspaceConfig::new(&workspace);
     planner_config.allow_write = false;
     planner_config.allow_secret_memory = allow_secret_memory;
+    planner_config.forbid = forbid.clone();
+    planner_config.forbid_globs = forbid_globs.clone();
+    planner_config.forbid_tools = forbid_tools.clone();
+    planner_config.forbid_commands = forbid_commands.clone();
     let planner_tools: Box<dyn ToolExecutor> = apply_hooks(
         restrict_tools(
             Box::new(trit_host::ReadOnlyTools::new(LocalTools::new(
@@ -6003,6 +6035,10 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
     )?;
 
     let workspace_for_exec = workspace.clone();
+    let forbid_for_exec = forbid.clone();
+    let forbid_globs_for_exec = forbid_globs.clone();
+    let forbid_tools_for_exec = forbid_tools.clone();
+    let forbid_commands_for_exec = forbid_commands.clone();
     let hooks_for_exec = hook_registry.clone();
     let skill_tools_for_exec = skill_tools.clone();
     let executor =
@@ -6010,6 +6046,10 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             let mut config = WorkspaceConfig::new(&workspace_for_exec);
             config.allow_write = allow_write;
             config.allow_secret_memory = allow_secret_memory;
+            config.forbid = forbid_for_exec.clone();
+            config.forbid_globs = forbid_globs_for_exec.clone();
+            config.forbid_tools = forbid_tools_for_exec.clone();
+            config.forbid_commands = forbid_commands_for_exec.clone();
             let local = LocalTools::new(config)?;
             let tools: Box<dyn ToolExecutor> = if allow_write {
                 Box::new(local)
@@ -6046,7 +6086,7 @@ fn run_plan_exec(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
             };
             let claim_for_host = claim.clone();
             Ok(ExecutorSetup {
-                tools: apply_write_guard(
+                tools: wrap_claim(
                     tools,
                     Some(WriteGuard {
                         claim,
@@ -7441,7 +7481,7 @@ fn run_subagent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dy
         None
     };
     let claim_for_host = write_guard.as_ref().map(|guard| guard.claim.clone());
-    let tools = apply_write_guard(tools, write_guard);
+    let tools = wrap_claim(tools, write_guard);
     // 子 agent 也受同一份 hook 约束：写在最外层，被拒的调用不产生任何副作用。
     let tools = apply_hooks(
         tools,
@@ -7453,52 +7493,14 @@ fn run_subagent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dy
 
     let script_path =
         script.ok_or_else(|| fail("subagent-run requires --script <proposals.json>"))?;
-    let text = std::fs::read_to_string(&script_path)?;
-    let proposals: Vec<Proposal> = serde_json::from_str(&text)?;
-    let model = ScriptedModel::new(proposals);
-
-    let objective = request
-        .capsule
-        .get("objective")
-        .unwrap_or(request.task.as_str())
-        .to_owned();
-    let turn = TurnSpec {
-        task: request.task.clone(),
-        objective,
-        constraints: Vec::new(),
-        stop_when: Vec::new(),
-        min_assertions: 0,
-        max_tokens: request.profile.max_tokens,
-    };
-    let mut host = AgentHost::new(model, tools)
-        .with_max_steps(max_steps)
-        .with_write_claim(claim_for_host)
-        .with_evidence_root(Some(workspace.clone()));
-    let outcome = host.run_turn(&turn)?;
-    let status = if outcome.judgment.is_complete() {
-        trit_orch::DelegationStatus::Completed
-    } else {
-        trit_orch::DelegationStatus::Failed {
-            message: "task did not complete".into(),
-        }
-    };
-    let response = trit_orch::SubagentResponse {
-        task: request.task,
-        epoch: request.epoch,
-        status,
-        content: outcome.render_markdown().into_bytes(),
-        tokens: outcome.usage.total()?,
-        model: None,
-        usage: Some(trit_orch::SubagentUsage {
-            fresh: outcome.usage.fresh,
-            cached: outcome.usage.cached,
-            output: outcome.usage.output,
-            estimated: outcome.usage.estimated,
-        }),
-        dissent: None,
-    };
-    let frame = trit_orch::encode_frame(&response)?;
-    std::io::stdout().write_all(&frame)?;
+    trit_host::subagent_echo::run_scripted_subagent_echo_to_stdout(
+        &request,
+        &script_path,
+        max_steps,
+        &workspace,
+        tools,
+        claim_for_host,
+    )?;
     Ok(())
 }
 

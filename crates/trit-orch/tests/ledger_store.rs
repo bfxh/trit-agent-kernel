@@ -1,5 +1,7 @@
 //! effect ledger 持久化：符号链接/超大文件必须 fail closed。
 
+mod support;
+
 use trit_orch::{Ledger, LedgerStore};
 
 fn temp(tag: &str) -> trit_test_support::TempDir {

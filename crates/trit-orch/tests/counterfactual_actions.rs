@@ -1,6 +1,11 @@
 //! `counterfactual-actions` 的契约测试：替代集合、安全过滤、期望差与只读性。
 
-use std::collections::BTreeMap;
+mod support;
+use support::confirm;
+use support::refute;
+use support::snapshot_pending as snapshot;
+use support::task_duration_operation as task;
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -8,71 +13,15 @@ use trit_orch::counterfactual::{
     ActionReport, CreditDeferReason, ReturnSpec, WorldModelConfig, estimate_actions,
 };
 use trit_orch::{
-    EffectSpec, Ledger, Limits, Observation, Phase, Proposal, Reconcile, Resources, ShadowContext,
-    ShadowPolicy, Snapshot, Task, TaskSpec, Ternary, TraceStep, builtin,
+    Ledger, Limits, Proposal, Resources, ShadowContext, ShadowPolicy, Ternary, TraceStep, builtin,
 };
 
-fn task(id: &str, duration: u32, operation: &str) -> TaskSpec {
-    TaskSpec {
-        task: Task {
-            id: id.into(),
-            priority: 0,
-            duration,
-            deps: vec![],
-        },
-        effects: vec![EffectSpec::new(operation)],
-        requirements: Resources::new(1, 1),
-        max_tokens: 100,
-        epoch: 0,
-        ..TaskSpec::default()
-    }
-}
-
-fn snapshot(revision: u64, tasks: &[TaskSpec]) -> Snapshot {
-    let observations = tasks
-        .iter()
-        .map(|task| {
-            (
-                task.task.id.clone(),
-                Observation {
-                    phase: Phase::Pending,
-                    authorization: Ternary::True,
-                    freshness: Ternary::True,
-                    ..Observation::default()
-                },
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    Snapshot {
-        revision,
-        observations,
-    }
-}
-
 fn limits(workers: u32) -> Limits {
-    Limits {
-        workers: workers as usize,
-        capacity: Resources::new(workers, workers),
-        tokens: 1_000_000,
-    }
-}
-
-fn confirm(ledger: &mut Ledger, operation: &str) {
-    let attempt = ledger.prepare("t", 0, operation, 1).unwrap();
-    ledger.mark_sending(&attempt, 1).unwrap();
-    ledger.mark_unknown(&attempt, attempt.fence).unwrap();
-    ledger
-        .reconcile(&attempt, attempt.fence, Reconcile::Present)
-        .unwrap();
-}
-
-fn refute(ledger: &mut Ledger, operation: &str) {
-    let attempt = ledger.prepare("t", 0, operation, 1).unwrap();
-    ledger.mark_sending(&attempt, 1).unwrap();
-    ledger.mark_unknown(&attempt, attempt.fence).unwrap();
-    ledger
-        .reconcile(&attempt, attempt.fence, Reconcile::Absent)
-        .unwrap();
+    support::limits_with(
+        workers as usize,
+        Resources::new(workers, workers),
+        1_000_000,
+    )
 }
 
 /// 两步语料：第一步两个任务都被选中，第二步给出结局。

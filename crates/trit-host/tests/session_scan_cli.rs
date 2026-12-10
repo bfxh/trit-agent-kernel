@@ -1,26 +1,13 @@
 //! `trit-host session-scan` 的进程级回归：多会话清单、planner/executor 与父子链接、
 //! 坏行/未完成 turn/门链健康信息。
 
+mod cli_support;
+use cli_support::session_dir as temp_dir;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use trit_host::{GateChainPhase, SessionEvent, SessionLog};
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "trit-session-scan-cli-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).unwrap();
-    path
-}
 
 fn write_session(path: &Path, events: &[SessionEvent]) {
     let mut log = SessionLog::open(path).unwrap();

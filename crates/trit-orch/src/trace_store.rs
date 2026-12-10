@@ -301,14 +301,30 @@ impl TraceEventStore {
             }
             file.sync_data().map_err(|error| self.io(error))?;
         }
+        if self.path.is_dir() {
+            let _ = fs::remove_file(&temporary);
+            return Err(self.io(std::io::Error::other("trace path is a directory")));
+        }
         match fs::rename(&temporary, &self.path) {
             Ok(()) => Ok(()),
-            Err(_) => {
-                let _ = fs::remove_file(&self.path);
-                fs::rename(&temporary, &self.path).map_err(|error| {
+            Err(_first) => {
+                // N-C4：Windows 上目标已存在时 rename 会失败。不能先删目标再换：
+                // 第二次 rename 一旦失败，原件和临时件会一起消失，load() 还会把
+                // NotFound 当空账本。先备份，失败再把备份换回来。
+                let backup = self
+                    .path
+                    .with_extension(format!("bak-{}-{seq}", std::process::id()));
+                if let Err(error) = fs::rename(&self.path, &backup) {
                     let _ = fs::remove_file(&temporary);
-                    self.io(error)
-                })
+                    return Err(self.io(error));
+                }
+                if let Err(error) = fs::rename(&temporary, &self.path) {
+                    let _ = fs::rename(&backup, &self.path);
+                    let _ = fs::remove_file(&temporary);
+                    return Err(self.io(error));
+                }
+                let _ = fs::remove_file(&backup);
+                Ok(())
             }
         }
     }

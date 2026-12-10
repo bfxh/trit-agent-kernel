@@ -948,7 +948,7 @@ pub fn tool_may_write(tool: &str) -> bool {
         )
 }
 
-fn blocked(request: &ToolRequest, reason: &str) -> ToolOutcome {
+pub(crate) fn blocked(request: &ToolRequest, reason: &str) -> ToolOutcome {
     ToolOutcome {
         call_id: request.call_id.clone(),
         tool: request.tool.clone(),

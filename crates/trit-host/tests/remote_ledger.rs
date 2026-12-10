@@ -1795,6 +1795,87 @@ fn usd_budget_blocks_new_claims_after_spend() {
 }
 
 #[test]
+fn usd_budget_prices_frame_with_host_model_but_no_frame_model() {
+    let ledger = Arc::new(
+        LedgerServer::bind(
+            LedgerServerConfig::new("127.0.0.1:0")
+                .with_usd_budget(1.0)
+                .with_pricing_model("gpt-4o")
+                .with_prices(trit_host::cost::PriceTable::builtin()),
+        )
+        .unwrap(),
+    );
+    let address = ledger.addr().unwrap();
+    let running = Arc::clone(&ledger);
+    thread::spawn(move || running.serve_forever().unwrap());
+    let ledger_endpoint = endpoint(&format!("http://{address}"), None, 5);
+
+    let Claim::New { lease } = remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap() else {
+        panic!("expected first claim to win");
+    };
+    let frame = encode_frame(&SubagentResponse {
+        task: "t1".into(),
+        epoch: 0,
+        status: DelegationStatus::Completed,
+        content: b"done".to_vec(),
+        tokens: 0,
+        // 生产构造点可能还没填 model；ledger 必须用宿主侧定价模型，而不是当 0。
+        model: None,
+        usage: Some(trit_orch::SubagentUsage {
+            fresh: 1_000_000,
+            cached: 0,
+            output: 0,
+            estimated: false,
+        }),
+        dissent: None,
+    })
+    .unwrap();
+    remote_ledger::complete(&ledger_endpoint, "t1@0", &lease, &frame).unwrap();
+
+    // 宿主侧 gpt-4o 价目：1M fresh = $2.50，已超过 $1 预算。
+    let error = remote_ledger::claim(&ledger_endpoint, "t2@0").unwrap_err();
+    assert!(error.contains("503"), "{error}");
+}
+
+#[test]
+fn usd_budget_rejects_usage_when_no_model_can_be_priced() {
+    let ledger = Arc::new(
+        LedgerServer::bind(
+            LedgerServerConfig::new("127.0.0.1:0")
+                .with_usd_budget(1.0)
+                .with_prices(trit_host::cost::PriceTable::builtin()),
+        )
+        .unwrap(),
+    );
+    let address = ledger.addr().unwrap();
+    let running = Arc::clone(&ledger);
+    thread::spawn(move || running.serve_forever().unwrap());
+    let ledger_endpoint = endpoint(&format!("http://{address}"), None, 5);
+
+    let Claim::New { lease } = remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap() else {
+        panic!("expected first claim to win");
+    };
+    let frame = encode_frame(&SubagentResponse {
+        task: "t1".into(),
+        epoch: 0,
+        status: DelegationStatus::Completed,
+        content: b"done".to_vec(),
+        tokens: 0,
+        model: None,
+        usage: Some(trit_orch::SubagentUsage {
+            fresh: 1_000_000,
+            cached: 0,
+            output: 0,
+            estimated: false,
+        }),
+        dissent: None,
+    })
+    .unwrap();
+    let error = remote_ledger::complete(&ledger_endpoint, "t1@0", &lease, &frame).unwrap_err();
+    assert!(error.contains("400"), "{error}");
+}
+
+#[test]
 fn renew_errors_classify_transient_and_lease_loss() {
     use trit_host::remote_ledger::RenewError;
 

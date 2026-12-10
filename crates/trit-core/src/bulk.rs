@@ -498,7 +498,7 @@ mod tests {
 
     #[test]
     fn bit_ops_match_scalar() {
-        for alg in Algebra::ALL {
+        for alg in Algebra::ALL_ALGEBRAS {
             let a = sample(130, 7);
             let b = sample(130, 11);
             let mut va = TriVec::from_ternary(&a);

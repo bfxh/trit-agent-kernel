@@ -1,51 +1,15 @@
+mod support;
+use support::snapshot_rev1 as snapshot;
+use support::task_effects_assertions as task;
+
 use trit_orch::{
-    AdherenceReport, AdherenceViolation, EffectSpec, EvidenceClass, EvidenceSpec, GuidanceMetrics,
-    Ledger, Limits, Observation, Plan, Resources, Snapshot, Task, TaskBrief, TaskGuidance,
-    TaskSpec, Ternary, guidance_from_text, render_brief, task_brief,
+    AdherenceReport, AdherenceViolation, EffectSpec, EvidenceClass, GuidanceMetrics, Ledger,
+    Limits, Plan, TaskBrief, TaskGuidance, TaskSpec, Ternary, guidance_from_text, render_brief,
+    task_brief,
 };
 
-fn task(id: &str, effects: Vec<EffectSpec>, min_assertions: u32) -> TaskSpec {
-    TaskSpec {
-        task: Task {
-            id: id.into(),
-            priority: 0,
-            duration: 1,
-            deps: vec![],
-        },
-        produces: EvidenceSpec {
-            min_assertions,
-            ..EvidenceSpec::default()
-        },
-        effects,
-        ..TaskSpec::default()
-    }
-}
-
-fn snapshot(tasks: &[TaskSpec]) -> Snapshot {
-    Snapshot {
-        revision: 1,
-        observations: tasks
-            .iter()
-            .map(|spec| {
-                (
-                    spec.task.id.clone(),
-                    Observation {
-                        authorization: Ternary::True,
-                        freshness: Ternary::True,
-                        ..Observation::default()
-                    },
-                )
-            })
-            .collect(),
-    }
-}
-
 fn limits() -> Limits {
-    Limits {
-        workers: 4,
-        capacity: Resources::new(100, 100),
-        tokens: 10_000,
-    }
+    support::limits()
 }
 
 fn brief_for(tasks: &[TaskSpec], ledger: &Ledger) -> TaskBrief {

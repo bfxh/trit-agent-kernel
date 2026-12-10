@@ -3,6 +3,8 @@
 //! 每个用例用独立临时根：`.agent/repo.json`、`packet.json`、`alignment.json`
 //! 都在根内构造，避免依赖仓库自身的 `.agent/` 状态。
 
+mod support;
+
 #[allow(dead_code)]
 mod cli_support;
 
@@ -482,6 +484,27 @@ fn cli_changed_paths_fold_unicode_case_on_windows() {
     // Windows 下按 Unicode 小写折叠：Ä 与 ä 视为同一路径。
     assert_eq!(code, 0, "{value}");
     assert_eq!(value["status"], "passed");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn report_write_replaces_existing_file() {
+    let root = root("report-replace");
+    let path = root.path().join("report.json");
+    fs::write(&path, "old").unwrap();
+    gate_chain::write_report_file(&path, b"new").unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn report_write_refuses_directory_target_without_deleting_it() {
+    let root = root("report-dir");
+    let path = root.path().join("report.json");
+    fs::create_dir(&path).unwrap();
+    let error = gate_chain::write_report_file(&path, b"new").unwrap_err();
+    assert!(error.to_string().contains("directory"), "{error}");
+    assert!(path.is_dir(), "目录目标不能先删再换");
     let _ = fs::remove_dir_all(root);
 }
 

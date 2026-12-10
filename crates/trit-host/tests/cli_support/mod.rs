@@ -5,8 +5,59 @@
 
 #![allow(dead_code)]
 
+use std::path::Path;
 use std::process::{Command, Output};
+use trit_host::{SessionEvent, SessionLog};
 use trit_test_support::{TempDir, TempFile};
+
+/// 跑 `trit-host <command> --root <root> --compact [extra...]` 并解析 JSON。
+pub fn run_json_at_root(root: &Path, command: &str, extra: &[&str]) -> serde_json::Value {
+    let mut args = vec![command, "--root", root.to_str().unwrap(), "--compact"];
+    args.extend_from_slice(extra);
+    let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .args(&args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// 会话 CLI 回归的临时目录；名字带 `session-` 前缀便于残留清理。
+pub fn session_dir(tag: &str) -> TempDir {
+    TempDir::new(&format!("session-{tag}")).unwrap()
+}
+
+/// 追加一条已开始的轮次，供会话命令的 dry-run/apply 用例使用。
+pub fn open_session(path: &Path, task: &str) {
+    let mut log = SessionLog::open(path).unwrap();
+    log.append(SessionEvent::TurnStarted {
+        task: task.into(),
+        objective: "objective".into(),
+        max_steps: 2,
+    })
+    .unwrap();
+}
+
+/// 追加一条已完成的轮次。
+pub fn done_session(path: &Path, task: &str) {
+    let mut log = SessionLog::open(path).unwrap();
+    log.append(SessionEvent::TurnStarted {
+        task: task.into(),
+        objective: "objective".into(),
+        max_steps: 2,
+    })
+    .unwrap();
+    log.append(SessionEvent::TurnFinished {
+        steps: 1,
+        complete: true,
+        metrics: None,
+    })
+    .unwrap();
+}
 
 /// 写一个临时 JSON 文件；回收由守卫负责（口径见 `docs/TMP-POLICY.md`）。
 ///

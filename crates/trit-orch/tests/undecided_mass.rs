@@ -1,41 +1,8 @@
-use trit_orch::{
-    CheckReport, CheckResult, Observation, Phase, Resources, Snapshot, Task, TaskSpec, Ternary,
-    undecided_mass,
-};
+mod support;
+use support::snapshot_rev7 as snapshot;
+use support::task_full as task;
 
-fn task(id: &str) -> TaskSpec {
-    TaskSpec {
-        task: Task {
-            id: id.into(),
-            priority: 0,
-            duration: 1,
-            deps: Vec::new(),
-        },
-        requirements: Resources::new(1, 1),
-        max_tokens: 100,
-        epoch: 0,
-        ..TaskSpec::default()
-    }
-}
-
-fn snapshot(tasks: &[TaskSpec]) -> Snapshot {
-    Snapshot {
-        revision: 7,
-        observations: tasks
-            .iter()
-            .map(|spec| {
-                (
-                    spec.task.id.clone(),
-                    Observation {
-                        authorization: Ternary::True,
-                        freshness: Ternary::True,
-                        ..Observation::default()
-                    },
-                )
-            })
-            .collect(),
-    }
-}
+use trit_orch::{CheckReport, CheckResult, Phase, Snapshot, Ternary, undecided_mass};
 
 fn set_evidence(state: &mut Snapshot, id: &str, result: CheckResult) {
     let observation = state.observations.get_mut(id).unwrap();

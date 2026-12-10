@@ -45,7 +45,7 @@ pub struct OrchestrationMetrics {
 }
 
 impl OrchestrationMetrics {
-    pub const DEFAULT_PROMETHEUS_PREFIX: &'static str = "trit_orch";
+    pub const ORCH_DEFAULT_PROMETHEUS_PREFIX: &'static str = "trit_orch";
 
     pub fn capture(tick: &Tick, snapshot: &Snapshot, limits: &Limits) -> Self {
         let selection = &tick.selection;
@@ -117,12 +117,12 @@ impl OrchestrationMetrics {
     }
 
     pub fn to_prometheus(&self) -> String {
-        self.to_prometheus_with(Self::DEFAULT_PROMETHEUS_PREFIX)
+        self.to_prometheus_with(Self::ORCH_DEFAULT_PROMETHEUS_PREFIX)
     }
 
     pub fn to_prometheus_with(&self, prefix: &str) -> String {
         let prefix = if prefix.is_empty() {
-            Self::DEFAULT_PROMETHEUS_PREFIX
+            Self::ORCH_DEFAULT_PROMETHEUS_PREFIX
         } else {
             prefix
         };

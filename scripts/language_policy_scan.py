@@ -56,7 +56,7 @@ EXEMPTIONS_REL = "docs/language-policy-exemptions.json"
 EXEMPTIONS_SCHEMA = "trit.language-policy-exemptions/v1"
 DIRECTIONS = ("en_up", "zh_down")
 DIRECTION_LABEL = {"en_up": "英文", "zh_down": "中文"}
-CJK = re.compile(r"[\u4e00-\u9fff]")
+CJK_PATTERN = re.compile(r"[\u4e00-\u9fff]")
 WORD = re.compile(r"[A-Za-z]{2,}")
 SEPARATOR_CHARS = set("=-*/# \t")
 SURFACES = ("docs", "code_comments", "code_strings")
@@ -117,7 +117,7 @@ def say(text: str) -> None:
 
 
 def classify(text: str) -> str:
-    if CJK.search(text):
+    if CJK_PATTERN.search(text):
         return "zh"
     # 没有空白 ⇒ 标识符 / 路径 / 命令行开关：策略明说这些不翻译，不算英文。
     if not any(character.isspace() for character in text):
@@ -375,7 +375,7 @@ def scan(root: Path) -> dict:
         except (UnicodeDecodeError, OSError) as error:
             raise SystemExit(f"读不了 {path}: {error}") from error
         relative = path.relative_to(root).as_posix()
-        if path.suffix == ".md" and not CJK.search(text):
+        if path.suffix == ".md" and not CJK_PATTERN.search(text):
             english_docs.append(relative)
         count_items(relative, text, counts)
     return {"files": files, "counts": counts, "english_docs": sorted(english_docs)}

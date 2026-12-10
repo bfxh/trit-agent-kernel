@@ -30,14 +30,14 @@ use crate::session_library::{
 use crate::session_library_store::{StoreError, load_hub, save_session, session_file_name};
 use crate::session_stream::{encode_event, heartbeat, reconnect_hint};
 
-const MAX_BODY_BYTES: usize = 256 * 1024;
+const SESSION_API_MAX_BODY_BYTES: usize = 256 * 1024;
 const SSE_HEARTBEAT: Duration = Duration::from_secs(15);
 
 /// 目标库解析器：由宿主注入（例如从库目录读 `LibraryRef`）；默认全部视为不存在。
 pub type LibraryResolver = Arc<dyn Fn(&str) -> Option<LibraryRef> + Send + Sync>;
 
 /// 默认全局连接上限；每连接一线程，超过直接 503。
-const DEFAULT_MAX_CONNECTIONS: usize = 128;
+const SESSION_API_MAX_CONNECTIONS: usize = 128;
 /// 默认每会话聊天配额：60 秒 30 次。
 const DEFAULT_CHAT_LIMIT: usize = 30;
 const DEFAULT_CHAT_WINDOW: Duration = Duration::from_secs(60);
@@ -217,7 +217,7 @@ impl SessionApiServer {
             ))),
             chat_gates: Arc::new(Mutex::new(HashMap::new())),
             active: Arc::new(AtomicUsize::new(0)),
-            max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_connections: SESSION_API_MAX_CONNECTIONS,
             agent_machines: None,
             agent_cache: Arc::new(Mutex::new(AgentSnapshotCache::new(DEFAULT_AGENT_CACHE_TTL))),
             agent_refresh: Arc::new(Mutex::new(())),
@@ -437,7 +437,7 @@ fn handle_connection(
             _ => {}
         }
     }
-    if content_length > MAX_BODY_BYTES {
+    if content_length > SESSION_API_MAX_BODY_BYTES {
         return respond_error(&mut stream, 413, "bad_request", "请求体过大", None);
     }
 
@@ -2193,7 +2193,7 @@ mod tests {
         let (addr, _, _) = spawn_server(hub_with_session(), config());
         let request = format!(
             "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-            MAX_BODY_BYTES + 1
+            SESSION_API_MAX_BODY_BYTES + 1
         );
         assert_eq!(raw_status(addr, &request), 413);
     }

@@ -1,5 +1,7 @@
 //! `delivery check` 的只读预检：交接门 + 账本状态，不写账本。
 
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

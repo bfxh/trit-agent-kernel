@@ -26,7 +26,7 @@ use crate::repo;
 use crate::{Error, Ternary};
 
 /// 报告 schema。
-pub const SCHEMA: &str = "gate-chain/1";
+pub const GATE_CHAIN_SCHEMA: &str = "gate-chain/1";
 /// 单次门链接受的 `changed` 路径上限；超过按 `Unknown` 停链。
 pub const MAX_CHANGED: usize = 4096;
 /// 第一道门：仓库身份。
@@ -296,7 +296,7 @@ fn finish(options: &GateChainOptions, steps: Vec<GateStep>) -> GateChainReport {
         ("passed", 0)
     };
     GateChainReport {
-        schema: SCHEMA.to_owned(),
+        schema: GATE_CHAIN_SCHEMA.to_owned(),
         status: status.to_owned(),
         exit,
         root: options.root.to_string_lossy().to_string(),
@@ -359,14 +359,11 @@ pub fn resolve_report_path(root: &Path, path: &Path) -> Result<PathBuf, Error> {
 
 /// 原子写报告：先写同目录临时文件再替换，避免留下半截 JSON。
 pub fn write_report_file(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    let temporary = path.with_extension(format!(
-        "tmp.{}.{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0)
-    ));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temporary = path.with_extension(format!("tmp.{}.{stamp}", std::process::id()));
     // create_new 拒绝已存在的临时文件（包括被预置成符号链接的情况），
     // 避免把报告写进链接目标。
     let mut file = match std::fs::OpenOptions::new()
@@ -388,17 +385,32 @@ pub fn write_report_file(path: &Path, bytes: &[u8]) -> Result<(), Error> {
         });
     }
     drop(file);
+    if path.is_dir() {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(Error::InputParse {
+            message: format!("report path is a directory: {}", path.display()),
+        });
+    }
     match std::fs::rename(&temporary, path) {
         Ok(()) => Ok(()),
         Err(_) => {
-            // Windows 上目标已存在时 rename 会失败；先删再换。
-            let _ = std::fs::remove_file(path);
-            std::fs::rename(&temporary, path).map_err(|error| {
+            // N-C4：不能先删目标再换；失败时至少把旧报告换回来。
+            let backup = path.with_extension(format!("bak.{}.{stamp}", std::process::id()));
+            if let Err(error) = std::fs::rename(path, &backup) {
                 let _ = std::fs::remove_file(&temporary);
-                Error::InputParse {
+                return Err(Error::InputParse {
+                    message: format!("backup {}: {error}", path.display()),
+                });
+            }
+            if let Err(error) = std::fs::rename(&temporary, path) {
+                let _ = std::fs::rename(&backup, path);
+                let _ = std::fs::remove_file(&temporary);
+                return Err(Error::InputParse {
                     message: format!("write {}: {error}", path.display()),
-                }
-            })
+                });
+            }
+            let _ = std::fs::remove_file(&backup);
+            Ok(())
         }
     }
 }

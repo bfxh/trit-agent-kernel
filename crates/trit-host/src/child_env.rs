@@ -46,6 +46,16 @@ const BASE_ENV: &[&str] = &[
     "COMPUTERNAME",
     "NUMBER_OF_PROCESSORS",
     "PROCESSOR_ARCHITECTURE",
+    // 模型名不是凭据，但子 agent 需要它给跨机成本折算标价；凭据类 *_API_KEY 仍不透传。
+    "TRIT_MODEL",
+    "OPENAI_MODEL",
+    "AZURE_OPENAI_MODEL",
+    "DEEPSEEK_MODEL",
+    "DASHSCOPE_MODEL",
+    "BEDROCK_MODEL",
+    "VERTEX_MODEL",
+    "ANTHROPIC_MODEL",
+    "GEMINI_MODEL",
 ];
 
 /// 解析系统程序到绝对路径。

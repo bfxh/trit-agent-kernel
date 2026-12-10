@@ -1,25 +1,12 @@
 //! `trit-host session-run` 的进程级回归：只读派发单、打印命令、不执行。
 
+mod cli_support;
+use cli_support::session_dir as temp_dir;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use trit_host::{SessionEvent, SessionLog};
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "trit-session-run-cli-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).unwrap();
-    path
-}
 
 fn resume_session(path: &Path) {
     let mut log = SessionLog::open(path).unwrap();

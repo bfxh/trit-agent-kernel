@@ -28,6 +28,6 @@ pub use facts::{FactKey, FactSet, FactValue};
 pub use risk::{DEFAULT_RISK_THRESHOLD_BP, risk_effect, risk_obligations};
 
 /// 策略文件 schema；不兼容变更时递增。
-pub const POLICY_SCHEMA: &str = "trit.policy/1";
+pub const TRIT_POLICY_SCHEMA: &str = "trit.policy/1";
 /// 证书 schema；证书是审计数据，字段只增不减。
 pub const CERTIFICATE_SCHEMA: &str = "trit.policy-certificate/1";

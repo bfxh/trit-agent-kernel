@@ -33,7 +33,7 @@ const MAX_META_BYTES: u64 = 1024 * 1024;
 /// 只保留路径，不猜测字段语义。
 pub const SESSION_META_SCHEMA: u32 = 1;
 /// 会话目录递归深度；`projects/<name>/sessions` 通常两层。
-const MAX_DEPTH: usize = 4;
+const SESSION_SCAN_MAX_DEPTH: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionScanReport {
@@ -318,7 +318,7 @@ fn collect_session_files(
     out: &mut Vec<Stamped>,
     warnings: &mut Vec<String>,
 ) -> Result<(), AgentError> {
-    if depth > MAX_DEPTH {
+    if depth > SESSION_SCAN_MAX_DEPTH {
         return Ok(());
     }
     let entries = match fs::read_dir(dir) {

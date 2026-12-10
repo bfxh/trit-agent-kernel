@@ -1,35 +1,10 @@
 //! `trit-host session-fleet-run` 的 dry-run 回归：只打印计划，不启动模型。
 
+mod cli_support;
+use cli_support::open_session;
+use cli_support::session_dir as temp_dir;
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use trit_host::{SessionEvent, SessionLog};
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "trit-session-fleet-run-cli-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).unwrap();
-    path
-}
-
-fn open_session(path: &Path, task: &str) {
-    let mut log = SessionLog::open(path).unwrap();
-    log.append(SessionEvent::TurnStarted {
-        task: task.into(),
-        objective: "objective".into(),
-        max_steps: 2,
-    })
-    .unwrap();
-}
 
 #[test]
 fn dry_run_prints_the_fleet_without_calling_a_model() {

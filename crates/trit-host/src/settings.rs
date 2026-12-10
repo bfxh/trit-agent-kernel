@@ -16,7 +16,7 @@ pub const SETTINGS_PATH: &str = ".agent/settings.json";
 /// 设置文件读取上限；前端持久化的是小 JSON，超大文件按损坏处理。
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 /// 价目表仍按美元维护，展示与预算默认按此汇率折算人民币。
-pub const DEFAULT_USD_CNY: f64 = 7.2;
+pub use crate::cost::DEFAULT_USD_CNY;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

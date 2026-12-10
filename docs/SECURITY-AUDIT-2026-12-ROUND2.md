@@ -22,6 +22,7 @@
 1. **不是个别门禁自证，而是整条验收链每一环的判定输入都可被被审计方自己写**（见 §三 逐环表，15 环里 12 环可自写）。
 2. **fail-open 不是个别笔误，是全局模式**。仅远程/会话一片就有 12 处「查不到 / Err / 超时就放行」的分支。
 3. **「出厂二进制」比第一轮假设的更弱**。第一轮 F4 说 `.git`/`.agent` 默认可读写；实际上 `bin/trit-host.rs` **根本没有 `--forbid` 标志**，`workspace.forbid` 从未被赋值 —— 出厂形态下 `forbid` 恒为空，F4 是 100% 成立而非「默认配置下成立」。
+   **2026-12-09 复算**：`run` 与 `plan-exec` 已新增可重复的 `--forbid <path>`，并分别赋给 `WorkspaceConfig.forbid`（`bin/trit-host.rs` 的 `run`/`plan-exec` 参数解析与配置构造处）。进程级用例 `crates/trit-host/tests/forbid_cli.rs` 已通过。**仍缺**：出厂默认 `forbid` 还是空表；要让 `.git`/`.agent` 默认即禁，需要另定默认策略（会改变现有工具行为），本轮没有擅自改默认。
 4. **同一批门禁缺失不止 `download` 一处**。`browser` 的 6 个非 screenshot 动作与**全部** `mcp__*` 工具缺同一批门（allow_write / 沙箱 / host 校验 / claim）。
 
 统计：**新增 42 条**（P1 × 4、P2 × 24、P3 × 14），另有第一轮结论纠正 4 处。
@@ -243,6 +244,8 @@
 
 `remote_ledger.rs:826` `let (Some(model), Some(usage)) = … else { return 0.0 }`；四个生产 `SubagentResponse` 构造点全 `model: None`（`trit-subagent/src/main.rs:137`、`remote_serve.rs:2510`、`bin/trit-host.rs:4322,6665`）。`:616-618` 只在 `response.tokens > 0` 时累加自报 tokens。`tests/remote_ledger.rs:1666` 用手写 `model: Some("gpt-4o")` 帧 → **假覆盖**。
 
+**2026-12-09 复算（止血）**：`LedgerServerConfig` 新增宿主侧 `pricing_model`，`frame_usd` 优先用它计价，未配置才回退帧里的 model；CLI `remote-ledger` 支持 `--pricing-model`，并默认从 `TRIT_MODEL` / 厂商 `*_MODEL` 读取（`cost::model_from_env`）。生产回帧也改为 `model: cost::model_from_env()`（`trit-subagent`、`subagent-run`、`subagent-echo`、`remote-serve` 的完成/中止帧）。配了 `usd_budget` 却无法定价的 usage 帧现在 `/complete` 返回 400，不再静默按 0 计；用例 `usd_budget_prices_frame_with_host_model_but_no_frame_model` / `usd_budget_rejects_usage_when_no_model_can_be_priced` 覆盖，`remote_ledger` 36 个用例全绿，子 agent 端到端 `published_binary_reports_host_model_for_cost_accounting` 通过。**仍缺**：`tokens` 仍是远端自报，没有独立计量；不配 pricing model 且帧也没有 model 时，USD 预算只能靠 token 预算兜底。
+
 #### N-C3 [P2] `delivery.rs:124` 固定临时名 + `fs::write` 跟随符号链接 → 宿主侧任意文件覆盖
 
 `let temp = path.with_extension("json.tmp"); fs::write(&temp, text)` —— 无 `create_new`、无 `sync_data`，路径 `.agent/delivery/<id>.json.tmp` 可预测。活路径：`--gate-chain --handoff-attach` → `gate_chain.rs:185 delivery::attach` → `save`。
@@ -252,6 +255,8 @@
 #### N-C4 [P2] 三处同构「先删后改名」，失败时静默全量擦除
 
 `trace_store.rs:304-313` 第二次 rename 失败 → 原件 + 临时件双失，而 `load` 的 `NotFound => Ok(Vec::new())`（`:155`）把空当成功。`delivery.rs:128-135`、`gate_chain.rs:393-400` 同型。同 crate `effects.rs:363-405` 已是正确写法（备份 + 回滚）。
+
+**2026-12-09 复算**：`trace_store.rs` 的 `write_all` 与 `gate_chain.rs` 的 `write_report_file` 已改为「备份 → 换入 → 失败回滚」，并补了目录目标保护（目录不会被先备走再换成文件）；`delivery.rs` 此前已用 `json.tmp-<pid>-<stamp>` + `create_new` + `sync_data` + 回滚。用例：`tests/gate_chain.rs` 的 `report_write_replaces_existing_file` / `report_write_refuses_directory_target_without_deleting_it`，`tests/trace_event_store.rs` 的 `rewrite_replaces_existing_trace_file_without_losing_events`；`cargo test -p trit-orch` 全量通过（18 个 gate_chain、10 个 trace_event_store 用例均绿）。
 
 #### N-C5 [P2] `trace.rs:1035-1044` 摘要只覆盖 payload，信封未认证
 
@@ -348,7 +353,7 @@
 
 状态列是 2026-12-08 对 `fix/hook-chain-in-worktree`（HEAD `73ff75d`）逐条回读代码得出的，不是记忆；
 每条都要能指到物件，未修的一侧写清还缺什么。审计当时的行号已随修复漂移，下表给的是**当前**位置。
-统计：**已修 10 · 部分修 2 · 未修 3**（按条目计，12 行合并了 N-A10/N-A11 与 N-A8/N-A9）。
+统计：**已修 11 · 部分修 3 · 未修 3**（按条目计，12 行合并了 N-A10/N-A11 与 N-A8/N-A9；N-C4 以第 8 行附注计入，N-C2 见第 11 行）。
 
 | 序 | 条目 | 理由 | 状态（2026-12-08 复算） |
 |---|---|---|---|
@@ -359,10 +364,10 @@
 | 5 | N-A2 `mcp__*` 入门 + 缺省 claim 层 | ~15 行 | **部分修**：`permissions.rs:936` `tool_may_write` 已把 `mcp__` 归入写工具，`mcp_tools.rs:246/262` 无 `--allow-write` 直接拒（用例 `:898` 附近）。**仍缺**：`trit-host.rs` 空 claim 时 `write_guard` 仍为 `None`、`supervisor.rs` 子进程仍裸 spawn、MCP 结果侧没有来源标记 |
 | 6 | N-B1 `serve` 强制 token | 一处改动，堵住本机任意进程读全部 transcript + 刷预算 | **已修**：`serve.rs:126` `validate()` 里无 token 且未显式 `allow_unauthenticated` 即 `forbidden`，`authorize` 首行调用它；环境变量口径 `trit-host.rs:4159`。用例 `tests/serve.rs:39`、`tests/serve_cli.rs:244` |
 | 7 | N-B3 快照大小上限 + `role=system` 只信任 `ReviewInject` | ~15 行，堵住仓库 → system prompt 注入与启动 OOM | **已修**：`session_library_store.rs:24` `MAX_SNAPSHOT_BYTES = 4 MiB`、`:150` 超限拒、`:141` 附近拒 reparse；`system` 角色只在 `ReviewInject` 信任，否则降级为 `Tool` |
-| 8 | N-C3 `delivery.rs` `create_new` + `sync_data` | ~10 行，宿主侧任意文件覆盖 | **已修**：`delivery.rs:132-149` 临时名带 pid + 纳秒、`create_new(true)`、`sync_data()`，rename 失败先备份再回滚（注释写明了旧写法的丢账路径） |
+| 8 | N-C3 `delivery.rs` `create_new` + `sync_data` | ~10 行，宿主侧任意文件覆盖 | **已修**：`delivery.rs:132-149` 临时名带 pid + 纳秒、`create_new(true)`、`sync_data()`，rename 失败先备份再回滚（注释写明了旧写法的丢账路径）。**N-C4 同型**：`trace_store.rs` / `gate_chain.rs` 的「先删后改名」也已于 2026-12-09 改为备份/回滚 + 目录保护，见 §4.3 复算 |
 | 9 | N-A6 `tools:["*"]` 与「未加载技能」可区分 | ~8 行（**不要**改成空表全拒） | **已修**：`skills.rs:694-697` 只有显式 `*` 置 `unrestricted`（字段 `:582`），空表不再等价；`tool_policy.rs:53` `is_unrestricted()` 区分两条路径（`:28` 注释即为此写）；`trit-host.rs:509` 打告警。`filter_catalog` 的空白名单语义按注保持不动 |
 | 10 | N-B4 `complete` 单帧 token 上限 | ~5 行，恢复预算的护栏语义 | **已修**：`remote_ledger.rs:102` `MAX_FRAME_TOKENS = 10_000_000`，`:611` 超限回 400。**缺**：没有覆盖该上限的用例 |
-| 11 | N-C2 预算按宿主侧 usage 计费 | 跨机成本失控直接止血 | **未修**：四处生产构造仍 `model: None`（`trit-subagent/src/main.rs:137`、`remote_serve.rs:2510`、`trit-host.rs:5087/7491`），`remote_ledger.rs:833` 缺 model 即按 `0.0` 计；只补齐了 usage 半边（`main.rs:138`） |
+| 11 | N-C2 预算按宿主侧 usage 计费 | 跨机成本失控直接止血 | **部分修（2026-12-09 止血）**：`LedgerServerConfig.pricing_model` + `--pricing-model` 用宿主侧模型优先计价，生产帧填 `cost::model_from_env()`；配了 `usd_budget` 的 usage 帧算不出价时 `/complete` 400，不再静默 0。**仍缺**：`tokens` 仍是远端自报，没有独立计量；帧和 pricing model 都没有时 USD 预算仍无法计价。 |
 | 12 | N-A10 + N-A11 脱敏接入三处写路径 + 孤儿 ACE | ~25 行 | **未修 / 部分修**：`redact_secrets` 仍只在 `diagnostics.rs:300`，`journal.rs` 的 `record_*` 未接脱敏，`git_checkpoint.rs` 的 exclude 仍只排 checkpoint 目录；孤儿 ACE 一侧 `appcontainer.rs:222` 已拒 symlink 清单、SID 先派生再删可按名撤销，但空 profile 无条件写入与失败项丢失仍在 |
 | 13 | N-A4 browser host 校验缺口 | ~20 行 | **已修（rebinding 除外）**：`browser.rs:74` DNS 失败改 fail-closed、`:92` 去尾点、`:119` 挡 `metadata.google.internal`、`:143` 覆盖 `::127.0.0.1`、`:153` 解 NAT64；`Fetch.enable "*"` 让页内请求逐条过 `blocked_request_url`（`:100`）。**仍缺**：解析 pin / proxy 口径，校验与连接仍是两次解析 |
 | 14 | F3 信任根移出 workspace（签名 / 锚点） | 结构性，工作量最大 | **未修**：`journal.rs` 的链仍是工作区内自封自验 sha256，无外部密钥或锚点；仓内唯一出仓信任根在 `peer_trust.rs:189`（`~/.local/state/trit/`），与账本无关 |

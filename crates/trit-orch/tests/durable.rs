@@ -1,50 +1,15 @@
+mod support;
+use support::snapshot_rev1 as snapshot;
+use support::task_full as task;
+
 use std::path::PathBuf;
 
 use trit_orch::{
-    Attempt, Effect, Error, Ledger, LedgerStore, Limits, Observation, Plan, Reconcile, Resources,
-    Snapshot, Task, TaskSpec, Ternary, dispatch_ready,
+    Attempt, Effect, Error, Ledger, LedgerStore, Limits, Plan, Reconcile, Resources, dispatch_ready,
 };
 
-fn task(id: &str) -> TaskSpec {
-    TaskSpec {
-        task: Task {
-            id: id.into(),
-            priority: 0,
-            duration: 1,
-            deps: vec![],
-        },
-        requirements: Resources::new(1, 1),
-        max_tokens: 100,
-        epoch: 0,
-        ..TaskSpec::default()
-    }
-}
-
-fn snapshot(tasks: &[TaskSpec]) -> Snapshot {
-    Snapshot {
-        revision: 1,
-        observations: tasks
-            .iter()
-            .map(|spec| {
-                (
-                    spec.task.id.clone(),
-                    Observation {
-                        authorization: Ternary::True,
-                        freshness: Ternary::True,
-                        ..Observation::default()
-                    },
-                )
-            })
-            .collect(),
-    }
-}
-
 fn limits() -> Limits {
-    Limits {
-        workers: 2,
-        capacity: Resources::new(2, 2),
-        tokens: 10_000,
-    }
+    support::limits_with(2, Resources::new(2, 2), 10_000)
 }
 
 fn temp_path(tag: &str) -> PathBuf {

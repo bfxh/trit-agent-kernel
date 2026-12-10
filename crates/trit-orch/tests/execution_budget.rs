@@ -1,49 +1,14 @@
+mod support;
+use support::snapshot_rev7 as snapshot;
+use support::task_tokens as task;
+
 use trit_orch::{
     BudgetBook, BudgetClass, BudgetError, BudgetSplit, DispatchBudgetError, ExecutionRequest,
-    Ledger, Limits, Observation, Plan, Resources, Snapshot, Task, TaskSpec, Ternary,
-    dispatch_with_execution_budget, reserve_for_dispatch,
+    Ledger, Limits, Plan, Resources, dispatch_with_execution_budget, reserve_for_dispatch,
 };
 
-fn task(id: &str, max_tokens: u64) -> TaskSpec {
-    TaskSpec {
-        task: Task {
-            id: id.into(),
-            priority: 0,
-            duration: 1,
-            deps: Vec::new(),
-        },
-        requirements: Resources::new(1, 1),
-        max_tokens,
-        epoch: 0,
-        ..TaskSpec::default()
-    }
-}
-
-fn snapshot(tasks: &[TaskSpec]) -> Snapshot {
-    Snapshot {
-        revision: 7,
-        observations: tasks
-            .iter()
-            .map(|spec| {
-                (
-                    spec.task.id.clone(),
-                    Observation {
-                        authorization: Ternary::True,
-                        freshness: Ternary::True,
-                        ..Observation::default()
-                    },
-                )
-            })
-            .collect(),
-    }
-}
-
 fn limits(workers: usize, tokens: u64) -> Limits {
-    Limits {
-        workers,
-        capacity: Resources::new(100, 100),
-        tokens,
-    }
+    support::limits_with(workers, Resources::new(100, 100), tokens)
 }
 
 fn request(operation: &str, tokens: u64) -> ExecutionRequest {

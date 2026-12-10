@@ -20,8 +20,8 @@ use serde_json::json;
 use trit_host::tools::{LocalTools, WorkspaceConfig};
 use trit_host::{ToolExecutor, ToolRequest};
 
-const TARGET_BYTES: usize = 8 * 1024 * 1024;
-const ROUNDS: usize = 5;
+const SEARCH_COMPARE_TARGET_BYTES: usize = 8 * 1024 * 1024;
+const SEARCH_COMPARE_ROUNDS: usize = 5;
 
 fn corpus(target: usize) -> String {
     let mut out = String::with_capacity(target + 128);
@@ -68,7 +68,7 @@ fn timed(mut run: impl FnMut() -> usize) -> (Duration, usize) {
     std::hint::black_box(run());
     let mut best = Duration::MAX;
     let mut hits = 0usize;
-    for _ in 0..ROUNDS {
+    for _ in 0..SEARCH_COMPARE_ROUNDS {
         let started = Instant::now();
         hits = std::hint::black_box(run());
         best = best.min(started.elapsed());
@@ -107,7 +107,7 @@ fn find_rg() -> Option<PathBuf> {
 
 fn main() {
     let root = temp_workspace();
-    let text = corpus(TARGET_BYTES);
+    let text = corpus(SEARCH_COMPARE_TARGET_BYTES);
     std::fs::write(root.join("corpus.txt"), &text).unwrap();
     let bytes = text.len();
     drop(text);
@@ -115,7 +115,10 @@ fn main() {
     config.max_output_bytes = 8 * 1024 * 1024;
     config.max_search_file_bytes = 16 * 1024 * 1024;
     let mut tools = LocalTools::new(config).unwrap();
-    println!("{}", json!({"corpus_bytes": bytes, "rounds": ROUNDS}));
+    println!(
+        "{}",
+        json!({"corpus_bytes": bytes, "rounds": SEARCH_COMPARE_ROUNDS})
+    );
 
     let (elapsed, hits) = timed(|| {
         let outcome = tools
@@ -204,7 +207,7 @@ fn main() {
     // 多文件场景：文件级并行与目录遍历开销的对比。
     let multi = root.join("multi");
     std::fs::create_dir_all(&multi).unwrap();
-    let per_file = TARGET_BYTES / 256;
+    let per_file = SEARCH_COMPARE_TARGET_BYTES / 256;
     let mut multi_bytes = 0usize;
     for index in 0..256 {
         let text = corpus(per_file);

@@ -17,7 +17,7 @@ use trit_core::value::Ternary;
 use trit_orch::{CompactionDecision, ContextFacts, Tier, compaction_gate};
 
 /// 计划产物的 schema 标识；与主库 `context-window/1` 同名同义。
-pub const SCHEMA: &str = "context-window/1";
+pub const CONTEXT_WINDOW_SCHEMA: &str = "context-window/1";
 /// 允许的角色集合。
 pub const ROLES: [&str; 4] = ["system", "user", "assistant", "tool"];
 /// 摘要正文字符上限；超过就拒绝，而不是把证据摘要悄悄截断。
@@ -306,7 +306,7 @@ fn digest_message(messages: &[WindowMessage], dropped: &[usize]) -> Result<Windo
 
 fn base_plan(config: &WindowConfig, before_tokens: u64, transcript_sha256: String) -> WindowPlan {
     WindowPlan {
-        schema: SCHEMA.to_string(),
+        schema: CONTEXT_WINDOW_SCHEMA.to_string(),
         status: PlanStatus::Noop,
         window_tokens: config.window_tokens,
         auto_compact_at: config.auto_compact_at,

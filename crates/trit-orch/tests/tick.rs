@@ -1,56 +1,19 @@
+mod support;
+use support::snapshot;
+use support::task_effects_assertions as task;
+
 use trit_orch::{
-    AdherenceViolation, Attempt, CheckReport, CheckResult, Effect, EffectSpec, EvidenceSpec,
-    InterventionPolicy, Ledger, Limits, ObligationKind, Observation, Phase, Plan, PlanPatch,
-    Resources, Snapshot, Task, TaskSpec, Ternary, TickInput, TraceEvent, TraceEventKind, TraceLog,
-    TracePayload, tick, tick_with_counterfactual,
+    AdherenceViolation, Attempt, CheckReport, CheckResult, Effect, EffectSpec, InterventionPolicy,
+    Ledger, Limits, ObligationKind, Phase, Plan, PlanPatch, TickInput, TraceEvent, TraceEventKind,
+    TraceLog, TracePayload, tick, tick_with_counterfactual,
 };
 
 static POLICY: InterventionPolicy = InterventionPolicy {
     quarantine_unsafe: true,
 };
 
-fn task(id: &str, effects: Vec<EffectSpec>, min_assertions: u32) -> TaskSpec {
-    TaskSpec {
-        task: Task {
-            id: id.into(),
-            priority: 0,
-            duration: 1,
-            deps: vec![],
-        },
-        produces: EvidenceSpec {
-            min_assertions,
-            ..EvidenceSpec::default()
-        },
-        effects,
-        ..TaskSpec::default()
-    }
-}
-
-fn snapshot(tasks: &[TaskSpec], revision: u64) -> Snapshot {
-    Snapshot {
-        revision,
-        observations: tasks
-            .iter()
-            .map(|spec| {
-                (
-                    spec.task.id.clone(),
-                    Observation {
-                        authorization: Ternary::True,
-                        freshness: Ternary::True,
-                        ..Observation::default()
-                    },
-                )
-            })
-            .collect(),
-    }
-}
-
 fn limits() -> Limits {
-    Limits {
-        workers: 4,
-        capacity: Resources::new(100, 100),
-        tokens: 10_000,
-    }
+    support::limits()
 }
 
 #[test]

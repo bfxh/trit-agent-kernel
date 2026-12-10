@@ -16,13 +16,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::{
     RewindJournal, RewindJournalReport, RewindRecoveryFailure, RewindRecoveryReport, RewindReport,
-    RewindScope, commands_from_session, merge_commands, normalize_relative,
+    RewindScope, merge_commands, normalize_relative, open_rewind_prefix,
 };
-use crate::{AgentError, SessionEvent, SessionLog, ToolExecutor, ToolRequest};
+use crate::{AgentError, ToolExecutor, ToolRequest};
 
 static SIDE_EFFECT_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const MARKER: &str = "trit-checkpoint.json";
+const CHECKPOINT_MARKER: &str = "trit-checkpoint.json";
 const MARKER_SCHEMA: u32 = 1;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -79,7 +79,7 @@ impl GitCheckpointStore {
                 "checkpoint dir must not be inside a .git directory".into(),
             ));
         }
-        let marker = dir.join(MARKER);
+        let marker = dir.join(CHECKPOINT_MARKER);
         if marker.exists() {
             let text = std::fs::read_to_string(&marker)
                 .map_err(|error| AgentError::Io(format!("checkpoint marker: {error}")))?;
@@ -685,22 +685,7 @@ pub fn rewind_session_git_with_policy(
     scope: RewindScope,
     allow_unrewindable: bool,
 ) -> Result<RewindReport, AgentError> {
-    let mut log = SessionLog::open(session_path)?;
-    let records = log.load()?;
-    let turns = records
-        .iter()
-        .filter(|record| matches!(record.event, SessionEvent::TurnStarted { .. }))
-        .count();
-    if turn >= turns {
-        return Err(AgentError::SessionState(format!(
-            "rewind turn {turn} out of range (session has {turns} turns)"
-        )));
-    }
-    let log_commands = commands_from_session(&records, turn);
-    let mut report = RewindReport {
-        turn,
-        ..RewindReport::default()
-    };
+    let (mut log, log_commands, mut report) = open_rewind_prefix(session_path, turn)?;
     if scope.includes_code() {
         let store = GitCheckpointStore::open(checkpoint_dir, root)?;
         let mut commands = store.commands_since(turn)?;

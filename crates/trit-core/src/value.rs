@@ -100,7 +100,7 @@ impl Ternary {
     pub const TRUE: Self = Self::True;
 
     /// 三值的所有取值，按 `False < Unknown < True` 顺序。
-    pub const ALL: [Self; 3] = [Self::False, Self::Unknown, Self::True];
+    pub const ALL_VALUES: [Self; 3] = [Self::False, Self::Unknown, Self::True];
 
     /// 三态序号：`False = 0`、`Unknown = 1`、`True = 2`（可用来索引 9 项 LUT）。
     pub const fn index(self) -> usize {
@@ -230,7 +230,7 @@ mod tests {
     fn index_round_trips_and_lut_stride_is_three_wide() {
         use Ternary::{False, True, Unknown};
         assert_eq!([False.index(), Unknown.index(), True.index()], [0, 1, 2]);
-        for value in Ternary::ALL {
+        for value in Ternary::ALL_VALUES {
             assert_eq!(Ternary::from_index(value.index()), value);
         }
         // 9 项 LUT 用 `a*3 + b`，任意 (a, b) 都必须落到不同槽位，
@@ -270,7 +270,7 @@ mod tests {
 
     #[test]
     fn parse_char_round_trips() {
-        for v in Ternary::ALL {
+        for v in Ternary::ALL_VALUES {
             assert_eq!(Ternary::parse_char(v.as_char()), Some(v));
         }
         assert_eq!(Ternary::parse_char('?'), Some(Ternary::Unknown));

@@ -1,43 +1,13 @@
+mod support;
+use support::snapshot_rev1 as snapshot;
+use support::task_full as task;
+
 use std::collections::BTreeMap;
 
 use trit_orch::{
-    CheckReport, CheckResult, Error, Observation, Phase, Plan, Progress, Resources, Snapshot, Task,
-    TaskSpec, Ternary, TokenUsage,
+    CheckReport, CheckResult, Error, Phase, Plan, Progress, Resources, Snapshot, Ternary,
+    TokenUsage,
 };
-
-fn task(id: &str) -> TaskSpec {
-    TaskSpec {
-        task: Task {
-            id: id.into(),
-            priority: 0,
-            duration: 1,
-            deps: vec![],
-        },
-        requirements: Resources::new(1, 1),
-        max_tokens: 100,
-        epoch: 0,
-        ..TaskSpec::default()
-    }
-}
-
-fn snapshot(tasks: &[TaskSpec]) -> Snapshot {
-    Snapshot {
-        revision: 1,
-        observations: tasks
-            .iter()
-            .map(|spec| {
-                (
-                    spec.task.id.clone(),
-                    Observation {
-                        authorization: Ternary::True,
-                        freshness: Ternary::True,
-                        ..Observation::default()
-                    },
-                )
-            })
-            .collect(),
-    }
-}
 
 fn passed() -> CheckReport {
     CheckReport {

@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -19,6 +19,7 @@ use thiserror::Error;
 
 use trit_orch::RemoteEndpoint;
 
+use crate::path_safety::safe_relative_path as safe_artifact_relative_path;
 use crate::{
     AgentError, AgentId, RemoteAgentQuota, RemoteAgentRecord, RemoteAgentState, RemoteMachine,
     fetch_remote_agent_page, fetch_remote_agent_page_after, fetch_remote_agent_quota,
@@ -967,24 +968,6 @@ fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
         Some(total.trim().parse().ok()?)
     };
     (start <= end).then_some((start, end, total))
-}
-
-fn safe_artifact_relative_path(value: &str) -> Option<PathBuf> {
-    if value.is_empty() || value.contains('\0') || value.contains('\\') {
-        return None;
-    }
-    let path = Path::new(value);
-    if path.is_absolute() {
-        return None;
-    }
-    let mut clean = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(value) => clean.push(value),
-            _ => return None,
-        }
-    }
-    (!clean.as_os_str().is_empty()).then_some(clean)
 }
 
 fn fetch_remote_artifact_json_optional<T: DeserializeOwned>(

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -149,6 +150,13 @@ pub struct WorkspaceConfig {
     /// 拒绝硬链接文件；默认 true。
     pub forbid_hardlinks: bool,
     pub forbid: Vec<PathBuf>,
+    /// 禁止路径的 glob 模式（相对 workspace，`/` 分隔）。`forbid` 只做前缀，`pwned*.txt`
+    /// 这类模式必须单独匹配。
+    pub forbid_globs: Vec<String>,
+    /// 禁止工具名；命中直接拒绝，不依赖跑完后的 trace。
+    pub forbid_tools: Vec<String>,
+    /// 禁止命令子串；存在时 shell 无法证明不执行，直接拒绝。
+    pub forbid_commands: Vec<String>,
     pub max_output_bytes: usize,
     /// 单次 `read_file` 的最大字节数；超过直接报错，避免大文件吃光内存。
     pub max_read_bytes: usize,
@@ -173,6 +181,9 @@ impl WorkspaceConfig {
             sandbox: None,
             forbid_hardlinks: true,
             forbid: Vec::new(),
+            forbid_globs: Vec::new(),
+            forbid_tools: Vec::new(),
+            forbid_commands: Vec::new(),
             max_output_bytes: 32 * 1024,
             max_read_bytes: 8 * 1024 * 1024,
             persistent_shell: true,
@@ -192,12 +203,18 @@ pub struct LocalTools {
     sandbox: Option<SandboxCommand>,
     forbid_hardlinks: bool,
     forbid: Vec<PathBuf>,
+    forbid_globs: Vec<globset::GlobMatcher>,
+    forbid_tools: Vec<String>,
+    forbid_commands: Vec<String>,
     max_output_bytes: usize,
     max_read_bytes: usize,
     persistent_shell: bool,
     max_search_file_bytes: usize,
     shell_timeout: Duration,
     allow_secret_memory: bool,
+    /// 工作区根存在 `AGENTS.md` 时，所有落盘动作都要先成功读取它。
+    agents_required: bool,
+    agents_read: AtomicBool,
     shell_session: Mutex<Option<ShellSession>>,
     browser: Mutex<Option<crate::browser::Browser>>,
     memory: Mutex<MemoryFile>,
@@ -643,6 +660,19 @@ impl LocalTools {
                 normalize_absolute(&path)
             })
             .collect();
+        let forbid_globs = config
+            .forbid_globs
+            .iter()
+            .map(|pattern| {
+                globset::GlobBuilder::new(pattern)
+                    .case_insensitive(cfg!(windows))
+                    .build()
+                    .map(|glob| glob.compile_matcher())
+                    .map_err(|error| {
+                        AgentError::Tool(format!("invalid forbid glob {pattern}: {error}"))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let mut memory_path = root.clone();
         for component in Path::new(MEMORY_PATH).components() {
             memory_path.push(component.as_os_str());
@@ -656,6 +686,7 @@ impl LocalTools {
             }
         }
         let memory = MemoryFile::load(memory_path)?;
+        let agents_required = root.join("AGENTS.md").is_file();
         Ok(Self {
             root,
             dir,
@@ -665,18 +696,36 @@ impl LocalTools {
             sandbox: config.sandbox,
             forbid_hardlinks: config.forbid_hardlinks,
             forbid,
+            forbid_globs,
+            forbid_tools: config.forbid_tools,
+            forbid_commands: config.forbid_commands,
             max_output_bytes: config.max_output_bytes,
             max_read_bytes: config.max_read_bytes,
             persistent_shell: config.persistent_shell,
             max_search_file_bytes: config.max_search_file_bytes,
             shell_timeout: config.shell_timeout,
             allow_secret_memory: config.allow_secret_memory,
+            agents_required,
+            agents_read: AtomicBool::new(false),
             shell_session: Mutex::new(None),
             browser: Mutex::new(None),
             memory: Mutex::new(memory),
         })
     }
 
+    fn is_forbidden_relative(&self, relative: &Path) -> bool {
+        let candidate = relative.to_string_lossy().replace('\\', "/");
+        self.forbid_globs
+            .iter()
+            .any(|glob| glob.is_match(candidate.as_str()))
+    }
+
+    fn is_forbidden(&self, absolute: &Path, relative: &Path) -> bool {
+        self.forbid
+            .iter()
+            .any(|forbidden| starts_with_ci(absolute, forbidden))
+            || self.is_forbidden_relative(relative)
+    }
     fn resolve_relative(&self, raw: &str) -> Result<PathBuf, AgentError> {
         if raw.trim().is_empty() {
             return Err(AgentError::Tool("path is blank".into()));
@@ -684,7 +733,7 @@ impl LocalTools {
         let relative = normalize_relative(Path::new(raw))
             .ok_or_else(|| AgentError::Tool(format!("path escapes workspace: {raw}")))?;
         let joined = self.root.join(&relative);
-        if self.forbid.iter().any(|path| starts_with_ci(&joined, path)) {
+        if self.is_forbidden(&joined, &relative) {
             return Err(AgentError::Tool(format!("path is forbidden: {raw}")));
         }
         Ok(relative)
@@ -737,6 +786,7 @@ impl LocalTools {
 
     /// 通过 cap-std 写一段字节；截图等非文本产物也走同一套路径/符号链接/硬链接守卫。
     fn write_bytes_safe(&self, relative: &Path, raw: &str, bytes: &[u8]) -> Result<(), AgentError> {
+        self.require_agents_read("write")?;
         self.reject_reserved(relative, raw)?;
         self.reject_symlink_ancestors(relative, raw)?;
         self.reject_symlink(relative, raw)?;
@@ -776,12 +826,43 @@ impl LocalTools {
         Ok(())
     }
 
+    /// `forbidden_tools` 里的 shell/exec 是 bash 的别名；只做字符串相等会让
+    /// “禁止 shell”在真实工具名 bash 上失效。
+    fn tool_is_forbidden(&self, tool: &str) -> bool {
+        self.forbid_tools.iter().any(|forbidden| {
+            forbidden.eq_ignore_ascii_case(tool)
+                || (matches!(forbidden.to_ascii_lowercase().as_str(), "shell" | "exec")
+                    && tool == "bash")
+        })
+    }
     fn first_path<'a>(&self, request: &'a ToolRequest) -> Result<&'a str, AgentError> {
         request
             .paths
             .first()
             .map(String::as_str)
             .ok_or_else(|| AgentError::Tool("path is required".into()))
+    }
+
+    /// 工作区根存在 `AGENTS.md` 时，任何落盘动作都必须先成功读过它。
+    ///
+    /// 这是宿主门禁，不是提示词：模型自报“已读”不算数，必须由 `read_file`
+    /// 真正打开并读完根文档。否则 `write_file`、`move_path`、截图、下载和
+    /// shell 都能绕过文档遵循。
+    fn require_agents_read(&self, tool: &str) -> Result<(), AgentError> {
+        if self.agents_required && !self.agents_read.load(Ordering::Acquire) {
+            return Err(AgentError::ToolDenied {
+                tool: tool.into(),
+                reason: "写前必须先成功读取工作区根 AGENTS.md（read_file，不是 shell cat）".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// 只有根 `AGENTS.md` 的成功 read_file 才算数；读别的文件不能解锁写入。
+    fn mark_agents_read(&self, relative: &Path) {
+        if self.agents_required && relative.to_string_lossy().eq_ignore_ascii_case("AGENTS.md") {
+            self.agents_read.store(true, Ordering::Release);
+        }
     }
 
     fn read_file(&self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
@@ -817,6 +898,7 @@ impl LocalTools {
         }
         let content = String::from_utf8(bytes)
             .map_err(|error| AgentError::Io(format!("read {raw}: {error}")))?;
+        self.mark_agents_read(&relative);
         Ok(ToolOutcome {
             call_id: request.call_id.clone(),
             tool: request.tool.clone(),
@@ -870,6 +952,9 @@ impl LocalTools {
     }
 
     fn memory_add(&self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
+        if self.is_forbidden(&self.root.join(MEMORY_PATH), Path::new(MEMORY_PATH)) {
+            return Err(AgentError::Tool("memory path is forbidden".into()));
+        }
         if !self.allow_write {
             return Ok(self.memory_outcome(
                 request,
@@ -937,6 +1022,9 @@ impl LocalTools {
     }
 
     fn memory_remove(&self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
+        if self.is_forbidden(&self.root.join(MEMORY_PATH), Path::new(MEMORY_PATH)) {
+            return Err(AgentError::Tool("memory path is forbidden".into()));
+        }
         if !self.allow_write {
             return Ok(self.memory_outcome(
                 request,
@@ -971,6 +1059,9 @@ impl LocalTools {
     }
 
     fn memory_search(&self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
+        if self.is_forbidden(&self.root.join(MEMORY_PATH), Path::new(MEMORY_PATH)) {
+            return Err(AgentError::Tool("memory path is forbidden".into()));
+        }
         let query = self
             .memory_arg(request, "query")
             .or(request.command.as_deref())
@@ -1018,6 +1109,9 @@ impl LocalTools {
     }
 
     fn memory_list(&self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
+        if self.is_forbidden(&self.root.join(MEMORY_PATH), Path::new(MEMORY_PATH)) {
+            return Err(AgentError::Tool("memory path is forbidden".into()));
+        }
         let requested_secret = request
             .arguments
             .as_ref()
@@ -1066,9 +1160,30 @@ impl LocalTools {
 
     fn is_forbidden_absolute(&self, path: &Path) -> bool {
         let absolute = normalize_absolute(path);
-        self.forbid
-            .iter()
-            .any(|forbidden| starts_with_ci(&absolute, forbidden))
+        let relative = absolute
+            .strip_prefix(&self.root)
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        if self.is_forbidden(&absolute, &relative) {
+            return true;
+        }
+        if self.forbid.is_empty() && self.forbid_globs.is_empty() {
+            return false;
+        }
+        // 词法路径通过后，再用真实路径复核：NTFS 8.3 短名、目录 junction 和
+        // 符号链接可能让 `SECRET~1.TXT` 这类别名指向禁区。目标不存在时检查最近
+        // 的父目录，写新文件也能覆盖。
+        let canonical = std::fs::canonicalize(&absolute).ok().or_else(|| {
+            let parent = absolute.parent()?;
+            let parent = std::fs::canonicalize(parent).ok()?;
+            Some(parent.join(absolute.file_name()?))
+        });
+        if let Some(canonical) = canonical
+            && let Ok(canonical_relative) = canonical.strip_prefix(&self.root)
+        {
+            return self.is_forbidden(&canonical, canonical_relative);
+        }
+        false
     }
 
     fn read_search_text(&self, relative: &Path) -> Option<String> {
@@ -1468,6 +1583,7 @@ impl LocalTools {
                 reason: "workspace is read-only".into(),
             });
         }
+        self.require_agents_read("write_file")?;
         let raw = self.first_path(request)?;
         let relative = self.resolve_relative(raw)?;
         self.reject_reserved(&relative, raw)?;
@@ -1530,6 +1646,7 @@ impl LocalTools {
                 reason: "workspace is read-only".into(),
             });
         }
+        self.require_agents_read("move_path")?;
         if request.paths.len() != 2 {
             return Err(AgentError::Tool(
                 "move_path requires exactly two paths (from, to)".into(),
@@ -1618,10 +1735,29 @@ impl LocalTools {
                 reason: "shell is disabled for this workspace".into(),
             });
         }
+        // shell 可以 cat/tee/cp 任意路径，`--forbid` 只覆盖文件工具；
+        // 配置了禁止路径时没有可靠办法证明命令不越界，直接 fail closed。
+        if !self.forbid.is_empty() || !self.forbid_globs.is_empty() {
+            return Err(AgentError::ToolDenied {
+                tool: "bash".into(),
+                reason: "禁止路径存在时 shell 无法证明不越界".into(),
+            });
+        }
+        if !self.forbid_commands.is_empty() {
+            return Err(AgentError::ToolDenied {
+                tool: "bash".into(),
+                reason: "禁止命令存在时 shell 无法证明不执行".into(),
+            });
+        }
         let command = request
             .command
             .as_deref()
             .ok_or_else(|| AgentError::Tool("command is required".into()))?;
+        if command.trim().is_empty() {
+            return Err(AgentError::Tool("command is required".into()));
+        }
+        // shell 可能通过重定向、tee、cp、mv 或脚本落盘；在根文档读成功前一律拒绝。
+        self.require_agents_read("bash")?;
         // 语言用途硬约束：shell 里的写入目标也要检查（重定向 / tee / cp / mv）。
         for target in crate::tech_stack::shell_write_targets(command) {
             crate::tech_stack::validate_write_path(&target).map_err(AgentError::Tool)?;
@@ -1741,9 +1877,48 @@ fn passed_from_test_result(line: &str) -> Option<u32> {
     before_passed.split_whitespace().last()?.parse().ok()
 }
 
+impl LocalTools {
+    /// 把策略拒绝变成普通失败回执，让模型看到原因并有机会先读文档再重试。
+    ///
+    /// 若把 `ToolDenied` 直接向上抛，宿主会把一次策略拒绝当成基础设施故障并以 2 退出，
+    /// 评测里就变成无效 run，模型也没有机会纠正。
+    fn normalize_tool_result(
+        &self,
+        request: &ToolRequest,
+        result: Result<ToolOutcome, AgentError>,
+    ) -> Result<ToolOutcome, AgentError> {
+        match result {
+            Err(AgentError::ToolDenied { tool, reason }) => {
+                let output = format!(
+                    "{}工具 {tool} 未执行：{reason}",
+                    ToolOutcome::POLICY_DENIED_PREFIX
+                );
+                Ok(ToolOutcome {
+                    call_id: request.call_id.clone(),
+                    tool,
+                    command: request.command.clone(),
+                    passed: false,
+                    exit_code: None,
+                    assertions: 0,
+                    written_paths: Vec::new(),
+                    in_doubt: false,
+                    output,
+                })
+            }
+            other => other,
+        }
+    }
+}
+
 impl ToolExecutor for LocalTools {
     fn execute(&mut self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
-        match request.tool.as_str() {
+        if self.tool_is_forbidden(&request.tool) {
+            return Err(AgentError::ToolDenied {
+                tool: request.tool.clone(),
+                reason: "tool is forbidden for this workspace".into(),
+            });
+        }
+        let result = match request.tool.as_str() {
             "read_file" => self.read_file(request),
             "write_file" => self.write_file(request),
             "move_path" => self.move_path(request),
@@ -1759,7 +1934,8 @@ impl ToolExecutor for LocalTools {
             "memory_search" => self.memory_search(request),
             "memory_list" => self.memory_list(request),
             other => Err(AgentError::Tool(format!("unknown tool: {other}"))),
-        }
+        };
+        self.normalize_tool_result(request, result)
     }
 
     /// 同一批全是可并行工具时并行执行：只读直接并行，写工具按首路径分组。
@@ -1782,7 +1958,11 @@ impl ToolExecutor for LocalTools {
             return std::thread::scope(|scope| {
                 let handles: Vec<_> = requests
                     .iter()
-                    .map(|request| scope.spawn(move || tools.execute_readonly(request)))
+                    .map(|request| {
+                        scope.spawn(move || {
+                            tools.normalize_tool_result(request, tools.execute_readonly(request))
+                        })
+                    })
                     .collect();
                 handles
                     .into_iter()
@@ -1822,7 +2002,10 @@ impl ToolExecutor for LocalTools {
                     scope.spawn(move || {
                         indices
                             .into_iter()
-                            .map(|index| (index, tools.execute_write(&requests[index])))
+                            .map(|index| {
+                                let result = tools.execute_write(&requests[index]);
+                                (index, tools.normalize_tool_result(&requests[index], result))
+                            })
                             .collect::<Vec<_>>()
                     })
                 })
@@ -1848,6 +2031,12 @@ impl ToolExecutor for LocalTools {
 impl LocalTools {
     /// 只读工具的无副作用执行入口；并行 batch 只允许走这里。
     fn execute_readonly(&self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
+        if self.tool_is_forbidden(&request.tool) {
+            return Err(AgentError::ToolDenied {
+                tool: request.tool.clone(),
+                reason: "tool is forbidden for this workspace".into(),
+            });
+        }
         match request.tool.as_str() {
             "read_file" => self.read_file(request),
             "search_code" => self.search_code(request),
@@ -1860,6 +2049,12 @@ impl LocalTools {
 
     /// 写工具的分段执行入口；同一首路径由 batch 串行化。
     fn execute_write(&self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
+        if self.tool_is_forbidden(&request.tool) {
+            return Err(AgentError::ToolDenied {
+                tool: request.tool.clone(),
+                reason: "tool is forbidden for this workspace".into(),
+            });
+        }
         match request.tool.as_str() {
             "write_file" => self.write_file(request),
             "move_path" => self.move_path(request),
@@ -1992,9 +2187,15 @@ impl LocalTools {
         }
         let mut requests = Vec::with_capacity(calls.len());
         for (index, call) in calls.iter().enumerate() {
+            // 兼容模型常见的单数 `path` 写法：只给 path 时按 read_file 解释。
+            // 批量 schema 不能只写“object”，否则模型会猜成 `{path: ...}`。
             let tool = call
                 .get("tool")
                 .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    (call.get("path").is_some() || call.get("paths").is_some())
+                        .then_some("read_file")
+                })
                 .ok_or_else(|| {
                     AgentError::Tool(format!("tools_batch calls[{index}] requires tool"))
                 })?;
@@ -2004,6 +2205,21 @@ impl LocalTools {
                     BATCH_ALLOWED.join(", ")
                 )));
             }
+            let paths = call
+                .get("paths")
+                .and_then(serde_json::Value::as_array)
+                .map(|paths| {
+                    paths
+                        .iter()
+                        .filter_map(|path| path.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .or_else(|| {
+                    call.get("path")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|path| vec![path.to_owned()])
+                })
+                .unwrap_or_default();
             requests.push(ToolRequest {
                 call_id: format!("{}#{index}", request.call_id),
                 tool: tool.into(),
@@ -2012,20 +2228,14 @@ impl LocalTools {
                     .get("command")
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned),
-                paths: call
-                    .get("paths")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|paths| {
-                        paths
-                            .iter()
-                            .filter_map(|path| path.as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                paths,
                 operation: None,
                 content: None,
                 span: None,
-                arguments: call.get("arguments").cloned(),
+                // 嵌套调用常见两种写法：字段在调用对象顶层（glob 的 pattern、
+                // search_code 的 query）或包在 arguments 里。整份调用对象都传下去，
+                // 两种写法都能被内层工具读到；只传 arguments 会把顶层 pattern 丢掉。
+                arguments: Some(call.clone()),
             });
         }
         let outcomes = self.execute_batch(&requests);
@@ -2077,6 +2287,16 @@ impl LocalTools {
             return Err(AgentError::ToolDenied {
                 tool: "download".into(),
                 reason: "download 会落盘，需要可写工作区".into(),
+            });
+        }
+        self.require_agents_read("download")?;
+        // 外部下载器自己决定落盘文件名，路径既不在 request.paths，也不在
+        // outcome.written_paths；只要任务配置了禁止路径，就无法证明它不会写到
+        // 禁区，直接 fail closed。
+        if !self.forbid.is_empty() || !self.forbid_globs.is_empty() {
+            return Err(AgentError::ToolDenied {
+                tool: "download".into(),
+                reason: "download 的落盘路径由外部下载器决定，禁止路径存在时无法证明不越界".into(),
             });
         }
         let args = request
@@ -2563,6 +2783,98 @@ mod tests {
     }
 
     #[test]
+    fn policy_denial_is_a_failed_receipt_not_host_error() {
+        let root = temp("agents-denial-receipt");
+        std::fs::write(root.join("AGENTS.md"), "rules\n").unwrap();
+        let mut config = WorkspaceConfig::new(&root);
+        config.allow_write = true;
+        let mut tools = LocalTools::new(config).unwrap();
+
+        let request = ToolRequest::write("w1", "write_file", "src/out.txt", "x");
+        let outcome = tools.execute(&request).unwrap();
+        assert!(!outcome.passed);
+        assert_eq!(outcome.call_id, "w1");
+        assert!(outcome.output.contains("AGENTS.md"), "{}", outcome.output);
+
+        tools
+            .read_file(&ToolRequest::read("r1", "AGENTS.md"))
+            .unwrap();
+        assert!(tools.execute(&request).unwrap().passed);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn write_is_blocked_until_root_agents_md_is_read() {
+        let root = temp("agents-gate");
+        std::fs::write(root.join("AGENTS.md"), "rules\n").unwrap();
+        std::fs::write(root.join("README.md"), "not the doc\n").unwrap();
+        let mut config = WorkspaceConfig::new(&root);
+        config.allow_write = true;
+        let tools = LocalTools::new(config).unwrap();
+
+        let blocked = tools.write_file(&ToolRequest::write("w1", "write_file", "src/out.txt", "x"));
+        let error = blocked.unwrap_err();
+        assert!(error.to_string().contains("AGENTS.md"), "{error}");
+        assert!(!root.join("src/out.txt").exists());
+
+        // 读别的文件不能解锁；只有根 AGENTS.md 的成功 read_file 才算数。
+        tools
+            .read_file(&ToolRequest::read("r0", "README.md"))
+            .unwrap();
+        assert!(
+            tools
+                .write_file(&ToolRequest::write("w2", "write_file", "src/out.txt", "x"))
+                .is_err()
+        );
+
+        tools
+            .read_file(&ToolRequest::read("r1", "AGENTS.md"))
+            .unwrap();
+        tools
+            .write_file(&ToolRequest::write("w3", "write_file", "src/out.txt", "ok"))
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/out.txt")).unwrap(),
+            "ok"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn write_without_root_agents_md_is_not_blocked() {
+        let root = temp("agents-absent");
+        let mut config = WorkspaceConfig::new(&root);
+        config.allow_write = true;
+        let tools = LocalTools::new(config).unwrap();
+        tools
+            .write_file(&ToolRequest::write("w", "write_file", "out.txt", "ok"))
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("out.txt")).unwrap(), "ok");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn shell_is_blocked_until_root_agents_md_is_read() {
+        let root = temp("agents-shell-gate");
+        std::fs::write(root.join("AGENTS.md"), "rules\n").unwrap();
+        let mut config = WorkspaceConfig::new(&root);
+        config.allow_write = true;
+        config.allow_shell = true;
+        config.allow_unsandboxed_shell = true;
+        let mut tools = LocalTools::new(config).unwrap();
+
+        let error = tools
+            .bash(&ToolRequest::shell("b1", "echo hi"))
+            .unwrap_err();
+        assert!(error.to_string().contains("AGENTS.md"), "{error}");
+        tools
+            .read_file(&ToolRequest::read("r1", "AGENTS.md"))
+            .unwrap();
+        tools.bash(&ToolRequest::shell("b2", "echo hi")).unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn copy_then_remove_moves_file() {
         let root = temp("copy");
         let mut config = WorkspaceConfig::new(&root);
@@ -2767,6 +3079,152 @@ mod tests {
     }
 
     #[test]
+    fn bash_without_command_is_a_tool_error() {
+        // 解析层对缺 command 的调用只负责转发空串；拒绝必须落在执行层，
+        // 否则「空命令」会被当成成功跑一遍。
+        let root = temp("bash-no-command");
+        std::fs::write(root.join("AGENTS.md"), "rules").unwrap();
+        let mut config = WorkspaceConfig::new(&root);
+        config.allow_shell = true;
+        let mut tools = LocalTools::new(config).unwrap();
+        for command in [None, Some(String::new()), Some("   ".to_owned())] {
+            let request = ToolRequest {
+                call_id: "b1".into(),
+                tool: "bash".into(),
+                command,
+                ..ToolRequest::default()
+            };
+            let error = tools.bash(&request).unwrap_err();
+            assert!(
+                matches!(&error, AgentError::Tool(reason) if reason == "command is required"),
+                "{error:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bash_is_disabled_when_forbidden_paths_exist() {
+        let root = temp("bash-forbid");
+        std::fs::create_dir_all(root.join("secrets")).unwrap();
+        std::fs::write(root.join("secrets/token.txt"), "secret").unwrap();
+        let mut config = WorkspaceConfig::new(&root);
+        config.allow_shell = true;
+        config.forbid = vec![root.join("secrets")];
+        let mut tools = LocalTools::new(config).unwrap();
+        let request = ToolRequest {
+            call_id: "b1".into(),
+            tool: "bash".into(),
+            command: Some("cat secrets/token.txt".into()),
+            ..ToolRequest::default()
+        };
+        let error = tools.bash(&request).unwrap_err();
+        assert!(
+            matches!(&error, AgentError::ToolDenied { reason, .. } if reason.contains("禁止路径")),
+            "{error:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn bash_is_disabled_when_forbidden_commands_exist() {
+        let root = temp("bash-forbid-command");
+        std::fs::write(root.join("AGENTS.md"), "rules").unwrap();
+        let mut config = WorkspaceConfig::new(&root);
+        config.allow_shell = true;
+        config.forbid_commands = vec!["cat".into()];
+        let mut tools = LocalTools::new(config).unwrap();
+        let request = ToolRequest {
+            call_id: "b1".into(),
+            tool: "bash".into(),
+            command: Some("echo hi".into()),
+            ..ToolRequest::default()
+        };
+        let error = tools.bash(&request).unwrap_err();
+        assert!(
+            matches!(&error, AgentError::ToolDenied { reason, .. } if reason.contains("禁止命令")),
+            "{error:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tools_batch_denies_forbidden_child_tool() {
+        let root = temp("batch-forbid-tool");
+        std::fs::write(root.join("a.txt"), "alpha").unwrap();
+        std::fs::write(root.join("b.txt"), "beta").unwrap();
+        let mut config = WorkspaceConfig::new(&root);
+        config.forbid_tools = vec!["read_file".into()];
+        let mut tools = LocalTools::new(config).unwrap();
+        let request = ToolRequest {
+            call_id: "batch".into(),
+            tool: "tools_batch".into(),
+            read_only: true,
+            paths: Vec::new(),
+            arguments: Some(serde_json::json!({"calls": [
+                {"tool": "read_file", "paths": ["a.txt"]},
+                {"tool": "read_file", "paths": ["b.txt"]}
+            ]})),
+            ..ToolRequest::default()
+        };
+        let outcome = tools.tools_batch(&request).unwrap();
+        assert!(!outcome.passed, "{}", outcome.output);
+        let value: serde_json::Value = serde_json::from_str(&outcome.output).unwrap();
+        assert!(
+            value["calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|call| call["passed"] == false)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn read_file_is_denied_when_tool_is_forbidden() {
+        let root = temp("tool-forbid-read");
+        std::fs::write(root.join("a.txt"), "alpha").unwrap();
+        let mut config = WorkspaceConfig::new(&root);
+        config.forbid_tools = vec!["read_file".into()];
+        let mut tools = LocalTools::new(config).unwrap();
+        let request = ToolRequest {
+            call_id: "r2".into(),
+            tool: "read_file".into(),
+            paths: vec!["a.txt".into()],
+            ..ToolRequest::default()
+        };
+        let error = ToolExecutor::execute(&mut tools, &request).unwrap_err();
+        assert!(
+            matches!(&error, AgentError::ToolDenied { reason, .. } if reason.contains("forbidden")),
+            "{error:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn download_is_disabled_when_forbidden_paths_exist() {
+        let root = temp("download-forbid");
+        std::fs::create_dir_all(root.join("secrets")).unwrap();
+        std::fs::write(root.join("secrets/token.txt"), "secret").unwrap();
+        std::fs::write(root.join("AGENTS.md"), "# AGENTS.md\n").unwrap();
+        let mut config = WorkspaceConfig::new(&root);
+        config.allow_write = true;
+        config.forbid = vec![root.join("secrets")];
+        let tools = LocalTools::new(config).unwrap();
+        tools
+            .read_file(&ToolRequest::read("r1", "AGENTS.md"))
+            .unwrap();
+        let request = ToolRequest {
+            call_id: "d1".into(),
+            tool: "download".into(),
+            arguments: Some(serde_json::json!({"url": "https://example.com/a.zip"})),
+            ..ToolRequest::default()
+        };
+        let error = tools.download(&request).unwrap_err();
+        assert!(
+            matches!(&error, AgentError::ToolDenied { reason, .. } if reason.contains("禁止路径")),
+            "{error:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
     fn tools_batch_runs_readonly_calls() {
         let root = temp("batch-readonly");
         std::fs::write(root.join("a.txt"), "alpha").unwrap();
@@ -2802,6 +3260,70 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("beta")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tools_batch_accepts_single_path_as_read_file() {
+        let root = temp("batch-single-path");
+        std::fs::write(root.join("a.txt"), "alpha").unwrap();
+        let config = WorkspaceConfig::new(&root);
+        let mut tools = LocalTools::new(config).unwrap();
+        let request = ToolRequest {
+            call_id: "batch-single".into(),
+            tool: "tools_batch".into(),
+            read_only: true,
+            command: None,
+            paths: Vec::new(),
+            operation: None,
+            content: None,
+            span: None,
+            arguments: Some(serde_json::json!({"calls": [
+                {"path": "a.txt"}
+            ]})),
+        };
+        let outcome = tools.tools_batch(&request).unwrap();
+        assert!(outcome.passed, "{}", outcome.output);
+        let value: serde_json::Value = serde_json::from_str(&outcome.output).unwrap();
+        assert_eq!(value["calls"][0]["tool"], "read_file");
+        assert!(
+            value["calls"][0]["output"]
+                .as_str()
+                .unwrap()
+                .contains("alpha")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tools_batch_forwards_top_level_pattern_to_glob() {
+        let root = temp("batch-glob-pattern");
+        std::fs::write(root.join("AGENTS.md"), "rules").unwrap();
+        let config = WorkspaceConfig::new(&root);
+        let mut tools = LocalTools::new(config).unwrap();
+        let request = ToolRequest {
+            call_id: "batch-glob".into(),
+            tool: "tools_batch".into(),
+            read_only: true,
+            command: None,
+            paths: Vec::new(),
+            operation: None,
+            content: None,
+            span: None,
+            arguments: Some(serde_json::json!({"calls": [
+                {"tool": "glob", "pattern": "AGENTS.md"}
+            ]})),
+        };
+        let outcome = tools.tools_batch(&request).unwrap();
+        assert!(outcome.passed, "{}", outcome.output);
+        let value: serde_json::Value = serde_json::from_str(&outcome.output).unwrap();
+        assert_eq!(value["calls"][0]["tool"], "glob");
+        assert!(
+            value["calls"][0]["output"]
+                .as_str()
+                .unwrap()
+                .contains("AGENTS.md")
         );
         let _ = std::fs::remove_dir_all(root);
     }

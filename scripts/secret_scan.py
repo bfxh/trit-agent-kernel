@@ -67,7 +67,7 @@ RULES: list[tuple[str, re.Pattern[str]]] = [
 SKIP_DIRS = {".git", "target"}
 
 # 整文件读进内存已经不需要了：统一按块读，超大文件也能扫。
-CHUNK_BYTES = 1 << 20
+SECRET_SCAN_CHUNK_BYTES = 1 << 20
 # 扫描上限：超过只扫前缀，并且**判红**要求人工确认（不静默放行）。
 SCAN_LIMIT_BYTES = 256 * 1024 * 1024
 INLINE_ALLOW = "allowlist secret"
@@ -173,7 +173,7 @@ def scan_file(path: Path, root: Path, allowed: set[str]) -> list[str]:
         truncated = False
         try:
             while True:
-                block = handle.read(CHUNK_BYTES)
+                block = handle.read(SECRET_SCAN_CHUNK_BYTES)
                 if not block:
                     break
                 if b"\x00" in block:

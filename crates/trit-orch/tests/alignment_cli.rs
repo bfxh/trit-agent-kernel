@@ -1,5 +1,7 @@
 //! `trit-orch alignment` 的进程级回归：aligned=0 / unaligned=1 / unknown=3。
 
+mod support;
+
 mod cli_support;
 
 use std::fs;

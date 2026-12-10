@@ -1,49 +1,15 @@
+mod support;
+use support::snapshot as ready;
+use support::task_deps as task;
+
 use trit_orch::{
-    AdmissionObligation, ClaimSet, ClaimStore, Dependency, Limits, ObligationKind,
-    ObligationPlanDeferReason, ObligationTaskPolicy, Observation, Phase, Plan, Resources, Snapshot,
-    Task, TaskSpec, Ternary, plan_patch_for_obligations, plan_patch_for_obligations_with_claims,
+    AdmissionObligation, ClaimSet, ClaimStore, Limits, ObligationKind, ObligationPlanDeferReason,
+    ObligationTaskPolicy, Phase, Plan, Resources, Ternary, plan_patch_for_obligations,
+    plan_patch_for_obligations_with_claims,
 };
 
-fn task(id: &str, deps: Vec<Dependency>) -> TaskSpec {
-    TaskSpec {
-        task: Task {
-            id: id.into(),
-            priority: 0,
-            duration: 1,
-            deps,
-        },
-        requirements: Resources::new(1, 1),
-        max_tokens: 100,
-        epoch: 0,
-        ..TaskSpec::default()
-    }
-}
-
-fn ready(tasks: &[TaskSpec], revision: u64) -> Snapshot {
-    Snapshot {
-        revision,
-        observations: tasks
-            .iter()
-            .map(|spec| {
-                (
-                    spec.task.id.clone(),
-                    Observation {
-                        authorization: Ternary::True,
-                        freshness: Ternary::True,
-                        ..Observation::default()
-                    },
-                )
-            })
-            .collect(),
-    }
-}
-
 fn limits() -> Limits {
-    Limits {
-        workers: 4,
-        capacity: Resources::new(100, 100),
-        tokens: 10_000,
-    }
+    support::limits()
 }
 
 fn obligation(kind: ObligationKind, target: &str, subject: &str) -> AdmissionObligation {

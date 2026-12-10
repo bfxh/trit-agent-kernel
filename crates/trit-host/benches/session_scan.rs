@@ -12,9 +12,9 @@ use trit_host::{
     scan_sessions_roots,
 };
 
-const FILES: usize = 200;
+const SESSION_FILES: usize = 200;
 const EVENTS: usize = 20;
-const ROUNDS: usize = 5;
+const SESSION_SCAN_ROUNDS: usize = 5;
 
 fn temp() -> PathBuf {
     let mut path = std::env::temp_dir();
@@ -32,7 +32,7 @@ fn timed(mut run: impl FnMut() -> usize) -> (Duration, usize) {
     std::hint::black_box(run());
     let mut best = Duration::MAX;
     let mut sessions = 0usize;
-    for _ in 0..ROUNDS {
+    for _ in 0..SESSION_SCAN_ROUNDS {
         let started = Instant::now();
         sessions = std::hint::black_box(run());
         best = best.min(started.elapsed());
@@ -56,7 +56,7 @@ fn report(case: &str, files: usize, elapsed: Duration, sessions: usize) {
 
 fn main() {
     let root = temp();
-    for index in 0..FILES {
+    for index in 0..SESSION_FILES {
         let mut log = SessionLog::open(root.join(format!("s{index:03}.jsonl"))).unwrap();
         for turn in 0..EVENTS {
             log.append(SessionEvent::TurnStarted {
@@ -76,19 +76,24 @@ fn main() {
     let cache = root.join("scan-cache.json");
 
     let (full, sessions) = timed(|| scan_sessions(&root).unwrap().sessions.len());
-    report("full", FILES, full, sessions);
+    report("full", SESSION_FILES, full, sessions);
 
     let (build, sessions) = timed(|| scan_sessions_cached(&root, &cache).unwrap().sessions.len());
-    report("cache_build", FILES, build, sessions);
+    report("cache_build", SESSION_FILES, build, sessions);
 
     // 单独测一次真正的缓存构建（上面 timed 的第一轮建、后四轮命中）。
     let _ = fs::remove_file(&cache);
     let started = Instant::now();
     let sessions = scan_sessions_cached(&root, &cache).unwrap().sessions.len();
-    report("cache_build_cold", FILES, started.elapsed(), sessions);
+    report(
+        "cache_build_cold",
+        SESSION_FILES,
+        started.elapsed(),
+        sessions,
+    );
 
     let (hit, sessions) = timed(|| scan_sessions_cached(&root, &cache).unwrap().sessions.len());
-    report("cache_hit", FILES, hit, sessions);
+    report("cache_hit", SESSION_FILES, hit, sessions);
 
     // 多 root 并行扫描：4 个 root × 50 会话。
     let mut multi_roots = Vec::new();

@@ -32,7 +32,7 @@ pub enum Algebra {
 
 impl Algebra {
     /// 全部语义体系。
-    pub const ALL: [Self; 3] = [Self::Kleene, Self::Lukasiewicz, Self::Bochvar];
+    pub const ALL_ALGEBRAS: [Self; 3] = [Self::Kleene, Self::Lukasiewicz, Self::Bochvar];
 
     /// 语义体系的稳定短名，用于 CLI 与序列化。
     pub const fn as_str(self) -> &'static str {
@@ -244,8 +244,8 @@ mod tests {
 
     #[test]
     fn kleene_and_or_are_lattice_ops() {
-        for a in Ternary::ALL {
-            for b in Ternary::ALL {
+        for a in Ternary::ALL_VALUES {
+            for b in Ternary::ALL_VALUES {
                 assert_eq!(Algebra::Kleene.and(a, b), Algebra::Lukasiewicz.and(a, b));
                 assert_eq!(Algebra::Kleene.or(a, b), Algebra::Lukasiewicz.or(a, b));
             }

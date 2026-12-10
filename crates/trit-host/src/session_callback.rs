@@ -19,7 +19,7 @@ use crate::session_scan::{LinkKind, SessionEntry, SessionFormat, SessionScanRepo
 pub const SESSION_CALLBACK_SCHEMA: u32 = 1;
 pub const DELEGATIONS_FILE: &str = "delegations.jsonl";
 /// 回填侧车读取上限；超过时 fail closed，避免恶意放大文件拖垮扫描。
-const MAX_DELEGATIONS_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_DELEGATIONS_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallbackOptions {

@@ -2,6 +2,8 @@
 //!
 //! 每个用例用独立临时根；CLI 的 `root` 是账本根，`packet` 是交接包文件。
 
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

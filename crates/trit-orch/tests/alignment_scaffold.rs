@@ -1,5 +1,7 @@
 //! `alignment-scaffold` 的契约：只生成故意留空的 v2 骨架，不自动 aligned。
 
+mod support;
+
 mod cli_support;
 
 use std::fs;

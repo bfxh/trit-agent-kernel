@@ -5,7 +5,7 @@
 //! 各自漂移。
 
 use std::io::{self, BufRead, Read};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 /// 连接上的读写超时：防止半开的客户端长期占住服务线程。
@@ -61,6 +61,117 @@ pub(crate) fn read_http_line<R: BufRead>(
                 .map_err(|_| HeaderReadError::Invalid);
         }
     }
+}
+
+/// 写一个带长度与 `Connection: close` 的响应。
+pub(crate) fn respond(
+    stream: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    use std::io::Write;
+
+    write!(
+        stream,
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        crate::remote_subagent::FRAME_CONTENT_TYPE,
+        body.len()
+    )?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+/// 读取请求行；不合法、超长或超时时通过共享响应写错误并返回 `None`。
+pub(crate) fn read_request_line_or_reject<R: BufRead>(
+    reader: &mut R,
+    stream: &mut TcpStream,
+) -> io::Result<Option<String>> {
+    match read_http_line(reader, MAX_HEADER_LINE_BYTES) {
+        Ok(Some(line)) => Ok(Some(line)),
+        Ok(None) | Err(HeaderReadError::Invalid) => {
+            respond(stream, 400, "Bad Request", b"")?;
+            Ok(None)
+        }
+        Err(HeaderReadError::TooLarge) => {
+            respond(stream, 431, "Request Header Fields Too Large", b"")?;
+            finish_early_rejection(stream);
+            Ok(None)
+        }
+        Err(HeaderReadError::Io(error)) if is_timeout(&error) => {
+            respond(stream, 408, "Request Timeout", b"")?;
+            Ok(None)
+        }
+        Err(HeaderReadError::Io(error)) => Err(error),
+    }
+}
+
+/// 读取完整头部块，返回小写字段名与去空白值；拒绝路径共用同一套响应。
+pub(crate) fn read_headers_or_reject<R: BufRead>(
+    reader: &mut R,
+    initial_bytes: usize,
+    stream: &mut TcpStream,
+) -> io::Result<Option<Vec<(String, String)>>> {
+    let mut headers = Vec::new();
+    let mut header_bytes = initial_bytes;
+    loop {
+        let Some(line) = read_request_line_or_reject(reader, stream)? else {
+            return Ok(None);
+        };
+        header_bytes = header_bytes.saturating_add(line.len());
+        if headers.len() + 1 > MAX_HEADERS || header_bytes > MAX_HEADER_BYTES {
+            respond(stream, 431, "Request Header Fields Too Large", b"")?;
+            finish_early_rejection(stream);
+            return Ok(None);
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return Ok(Some(headers));
+        }
+        let Some((name, value)) = trimmed.split_once(':') else {
+            respond(stream, 400, "Bad Request", b"")?;
+            return Ok(None);
+        };
+        headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+    }
+}
+
+/// 校验 token 与 bind，并返回解析后的监听地址。
+///
+/// `blank_token_error` 保留各服务端原有的诊断文本，其余边界共用一套实现。
+pub(crate) fn resolve_bind_addrs(
+    bind: &str,
+    token: Option<&str>,
+    blank_token_error: &'static str,
+) -> io::Result<Vec<SocketAddr>> {
+    if token.is_some_and(|token| token.trim().is_empty()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            blank_token_error,
+        ));
+    }
+    let bind_addrs: Vec<SocketAddr> = bind
+        .to_socket_addrs()
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid bind address {bind:?}: {error}"),
+            )
+        })?
+        .collect();
+    if bind_addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("bind address {bind:?} resolved to nothing"),
+        ));
+    }
+    if token.is_none() && bind_addrs.iter().any(|addr| !addr.ip().is_loopback()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "non-loopback bind requires a bearer token",
+        ));
+    }
+    Ok(bind_addrs)
 }
 
 /// socket 读写超时与请求读取总时限都会以这两种错误暴露。

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{Error, Ternary};
 
 /// identity 文件 schema。
-pub const SCHEMA: &str = "repo-identity/1";
+pub const REPO_IDENTITY_SCHEMA: &str = "repo-identity/1";
 /// identity 文件默认路径。
 pub const DEFAULT_PATH: &str = ".agent/repo.json";
 /// identity 文件读取上限；它只是小 JSON，超大文件按坏身份处理。
@@ -97,7 +97,7 @@ impl RepoIdentity {
 
     /// schema、repo、role 三者都必须是可判定的，不能拿空字段冒充身份。
     pub fn is_valid(&self) -> bool {
-        self.schema == SCHEMA
+        self.schema == REPO_IDENTITY_SCHEMA
             && !self.repo.trim().is_empty()
             && !matches!(self.role, RepoRole::Unknown)
     }

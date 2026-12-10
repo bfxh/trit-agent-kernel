@@ -7,14 +7,14 @@
 //! 这是**单线程步进式参考实现**，用于验证协议与抢占语义；不是线程 runtime，也不强杀
 //! 正在执行的 `step`。真正的 worker 版本应复用同一 trait。
 
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use trit_core::value::Ternary;
 
 use crate::{
-    CancelToken, DeferredTask, Dependency, MAX_TASKS, Resources, RuntimeConfig, RuntimeMetrics,
-    ScheduleError, propagate_unknown_deferrals,
+    CancelToken, DeferredTask, Dependency, Resources, RuntimeConfig, RuntimeMetrics, ScheduleError,
 };
 
 /// 一次 step 的结果。
@@ -144,118 +144,17 @@ pub fn run_resumable(
 ) -> Result<ResumableReport, ResumableError> {
     let workers = config.workers;
     let capacity = config.capacity;
-    if workers == 0 {
-        return Err(ScheduleError::NoWorkers.into());
-    }
-    if specs.len() > MAX_TASKS {
-        return Err(ScheduleError::TooManyTasks(specs.len()).into());
-    }
-    let n = specs.len();
-    let mut index: BTreeMap<String, usize> = BTreeMap::new();
-    for (position, spec) in specs.iter().enumerate() {
-        if index.insert(spec.id.clone(), position).is_some() {
-            return Err(ScheduleError::DuplicateTask(spec.id.clone()).into());
-        }
-    }
-
-    let mut true_deps: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut direct_unknown: Vec<Option<String>> = vec![None; n];
-    for (position, spec) in specs.iter().enumerate() {
-        for dependency in &spec.deps {
-            let Some(&predecessor) = index.get(&dependency.task) else {
-                return Err(ScheduleError::UnknownDependency {
-                    task: spec.id.clone(),
-                    dependency: dependency.task.clone(),
-                }
-                .into());
-            };
-            match dependency.required {
-                Ternary::True => true_deps[position].push(predecessor),
-                Ternary::Unknown => {
-                    if direct_unknown[position].is_none() {
-                        direct_unknown[position] = Some(dependency.task.clone());
-                    }
-                }
-                Ternary::False => {}
-            }
-        }
-    }
-
-    let deferred = propagate_unknown_deferrals(&true_deps, direct_unknown, |position| {
-        specs[position].id.clone()
-    });
-    let active_count = deferred.iter().filter(|reason| reason.is_none()).count();
-    if let Some(capacity) = capacity {
-        for position in 0..n {
-            if deferred[position].is_some() {
-                continue;
-            }
-            if !specs[position]
-                .requirements
-                .fits_in(capacity, Resources::default())
-            {
-                return Err(ResumableError::Unschedulable {
-                    task: specs[position].id.clone(),
-                    requirements: specs[position].requirements,
-                    capacity,
-                });
-            }
-        }
-    }
-
-    let mut indegree = vec![0usize; n];
-    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for position in 0..n {
-        if deferred[position].is_some() {
-            continue;
-        }
-        for &predecessor in &true_deps[position] {
-            if deferred[predecessor].is_none() {
-                indegree[position] += 1;
-                dependents[predecessor].push(position);
-            }
-        }
-    }
-    let mut queue: VecDeque<usize> = (0..n)
-        .filter(|&position| deferred[position].is_none() && indegree[position] == 0)
-        .collect();
-    let mut topological = Vec::with_capacity(active_count);
-    while let Some(position) = queue.pop_front() {
-        topological.push(position);
-        for &next in &dependents[position] {
-            indegree[next] -= 1;
-            if indegree[next] == 0 {
-                queue.push_back(next);
-            }
-        }
-    }
-    if topological.len() != active_count {
-        let mut visited = vec![false; n];
-        for &position in &topological {
-            visited[position] = true;
-        }
-        let mut remaining: Vec<&str> = (0..n)
-            .filter(|&position| deferred[position].is_none() && !visited[position])
-            .map(|position| specs[position].id.as_str())
-            .collect();
-        remaining.sort_unstable();
-        return Err(ScheduleError::Cycle(remaining.join(", ")).into());
-    }
-
-    let mut run_indegree = vec![0usize; n];
-    for position in 0..n {
-        if deferred[position].is_some() {
-            continue;
-        }
-        for &predecessor in &true_deps[position] {
-            if deferred[predecessor].is_none() {
-                run_indegree[position] += 1;
-            }
-        }
-    }
-    let ids: Vec<String> = specs.iter().map(|spec| spec.id.clone()).collect();
-    let priorities: Vec<i32> = specs.iter().map(|spec| spec.priority).collect();
+    let graph = crate::graph::prepare_resumable(&specs, workers, capacity)?;
+    let crate::graph::PreparedGraph {
+        ids,
+        dependents,
+        deferred,
+        mut run_indegree,
+        ..
+    } = graph;
+    let n = ids.len();
     let requirements: Vec<Resources> = specs.iter().map(|spec| spec.requirements).collect();
+    let priorities: Vec<i32> = specs.iter().map(|spec| spec.priority).collect();
     let mut tasks: Vec<Option<Box<dyn ResumableTask>>> =
         specs.into_iter().map(|spec| Some(spec.task)).collect();
     let deferred_out: Vec<DeferredTask> = deferred

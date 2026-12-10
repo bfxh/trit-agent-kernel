@@ -48,10 +48,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use trit_orch::{
@@ -64,8 +64,8 @@ use crate::lease::SingleInstanceLock;
 use crate::auth::{AUTH_DIGEST_LEN, authorization_matches, bearer_digest};
 use crate::connection_limit::{ConnectionSlots, DEFAULT_MAX_CONNECTIONS};
 use crate::http_read::{
-    DEFAULT_REQUEST_READ_TIMEOUT, DeadlineStream, HeaderReadError, IO_TIMEOUT, MAX_HEADER_BYTES,
-    MAX_HEADER_LINE_BYTES, MAX_HEADERS, finish_early_rejection, is_timeout, read_http_line,
+    DEFAULT_REQUEST_READ_TIMEOUT, DeadlineStream, IO_TIMEOUT, is_timeout, read_headers_or_reject,
+    read_request_line_or_reject, respond,
 };
 use crate::remote_subagent::{HEALTH_PATH, idempotency_scope};
 
@@ -125,9 +125,13 @@ pub struct LedgerServerConfig {
     pub request_read_timeout: Option<Duration>,
     /// 可选跨机 token 预算；达到后 `/claim` 返回 503。仅内存累计，重启清零。
     pub token_budget: Option<u64>,
-    /// 可选跨机美元预算；按完成帧的 `model + usage` 折算累计，达到后 `/claim` 返回 503。
+    /// 可选跨机美元预算；按完成帧的 `usage` 折算累计，达到后 `/claim` 返回 503。
+    /// 定价模型优先用宿主侧 [`Self::pricing_model`]，未配置时才回退到帧自报的 model。
     /// 仅内存累计，重启清零。
     pub usd_budget: Option<f64>,
+    /// 宿主侧定价模型。配置后不信任远端自报的 model：远端换一个更便宜的模型名
+    /// 不能改变计价；`None` 时回退到帧里的 model（旧行为）。
+    pub pricing_model: Option<String>,
     /// 成本折算价目表；默认内置表，CLI 可用 `TRIT_MODEL_PRICES` 覆盖。
     pub prices: PriceTable,
 }
@@ -145,6 +149,7 @@ impl LedgerServerConfig {
             request_read_timeout: Some(DEFAULT_REQUEST_READ_TIMEOUT),
             token_budget: None,
             usd_budget: None,
+            pricing_model: None,
             prices: PriceTable::builtin(),
         }
     }
@@ -194,6 +199,14 @@ impl LedgerServerConfig {
     /// 设置跨机美元预算；达到后 `/claim` 返回 503。
     pub fn with_usd_budget(mut self, budget: f64) -> Self {
         self.usd_budget = Some(budget);
+        self
+    }
+
+    /// 设置宿主侧定价模型；配置后忽略帧自报的 model。
+    pub fn with_pricing_model(mut self, model: impl Into<String>) -> Self {
+        let model = model.into();
+        let model = model.trim();
+        self.pricing_model = (!model.is_empty()).then(|| model.to_owned());
         self
     }
 
@@ -287,39 +300,11 @@ pub struct LedgerServer {
 
 impl LedgerServer {
     pub fn bind(config: LedgerServerConfig) -> std::io::Result<Self> {
-        if config
-            .token
-            .as_deref()
-            .is_some_and(|token| token.trim().is_empty())
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "ledger token is blank",
-            ));
-        }
-        let bind_addrs: Vec<SocketAddr> = config
-            .bind
-            .to_socket_addrs()
-            .map_err(|error| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("invalid bind address {:?}: {error}", config.bind),
-                )
-            })?
-            .collect();
-        if bind_addrs.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("bind address {:?} resolved to nothing", config.bind),
-            ));
-        }
-        // 非 loopback 监听等于把跨机权威账本暴露到网络；没有 token 时直接拒绝启动。
-        if config.token.is_none() && bind_addrs.iter().any(|addr| !addr.ip().is_loopback()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "non-loopback bind requires a bearer token",
-            ));
-        }
+        crate::http_read::resolve_bind_addrs(
+            &config.bind,
+            config.token.as_deref(),
+            "ledger token is blank",
+        )?;
         if config.max_entries == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -375,6 +360,7 @@ impl LedgerServer {
                     config.max_entries,
                     config.max_state_bytes,
                     &config.prices,
+                    config.pricing_model.as_deref(),
                 )?;
                 if std::fs::metadata(path)
                     .is_ok_and(|meta| meta.len() > config.max_state_bytes as u64)
@@ -455,22 +441,9 @@ fn handle(
         config.request_read_timeout,
     )?);
 
-    let request_line = match read_http_line(&mut reader, MAX_HEADER_LINE_BYTES) {
-        Ok(Some(line)) => line,
-        Ok(None) | Err(HeaderReadError::Invalid) => {
-            return respond(&mut stream, 400, "Bad Request", b"");
-        }
-        Err(HeaderReadError::TooLarge) => {
-            respond(&mut stream, 431, "Request Header Fields Too Large", b"")?;
-            finish_early_rejection(&mut stream);
-            return Ok(());
-        }
-        Err(HeaderReadError::Io(error)) if is_timeout(&error) => {
-            return respond(&mut stream, 408, "Request Timeout", b"");
-        }
-        Err(HeaderReadError::Io(error)) => return Err(error),
+    let Some(request_line) = read_request_line_or_reject(&mut reader, &mut stream)? else {
+        return Ok(());
     };
-    let mut header_bytes = request_line.len();
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default();
     let path = parts
@@ -485,47 +458,19 @@ fn handle(
     let mut authorization: Option<String> = None;
     let mut idempotency: Option<String> = None;
     let mut lease_header: Option<String> = None;
-    let mut header_count = 0;
-    loop {
-        let line = match read_http_line(&mut reader, MAX_HEADER_LINE_BYTES) {
-            Ok(Some(line)) => line,
-            Ok(None) | Err(HeaderReadError::Invalid) => {
-                return respond(&mut stream, 400, "Bad Request", b"");
-            }
-            Err(HeaderReadError::TooLarge) => {
-                respond(&mut stream, 431, "Request Header Fields Too Large", b"")?;
-                finish_early_rejection(&mut stream);
-                return Ok(());
-            }
-            Err(HeaderReadError::Io(error)) if is_timeout(&error) => {
-                return respond(&mut stream, 408, "Request Timeout", b"");
-            }
-            Err(HeaderReadError::Io(error)) => return Err(error),
-        };
-        header_count += 1;
-        header_bytes = header_bytes.saturating_add(line.len());
-        if header_count > MAX_HEADERS || header_bytes > MAX_HEADER_BYTES {
-            respond(&mut stream, 431, "Request Header Fields Too Large", b"")?;
-            finish_early_rejection(&mut stream);
-            return Ok(());
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
-        }
-        let Some((name, value)) = trimmed.split_once(':') else {
-            return respond(&mut stream, 400, "Bad Request", b"");
-        };
-        let name = name.trim().to_ascii_lowercase();
-        let value = value.trim();
+    let Some(headers) = read_headers_or_reject(&mut reader, request_line.len(), &mut stream)?
+    else {
+        return Ok(());
+    };
+    for (name, value) in headers {
         match name.as_str() {
             "content-length" => match value.parse::<usize>() {
                 Ok(length) => content_length = length,
                 Err(_) => return respond(&mut stream, 400, "Bad Request", b""),
             },
-            "authorization" => authorization = Some(value.to_string()),
-            "x-trit-idempotency" => idempotency = Some(value.to_string()),
-            "x-trit-lease" => lease_header = Some(value.to_string()),
+            "authorization" => authorization = Some(value),
+            "x-trit-idempotency" => idempotency = Some(value),
+            "x-trit-lease" => lease_header = Some(value),
             _ => {}
         }
     }
@@ -616,6 +561,13 @@ fn handle(
                 Err(_) => return respond(&mut stream, 400, "Bad Request", b""),
             };
             let view = LedgerServerView { state, config };
+            let usd = frame_usd(&config.prices, config.pricing_model.as_deref(), &response);
+            // 配了美元预算却算不出价格时不能静默按 0 计：否则一个不带 model
+            // 或价目表不认的帧就能把预算绕过去。旧节点连 usage 都没有时仍放行，
+            // 由 token 预算兜底。
+            if usd.is_none() && config.usd_budget.is_some() && response.usage.is_some() {
+                return respond(&mut stream, 400, "Bad Request", b"");
+            }
             match view.complete(&key, lease, frame) {
                 Ok(CompleteOutcome::Completed) => {
                     completions.fetch_add(1, Ordering::SeqCst);
@@ -624,8 +576,8 @@ fn handle(
                     {
                         state.tokens_used = state.tokens_used.saturating_add(response.tokens);
                     }
-                    let usd = frame_usd(&config.prices, &response);
-                    if usd > 0.0
+                    if let Some(usd) = usd
+                        && usd > 0.0
                         && let Ok(mut state) = state.lock()
                     {
                         state.usd_used += usd;
@@ -824,25 +776,26 @@ impl LedgerServerView<'_> {
     }
 }
 
-fn respond(stream: &mut TcpStream, code: u16, reason: &str, body: &[u8]) -> std::io::Result<()> {
-    write_response(stream, code, reason, &[], body)
-}
-
-/// 按帧自报的 `model + usage` 折算美元；缺任一字段返回 0（不计价）。
-fn frame_usd(prices: &PriceTable, response: &SubagentResponse) -> f64 {
-    let (Some(model), Some(usage)) = (response.model.as_deref(), response.usage) else {
-        return 0.0;
-    };
+/// 按 `usage` 折算美元；定价模型优先用宿主侧 `pricing_model`，没配才回退到
+/// 帧自报的 `model`。缺 usage、缺模型或价目表不认这个模型时返回 `None`（不可计价）。
+fn frame_usd(
+    prices: &PriceTable,
+    pricing_model: Option<&str>,
+    response: &SubagentResponse,
+) -> Option<f64> {
+    let usage = response.usage?;
+    let model = pricing_model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .or(response.model.as_deref().map(str::trim))
+        .filter(|model| !model.is_empty())?;
     let usage = TokenUsage {
         fresh: usage.fresh,
         cached: usage.cached,
         output: usage.output,
         estimated: usage.estimated,
     };
-    prices
-        .estimate(model, &usage)
-        .map(|estimate| estimate.usd)
-        .unwrap_or(0.0)
+    prices.estimate(model, &usage).map(|estimate| estimate.usd)
 }
 
 fn respond_with_lease(
@@ -918,6 +871,7 @@ fn load_entries(
     max_entries: usize,
     max_state_bytes: usize,
     prices: &PriceTable,
+    pricing_model: Option<&str>,
 ) -> std::io::Result<LedgerState> {
     if !path.exists() {
         return Ok(LedgerState::default());
@@ -985,11 +939,13 @@ fn load_entries(
                     let mut buffer = old_frame.clone();
                     if let Ok(Some(old)) = decode_frame::<SubagentResponse>(&mut buffer) {
                         state.tokens_used = state.tokens_used.saturating_sub(old.tokens);
-                        state.usd_used = (state.usd_used - frame_usd(prices, &old)).max(0.0);
+                        state.usd_used = (state.usd_used
+                            - frame_usd(prices, pricing_model, &old).unwrap_or(0.0))
+                        .max(0.0);
                     }
                 }
                 state.tokens_used = state.tokens_used.saturating_add(response.tokens);
-                state.usd_used += frame_usd(prices, &response);
+                state.usd_used += frame_usd(prices, pricing_model, &response).unwrap_or(0.0);
                 if let Some(Entry::Done { frame, lease }) = state.entries.get(&key) {
                     state.bytes =
                         state
@@ -1433,24 +1389,6 @@ struct LedgerReply {
     pending_ttl: Option<Duration>,
 }
 
-/// 按 endpoint timeout 复用 ureq 连接池；claim/renew/complete 共享同一 agent。
-fn ledger_agent(timeout_secs: u64) -> ureq::Agent {
-    static AGENTS: OnceLock<Mutex<BTreeMap<u64, ureq::Agent>>> = OnceLock::new();
-    let agents = AGENTS.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let mut agents = agents
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    agents
-        .entry(timeout_secs)
-        .or_insert_with(|| {
-            ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(timeout_secs))
-                .redirects(0)
-                .build()
-        })
-        .clone()
-}
-
 fn post(
     endpoint: &RemoteEndpoint,
     path: &str,
@@ -1459,7 +1397,7 @@ fn post(
     body: Option<&[u8]>,
 ) -> Result<LedgerReply, String> {
     endpoint.validate().map_err(|error| error.to_string())?;
-    let agent = ledger_agent(endpoint.timeout_secs);
+    let agent = crate::remote_subagent::agent_for(endpoint.timeout_secs);
     let url = format!("{}{path}", endpoint.url.trim().trim_end_matches('/'));
     let mut request = agent
         .post(&url)

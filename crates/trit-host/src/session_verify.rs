@@ -10,12 +10,12 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::AgentError;
-use crate::session_callback::{CallbackStatus, DELEGATIONS_FILE, DelegationResult, classify};
+use crate::session_callback::{
+    CallbackStatus, DELEGATIONS_FILE, DelegationResult, MAX_DELEGATIONS_BYTES, classify,
+};
 use crate::session_scan::{LinkKind, SessionScanReport};
 
 pub const SESSION_VERIFY_SCHEMA: u32 = 1;
-/// 与 `session_callback` 保持一致的回填侧车读取上限。
-const MAX_DELEGATIONS_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -204,8 +204,8 @@ fn truncate(mut text: String, max: usize) -> (String, usize) {
     if chars <= max {
         return (text, 0);
     }
-    const MARKER: &str = "...(truncated)";
-    let marker_chars = MARKER.chars().count();
+    const TRUNCATION_MARKER: &str = "...(truncated)";
+    let marker_chars = TRUNCATION_MARKER.chars().count();
     let body = if max > marker_chars {
         max - marker_chars
     } else {
@@ -218,7 +218,7 @@ fn truncate(mut text: String, max: usize) -> (String, usize) {
         .unwrap_or(text.len());
     text.truncate(end);
     if max > marker_chars {
-        text.push_str(MARKER);
+        text.push_str(TRUNCATION_MARKER);
     }
     (text, chars.saturating_sub(body))
 }

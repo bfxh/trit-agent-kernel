@@ -3034,7 +3034,19 @@ fn take(output: std::process::Output) -> Ran {
 }
 
 fn run_bash(dir: &std::path::Path, args: &[&str]) -> Ran {
-    let mut command = std::process::Command::new(posix_bash());
+    let bash = posix_bash();
+    let mut command = std::process::Command::new(&bash);
+    // Git for Windows 的 bash 是非登录 shell；直接从 Rust 拉起时不会自动把
+    // `<git>/usr/bin` 放进 PATH，`mkdir`/`cp`/`chmod` 这些 POSIX 工具就找不到。
+    // 这里显式补上 bash 自己所在目录，测试才是在考脚本而不是考宿主 PATH。
+    if let Some(bin) = bash.parent() {
+        let mut paths = vec![bin.to_path_buf()];
+        if let Some(path) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&path));
+        }
+        let joined = std::env::join_paths(paths).expect("PATH 无法拼接");
+        command.env("PATH", joined);
+    }
     command.current_dir(dir).args(args);
     match command.output() {
         Ok(output) => take(output),

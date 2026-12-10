@@ -1,46 +1,15 @@
+mod support;
+use support::snapshot;
+use support::task_default as task;
+
 use trit_orch::{
     AdmissionObligation, BlockReason, DEFAULT_WORKSPACE, Effect, EffectSpec, Error, EvidenceSpec,
-    Ledger, Limits, ObligationKind, ObligationTaskPolicy, Observation, Plan, Resources, Snapshot,
-    Task, TaskGuidance, TaskSpec, Ternary, plan_patch_for_obligations, task_brief,
+    Ledger, Limits, ObligationKind, ObligationTaskPolicy, Plan, Resources, Task, TaskGuidance,
+    TaskSpec, Ternary, plan_patch_for_obligations, task_brief,
 };
 
-fn task(id: &str) -> TaskSpec {
-    TaskSpec {
-        task: Task {
-            id: id.into(),
-            priority: 0,
-            duration: 1,
-            deps: vec![],
-        },
-        ..TaskSpec::default()
-    }
-}
-
-fn snapshot(tasks: &[TaskSpec], revision: u64) -> Snapshot {
-    Snapshot {
-        revision,
-        observations: tasks
-            .iter()
-            .map(|spec| {
-                (
-                    spec.task.id.clone(),
-                    Observation {
-                        authorization: Ternary::True,
-                        freshness: Ternary::True,
-                        ..Observation::default()
-                    },
-                )
-            })
-            .collect(),
-    }
-}
-
 fn limits() -> Limits {
-    Limits {
-        workers: 4,
-        capacity: Resources::new(100, 100),
-        tokens: 10_000,
-    }
+    support::limits()
 }
 
 #[test]

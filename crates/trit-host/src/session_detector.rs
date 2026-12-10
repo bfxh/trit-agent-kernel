@@ -97,7 +97,7 @@ const MAX_ITEM_FIELD_CHARS: usize = 400;
 /// 模型回复的判定上限；超出部分不参与判定。
 const MAX_REPLY_CHARS: usize = 4000;
 /// 检测提示词默认条目预算：`max_items` 之外的第二道闸，按字符累计。
-pub const DEFAULT_MAX_PROMPT_CHARS: usize = 8000;
+pub const DEFAULT_MAX_DETECTOR_PROMPT_CHARS: usize = 8000;
 /// 检测输出默认上限：只产出一个 JSON 数组，512 足够。
 pub const DEFAULT_DETECTOR_MAX_TOKENS: u64 = 512;
 
@@ -238,7 +238,7 @@ impl Default for DetectorConfig {
         Self {
             model: String::new(),
             max_items: 32,
-            max_prompt_chars: DEFAULT_MAX_PROMPT_CHARS,
+            max_prompt_chars: DEFAULT_MAX_DETECTOR_PROMPT_CHARS,
             max_output_tokens: Some(DEFAULT_DETECTOR_MAX_TOKENS),
             max_reason_chars: 20,
             temperature_millis: 0,

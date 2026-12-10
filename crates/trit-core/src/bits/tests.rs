@@ -6,16 +6,16 @@ fn tri(v: Ternary) -> TriBit {
 
 #[test]
 fn not_matches_scalar() {
-    for a in Ternary::ALL {
+    for a in Ternary::ALL_VALUES {
         assert_eq!(tri(a).not().get(0), Algebra::Kleene.not(a), "NOT {a}");
     }
 }
 
 #[test]
 fn and_or_match_scalar_for_all_algebras() {
-    for alg in Algebra::ALL {
-        for a in Ternary::ALL {
-            for b in Ternary::ALL {
+    for alg in Algebra::ALL_ALGEBRAS {
+        for a in Ternary::ALL_VALUES {
+            for b in Ternary::ALL_VALUES {
                 assert_eq!(
                     tri(a).and(tri(b), alg).get(0),
                     alg.and(a, b),
@@ -29,9 +29,9 @@ fn and_or_match_scalar_for_all_algebras() {
 
 #[test]
 fn strong_add_matches_scalar_for_all_algebras() {
-    for alg in Algebra::ALL {
-        for a in Ternary::ALL {
-            for b in Ternary::ALL {
+    for alg in Algebra::ALL_ALGEBRAS {
+        for a in Ternary::ALL_VALUES {
+            for b in Ternary::ALL_VALUES {
                 assert_eq!(
                     tri(a).strong_add(tri(b), alg).get(0),
                     alg.strong_add(a, b),
@@ -44,9 +44,9 @@ fn strong_add_matches_scalar_for_all_algebras() {
 
 #[test]
 fn strong_and_matches_scalar_for_all_algebras() {
-    for alg in Algebra::ALL {
-        for a in Ternary::ALL {
-            for b in Ternary::ALL {
+    for alg in Algebra::ALL_ALGEBRAS {
+        for a in Ternary::ALL_VALUES {
+            for b in Ternary::ALL_VALUES {
                 assert_eq!(
                     tri(a).strong_and(tri(b), alg).get(0),
                     alg.strong_and(a, b),
@@ -59,9 +59,9 @@ fn strong_and_matches_scalar_for_all_algebras() {
 
 #[test]
 fn ops_never_produce_illegal_rails() {
-    for alg in Algebra::ALL {
-        for a in Ternary::ALL {
-            for b in Ternary::ALL {
+    for alg in Algebra::ALL_ALGEBRAS {
+        for a in Ternary::ALL_VALUES {
+            for b in Ternary::ALL_VALUES {
                 for r in [
                     tri(a).and(tri(b), alg),
                     tri(a).or(tri(b), alg),
@@ -76,9 +76,9 @@ fn ops_never_produce_illegal_rails() {
 
 #[test]
 fn implies_matches_scalar_for_all_algebras() {
-    for alg in Algebra::ALL {
-        for a in Ternary::ALL {
-            for b in Ternary::ALL {
+    for alg in Algebra::ALL_ALGEBRAS {
+        for a in Ternary::ALL_VALUES {
+            for b in Ternary::ALL_VALUES {
                 assert_eq!(
                     tri(a).implies(tri(b), alg).get(0),
                     alg.implies(a, b),
@@ -91,9 +91,9 @@ fn implies_matches_scalar_for_all_algebras() {
 
 #[test]
 fn equiv_matches_scalar_for_all_algebras() {
-    for alg in Algebra::ALL {
-        for a in Ternary::ALL {
-            for b in Ternary::ALL {
+    for alg in Algebra::ALL_ALGEBRAS {
+        for a in Ternary::ALL_VALUES {
+            for b in Ternary::ALL_VALUES {
                 assert_eq!(
                     tri(a).equiv(tri(b), alg).get(0),
                     alg.equiv(a, b),
@@ -124,7 +124,7 @@ fn bitwise_ops_agree_across_64_lanes() {
         ones: BitPlane(0x5555_5555_5555_5555),
         unknowns: BitPlane(0x0f0f_0f0f_0f0f_0f0f),
     };
-    for alg in Algebra::ALL {
+    for alg in Algebra::ALL_ALGEBRAS {
         let got = t.and(other, alg);
         for i in 0..64u32 {
             assert_eq!(

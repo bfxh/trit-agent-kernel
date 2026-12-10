@@ -1,50 +1,14 @@
+mod support;
+use support::snapshot_rev1 as snapshot;
+use support::task_effects as task;
+
 use trit_orch::{
-    BlockReason, Effect, EffectSpec, Error, Ledger, Limits, ObligationKind, Observation, Plan,
-    Reconcile, Resources, Snapshot, Task, TaskSpec, Ternary, dispatch_ready, effect_operations,
-    prepare_effects,
+    BlockReason, Effect, EffectSpec, Error, Ledger, Limits, ObligationKind, Plan, Reconcile,
+    Resources, Ternary, dispatch_ready, effect_operations, prepare_effects,
 };
 
-fn task(id: &str, effects: Vec<EffectSpec>) -> TaskSpec {
-    TaskSpec {
-        task: Task {
-            id: id.into(),
-            priority: 0,
-            duration: 1,
-            deps: vec![],
-        },
-        effects,
-        requirements: Resources::new(1, 1),
-        max_tokens: 100,
-        epoch: 0,
-        ..TaskSpec::default()
-    }
-}
-
-fn snapshot(tasks: &[TaskSpec]) -> Snapshot {
-    Snapshot {
-        revision: 1,
-        observations: tasks
-            .iter()
-            .map(|spec| {
-                (
-                    spec.task.id.clone(),
-                    Observation {
-                        authorization: Ternary::True,
-                        freshness: Ternary::True,
-                        ..Observation::default()
-                    },
-                )
-            })
-            .collect(),
-    }
-}
-
 fn limits() -> Limits {
-    Limits {
-        workers: 2,
-        capacity: Resources::new(2, 2),
-        tokens: 10_000,
-    }
+    support::limits_with(2, Resources::new(2, 2), 10_000)
 }
 
 #[test]

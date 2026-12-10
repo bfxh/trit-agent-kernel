@@ -262,6 +262,15 @@ where
         }
         .map_err(fleet_error_from_agent)?;
         if !outcome.judgment.is_complete() {
+            if outcome
+                .receipts
+                .iter()
+                .any(|receipt| receipt.is_policy_denied())
+            {
+                return Err(FleetJobError::policy(
+                    "subtask was blocked by a policy-denied tool call",
+                ));
+            }
             return Err(FleetJobError::unverified(format!(
                 "subtask ended without host-proved completion: {:?} / {:?}",
                 outcome.judgment.verdict, outcome.judgment.ternary

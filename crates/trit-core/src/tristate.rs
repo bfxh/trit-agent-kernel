@@ -21,7 +21,7 @@ pub enum TriState {
 
 impl TriState {
     /// 全部取值。
-    pub const ALL: [Self; 3] = [Self::Low, Self::High, Self::HighZ];
+    pub const ALL_STATES: [Self; 3] = [Self::Low, Self::High, Self::HighZ];
 
     /// 字符形式：`0` / `1` / `Z`。
     pub const fn as_char(self) -> char {
@@ -274,7 +274,7 @@ mod tests {
 
     #[test]
     fn conversion_and_chars_round_trip() {
-        for value in TriState::ALL {
+        for value in TriState::ALL_STATES {
             assert_eq!(TriState::from_char(value.as_char()), Some(value));
         }
         assert_eq!(TriState::HighZ.to_ternary(), Ternary::Unknown);

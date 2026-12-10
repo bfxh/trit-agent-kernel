@@ -1,8 +1,10 @@
+mod support;
+
 use std::collections::BTreeMap;
 
 use trit_orch::{
     EffectSpec, InterventionPolicy, Ledger, Limits, Observation, OrchestrationMetrics, Plan,
-    Resources, Snapshot, Task, TaskSpec, Ternary, TickInput, TokenUsage, tick,
+    Snapshot, Task, TaskSpec, Ternary, TickInput, TokenUsage, tick,
 };
 
 static POLICY: InterventionPolicy = InterventionPolicy {
@@ -24,11 +26,7 @@ fn task(id: &str, effects: Vec<EffectSpec>, max_tokens: u64) -> TaskSpec {
 }
 
 fn limits() -> Limits {
-    Limits {
-        workers: 4,
-        capacity: Resources::new(100, 100),
-        tokens: 10_000,
-    }
+    support::limits()
 }
 
 #[test]
