@@ -1,0 +1,20 @@
+name: promote-v2
+
+on:
+  push:
+    branches:
+      - ci/promote-v2
+
+permissions:
+  contents: write
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: perf/sessionlog-append-v2
+          fetch-depth: 0
+      - name: Force update PR branch
+        run: git push --force origin HEAD:perf/sessionlog-append-batch
