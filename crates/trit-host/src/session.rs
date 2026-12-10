@@ -3,7 +3,8 @@
 //! 一行一个 `SessionRecord`；schema 固定，seq 单调。日志可能包含工具输出，
 //! 宿主应把它当作敏感数据管理（脱敏/保留策略不在本层）。
 
-use std::io::Write;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -175,11 +176,36 @@ impl Clone for SessionLog {
 }
 
 impl SessionLog {
-    /// 打开或创建日志；已有日志会校验 schema 并续上 seq。
+    /// 打开或创建日志；已有日志会完整校验并续上 seq。
+    ///
+    /// 只追加、不需要历史时优先用 [`Self::open_for_append`]，避免每次
+    /// 都把整个 JSONL 读进内存。
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, AgentError> {
+        Ok(Self::open_loaded(path)?.0)
+    }
+
+    /// 一次读取同时返回日志和全部记录，供 resume / rewind 这类本来就
+    /// 需要历史的路径使用，避免 `open()` 后再 `load()` 重复读一遍。
+    pub fn open_loaded(path: impl Into<PathBuf>) -> Result<(Self, Vec<SessionRecord>), AgentError> {
         let path = path.into();
         let records = read_records(&path)?;
         let seq = records.last().map_or(0, |record| record.seq);
+        let log = Self {
+            path,
+            seq,
+            file: None,
+        };
+        Ok((log, records))
+    }
+
+    /// 打开或创建日志，只读取最后一条记录以续上 seq；用于只追加路径。
+    ///
+    /// 这里不解析历史行；需要完整校验或历史时用 [`Self::open`] /
+    /// [`Self::load`]。最后一条记录损坏、schema 不匹配或无法定位时，
+    /// 回退到完整读取以保留原有的精确诊断。
+    pub fn open_for_append(path: impl Into<PathBuf>) -> Result<Self, AgentError> {
+        let path = path.into();
+        let seq = read_last_seq(&path)?;
         Ok(Self {
             path,
             seq,
@@ -359,6 +385,101 @@ fn gate_chain_record(event: &SessionEvent) -> Option<GateChainRecord> {
     }
 }
 
+fn read_last_seq(path: &Path) -> Result<u64, AgentError> {
+    match read_last_record(path) {
+        Ok(Some(record)) => Ok(record.seq),
+        Ok(None) => Ok(0),
+        // 尾记录损坏 / schema 不匹配 / 窗口异常：回退完整读取，
+        // 保留原有的行号与错误类型。
+        Err(_) => {
+            let records = read_records(path)?;
+            Ok(records.last().map_or(0, |record| record.seq))
+        }
+    }
+}
+
+/// 只读取最后一个非空 JSONL 记录；文件不存在或全为空白时返回 `None`。
+///
+/// 从文件尾部按窗口向前找最后一行，窗口从 64 KiB 起按需翻倍，记录本身
+/// 很大时仍能读到完整一行。解析/校验失败由调用方决定是否回退完整读取。
+fn read_last_record(path: &Path) -> Result<Option<SessionRecord>, AgentError> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(AgentError::SessionIo {
+                path: path.display().to_string(),
+                message: error.to_string(),
+            });
+        }
+    };
+    if metadata.len() > MAX_SESSION_LOG_BYTES {
+        return Err(AgentError::SessionState(format!(
+            "session 日志过大：{} 字节",
+            metadata.len()
+        )));
+    }
+    if metadata.len() == 0 {
+        return Ok(None);
+    }
+
+    let len = metadata.len();
+    let mut file = File::open(path).map_err(|error| AgentError::SessionIo {
+        path: path.display().to_string(),
+        message: error.to_string(),
+    })?;
+    let mut window = 64 * 1024_u64;
+    loop {
+        let start = len.saturating_sub(window);
+        let size = (len - start) as usize;
+        let mut chunk = vec![0_u8; size];
+        file.seek(SeekFrom::Start(start))
+            .and_then(|_| file.read_exact(&mut chunk))
+            .map_err(|error| AgentError::SessionIo {
+                path: path.display().to_string(),
+                message: error.to_string(),
+            })?;
+
+        let trimmed_end = chunk
+            .iter()
+            .rposition(|byte| !byte.is_ascii_whitespace())
+            .map_or(0, |index| index + 1);
+        if trimmed_end == 0 {
+            if start == 0 {
+                return Ok(None);
+            }
+            window = (window.saturating_mul(2)).min(len);
+            continue;
+        }
+
+        let body = &chunk[..trimmed_end];
+        let line_start = body
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |index| index + 1);
+        if line_start == 0 && start > 0 {
+            window = (window.saturating_mul(2)).min(len);
+            continue;
+        }
+
+        let line = &body[line_start..];
+        let record: SessionRecord =
+            serde_json::from_slice(line).map_err(|error| AgentError::SessionParse {
+                path: path.display().to_string(),
+                line: 0,
+                message: format!("最后一条 session 记录：{error}"),
+            })?;
+        if record.schema != SESSION_SCHEMA {
+            return Err(AgentError::SessionSchema {
+                path: path.display().to_string(),
+                found: record.schema,
+                expected: SESSION_SCHEMA,
+            });
+        }
+        return Ok(Some(record));
+    }
+}
+
 fn read_records(path: &Path) -> Result<Vec<SessionRecord>, AgentError> {
     // 会话日志可写：换成 symlink / junction 就能把读取引到 workspace 外。
     if let Ok(metadata) = std::fs::symlink_metadata(path)
@@ -373,7 +494,7 @@ fn read_records(path: &Path) -> Result<Vec<SessionRecord>, AgentError> {
         && metadata.len() > MAX_SESSION_LOG_BYTES
     {
         return Err(AgentError::SessionState(format!(
-            "session log too large: {} bytes",
+            "session 日志过大：{} 字节",
             metadata.len()
         )));
     }

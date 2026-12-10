@@ -2107,13 +2107,16 @@ pub fn run_headless_with_policy<M: Model>(
         .with_evidence_root(config.evidence_root)
         .with_cancel(config.cancel);
     if let Some(path) = config.session {
-        let mut log = SessionLog::open(path)?;
-        if config.resume
-            && let Some(resume) = crate::session::resume_turn(&log.load()?)?
-            && resume.task == turn.task
-        {
-            return host.run_turn_resume_with_session(&turn, &mut log, resume);
+        if config.resume {
+            let (mut log, records) = SessionLog::open_loaded(path)?;
+            if let Some(resume) = crate::session::resume_turn(&records)?
+                && resume.task == turn.task
+            {
+                return host.run_turn_resume_with_session(&turn, &mut log, resume);
+            }
+            return host.run_turn_with_session(&turn, &mut log);
         }
+        let mut log = SessionLog::open_for_append(path)?;
         host.run_turn_with_session(&turn, &mut log)
     } else {
         host.run_turn(&turn)

@@ -143,6 +143,66 @@ fn session_records_turn_and_continues_sequence() {
 }
 
 #[test]
+fn append_open_reads_tail_and_continues_seq() {
+    let path = temp_file("append-tail");
+    let mut log = SessionLog::open(&path).unwrap();
+    log.append(SessionEvent::TurnStarted {
+        task: "tail".into(),
+        objective: "只读尾部".into(),
+        max_steps: 1,
+    })
+    .unwrap();
+    log.append(SessionEvent::TurnFinished {
+        steps: 1,
+        complete: true,
+        metrics: None,
+    })
+    .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let mut text = String::from_utf8(before.clone()).unwrap();
+    text.push_str("\n\n");
+    std::fs::write(&path, text).unwrap();
+
+    let mut fast = SessionLog::open_for_append(&path).unwrap();
+    let seq = fast
+        .append(SessionEvent::PlanPatched {
+            revision: 1,
+            task: "tail".into(),
+            operation: "append".into(),
+        })
+        .unwrap();
+    assert_eq!(seq, 3);
+    let after = std::fs::read(&path).unwrap();
+    assert!(after.starts_with(&before), "追加改写了已有行");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn open_loaded_returns_records_and_next_seq() {
+    let path = temp_file("open-loaded");
+    let mut log = SessionLog::open(&path).unwrap();
+    log.append(SessionEvent::TurnStarted {
+        task: "loaded".into(),
+        objective: "只读一次".into(),
+        max_steps: 1,
+    })
+    .unwrap();
+    let (mut log, records) = SessionLog::open_loaded(&path).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].seq, 1);
+    assert_eq!(
+        log.append(SessionEvent::PlanPatched {
+            revision: 1,
+            task: "loaded".into(),
+            operation: "append".into(),
+        })
+        .unwrap(),
+        2
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn corrupt_session_reports_the_line() {
     let path = temp_file("corrupt");
     std::fs::write(

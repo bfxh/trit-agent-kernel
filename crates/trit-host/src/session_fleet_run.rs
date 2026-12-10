@@ -365,8 +365,8 @@ fn classify_session(path: &Path, expected: &[&str]) -> SessionAction {
     if !path.is_file() {
         return SessionAction::Missing;
     }
-    let records = match SessionLog::open(path).and_then(|log| log.load()) {
-        Ok(records) => records,
+    let records = match SessionLog::open_loaded(path) {
+        Ok((_, records)) => records,
         Err(_) => return SessionAction::Corrupt,
     };
     match crate::session::resume_turn(&records) {
