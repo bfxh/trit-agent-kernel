@@ -17,7 +17,7 @@ jobs:
         with:
           ref: main
       - name: Download patch
-        run: curl -fsSL https://aka.doubaocdn.com/s/V8WwvIiJSg -o perf.patch
+        run: curl -fsSL https://aka.doubaocdn.com/s/QpdphOSBCp -o perf.patch
       - name: Apply patch
         run: |
           git apply --check perf.patch
