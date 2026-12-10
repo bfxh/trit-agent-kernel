@@ -22,6 +22,7 @@ jobs:
         run: |
           git apply --check perf.patch
           git apply perf.patch
+          rm -f perf.patch
       - name: Commit and update PR head
         run: |
           git config user.name "bfxh"
