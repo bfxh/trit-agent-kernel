@@ -293,6 +293,9 @@ pub struct TurnStepRecord {
 pub struct TurnContext {
     pub task: String,
     pub step: usize,
+    /// 本轮步数上限；`0` 表示调用方没给上限，不做预算提示。
+    /// 由 `AgentHost::max_steps` 传入，是预算提示的唯一来源。
+    pub max_steps: usize,
     pub usage: TokenUsage,
     pub receipts: Vec<ToolOutcome>,
     /// 被压缩掉的旧回执的确定性摘要。
@@ -301,6 +304,46 @@ pub struct TurnContext {
     pub projection: Option<crate::context_projection::ProjectionView>,
     /// 崩溃续跑时回放的本 turn 早期步骤；新 turn 为空。
     pub history: Vec<TurnStepRecord>,
+}
+
+impl TurnContext {
+    /// 空上下文：只有任务名与步号，收据/摘要/投影/历史都为空。
+    ///
+    /// 测试与探测用它当底，只覆盖要断言的那几项：
+    /// `TurnContext { receipts, ..TurnContext::new("t", 0, 0) }`。
+    pub fn new(task: impl Into<String>, step: usize, max_steps: usize) -> Self {
+        Self {
+            task: task.into(),
+            step,
+            max_steps,
+            usage: TokenUsage::default(),
+            receipts: Vec::new(),
+            digest: None,
+            projection: None,
+            history: Vec::new(),
+        }
+    }
+}
+
+/// 只带任务名的最小简报：无约束、无判据、已准入、不申领 token。
+///
+/// 真跑的简报一律由 [`trit_orch::task_brief`] 从计划与选批结果生成；这里这份只给
+/// 测试夹具与探测用，避免每个测试文件各抄一遍 12 个字段再各自漂移。
+pub fn minimal_brief(task: &str) -> TaskBrief {
+    TaskBrief {
+        task: task.to_owned(),
+        epoch: 0,
+        guidance: Default::default(),
+        resolves: Vec::new(),
+        produces: Default::default(),
+        effects: Vec::new(),
+        requirements: Default::default(),
+        max_tokens: 0,
+        admission: Ternary::True,
+        granted_tokens: 0,
+        blockers: Vec::new(),
+        obligations: Vec::new(),
+    }
 }
 
 pub trait Model {
@@ -1140,6 +1183,7 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
         let mut context = TurnContext {
             task: turn.task.clone(),
             step: start_step,
+            max_steps: self.max_steps,
             usage,
             receipts: Vec::new(),
             digest: None,
@@ -1147,7 +1191,10 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
             history,
         };
 
-        for step in start_step..self.max_steps {
+        // 0..max_steps 是探索步（工具开着）；step == max_steps 是预算之外的
+        // 一次收口调用（工具关闭，只留 complete_subtask）。多这一次是为了让
+        // 「空转到上限」变成一次明确表态，而不是把最后一个工具步抢走。
+        for step in start_step..=self.max_steps {
             if self.cancelled() {
                 self.log(
                     &mut session,
@@ -1322,6 +1369,35 @@ impl<M: Model, T: ToolExecutor> AgentHost<M, T> {
                 && proposal.reasoning.is_none()
             {
                 return Err(AgentError::EmptyProposal);
+            }
+            // 收口回合工具已关（最后一步只留 complete_subtask）：模型仍然发别的
+            // 工具调用、又没提交完成声明时，宿主不执行、也不记假回执——这一步只能
+            // 提交或写明卡点，没交就按步数用尽收尾。Proposal 事件的 tool_calls
+            // 计数即证据。带完成声明的同一提案仍然照常执行再裁决：那是“做完并
+            // 交差”的一步，不是空转。
+            if crate::step_budget::tools_closed(step, self.max_steps)
+                && proposal.completion.is_none()
+                && !proposal.tool_calls.is_empty()
+            {
+                let metrics = TurnMetrics::capture(
+                    step + 1,
+                    self.max_steps,
+                    &receipts,
+                    usage,
+                    false,
+                    started.elapsed(),
+                );
+                self.log(
+                    &mut session,
+                    SessionEvent::TurnFinished {
+                        steps: step + 1,
+                        complete: false,
+                        metrics: Some(metrics),
+                    },
+                )?;
+                return Err(AgentError::StepLimit {
+                    limit: self.max_steps,
+                });
             }
 
             // 一个 call_id 只能对应一个证据身份：完成裁决按 ID 过滤时，重复 ID
@@ -2210,6 +2286,7 @@ pub mod settings;
 mod signing;
 pub mod skills;
 pub mod state_layer;
+pub mod step_budget;
 pub mod subagent_cli;
 pub mod subagent_process;
 pub mod supervisor;

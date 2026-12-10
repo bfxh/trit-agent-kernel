@@ -7,7 +7,6 @@ use trit_host::{
     Model, OpenAiConfig, OpenAiProvider, OpenAiStreamAssembler, ProviderModel, ProviderRequest,
     ProviderStreamEvent, StreamingProvider, TurnContext, read_sse_events,
 };
-use trit_orch::{TaskBrief, Ternary, TokenUsage};
 
 const STOP_FIXTURE: &str = include_str!("fixtures/reasonix/streaming/deepseek_stream_stop.sse");
 const LENGTH_FIXTURE: &str = include_str!("fixtures/reasonix/streaming/deepseek_stream_length.sse");
@@ -54,29 +53,9 @@ fn serve_sse(body: &'static str) -> (String, JoinHandle<()>) {
 
 fn provider_request() -> ProviderRequest {
     ProviderRequest {
-        brief: TaskBrief {
-            task: "stream-test".into(),
-            epoch: 0,
-            guidance: Default::default(),
-            resolves: Vec::new(),
-            produces: Default::default(),
-            effects: Vec::new(),
-            requirements: Default::default(),
-            max_tokens: 0,
-            admission: Ternary::True,
-            granted_tokens: 0,
-            blockers: Vec::new(),
-            obligations: Vec::new(),
-        },
+        brief: trit_host::minimal_brief("stream-test"),
         tools: trit_host::default_tools(),
-        receipts: Vec::new(),
-        step: 0,
-        usage: TokenUsage::default(),
-        context_digest: None,
-        context: None,
-        projection: None,
-        verification: None,
-        assistant_history: Vec::new(),
+        ..ProviderRequest::empty(0, 0)
     }
 }
 
@@ -276,15 +255,7 @@ fn provider_model_stream_sink_receives_deltas() {
     });
     let mut model = ProviderModel::new(provider).with_stream_sink(sink);
     let request = provider_request();
-    let context = TurnContext {
-        task: "stream-test".into(),
-        step: 0,
-        usage: TokenUsage::default(),
-        receipts: Vec::new(),
-        digest: None,
-        projection: None,
-        history: Vec::new(),
-    };
+    let context = TurnContext::new("stream-test", 0, 0);
     let proposal = model.proposal(&request.brief, &context).unwrap();
     server.join().unwrap();
     assert_eq!(proposal.text.as_deref(), Some("Hello there, how are you?"));

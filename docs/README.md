@@ -49,6 +49,7 @@
 | [SESSION-ORCHESTRATION.md](SESSION-ORCHESTRATION.md) | 已实现 | `session_scan` / `session_plan` / `session_dispatch` / `session_fleet` / `session_run` / `session_callback` / `session_verify`、`remote_ledger` 预算 |
 | [SESSION-ARCHIVE.md](SESSION-ARCHIVE.md) | 已实现（含 `.meta` sidecar 原子搬移） | `crates/trit-host/src/session_archive.rs`、`trit-host session-archive` |
 | [TOOL-CONTRACT.md](TOOL-CONTRACT.md) | 已实现（schema 规范化 + 契约检查） | `provider.rs::normalize_tool_schema` / `validate_tool_specs`、`diagnostics.tool_contract` |
+| [STEP-BUDGET.md](STEP-BUDGET.md) | 已实现（模型可见剩余步数 + 收口提醒 + 收口回合关工具） | `crates/trit-host/src/step_budget.rs`、`openai::build_request_body` |
 | [DIAGNOSTICS.md](DIAGNOSTICS.md) | 已实现（静态 + live + skills/hooks 摘要） | `crates/trit-host/src/diagnostics.rs`、`trit-host diagnostics` |
 | [SKILLS.md](SKILLS.md) | 已实现（发现 + 显式/自动选择 + 依赖 + fleet 接线） | `skills.rs::plan_skills`、`fleet_runner::with_skills` |
 | [MEMORY.md](MEMORY.md) | 已实现（持久化 + 工具循环） | `memory.rs`、`LocalTools` 的 `memory_*` |

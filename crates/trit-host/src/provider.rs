@@ -213,6 +213,8 @@ pub struct ProviderRequest {
     pub tools: Vec<ToolSpec>,
     pub receipts: Vec<ToolOutcome>,
     pub step: usize,
+    /// 本轮步数上限；`0` 表示未知，协议层不会写 `budget` 字段。
+    pub max_steps: usize,
     pub usage: TokenUsage,
     pub context_digest: Option<String>,
     pub context: Option<ContextPlan>,
@@ -228,6 +230,28 @@ pub struct ProviderRequest {
 pub struct AssistantText {
     pub step: usize,
     pub text: String,
+}
+
+impl ProviderRequest {
+    /// 空请求：简报取 [`crate::minimal_brief`] 的空任务，工具/收据/上下文/历史全空。
+    ///
+    /// 测试与探测用它当底，只覆盖要断言的那几项：
+    /// `ProviderRequest { tools, ..ProviderRequest::empty(0, 0) }`。
+    pub fn empty(step: usize, max_steps: usize) -> Self {
+        Self {
+            brief: crate::minimal_brief(""),
+            tools: Vec::new(),
+            receipts: Vec::new(),
+            step,
+            max_steps,
+            usage: TokenUsage::default(),
+            context_digest: None,
+            context: None,
+            projection: None,
+            verification: None,
+            assistant_history: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,6 +371,17 @@ impl<P: Provider> Model for ProviderModel<P> {
                 .filter(|tool| !tool.name.starts_with("context_"))
                 .collect()
         };
+        // 收口回合（`step == max_steps`，预算之外的那一次调用）只留
+        // complete_subtask。判据与请求里的 `budget.tools_closed` 共用
+        // `step_budget::tools_closed`，两处不会漂移。
+        let tools = if crate::step_budget::tools_closed(context.step, context.max_steps) {
+            tools
+                .into_iter()
+                .filter(|tool| tool.name == "complete_subtask")
+                .collect()
+        } else {
+            tools
+        };
         // 只回填有文本的历史步；纯工具步不进 assistant_history。
         let assistant_history: Vec<AssistantText> = context
             .history
@@ -363,6 +398,7 @@ impl<P: Provider> Model for ProviderModel<P> {
             tools,
             receipts: context.receipts.clone(),
             step: context.step,
+            max_steps: context.max_steps,
             usage: context.usage,
             context_digest: context.digest.clone(),
             context: plan,
@@ -497,7 +533,31 @@ fn build_default_tools() -> Vec<ToolSpec> {
             input_schema: Some(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "calls": {"type": "array", "items": {"type": "object"}}
+                    "calls": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "tool": {
+                                    "type": "string",
+                                    "enum": ["read_file", "search_code", "glob"],
+                                    "description": "缺省时，只有 path/paths 会按 read_file 解释"
+                                },
+                                "path": {"type": "string", "description": "read_file 的单个路径"},
+                                "paths": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "read_file 的多个路径"
+                                },
+                                "pattern": {"type": "string"},
+                                "query": {"type": "string"},
+                                "arguments": {"type": "object"}
+                            },
+                            "required": ["tool"]
+                        }
+                    }
                 },
                 "required": ["calls"]
             })),
@@ -606,7 +666,6 @@ impl Provider for ScriptedProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use trit_orch::Ternary;
 
     struct Capture {
         requests: Arc<std::sync::Mutex<Vec<Vec<ToolSpec>>>>,
@@ -752,29 +811,8 @@ mod tests {
         .with_tool_catalog(Arc::new(Catalog {
             tools: Arc::clone(&catalog_tools),
         }));
-        let brief = TaskBrief {
-            task: "t".into(),
-            epoch: 0,
-            guidance: Default::default(),
-            resolves: Vec::new(),
-            produces: Default::default(),
-            effects: Vec::new(),
-            requirements: Default::default(),
-            max_tokens: 0,
-            admission: Ternary::True,
-            granted_tokens: 0,
-            blockers: Vec::new(),
-            obligations: Vec::new(),
-        };
-        let context = TurnContext {
-            task: "t".into(),
-            step: 0,
-            usage: TokenUsage::default(),
-            receipts: Vec::new(),
-            digest: None,
-            projection: None,
-            history: Vec::new(),
-        };
+        let brief = test_brief();
+        let context = test_context(0, 0);
         model.proposal(&brief, &context).unwrap();
         *catalog_tools.lock().unwrap() = vec![spec("mcp__stub__echo"), spec("mcp__stub__echo2")];
         model.proposal(&brief, &context).unwrap();
@@ -791,5 +829,67 @@ mod tests {
         assert!(!third.contains(&"mcp__stub__echo"));
         assert!(!third.contains(&"mcp__stub__echo2"));
         assert!(third.contains(&"mcp__stub__other"));
+    }
+
+    fn test_brief() -> TaskBrief {
+        crate::minimal_brief("t")
+    }
+
+    fn test_context(step: usize, max_steps: usize) -> TurnContext {
+        TurnContext::new("t", step, max_steps)
+    }
+
+    #[test]
+    fn model_forwards_the_step_budget_to_the_provider() {
+        let provider = ScriptedProvider::new(vec![ProviderResponse {
+            tool_calls: Vec::new(),
+            completion: None,
+            usage: HostUsage::default(),
+            prefix: None,
+            context: None,
+            text: None,
+            reasoning: None,
+        }]);
+        let mut model = ProviderModel::new(provider);
+        model.proposal(&test_brief(), &test_context(3, 8)).unwrap();
+
+        let request = &model.provider().requests()[0];
+        assert_eq!(request.step, 3);
+        assert_eq!(request.max_steps, 8, "模型层必须把步数上限透传给协议层");
+    }
+
+    #[test]
+    fn final_step_exposes_only_the_completion_tool() {
+        let response = || ProviderResponse {
+            tool_calls: Vec::new(),
+            completion: None,
+            usage: HostUsage::default(),
+            prefix: None,
+            context: None,
+            text: None,
+            reasoning: None,
+        };
+        let provider = ScriptedProvider::new(vec![response(), response()]);
+        let mut model = ProviderModel::with_tools(provider, default_tools());
+        model.proposal(&test_brief(), &test_context(0, 4)).unwrap();
+        model.proposal(&test_brief(), &test_context(4, 4)).unwrap();
+
+        let requests = model.provider().requests();
+        assert!(requests[0].tools.len() > 1, "正常步照旧给出完整工具目录");
+        assert!(
+            requests[0]
+                .tools
+                .iter()
+                .any(|tool| tool.name == "complete_subtask")
+        );
+        assert_eq!(
+            requests[1]
+                .tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["complete_subtask"],
+            "收口回合只留收尾工具，别的工具不再开"
+        );
     }
 }

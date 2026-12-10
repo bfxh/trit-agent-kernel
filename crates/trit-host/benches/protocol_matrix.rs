@@ -5,15 +5,17 @@
 //!
 //! 只测纯函数路径，不碰网络：请求体与响应都是本地构造的 JSON，流式事件直接喂给解码器。
 
-use std::collections::BTreeMap;
+#[path = "../tests/support/mod.rs"]
+mod support;
+
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use trit_host::{OpenAiConfig, Protocol, ProviderRequest, SseEvent, ToolSpec};
-use trit_orch::{Limits, Observation, Plan, Resources, Snapshot, Ternary, TokenUsage, task_brief};
-use trit_reasonix::TurnSpec;
+use trit_host::{Protocol, ProviderRequest, ToolSpec};
 
-const ROUNDS: usize = 5;
+use support::{config, planned_brief, sse};
+
+const PROTOCOL_MATRIX_ROUNDS: usize = 5;
 const PROTOCOLS: [Protocol; 5] = [
     Protocol::OpenAiChat,
     Protocol::AnthropicMessages,
@@ -21,37 +23,6 @@ const PROTOCOLS: [Protocol; 5] = [
     Protocol::DeepSeekChat,
     Protocol::OpenAiResponses,
 ];
-
-fn brief() -> trit_orch::TaskBrief {
-    let spec = TurnSpec {
-        task: "turn-1".into(),
-        objective: "fix bug".into(),
-        constraints: Vec::new(),
-        stop_when: Vec::new(),
-        min_assertions: 1,
-        max_tokens: 1_000,
-    }
-    .task_spec();
-    let plan = Plan::new(1, vec![spec]).unwrap();
-    let snapshot = Snapshot {
-        revision: 1,
-        observations: BTreeMap::from([(
-            "turn-1".to_owned(),
-            Observation {
-                authorization: Ternary::True,
-                freshness: Ternary::True,
-                ..Observation::default()
-            },
-        )]),
-    };
-    let limits = Limits {
-        workers: 1,
-        capacity: Resources::new(1, 1),
-        tokens: 1_000,
-    };
-    let selection = plan.select(&snapshot, &limits).unwrap();
-    task_brief(&plan, &selection, "turn-1").unwrap()
-}
 
 fn tools(count: usize) -> Vec<ToolSpec> {
     (0..count)
@@ -66,28 +37,9 @@ fn tools(count: usize) -> Vec<ToolSpec> {
 
 fn request(tool_count: usize) -> ProviderRequest {
     ProviderRequest {
-        brief: brief(),
+        brief: planned_brief("turn-1"),
         tools: tools(tool_count),
-        receipts: Vec::new(),
-        step: 0,
-        usage: TokenUsage::default(),
-        context_digest: None,
-        context: None,
-        projection: None,
-        verification: None,
-        assistant_history: Vec::new(),
-    }
-}
-
-fn config(protocol: Protocol) -> OpenAiConfig {
-    OpenAiConfig::new("https://api.example.test", "sk-test", "model-x").with_protocol(protocol)
-}
-
-fn sse(data: &str) -> SseEvent {
-    SseEvent {
-        event: None,
-        id: None,
-        data: data.into(),
+        ..ProviderRequest::empty(0, 0)
     }
 }
 
@@ -95,7 +47,7 @@ fn timed(mut run: impl FnMut()) -> Duration {
     std::hint::black_box(&mut run);
     run();
     let mut best = Duration::MAX;
-    for _ in 0..ROUNDS {
+    for _ in 0..PROTOCOL_MATRIX_ROUNDS {
         let started = Instant::now();
         run();
         best = best.min(started.elapsed());

@@ -3,7 +3,7 @@ use trit_host::{
     ReasonixWireProvider, TurnContext, WireContractError, WireEvent, WireFixture, WireTool,
     WireUsage, parse_fixture, parse_wire_events,
 };
-use trit_orch::{TaskBrief, Ternary, TokenUsage};
+use trit_orch::TaskBrief;
 
 const USAGE_FIXTURE: &str = include_str!("fixtures/reasonix/usage.json");
 const EVENT_FIXTURE: &str = include_str!("fixtures/reasonix/event.json");
@@ -104,47 +104,19 @@ fn malformed_fixture_json_is_a_typed_error() {
 }
 
 fn brief() -> TaskBrief {
-    TaskBrief {
-        task: "wire-test".into(),
-        epoch: 0,
-        guidance: Default::default(),
-        resolves: Vec::new(),
-        produces: Default::default(),
-        effects: Vec::new(),
-        requirements: Default::default(),
-        max_tokens: 0,
-        admission: Ternary::True,
-        granted_tokens: 0,
-        blockers: Vec::new(),
-        obligations: Vec::new(),
-    }
+    trit_host::minimal_brief("wire-test")
 }
 
 fn provider_request() -> ProviderRequest {
     ProviderRequest {
         brief: brief(),
         tools: trit_host::default_tools(),
-        receipts: Vec::new(),
-        step: 0,
-        usage: TokenUsage::default(),
-        context_digest: None,
-        context: None,
-        projection: None,
-        verification: None,
-        assistant_history: Vec::new(),
+        ..ProviderRequest::empty(0, 0)
     }
 }
 
 fn turn_context() -> TurnContext {
-    TurnContext {
-        task: "wire-test".into(),
-        step: 0,
-        usage: TokenUsage::default(),
-        receipts: Vec::new(),
-        digest: None,
-        projection: None,
-        history: Vec::new(),
-    }
+    TurnContext::new("wire-test", 0, 0)
 }
 
 fn wire_event(kind: &str, seq: i64) -> WireEvent {
@@ -911,16 +883,19 @@ fn wire_tool_custom_catalog_tool_keeps_arguments_and_declared_paths() {
 }
 
 #[test]
-fn wire_tool_read_file_empty_arguments_and_claim_without_criteria_fail_closed() {
+fn wire_tool_read_file_empty_arguments_fail_closed_and_claim_without_criteria_degrades() {
     let error = tool("c-read", "read_file", "{}")
         .to_provider_parts(&trit_host::default_tools())
         .unwrap_err();
     assert!(error.to_string().contains("path"), "{error}");
 
-    let error = tool("c-claim", "complete_subtask", "{}")
+    // 完成声明缺 criteria 不再抬成 provider 错误：那会让评测把一次普通的
+    // 行为失败记成 invalid run。这里降级成空清单，由裁决给出「不完成」。
+    let (requests, claim) = tool("c-claim", "complete_subtask", "{}")
         .to_provider_parts(&trit_host::default_tools())
-        .unwrap_err();
-    assert!(error.to_string().contains("criteria"), "{error}");
+        .unwrap();
+    assert!(requests.is_empty(), "{requests:?}");
+    assert!(claim.expect("claim").criteria.is_empty());
 }
 
 #[test]
