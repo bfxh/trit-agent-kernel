@@ -503,7 +503,7 @@ fn report_write_refuses_directory_target_without_deleting_it() {
     let path = root.path().join("report.json");
     fs::create_dir(&path).unwrap();
     let error = gate_chain::write_report_file(&path, b"new").unwrap_err();
-    assert!(error.to_string().contains("directory"), "{error}");
+    assert!(error.to_string().contains("目录"), "{error}");
     assert!(path.is_dir(), "目录目标不能先删再换");
     let _ = fs::remove_dir_all(root);
 }

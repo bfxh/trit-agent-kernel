@@ -140,7 +140,7 @@ fn verify_detects_tampering_and_missing_projection() {
     let missing = SessionIndex::verify(&session, &db).unwrap();
     assert!(!missing.matches);
     assert!(missing.actual.is_none());
-    assert!(missing.detail.contains("missing"), "{missing:?}");
+    assert!(missing.detail.contains("投影不存在"), "{missing:?}");
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -172,7 +172,7 @@ fn sync_consumes_appends_and_matches_full_rebuild() {
     .unwrap();
     log.append(SessionEvent::TurnStarted {
         task: "task-3".into(),
-        objective: "append after projection".into(),
+        objective: "投影之后追加".into(),
         max_steps: 3,
     })
     .unwrap();

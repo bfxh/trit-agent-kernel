@@ -11,6 +11,8 @@
 #![forbid(unsafe_code)]
 
 pub mod checkpoint;
+/// 任务图构建（查重、依赖解析、未知传播、拓扑序）拆到 [`graph`]；
+/// 静态调度、可恢复执行与 runtime 共用同一份预检，各执行器只留自己的队列逻辑。
 mod graph;
 pub mod resumable;
 pub mod resumable_threaded;

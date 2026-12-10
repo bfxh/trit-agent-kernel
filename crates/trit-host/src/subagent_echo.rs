@@ -24,9 +24,9 @@ pub fn run_scripted_subagent_echo(
     write_claim: Option<WriteClaim>,
 ) -> Result<trit_orch::SubagentResponse, AgentError> {
     let text = std::fs::read_to_string(script)
-        .map_err(|error| AgentError::Io(format!("read subagent script: {error}")))?;
+        .map_err(|error| AgentError::Io(format!("读不了子 agent 脚本：{error}")))?;
     let proposals: Vec<Proposal> = serde_json::from_str(&text)
-        .map_err(|error| AgentError::Io(format!("parse subagent script: {error}")))?;
+        .map_err(|error| AgentError::Io(format!("子 agent 脚本解析失败：{error}")))?;
     let model = ScriptedModel::new(proposals);
 
     let objective = request
@@ -51,13 +51,13 @@ pub fn run_scripted_subagent_echo(
         trit_orch::DelegationStatus::Completed
     } else {
         trit_orch::DelegationStatus::Failed {
-            message: "task did not complete".into(),
+            message: "任务未完成".into(),
         }
     };
     let tokens = outcome
         .usage
         .total()
-        .map_err(|error| AgentError::Io(format!("subagent token usage: {error}")))?;
+        .map_err(|error| AgentError::Io(format!("子 agent token 用量读取失败：{error}")))?;
     Ok(trit_orch::SubagentResponse {
         task: request.task.clone(),
         epoch: request.epoch,
@@ -90,9 +90,9 @@ pub fn run_scripted_subagent_echo_to_stdout(
     let response =
         run_scripted_subagent_echo(request, script, max_steps, workspace, tools, write_claim)?;
     let frame = trit_orch::encode_frame(&response)
-        .map_err(|error| AgentError::Io(format!("encode subagent response: {error}")))?;
+        .map_err(|error| AgentError::Io(format!("子 agent 响应编码失败：{error}")))?;
     std::io::stdout()
         .write_all(&frame)
-        .map_err(|error| AgentError::Io(format!("write subagent response: {error}")))?;
+        .map_err(|error| AgentError::Io(format!("子 agent 响应写出失败：{error}")))?;
     Ok(())
 }

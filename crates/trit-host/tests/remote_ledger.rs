@@ -300,7 +300,7 @@ fn ledger_claim_complete_and_pending_takeover() {
 
     let Claim::New { lease: lease_one } = remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap()
     else {
-        panic!("expected first claim to win");
+        panic!("先到的申领应当胜出");
     };
     assert_eq!(
         remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap(),
@@ -718,7 +718,7 @@ fn pending_lease_survives_restart_and_expires() {
         .as_millis() as u64;
     let Claim::New { lease: lease_one } = remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap()
     else {
-        panic!("expected first claim to win");
+        panic!("先到的申领应当胜出");
     };
     handle.join().unwrap();
     drop(running);
@@ -1467,7 +1467,7 @@ fn token_budget_blocks_new_claims_after_spend() {
     let ledger_endpoint = endpoint(&format!("http://{address}"), Some("t"), 5);
 
     let Claim::New { lease } = remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap() else {
-        panic!("expected first claim to win");
+        panic!("先到的申领应当胜出");
     };
     let frame = encode_frame(&SubagentResponse {
         task: "t1".into(),
@@ -1769,7 +1769,7 @@ fn usd_budget_blocks_new_claims_after_spend() {
     let ledger_endpoint = endpoint(&format!("http://{address}"), None, 5);
 
     let Claim::New { lease } = remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap() else {
-        panic!("expected first claim to win");
+        panic!("先到的申领应当胜出");
     };
     let frame = encode_frame(&SubagentResponse {
         task: "t1".into(),
@@ -1811,7 +1811,7 @@ fn usd_budget_prices_frame_with_host_model_but_no_frame_model() {
     let ledger_endpoint = endpoint(&format!("http://{address}"), None, 5);
 
     let Claim::New { lease } = remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap() else {
-        panic!("expected first claim to win");
+        panic!("先到的申领应当胜出");
     };
     let frame = encode_frame(&SubagentResponse {
         task: "t1".into(),
@@ -1853,7 +1853,7 @@ fn usd_budget_rejects_usage_when_no_model_can_be_priced() {
     let ledger_endpoint = endpoint(&format!("http://{address}"), None, 5);
 
     let Claim::New { lease } = remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap() else {
-        panic!("expected first claim to win");
+        panic!("先到的申领应当胜出");
     };
     let frame = encode_frame(&SubagentResponse {
         task: "t1".into(),
@@ -1942,7 +1942,7 @@ fn completed_replay_survives_exhausted_token_budget() {
     let ledger_endpoint = endpoint(&format!("http://{address}"), Some("t"), 5);
 
     let Claim::New { lease } = remote_ledger::claim(&ledger_endpoint, "t1@0").unwrap() else {
-        panic!("expected first claim to win");
+        panic!("先到的申领应当胜出");
     };
     let frame = encode_frame(&SubagentResponse {
         task: "t1".into(),
@@ -2106,7 +2106,7 @@ fn non_loopback_bind_requires_a_token() {
     assert!(
         error
             .to_string()
-            .contains("non-loopback bind requires a bearer token"),
+            .contains("非 loopback 监听必须带 bearer token"),
         "{error}"
     );
     // loopback 上不带 token 仍然允许。

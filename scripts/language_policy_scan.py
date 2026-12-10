@@ -293,8 +293,13 @@ def literal_is_code(body: str) -> bool:
         return True  # JSON / 结构体字面量
     if "HTTP/" in stripped or "\\r\\n" in stripped:
         return True  # 协议帧
-    if re.search(r"\b(CREATE\s+TABLE|INSERT\s+INTO|PRIMARY\s+KEY|NOT\s+NULL)\b", stripped):
-        return True  # SQL
+    if re.search(
+        r"\b(CREATE\s+(?:TABLE|INDEX)|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM"
+        r"|SELECT\s+.+?\s+FROM|ALTER\s+TABLE|PRIMARY\s+KEY|NOT\s+NULL)\b",
+        stripped,
+        re.DOTALL,
+    ):
+        return True  # SQL：查询/更新语句同样是机器契约，不翻译
     if re.search(
         r"\$\w|Write-Output|printf|^\s*(?:if|while|elif|else|do|done|then|fi)\b",
         stripped,

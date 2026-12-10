@@ -92,7 +92,10 @@ fn terminal_state_assertions_pass_and_attribution_reports_first_error() {
         &["--repeat", "2", "--pass-at", "1", "--allow-assert-exec"],
     );
     assert_eq!(code, Some(0), "stderr: {stderr}");
-    assert_eq!(report["schema"], "trit.agent-eval/1");
+    assert_eq!(
+        report["schema"], "trit.agent-eval/1",
+        "报告 schema 必须是 trit.agent-eval/1"
+    );
     assert_eq!(report["repeat"], 2);
     assert_eq!(
         report["aggregate"]["gate_failures"]

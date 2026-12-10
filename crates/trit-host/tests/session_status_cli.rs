@@ -86,7 +86,7 @@ fn session_status_creates_projection_and_reuses_it_after_append() {
 
     let (code, value) = run(&path);
     assert_eq!(code, Some(0), "{value}");
-    assert!(index.is_file(), "session-status must create the projection");
+    assert!(index.is_file(), "session-status 必须建出投影");
     let summary = trit_host::SessionIndex::open(&index).summary().unwrap();
     assert_eq!(summary.schema, trit_host::INDEX_SCHEMA);
     assert_eq!(summary.gate_chains, 1);

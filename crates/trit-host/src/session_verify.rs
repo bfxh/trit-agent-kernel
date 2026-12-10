@@ -10,6 +10,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::AgentError;
+/// 侧车读取上限与 `session_callback` 共用同一个常量，避免两处漂移。
 use crate::session_callback::{
     CallbackStatus, DELEGATIONS_FILE, DelegationResult, MAX_DELEGATIONS_BYTES, classify,
 };

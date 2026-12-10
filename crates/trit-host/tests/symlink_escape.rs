@@ -49,7 +49,7 @@ fn make_link(target: &std::path::Path, link: &std::path::Path) -> Result<(), Str
     }
     std::fs::symlink_metadata(link)
         .map(|_| ())
-        .map_err(|error| format!("junction created but stat failed: {error}"))
+        .map_err(|error| format!("junction 已建但 stat 失败：{error}"))
 }
 
 #[cfg(not(any(unix, windows)))]

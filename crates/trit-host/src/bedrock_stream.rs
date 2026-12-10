@@ -22,6 +22,8 @@ use crate::openai::{accumulate_bounded, non_empty, parse_message};
 use crate::provider_stream::ProviderStreamEvent;
 
 /// 单帧上限；流式事件不该接近这个量级。
+/// header 区上限与超时映射复用 [`crate::http_read`]，与同步 Converse 口径一致。
+/// 上限只在这里引用一次，改口径时两边一起改。
 const BEDROCK_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// 最小帧：prelude 12 + message crc 4。
 const MIN_FRAME_BYTES: usize = 16;

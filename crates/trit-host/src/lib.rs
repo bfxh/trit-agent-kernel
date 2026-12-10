@@ -320,7 +320,7 @@ impl TurnContext {
     /// 空上下文：只有任务名与步号，收据/摘要/投影/历史都为空。
     ///
     /// 测试与探测用它当底，只覆盖要断言的那几项：
-    /// `TurnContext { receipts, ..TurnContext::new("t", 0, 0) }`。
+    /// 例如 `TurnContext { receipts, ..TurnContext::new("t", 0, 0) }`。
     pub fn new(task: impl Into<String>, step: usize, max_steps: usize) -> Self {
         Self {
             task: task.into(),

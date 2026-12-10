@@ -7,6 +7,12 @@ pub(crate) fn safe_relative_path(value: &str) -> Option<PathBuf> {
     if value.is_empty() || value.contains('\0') || value.contains('\\') {
         return None;
     }
+    // 盘符判定不能只靠 `Component::Prefix`：Unix 上 `C:/x` 只是两个普通组件，
+    // 跨平台收产物时必须显式拒绝，否则同一个路径在 Windows 被拦、在 Linux 放行。
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return None;
+    }
     let path = Path::new(value);
     if path.is_absolute() {
         return None;

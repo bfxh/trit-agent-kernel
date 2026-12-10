@@ -236,7 +236,7 @@ impl ProviderRequest {
     /// 空请求：简报取 [`crate::minimal_brief`] 的空任务，工具/收据/上下文/历史全空。
     ///
     /// 测试与探测用它当底，只覆盖要断言的那几项：
-    /// `ProviderRequest { tools, ..ProviderRequest::empty(0, 0) }`。
+    /// 例如 `ProviderRequest { tools, ..ProviderRequest::empty(0, 0) }`。
     pub fn empty(step: usize, max_steps: usize) -> Self {
         Self {
             brief: crate::minimal_brief(""),

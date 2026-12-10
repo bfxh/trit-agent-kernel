@@ -267,9 +267,7 @@ where
                 .iter()
                 .any(|receipt| receipt.is_policy_denied())
             {
-                return Err(FleetJobError::policy(
-                    "subtask was blocked by a policy-denied tool call",
-                ));
+                return Err(FleetJobError::policy("子任务被一次策略拒绝的工具调用挡住"));
             }
             return Err(FleetJobError::unverified(format!(
                 "subtask ended without host-proved completion: {:?} / {:?}",

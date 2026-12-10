@@ -102,6 +102,10 @@ impl Ternary {
     /// 三值的所有取值，按 `False < Unknown < True` 顺序。
     pub const ALL_VALUES: [Self; 3] = [Self::False, Self::Unknown, Self::True];
 
+    /// 历史名：上游钉死的验证锚点（`trit@65589a3` 的 `trit-verified` 用例）
+    /// 仍按 `Ternary::ALL` 引用本常量，删掉别名会让 `verified-core` 门直接编译失败。
+    pub const ALL: [Self; 3] = Self::ALL_VALUES;
+
     /// 三态序号：`False = 0`、`Unknown = 1`、`True = 2`（可用来索引 9 项 LUT）。
     pub const fn index(self) -> usize {
         // `repr(u8)` + 声明顺序（False < Unknown < True）⇒ 这个转换是免费的。

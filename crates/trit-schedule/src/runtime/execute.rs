@@ -140,6 +140,7 @@ pub fn run_with_config(
             jobs,
             ready,
             dependents,
+            // 上面的 `indegree` 已被 Kahn 归零；runtime 需要一份独立的剩余依赖计数。
             indegree: run_indegree,
             running: 0,
             started: 0,

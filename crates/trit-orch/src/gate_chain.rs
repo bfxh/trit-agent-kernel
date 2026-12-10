@@ -388,7 +388,7 @@ pub fn write_report_file(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     if path.is_dir() {
         let _ = std::fs::remove_file(&temporary);
         return Err(Error::InputParse {
-            message: format!("report path is a directory: {}", path.display()),
+            message: format!("报告路径是目录：{}", path.display()),
         });
     }
     match std::fs::rename(&temporary, path) {

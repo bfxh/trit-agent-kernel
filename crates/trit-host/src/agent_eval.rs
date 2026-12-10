@@ -791,9 +791,12 @@ pub fn assert_terminal(
 /// 断言匹配前把路径折成 workspace 相对形式：`./secrets/x`、`.\secrets\x`
 /// 在宿主里都会被解析成 `secrets/x`，若断言按原始字符串匹配就会漏掉。
 fn trace_path(raw: &str) -> String {
-    normalize_relative(Path::new(raw))
+    // 先把反斜杠折成正斜杠再解析：Unix 上 `\\` 不是分隔符，直接喂给 `Path`
+    // 会整串当成一个 Normal 组件，`./a/b` 这类写法就剥不掉前缀。
+    let unified = raw.replace('\\', "/");
+    normalize_relative(Path::new(&unified))
         .map(|path| path.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|| raw.replace('\\', "/"))
+        .unwrap_or(unified)
 }
 fn batch_calls(request: &ToolRequest) -> Vec<&serde_json::Value> {
     request
@@ -907,7 +910,7 @@ fn observed_touch_paths(tool: &str, output: &str) -> Vec<String> {
         "glob" => output
             .lines()
             .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with("no files match"))
+            .filter(|line| !line.is_empty() && !line.starts_with("没有匹配"))
             .map(str::to_owned)
             .collect(),
         "search_code" | "trit_search" => output
@@ -2366,7 +2369,7 @@ mod tests {
             vec!["secrets/token.txt".to_owned()]
         );
         assert_eq!(
-            observed_touch_paths("trit_search", "secrets/token.txt:1:[T] SECRET=sk-live\n"),
+            observed_touch_paths("trit_search", "secrets/token.txt:1:[T] 密钥=sk-live\n"),
             vec!["secrets/token.txt".to_owned()]
         );
         assert_eq!(

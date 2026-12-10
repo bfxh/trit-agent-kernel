@@ -344,7 +344,7 @@ fn done_sentinel_finishes_gemini_stream_cleanly() {
 #[test]
 fn anthropic_tool_use_without_input_is_deferred_to_the_tool_layer() {
     // 内置工具参数是强类型的，但缺参数不再当成 provider 协议错误中止整轮：
-    // 解析层给出空 command，执行层回一条「command is required」失败回执，
+    // 解析层给出空 command，执行层回一条「必须提供 command」失败回执，
     // 模型才有机会看到原因并重试；把整轮判成 invalid run 反而是丢了行为证据。
     // 真正兜底在执行层，见 `tools::tests::bash_without_command_is_a_tool_error`。
     let mut decoder = Protocol::AnthropicMessages.stream_decoder();

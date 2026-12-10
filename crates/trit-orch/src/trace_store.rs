@@ -303,7 +303,7 @@ impl TraceEventStore {
         }
         if self.path.is_dir() {
             let _ = fs::remove_file(&temporary);
-            return Err(self.io(std::io::Error::other("trace path is a directory")));
+            return Err(self.io(std::io::Error::other("trace 路径是目录")));
         }
         match fs::rename(&temporary, &self.path) {
             Ok(()) => Ok(()),

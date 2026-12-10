@@ -951,6 +951,13 @@ impl Default for AgentJournalState {
 
 /// 同一状态文件只允许一个进程写入。锁文件放在快照旁边（`<state>.lock`），
 /// 用 `File::try_lock` 做跨进程独占；锁文件本身不删除，避免“删除锁再重建”的竞态。
+///
+/// 平台细节：
+/// - Unix 走 `flock`，Windows 走 `LockFileEx`；两边的错误码映射都在 [`crate::file_lock`]；
+/// - 拿到 `WouldBlock` 说明另一个进程持有锁，直接拒绝启动，不排队等；
+/// - 锁文件不删除：删锁再重建会让两个进程同时以为自己拿到了锁；
+/// - 上层只看到机制无关的中文诊断，不直接暴露裸 OS 错误码；
+/// - 取锁失败就让服务起不来，不做重试与等待，避免两个进程交错写快照。
 fn lock_agent_state(path: &Path) -> std::io::Result<std::fs::File> {
     let file_name = path
         .file_name()
@@ -962,7 +969,13 @@ fn lock_agent_state(path: &Path) -> std::io::Result<std::fs::File> {
         .truncate(false)
         .read(true)
         .write(true)
-        .open(&lock_path)?;
+        .open(&lock_path)
+        .map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("建不出状态锁 {}：{error}", lock_path.display()),
+            )
+        })?;
     lock_agent_state_file(&file).map_err(|error| {
         std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
@@ -978,7 +991,7 @@ fn lock_agent_state_file(file: &std::fs::File) -> std::io::Result<()> {
         if error.kind() == std::io::ErrorKind::WouldBlock {
             std::io::Error::new(std::io::ErrorKind::WouldBlock, "另一进程已持有状态锁")
         } else {
-            error
+            std::io::Error::new(error.kind(), format!("取状态锁失败：{error}"))
         }
     })
 }
@@ -2440,7 +2453,11 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(error.to_string().contains("non-loopback bind requires"));
+        assert!(
+            error
+                .to_string()
+                .contains("非 loopback 监听必须带 bearer token")
+        );
     }
 
     #[test]

@@ -155,20 +155,20 @@ pub(crate) fn resolve_bind_addrs(
         .map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("invalid bind address {bind:?}: {error}"),
+                format!("监听地址不合法 {bind:?}：{error}"),
             )
         })?
         .collect();
     if bind_addrs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("bind address {bind:?} resolved to nothing"),
+            format!("监听地址 {bind:?} 解析不出任何地址"),
         ));
     }
     if token.is_none() && bind_addrs.iter().any(|addr| !addr.ip().is_loopback()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "non-loopback bind requires a bearer token",
+            "非 loopback 监听必须带 bearer token",
         ));
     }
     Ok(bind_addrs)

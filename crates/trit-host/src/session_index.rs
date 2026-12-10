@@ -134,7 +134,7 @@ impl SessionIndex {
     /// 读取现有投影的摘要；投影不存在时报错，而不是悄悄建一个空库。
     pub fn summary(&self) -> Result<IndexSummary, AgentError> {
         if !self.path.is_file() {
-            return Err(self.error("projection is missing; rebuild it first"));
+            return Err(self.error("投影不存在；必须先重建"));
         }
         let conn = self.connection()?;
         summary_from_meta(&conn, &self.path)?.map_or_else(|| summarize(&conn, &self.path), Ok)
@@ -160,7 +160,7 @@ impl SessionIndex {
     /// 从投影读取 `session-status` 需要的 turn / metrics / 最新门链。
     pub fn status(&self) -> Result<IndexStatus, AgentError> {
         if !self.path.is_file() {
-            return Err(self.error("projection is missing; rebuild it first"));
+            return Err(self.error("投影不存在；必须先重建"));
         }
         let conn = self.connection()?;
         let counts = match summary_from_meta(&conn, &self.path)? {
@@ -181,7 +181,7 @@ impl SessionIndex {
             .map(|json| {
                 serde_json::from_str::<TurnMetrics>(&json).map_err(|error| AgentError::SessionIo {
                     path: self.path.display().to_string(),
-                    message: format!("session index: metrics json: {error}"),
+                    message: format!("会话投影的 metrics JSON 解析失败：{error}"),
                 })
             })
             .transpose()?;
@@ -198,7 +198,7 @@ impl SessionIndex {
                 serde_json::from_str::<GateChainRecord>(&json).map_err(|error| {
                     AgentError::SessionIo {
                         path: self.path.display().to_string(),
-                        message: format!("session index: gate chain json: {error}"),
+                        message: format!("会话投影的门链 JSON 解析失败：{error}"),
                     }
                 })
             })
@@ -318,7 +318,10 @@ impl SessionIndex {
                 return Err(AgentError::SessionParse {
                     path: session.display().to_string(),
                     line: 0,
-                    message: format!("seq {} is not greater than {}", record.seq, counts.last_seq),
+                    message: format!(
+                        "记录序号 {} 不大于上一条 {}：投影顺序反了",
+                        record.seq, counts.last_seq
+                    ),
                 });
             }
             records.push(record);
@@ -364,7 +367,7 @@ impl SessionIndex {
                     matches: false,
                     expected: expected.clone(),
                     actual: None,
-                    detail: "projection is missing".into(),
+                    detail: "投影不存在".into(),
                 });
             }
             let existing = SessionIndex::open(index);
@@ -408,7 +411,7 @@ impl SessionIndex {
     /// 现有投影的全量行转储，用于逐行一致性比较。
     pub fn dump(&self) -> Result<Vec<String>, AgentError> {
         if !self.path.is_file() {
-            return Err(self.error("projection is missing; rebuild it first"));
+            return Err(self.error("投影不存在；必须先重建"));
         }
         let conn = self.connection()?;
         dump(&conn, &self.path)
@@ -486,7 +489,10 @@ fn ingest(
             return Err(AgentError::SessionParse {
                 path: index.display().to_string(),
                 line: 0,
-                message: format!("seq {} is not greater than {}", record.seq, counts.last_seq),
+                message: format!(
+                    "记录序号 {} 不大于上一条 {}：投影顺序反了",
+                    record.seq, counts.last_seq
+                ),
             });
         }
         counts.last_seq = record.seq;
@@ -519,7 +525,7 @@ fn ingest(
                 .transpose()
                 .map_err(|error| AgentError::SessionIo {
                     path: index.display().to_string(),
-                    message: format!("session index: metrics json: {error}"),
+                    message: format!("会话投影的 metrics JSON 解析失败：{error}"),
                 })?;
             conn.execute(
                 "UPDATE turns SET finished_seq = ?2, steps = ?3, complete = ?4, metrics = ?5 \
@@ -562,7 +568,7 @@ fn gate_chain_detail(event: &SessionEvent) -> Result<Option<String>, AgentError>
         .map(Some)
         .map_err(|error| AgentError::SessionIo {
             path: "session index".into(),
-            message: format!("gate chain json: {error}"),
+            message: format!("门链 JSON 解析失败：{error}"),
         })
 }
 

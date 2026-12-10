@@ -56,6 +56,8 @@ pub fn run_resumable_threaded(
 ) -> Result<ResumableReport, ResumableError> {
     let workers = config.workers;
     let capacity = config.capacity;
+    // 查重、未知依赖、延迟传播与拓扑序都走 `graph::prepare_resumable`；
+    // 这里只保留容量检查与运行队列，避免三份实现各自漂移。
     let graph = crate::graph::prepare_resumable(&specs, workers, capacity)?;
     let crate::graph::PreparedGraph {
         ids,

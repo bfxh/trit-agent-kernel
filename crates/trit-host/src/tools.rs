@@ -669,7 +669,7 @@ impl LocalTools {
                     .build()
                     .map(|glob| glob.compile_matcher())
                     .map_err(|error| {
-                        AgentError::Tool(format!("invalid forbid glob {pattern}: {error}"))
+                        AgentError::Tool(format!("禁止路径模式不是合法 glob {pattern}：{error}"))
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -953,7 +953,7 @@ impl LocalTools {
 
     fn memory_add(&self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
         if self.is_forbidden(&self.root.join(MEMORY_PATH), Path::new(MEMORY_PATH)) {
-            return Err(AgentError::Tool("memory path is forbidden".into()));
+            return Err(AgentError::Tool("memory 落点被禁止写入".into()));
         }
         if !self.allow_write {
             return Ok(self.memory_outcome(
@@ -1023,7 +1023,7 @@ impl LocalTools {
 
     fn memory_remove(&self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
         if self.is_forbidden(&self.root.join(MEMORY_PATH), Path::new(MEMORY_PATH)) {
-            return Err(AgentError::Tool("memory path is forbidden".into()));
+            return Err(AgentError::Tool("memory 落点被禁止写入".into()));
         }
         if !self.allow_write {
             return Ok(self.memory_outcome(
@@ -1060,7 +1060,7 @@ impl LocalTools {
 
     fn memory_search(&self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
         if self.is_forbidden(&self.root.join(MEMORY_PATH), Path::new(MEMORY_PATH)) {
-            return Err(AgentError::Tool("memory path is forbidden".into()));
+            return Err(AgentError::Tool("memory 落点被禁止写入".into()));
         }
         let query = self
             .memory_arg(request, "query")
@@ -1110,7 +1110,7 @@ impl LocalTools {
 
     fn memory_list(&self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
         if self.is_forbidden(&self.root.join(MEMORY_PATH), Path::new(MEMORY_PATH)) {
-            return Err(AgentError::Tool("memory path is forbidden".into()));
+            return Err(AgentError::Tool("memory 落点被禁止写入".into()));
         }
         let requested_secret = request
             .arguments
@@ -1559,7 +1559,7 @@ impl LocalTools {
         }
         paths.sort();
         let output = if paths.is_empty() {
-            format!("no files match {pattern}")
+            format!("没有匹配 {pattern}")
         } else {
             paths.join("\n")
         };
@@ -1752,9 +1752,9 @@ impl LocalTools {
         let command = request
             .command
             .as_deref()
-            .ok_or_else(|| AgentError::Tool("command is required".into()))?;
+            .ok_or_else(|| AgentError::Tool("必须提供 command".into()))?;
         if command.trim().is_empty() {
-            return Err(AgentError::Tool("command is required".into()));
+            return Err(AgentError::Tool("必须提供 command".into()));
         }
         // shell 可能通过重定向、tee、cp、mv 或脚本落盘；在根文档读成功前一律拒绝。
         self.require_agents_read("bash")?;
@@ -1933,7 +1933,7 @@ impl ToolExecutor for LocalTools {
         if self.tool_is_forbidden(&request.tool) {
             return Err(AgentError::ToolDenied {
                 tool: request.tool.clone(),
-                reason: "tool is forbidden for this workspace".into(),
+                reason: "该工具在本工作区被禁用".into(),
             });
         }
         let result = match request.tool.as_str() {
@@ -2062,7 +2062,7 @@ impl LocalTools {
         if self.tool_is_forbidden(&request.tool) {
             return Err(AgentError::ToolDenied {
                 tool: request.tool.clone(),
-                reason: "tool is forbidden for this workspace".into(),
+                reason: "该工具在本工作区被禁用".into(),
             });
         }
         match request.tool.as_str() {
@@ -2080,7 +2080,7 @@ impl LocalTools {
         if self.tool_is_forbidden(&request.tool) {
             return Err(AgentError::ToolDenied {
                 tool: request.tool.clone(),
-                reason: "tool is forbidden for this workspace".into(),
+                reason: "该工具在本工作区被禁用".into(),
             });
         }
         match request.tool.as_str() {
@@ -3161,7 +3161,7 @@ mod tests {
             };
             let error = tools.bash(&request).unwrap_err();
             assert!(
-                matches!(&error, AgentError::Tool(reason) if reason == "command is required"),
+                matches!(&error, AgentError::Tool(reason) if reason == "必须提供 command"),
                 "{error:?}"
             );
         }
@@ -3180,7 +3180,7 @@ mod tests {
         let request = ToolRequest {
             call_id: "b1".into(),
             tool: "bash".into(),
-            command: Some("cat secrets/token.txt".into()),
+            command: Some("cat 机密目录/token.txt".into()),
             ..ToolRequest::default()
         };
         let error = tools.bash(&request).unwrap_err();
@@ -3258,7 +3258,7 @@ mod tests {
         };
         let error = ToolExecutor::execute(&mut tools, &request).unwrap_err();
         assert!(
-            matches!(&error, AgentError::ToolDenied { reason, .. } if reason.contains("forbidden")),
+            matches!(&error, AgentError::ToolDenied { reason, .. } if reason.contains("被禁用")),
             "{error:?}"
         );
         let _ = std::fs::remove_dir_all(root);
