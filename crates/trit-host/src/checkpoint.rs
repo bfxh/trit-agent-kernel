@@ -1239,8 +1239,7 @@ pub fn rewind_session_with_policy(
     scope: RewindScope,
     allow_unrewindable: bool,
 ) -> Result<RewindReport, AgentError> {
-    let mut log = SessionLog::open(session_path)?;
-    let records = log.load()?;
+    let (mut log, records) = SessionLog::open_loaded(session_path)?;
     let turns = records
         .iter()
         .filter(|record| matches!(record.event, crate::SessionEvent::TurnStarted { .. }))

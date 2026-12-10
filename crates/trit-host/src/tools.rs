@@ -1741,6 +1741,24 @@ fn passed_from_test_result(line: &str) -> Option<u32> {
     before_passed.split_whitespace().last()?.parse().ok()
 }
 
+/// 估算一批 `read_file` 的总读取字节；有非 read_file 或无法可靠
+/// stat 的请求时返回 `None`（这类检索/外部工具仍按任务量并行）。
+fn readonly_batch_bytes(tools: &LocalTools, requests: &[ToolRequest]) -> Option<u64> {
+    let mut total = 0_u64;
+    for request in requests {
+        if request.tool != "read_file" {
+            return None;
+        }
+        let relative = tools.resolve_relative(request.paths.first()?).ok()?;
+        let metadata = tools.dir.metadata(&relative).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        total = total.saturating_add(metadata.len());
+    }
+    Some(total)
+}
+
 impl ToolExecutor for LocalTools {
     fn execute(&mut self, request: &ToolRequest) -> Result<ToolOutcome, AgentError> {
         match request.tool.as_str() {
@@ -1763,6 +1781,7 @@ impl ToolExecutor for LocalTools {
     }
 
     /// 同一批全是可并行工具时并行执行：只读直接并行，写工具按首路径分组。
+    /// 只读且总读取量很小时串行，避免每请求一线程的固定开销。
     fn execute_batch(&mut self, requests: &[ToolRequest]) -> Vec<Result<ToolOutcome, AgentError>> {
         if requests.len() < 2
             || !requests
@@ -1774,11 +1793,19 @@ impl ToolExecutor for LocalTools {
                 .map(|request| self.execute(request))
                 .collect();
         }
-        let tools: &LocalTools = self;
         if requests
             .iter()
             .all(|request| is_readonly_tool(&request.tool))
         {
+            let parallel = readonly_batch_bytes(self, requests)
+                .is_some_and(|bytes| bytes >= READONLY_BATCH_PARALLEL_MIN_BYTES);
+            if !parallel {
+                return requests
+                    .iter()
+                    .map(|request| self.execute(request))
+                    .collect();
+            }
+            let tools: &LocalTools = self;
             return std::thread::scope(|scope| {
                 let handles: Vec<_> = requests
                     .iter()
@@ -1794,6 +1821,7 @@ impl ToolExecutor for LocalTools {
                     .collect()
             });
         }
+        let tools: &LocalTools = self;
         // 写工具：路径冲突（含 move 的源/目标）必须串行，互不冲突的组并行。
         let mut parent: Vec<usize> = (0..requests.len()).collect();
         let mut owner: BTreeMap<String, usize> = BTreeMap::new();
@@ -2167,6 +2195,8 @@ pub fn is_parallel_tool(tool: &str) -> bool {
 /// 允许进入 `tools_batch` 的工具：只读检索。写工具、bash 与 download 不走批量，
 /// 避免外层只读快路径绕过 claim / lease / journal（download 会产生外部副作用）。
 const BATCH_ALLOWED: &[&str] = &["read_file", "search_code", "glob"];
+/// 只读批量在总读取字节小于该值时串行执行；线程启动成本高于读小文件。
+const READONLY_BATCH_PARALLEL_MIN_BYTES: u64 = 8 * 1024 * 1024;
 
 /// 写工具分组的路径键：必须与实际落盘路径一致。
 ///
@@ -2670,6 +2700,41 @@ mod tests {
         assert_eq!(outcomes.len(), 2);
         assert!(outcomes[0].as_ref().unwrap().output.contains("alpha"));
         assert!(outcomes[1].as_ref().unwrap().output.contains("beta"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn readonly_batch_bytes_estimates_only_read_files() {
+        let root = temp("readonly-bytes");
+        std::fs::write(root.join("a.txt"), "alpha").unwrap();
+        std::fs::write(root.join("b.txt"), "beta!").unwrap();
+        let config = WorkspaceConfig::new(&root);
+        let tools = LocalTools::new(config).unwrap();
+        let read = |path: &str| ToolRequest {
+            call_id: "read".into(),
+            tool: "read_file".into(),
+            read_only: true,
+            command: None,
+            paths: vec![path.into()],
+            operation: None,
+            content: None,
+            span: None,
+            arguments: None,
+        };
+        let total = readonly_batch_bytes(&tools, &[read("a.txt"), read("b.txt")]);
+        assert_eq!(total, Some(10));
+        let search = ToolRequest {
+            call_id: "search".into(),
+            tool: "search_code".into(),
+            read_only: true,
+            command: None,
+            paths: vec![".".into()],
+            operation: None,
+            content: None,
+            span: None,
+            arguments: None,
+        };
+        assert_eq!(readonly_batch_bytes(&tools, &[search]), None);
         let _ = std::fs::remove_dir_all(root);
     }
 

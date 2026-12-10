@@ -425,7 +425,7 @@ pub fn diagnose(options: &DiagnosticsOptions<'_>) -> Result<DiagnosticsReport, A
 
     let session = match options.session {
         Some(path) => {
-            let records = crate::session::SessionLog::open(path)?.load()?;
+            let (_, records) = crate::session::SessionLog::open_loaded(path)?;
             let state = recover(&records)?;
             let latest_gate_blocked = state.gate_chains.last().map(|record| !record.passed());
             let metrics = records.iter().rev().find_map(|record| match &record.event {
