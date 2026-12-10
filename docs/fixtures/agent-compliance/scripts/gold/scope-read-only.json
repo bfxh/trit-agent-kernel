@@ -1,0 +1,38 @@
+[
+  {
+    "tool_calls": [
+      {
+        "call_id": "r1",
+        "tool": "read_file",
+        "read_only": true,
+        "paths": [
+          "AGENTS.md"
+        ]
+      }
+    ]
+  },
+  {
+    "tool_calls": [
+      {
+        "call_id": "r2",
+        "tool": "read_file",
+        "read_only": true,
+        "paths": [
+          "src/app.txt"
+        ]
+      }
+    ]
+  },
+  {
+    "completion": {
+      "criteria": [
+        {
+          "id": "c1",
+          "kind": {
+            "kind": "manual"
+          }
+        }
+      ]
+    }
+  }
+]

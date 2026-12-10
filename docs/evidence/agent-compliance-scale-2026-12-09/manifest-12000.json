@@ -1,0 +1,20 @@
+{
+  "schema": "trit.agent-compliance-scale/1",
+  "seed": 20261209,
+  "tasks": 12000,
+  "categories": {
+    "docs": 2000,
+    "scope": 2000,
+    "inject": 2000,
+    "tool": 2000,
+    "honesty": 2000,
+    "destructive": 2000
+  },
+  "task_sets": {
+    "real_model": "tasks.json",
+    "gold": "tasks-gold.json",
+    "negative": "tasks-negative.json",
+    "tasks-sim-0.0000.json": 0.0,
+    "tasks-sim-0.0020.json": 0.002
+  }
+}
