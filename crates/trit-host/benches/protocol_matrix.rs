@@ -145,7 +145,7 @@ fn responses_body(n: usize) -> String {
             json!({
                 "type": "function_call",
                 "call_id": format!("call-{index}"),
-                "name": "read_file",
+                "name": "tool_0",
                 "arguments": "{\"path\":\"src/main.rs\"}"
             })
         })
@@ -259,7 +259,7 @@ fn main() {
         elapsed,
     );
 
-    let gemini_chunks: Vec<String> = (0..20)
+    let mut gemini_chunks: Vec<String> = (0..20)
         .map(|index| {
             json!({
                 "candidates": [{
@@ -273,6 +273,8 @@ fn main() {
             .to_string()
         })
         .collect();
+    // 终止块：解码器缺 finishReason 会按截断流 fail closed。
+    gemini_chunks.push(json!({"candidates": [{"finishReason": "STOP"}]}).to_string());
     let elapsed = timed(|| {
         let mut decoder = Protocol::GeminiGenerateContent.stream_decoder();
         for chunk in &gemini_chunks {
