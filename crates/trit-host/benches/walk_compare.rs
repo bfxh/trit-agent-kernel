@@ -8,7 +8,7 @@
 //! ```
 //!
 //! 默认在自己造的基准树上跑（`TRIT_WALK_ROOT` 可换真实大树，此时不清理）。
-//! 每用例一行 JSON：预热 1 轮后取 `ROUNDS` 轮，报 `min_us` / `max_us` / `median_us`。
+//! 每用例一行 JSON：预热 1 轮后取 `WALK_COMPARE_ROUNDS` 轮，报 `min_us` / `max_us` / `median_us`。
 //! 保留 max 与 median 是有意的：同一段代码在压盘的机器上单轮实测可差 2-3 倍，
 //! 只报最小值会把这种方差藏起来。
 //!
@@ -28,7 +28,7 @@ use serde_json::json;
 
 const DIRS: usize = 240;
 const FILES_PER_DIR: usize = 25;
-const ROUNDS: usize = 5;
+const WALK_COMPARE_ROUNDS: usize = 5;
 
 /// 用例名 + 遍历函数。别名是为了过 clippy 的 type_complexity。
 type Case = (&'static str, fn(&Path) -> Tally);
@@ -209,7 +209,7 @@ fn main() {
     };
     println!(
         "{}",
-        json!({"root": root.display().to_string(), "synthetic": owned, "rounds": ROUNDS})
+        json!({"root": root.display().to_string(), "synthetic": owned, "rounds": WALK_COMPARE_ROUNDS})
     );
 
     let cases: [Case; 6] = [
@@ -226,8 +226,8 @@ fn main() {
     for (case, run) in cases {
         // 预热一轮，同时留作口径基准。
         let first = run(&root);
-        let mut samples = Vec::with_capacity(ROUNDS);
-        for _ in 0..ROUNDS {
+        let mut samples = Vec::with_capacity(WALK_COMPARE_ROUNDS);
+        for _ in 0..WALK_COMPARE_ROUNDS {
             let started = Instant::now();
             let tally = std::hint::black_box(run(&root));
             samples.push(started.elapsed().as_micros());

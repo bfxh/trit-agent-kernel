@@ -1,29 +1,16 @@
 //! `trit-host session-fleet-remote` 的 dry-run 回归：不连网，只列任务与节点。
 
+mod cli_support;
+use cli_support::session_dir as temp_dir;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use trit_host::{SessionEvent, SessionLog};
 use trit_orch::{DelegationStatus, SubagentRequest, SubagentResponse, decode_frame, encode_frame};
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "trit-session-fleet-remote-cli-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).unwrap();
-    path
-}
 
 fn open_session(path: &Path) {
     let mut log = SessionLog::open(path).unwrap();

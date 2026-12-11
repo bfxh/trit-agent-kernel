@@ -11,29 +11,60 @@ use trit_host::{
 };
 
 #[cfg(unix)]
-fn make_link(target: &std::path::Path, link: &std::path::Path) -> bool {
-    std::os::unix::fs::symlink(target, link).is_ok()
+fn make_link(target: &std::path::Path, link: &std::path::Path) -> Result<(), String> {
+    std::os::unix::fs::symlink(target, link).map_err(|error| format!("symlink: {error}"))
 }
 
 #[cfg(windows)]
-fn make_link(target: &std::path::Path, link: &std::path::Path) -> bool {
-    std::os::windows::fs::symlink_dir(target, link).is_ok()
+fn make_link(target: &std::path::Path, link: &std::path::Path) -> Result<(), String> {
+    // 普通用户建目录符号链接需要开发者模式或 SeCreateSymbolicLinkPrivilege，
+    // 但目录联结点（junction）任何账户都能建，且同样带 FILE_ATTRIBUTE_REPARSE_POINT。
+    // 生产侧 `is_reparse_point` 判的是 reparse 位而不是链接类型，所以 junction
+    // 能真实走完这条逃逸回归，不必因为拿不到权限就把测试静默掉。
+    let symlink_error = match std::os::windows::fs::symlink_dir(target, link) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    // 有的 Windows 会报 1314（缺特权）却真的把链接建好了——以磁盘上的实际结果为准，
+    // 不能拿返回码当唯一事实。
+    if std::fs::symlink_metadata(link).is_ok() {
+        return Ok(());
+    }
+    // cmd 把 `/` 当开关分隔符：`src/link` 会被拆成 `/link` 开关，必须先换成 `\`。
+    let flatten = |path: &std::path::Path| path.to_string_lossy().replace('/', "\\");
+    let output = std::process::Command::new("cmd")
+        .arg("/c")
+        .arg("mklink")
+        .arg("/J")
+        .arg(flatten(link))
+        .arg(flatten(target))
+        .output()
+        .map_err(|error| format!("symlink: {symlink_error}; mklink spawn: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "symlink: {symlink_error}; mklink {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    std::fs::symlink_metadata(link)
+        .map(|_| ())
+        .map_err(|error| format!("junction 已建但 stat 失败：{error}"))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn make_link(_target: &std::path::Path, _link: &std::path::Path) -> bool {
-    false
+fn make_link(_target: &std::path::Path, _link: &std::path::Path) -> Result<(), String> {
+    Err("平台没有符号链接支持".to_owned())
 }
 
 /// 建符号链接；建不出来直接判红。
 ///
 /// 以前这里是 `eprintln!` + `return`：环境不支持就静默绿，三条逃逸回归等于一条都没跑。
+/// Windows 无权限时退回 junction（见 `make_link`），所以这里仍然不允许静默跳过。
 fn link_dir(target: &std::path::Path, link: &std::path::Path) {
-    assert!(
-        make_link(target, link),
-        "建不出符号链接 {}：这条逃逸回归以前是静默 skip 的，等于没测；要么修环境，要么显式登记",
-        link.display()
-    );
+    if let Err(error) = make_link(target, link) {
+        panic!("建不出符号链接/junction {}：{error}", link.display());
+    }
 }
 
 fn temp(tag: &str) -> PathBuf {

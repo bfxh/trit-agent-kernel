@@ -36,8 +36,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-POLICY_REL = "docs/agent-disk-policy.json"
-POLICY_SCHEMA = "trit.agent-disk-policy/v1"
+DISK_POLICY_REL = "docs/agent-disk-policy.json"
+DISK_POLICY_SCHEMA = "trit.agent-disk-policy/v1"
 
 # 盘型 → 是否机械盘。None 表示认不出来，按红处理。
 ROTATIONAL = {
@@ -447,7 +447,7 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     root = Path(args.root).resolve()
-    policy_path = Path(args.policy) if args.policy else root / POLICY_REL
+    policy_path = Path(args.policy) if args.policy else root / DISK_POLICY_REL
     problems: list[str] = []
     try:
         policy = json.loads(policy_path.read_text(encoding="utf-8"))
@@ -458,8 +458,8 @@ def main(argv: list[str]) -> int:
         else:
             say(f"磁盘落点门：红 —— {report['problems'][0]}")
         return 1
-    if policy.get("schema") != POLICY_SCHEMA:
-        problems.append(f"策略 schema 是 {policy.get('schema')}，期望 {POLICY_SCHEMA}")
+    if policy.get("schema") != DISK_POLICY_SCHEMA:
+        problems.append(f"策略 schema 是 {policy.get('schema')}，期望 {DISK_POLICY_SCHEMA}")
 
     volumes: dict[str, dict] = {}
     try:

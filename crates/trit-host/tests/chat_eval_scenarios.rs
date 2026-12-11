@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-const SCENARIO_SCHEMA: &str = "trit.chat-eval-scenarios/1";
+const EXPECTED_SCENARIO_SCHEMA: &str = "trit.chat-eval-scenarios/1";
 const STATUSES: [&str; 3] = ["attended", "partial", "missed"];
 
 #[test]
@@ -22,7 +22,7 @@ fn scenarios_follow_the_contract() {
 
     assert_eq!(
         set["version"].as_str(),
-        Some(SCENARIO_SCHEMA),
+        Some(EXPECTED_SCENARIO_SCHEMA),
         "schema 版本不对"
     );
     let scenarios = set["scenarios"].as_array().expect("scenarios 必须是数组");

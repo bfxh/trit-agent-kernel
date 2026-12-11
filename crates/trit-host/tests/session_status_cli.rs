@@ -1,4 +1,5 @@
-//! `trit-host session-status` 的进程级回归：只读、可判退出码。
+//! `trit-host session-status` 的进程级回归：session JSONL 只读、SQLite 投影可重建、
+//! 退出码可判。
 //!
 //! `0` 最新门链未阻塞，`1` 最新门链阻塞，`2` 参数错误。
 
@@ -70,6 +71,71 @@ fn session_status_reports_latest_verdict_and_exit_code() {
     assert_eq!(value["gate_chains"]["blocked"], true);
     assert_eq!(value["gate_chains"]["history"], 2);
     assert_eq!(value["gate_chains"]["latest"]["phase"], "post");
+    assert_eq!(value["gate_chains"]["latest"]["status"], "unaligned");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn session_status_creates_projection_and_reuses_it_after_append() {
+    let root = root("projection");
+    let path = root.join("session.jsonl");
+    let index = root.join("session.jsonl.index.db");
+    let mut log = SessionLog::open(&path).unwrap();
+    log.append(event(GateChainPhase::Pre, "passed", 0)).unwrap();
+    drop(log);
+
+    let (code, value) = run(&path);
+    assert_eq!(code, Some(0), "{value}");
+    assert!(index.is_file(), "session-status 必须建出投影");
+    let summary = trit_host::SessionIndex::open(&index).summary().unwrap();
+    assert_eq!(summary.schema, trit_host::INDEX_SCHEMA);
+    assert_eq!(summary.gate_chains, 1);
+
+    // 追加后仍然只消费新增段，投影与全量重建一致。
+    let mut log = SessionLog::open(&path).unwrap();
+    log.append(event(GateChainPhase::Post, "passed", 0))
+        .unwrap();
+    drop(log);
+    let summary = trit_host::SessionIndex::sync(&path, &index).unwrap();
+    assert_eq!(summary.gate_chains, 2);
+    assert!(
+        trit_host::SessionIndex::verify(&path, &index)
+            .unwrap()
+            .matches
+    );
+
+    // 删掉投影后 status 必须能冷启动重建，而不是报错或输出空状态。
+    fs::remove_file(&index).unwrap();
+    let (code, value) = run(&path);
+    assert_eq!(code, Some(0), "{value}");
+    assert_eq!(value["gate_chains"]["history"], 2);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn session_status_honors_explicit_db_path() {
+    let root = root("db");
+    let path = root.join("session.jsonl");
+    let custom = root.join("custom-index.db");
+    let mut log = SessionLog::open(&path).unwrap();
+    log.append(event(GateChainPhase::Post, "unaligned", 1))
+        .unwrap();
+    drop(log);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))
+        .args([
+            "session-status",
+            "--session",
+            path.to_str().unwrap(),
+            "--db",
+            custom.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(custom.is_file());
+    assert!(!root.join("session.jsonl.index.db").exists());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["gate_chains"]["latest"]["status"], "unaligned");
     let _ = fs::remove_dir_all(root);
 }

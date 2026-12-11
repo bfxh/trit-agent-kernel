@@ -4,47 +4,16 @@
 //! 报什么错、不回退成静默成功"。四种协议（OpenAI Chat / DeepSeek / Anthropic /
 //! Gemini）各有独立的解析器，任何一处静默吞错都会让宿主把坏响应当成完成。
 
-use std::collections::BTreeMap;
+mod support;
+
+use support::{config, planned_brief, sse};
 
 use trit_host::protocol::DEFAULT_ANTHROPIC_MAX_TOKENS;
-use trit_host::{OpenAiConfig, Protocol, ProviderRequest, SseEvent, ToolSpec};
-use trit_orch::{Limits, Observation, Plan, Resources, Snapshot, Ternary, TokenUsage, task_brief};
-use trit_reasonix::TurnSpec;
-
-fn brief() -> trit_orch::TaskBrief {
-    let spec = TurnSpec {
-        task: "turn-1".into(),
-        objective: "fix bug".into(),
-        constraints: Vec::new(),
-        stop_when: Vec::new(),
-        min_assertions: 1,
-        max_tokens: 1_000,
-    }
-    .task_spec();
-    let plan = Plan::new(1, vec![spec]).unwrap();
-    let snapshot = Snapshot {
-        revision: 1,
-        observations: BTreeMap::from([(
-            "turn-1".to_owned(),
-            Observation {
-                authorization: Ternary::True,
-                freshness: Ternary::True,
-                ..Observation::default()
-            },
-        )]),
-    };
-    let limits = Limits {
-        workers: 1,
-        capacity: Resources::new(1, 1),
-        tokens: 1_000,
-    };
-    let selection = plan.select(&snapshot, &limits).unwrap();
-    task_brief(&plan, &selection, "turn-1").unwrap()
-}
+use trit_host::{Protocol, ProviderRequest, ToolSpec};
 
 fn request() -> ProviderRequest {
     ProviderRequest {
-        brief: brief(),
+        brief: planned_brief("turn-1"),
         tools: vec![
             ToolSpec {
                 name: "bash".into(),
@@ -65,26 +34,7 @@ fn request() -> ProviderRequest {
                 input_schema: None,
             },
         ],
-        receipts: Vec::new(),
-        step: 0,
-        usage: TokenUsage::default(),
-        context_digest: None,
-        context: None,
-        projection: None,
-        verification: None,
-        assistant_history: Vec::new(),
-    }
-}
-
-fn config(protocol: Protocol) -> OpenAiConfig {
-    OpenAiConfig::new("https://api.example.test", "sk-test", "model-x").with_protocol(protocol)
-}
-
-fn sse(data: &str) -> SseEvent {
-    SseEvent {
-        event: None,
-        id: None,
-        data: data.into(),
+        ..ProviderRequest::empty(0, 0)
     }
 }
 
@@ -392,8 +342,11 @@ fn done_sentinel_finishes_gemini_stream_cleanly() {
 }
 
 #[test]
-fn anthropic_tool_use_without_input_fails_closed_for_builtin_tools() {
-    // 内置工具的参数是强类型的：`bash` 缺 command 直接报错，不能猜一个空命令去跑。
+fn anthropic_tool_use_without_input_is_deferred_to_the_tool_layer() {
+    // 内置工具参数是强类型的，但缺参数不再当成 provider 协议错误中止整轮：
+    // 解析层给出空 command，执行层回一条「必须提供 command」失败回执，
+    // 模型才有机会看到原因并重试；把整轮判成 invalid run 反而是丢了行为证据。
+    // 真正兜底在执行层，见 `tools::tests::bash_without_command_is_a_tool_error`。
     let mut decoder = Protocol::AnthropicMessages.stream_decoder();
     decoder
         .push(&sse(
@@ -401,14 +354,15 @@ fn anthropic_tool_use_without_input_fails_closed_for_builtin_tools() {
         ))
         .unwrap();
     decoder.push(&sse(r#"{"type":"message_stop"}"#)).unwrap();
-    let error = decoder
+    let response = decoder
         .finish(&request().tools)
-        .expect_err("bash 缺 command 必须报错");
-    assert!(
-        error
-            .to_string()
-            .contains("missing string argument: command"),
-        "{error}"
+        .expect("缺 input 的内置工具调用不中止整轮");
+    assert_eq!(response.tool_calls.len(), 1);
+    assert_eq!(response.tool_calls[0].tool, "bash");
+    assert_eq!(
+        response.tool_calls[0].command.as_deref(),
+        Some(""),
+        "缺 command 时解析层给空串，执行层据此拒绝"
     );
 
     // 动态工具（MCP）没有强类型 schema，空 input 就是空参数对象。

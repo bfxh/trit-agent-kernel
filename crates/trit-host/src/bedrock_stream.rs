@@ -17,15 +17,16 @@ use serde_json::{Value, json};
 use trit_reasonix::HostUsage;
 
 use crate::AgentError;
+use crate::http_read::MAX_HEADER_BYTES;
 use crate::openai::{accumulate_bounded, non_empty, parse_message};
 use crate::provider_stream::ProviderStreamEvent;
 
 /// 单帧上限；流式事件不该接近这个量级。
-const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// header 区上限与超时映射复用 [`crate::http_read`]，与同步 Converse 口径一致。
+/// 上限只在这里引用一次，改口径时两边一起改。
+const BEDROCK_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// 最小帧：prelude 12 + message crc 4。
 const MIN_FRAME_BYTES: usize = 16;
-/// header 区上限。
-const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 /// 一个 event-stream header 值。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +88,7 @@ where
             }
         }
         let total = u32::from_be_bytes(head) as usize;
-        if !(MIN_FRAME_BYTES..=MAX_FRAME_BYTES).contains(&total) {
+        if !(MIN_FRAME_BYTES..=BEDROCK_MAX_FRAME_BYTES).contains(&total) {
             return Err(AgentError::Provider(format!(
                 "event stream frame length {total} is out of range"
             )));
@@ -387,7 +388,7 @@ impl BedrockStreamAssembler {
             }
             "metadata" => {
                 if let Some(usage) = payload.get("usage") {
-                    let usage = usage_from_value(usage);
+                    let usage = crate::protocol::bedrock_usage(Some(usage));
                     self.usage = Some(usage);
                     events.push(ProviderStreamEvent::Usage(usage));
                 }
@@ -463,21 +464,6 @@ fn tool_input(payload: &Value) -> Option<String> {
         Some(Value::String(input)) => Some(input.clone()),
         Some(value) if !value.is_null() => Some(value.to_string()),
         _ => None,
-    }
-}
-
-/// 与同步 Converse 口径一致：只说 prompt/completion；缓存命中不编造。
-fn usage_from_value(usage: &Value) -> HostUsage {
-    let prompt = usage.get("inputTokens").and_then(Value::as_u64);
-    let completion = usage.get("outputTokens").and_then(Value::as_u64);
-    let estimated = prompt.is_none() || completion.is_none();
-    let prompt_tokens = prompt.unwrap_or(0);
-    HostUsage {
-        prompt_tokens,
-        completion_tokens: completion.unwrap_or(0),
-        cache_hit_tokens: 0,
-        cache_miss_tokens: prompt_tokens,
-        estimated,
     }
 }
 

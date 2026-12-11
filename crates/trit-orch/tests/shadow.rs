@@ -1,64 +1,13 @@
+mod support;
+use support::task_duration as task;
+use support::trace_step as step;
+
 use std::collections::BTreeMap;
 
 use trit_orch::{
-    Attempt, Baseline, Eager, Effect, Ledger, Limits, LongestFirst, Observation, Phase, Plan,
-    Reconcile, Resources, ShadowPolicy, Snapshot, Task, TaskSpec, Ternary, TraceStep, replay,
+    Baseline, Eager, Effect, Ledger, Limits, LongestFirst, Observation, Phase, Plan, Reconcile,
+    Resources, ShadowPolicy, Snapshot, Task, TaskSpec, Ternary, TraceStep, replay,
 };
-
-fn task(id: &str, duration: u32) -> TaskSpec {
-    TaskSpec {
-        task: Task {
-            id: id.into(),
-            priority: 0,
-            duration,
-            deps: vec![],
-        },
-        requirements: Resources::new(1, 1),
-        max_tokens: 100,
-        epoch: 0,
-        ..TaskSpec::default()
-    }
-}
-
-fn step(ids: &[&str], in_doubt: &[&str]) -> TraceStep {
-    let tasks: Vec<TaskSpec> = ids.iter().map(|id| task(id, 1)).collect();
-    let mut observations = BTreeMap::new();
-    for id in ids {
-        let phase = if in_doubt.contains(id) {
-            Phase::InFlight
-        } else {
-            Phase::Pending
-        };
-        observations.insert(
-            (*id).to_string(),
-            Observation {
-                phase,
-                authorization: Ternary::True,
-                freshness: Ternary::True,
-                ..Observation::default()
-            },
-        );
-    }
-    let mut ledger = Ledger::new();
-    for id in in_doubt {
-        let attempt: Attempt = ledger.prepare("t", 0, id, 1).unwrap();
-        ledger.mark_sending(&attempt, 1).unwrap();
-    }
-    TraceStep {
-        revision: 1,
-        tasks,
-        snapshot: Snapshot {
-            revision: 1,
-            observations,
-        },
-        limits: Limits {
-            workers: 4,
-            capacity: Resources::new(4, 4),
-            tokens: 10_000,
-        },
-        ledger,
-    }
-}
 
 #[test]
 fn baseline_agrees_with_the_kernel_on_every_step() {

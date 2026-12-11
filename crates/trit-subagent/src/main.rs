@@ -14,15 +14,11 @@
 //! `judgment.is_complete()` 为 true 时状态才是 `Completed`。
 
 use std::error::Error;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::PathBuf;
 
 use trit_host::tools::{LocalTools, WorkspaceConfig};
-use trit_host::{
-    AgentHost, Proposal, ReadOnlyTools, ScriptedModel, ToolExecutor, ToolWhitelist, WriteClaim,
-    WriteGuard, wrap_claim,
-};
-use trit_reasonix::TurnSpec;
+use trit_host::{ReadOnlyTools, ToolExecutor, ToolWhitelist, WriteClaim, WriteGuard, wrap_claim};
 
 fn main() {
     if let Err(error) = run() {
@@ -99,52 +95,14 @@ fn run() -> Result<(), Box<dyn Error>> {
     let tools = wrap_claim(tools, write_guard);
 
     let script_path = script.ok_or_else(|| fail("requires --script <proposals.json>"))?;
-    let text = std::fs::read_to_string(&script_path)?;
-    let proposals: Vec<Proposal> = serde_json::from_str(&text)?;
-    let model = ScriptedModel::new(proposals);
-
-    let objective = request
-        .capsule
-        .get("objective")
-        .unwrap_or(request.task.as_str())
-        .to_owned();
-    let turn = TurnSpec {
-        task: request.task.clone(),
-        objective,
-        constraints: Vec::new(),
-        stop_when: Vec::new(),
-        min_assertions: 0,
-        max_tokens: request.profile.max_tokens,
-    };
-    let mut host = AgentHost::new(model, tools)
-        .with_max_steps(max_steps)
-        .with_write_claim(claim_for_host)
-        .with_evidence_root(Some(workspace.clone()));
-    let outcome = host.run_turn(&turn)?;
-    let status = if outcome.judgment.is_complete() {
-        trit_orch::DelegationStatus::Completed
-    } else {
-        trit_orch::DelegationStatus::Failed {
-            message: "task did not complete".into(),
-        }
-    };
-    let response = trit_orch::SubagentResponse {
-        task: request.task,
-        epoch: request.epoch,
-        status,
-        content: outcome.render_markdown().into_bytes(),
-        tokens: outcome.usage.total()?,
-        model: None,
-        usage: Some(trit_orch::SubagentUsage {
-            fresh: outcome.usage.fresh,
-            cached: outcome.usage.cached,
-            output: outcome.usage.output,
-            estimated: outcome.usage.estimated,
-        }),
-        dissent: None,
-    };
-    let frame = trit_orch::encode_frame(&response)?;
-    std::io::stdout().write_all(&frame)?;
+    trit_host::subagent_echo::run_scripted_subagent_echo_to_stdout(
+        &request,
+        &script_path,
+        max_steps,
+        &workspace,
+        tools,
+        claim_for_host,
+    )?;
     Ok(())
 }
 

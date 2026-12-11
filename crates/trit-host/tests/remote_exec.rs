@@ -391,7 +391,8 @@ fn remote_exec_registers_identity_and_marks_completed() {
     let (status, _) = http_get(&node.base, "/agents/0001000b00000002/workspace");
     assert_eq!(status, 404);
 
-    let downloaded = temp_dir("download");
+    // 目标目录放在测试根下：产物缓存写在目标父目录，根目录收尾时一并清掉。
+    let downloaded = root.join("download");
     let download = trit_host::download_remote_agent_workspace(
         &endpoint,
         "0001000b00000001",
@@ -412,7 +413,7 @@ fn remote_exec_registers_identity_and_marks_completed() {
         trit_host::download_remote_agent_workspace(
             &endpoint,
             "0001000b00000002",
-            &temp_dir("download-empty"),
+            &root.join("download-empty"),
             1024,
         )
         .unwrap()

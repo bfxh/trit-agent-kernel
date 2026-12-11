@@ -16,33 +16,11 @@ use trit_host::{
     OpenAiConfig, OpenAiProvider, OpenAiStreamAssembler, Protocol, Provider, ProviderRequest,
     ProviderStreamEvent, SseEvent, StreamingProvider,
 };
-use trit_orch::{TaskBrief, Ternary, TokenUsage};
-
 fn request() -> ProviderRequest {
     ProviderRequest {
-        brief: TaskBrief {
-            task: "identity-test".into(),
-            epoch: 0,
-            guidance: Default::default(),
-            resolves: Vec::new(),
-            produces: Default::default(),
-            effects: Vec::new(),
-            requirements: Default::default(),
-            max_tokens: 0,
-            admission: Ternary::True,
-            granted_tokens: 0,
-            blockers: Vec::new(),
-            obligations: Vec::new(),
-        },
+        brief: trit_host::minimal_brief("identity-test"),
         tools: trit_host::default_tools(),
-        receipts: Vec::new(),
-        step: 0,
-        usage: TokenUsage::default(),
-        context_digest: None,
-        context: None,
-        projection: None,
-        verification: None,
-        assistant_history: Vec::new(),
+        ..ProviderRequest::empty(0, 0)
     }
 }
 

@@ -7,7 +7,7 @@ use trit_host::{
     ContextSpan, InMemoryContext, LowHitPolicy, ModelProfile, ReasoningEffort, ScriptedTools,
     Sensitivity, ToolExecutor, ToolRequest, TurnContext, assemble_context,
 };
-use trit_orch::{TaskBrief, Ternary, TokenUsage};
+use trit_orch::{TaskBrief, Ternary};
 
 fn plan_and_context() -> (ContextPlan, InMemoryContext, ContextRequest) {
     let mut context = InMemoryContext::default();
@@ -203,32 +203,11 @@ fn context_read_supports_spans_and_per_turn_budget() {
 }
 
 fn brief() -> TaskBrief {
-    TaskBrief {
-        task: "t".into(),
-        epoch: 0,
-        guidance: Default::default(),
-        resolves: Vec::new(),
-        produces: Default::default(),
-        effects: Vec::new(),
-        requirements: Default::default(),
-        max_tokens: 0,
-        admission: Ternary::True,
-        granted_tokens: 0,
-        blockers: Vec::new(),
-        obligations: Vec::new(),
-    }
+    trit_host::minimal_brief("t")
 }
 
 fn turn_context() -> TurnContext {
-    TurnContext {
-        task: "t".into(),
-        step: 0,
-        usage: TokenUsage::default(),
-        receipts: Vec::new(),
-        digest: None,
-        projection: None,
-        history: Vec::new(),
-    }
+    TurnContext::new("t", 0, 0)
 }
 
 #[test]

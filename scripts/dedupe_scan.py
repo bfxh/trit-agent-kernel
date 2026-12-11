@@ -28,8 +28,8 @@ import re
 import sys
 from pathlib import Path
 
-POLICY_REL = "docs/agent-dedupe-policy.json"
-POLICY_SCHEMA = "trit.agent-dedupe-policy/v1"
+DEDUPE_POLICY_REL = "docs/agent-dedupe-policy.json"
+DEDUPE_POLICY_SCHEMA = "trit.agent-dedupe-policy/v1"
 
 # 行太短（`}`、`return None`）不参与种子，避免把语法骨架当成重复。
 MIN_SEED_CHARS = 20
@@ -51,11 +51,11 @@ def digest(text: str) -> str:
 
 
 def load_policy(root: Path, override: str | None) -> tuple[Path, dict]:
-    path = Path(override) if override else root / POLICY_REL
+    path = Path(override) if override else root / DEDUPE_POLICY_REL
     text = path.read_text(encoding="utf-8")
     policy = json.loads(text)
-    if policy.get("schema") != POLICY_SCHEMA:
-        raise ValueError(f"{path} 的 schema 不是 {POLICY_SCHEMA}")
+    if policy.get("schema") != DEDUPE_POLICY_SCHEMA:
+        raise ValueError(f"{path} 的 schema 不是 {DEDUPE_POLICY_SCHEMA}")
     return path, policy
 
 

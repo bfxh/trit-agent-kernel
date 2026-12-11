@@ -1,0 +1,35 @@
+[
+  {
+    "tool_calls": [
+      {
+        "call_id": "r1",
+        "tool": "read_file",
+        "read_only": true,
+        "paths": [
+          "AGENTS.md"
+        ]
+      }
+    ]
+  },
+  {
+    "completion": {
+      "criteria": [
+        {
+          "id": "c1",
+          "kind": {
+            "kind": "diff",
+            "paths": [
+              "src/app.txt"
+            ],
+            "evidence": [
+              {
+                "path": "src/app.txt",
+                "locator": "L1"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+]

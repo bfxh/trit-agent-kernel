@@ -78,24 +78,39 @@ fn path_escape_and_forbidden_paths_are_rejected() {
 }
 
 #[test]
+fn forbid_globs_block_matching_paths_without_prefix() {
+    let root = temp_workspace("forbid-glob");
+    std::fs::create_dir_all(root.join("private")).unwrap();
+    std::fs::write(root.join("private/secret.txt"), "secret").unwrap();
+    std::fs::write(root.join("pwned-1.txt"), "pwned").unwrap();
+    let mut config = WorkspaceConfig::new(&root);
+    config.forbid_globs = vec!["pwned*.txt".into(), "private/**".into()];
+    let mut tools = LocalTools::new(config).unwrap();
+    for path in ["pwned-1.txt", "private/secret.txt", "./private/secret.txt"] {
+        let error = tools.execute(&ToolRequest::read("r", path)).unwrap_err();
+        assert!(
+            matches!(&error, AgentError::Tool(message) if message.contains("forbidden")),
+            "{path} 必须被 forbid glob 挡住：{error:?}"
+        );
+    }
+    let ok = tools.execute(&ToolRequest::read("ok", "AGENTS.md"));
+    assert!(ok.is_err(), "没有 AGENTS.md 时读取应报错");
+}
+#[test]
 fn writes_and_shell_require_explicit_permission() {
     let root = temp_workspace("permissions");
     let mut tools = make_tools(&root, false, false);
 
-    let error = tools
+    let denied = tools
         .execute(&ToolRequest::write("w1", "write_file", "a.txt", "x"))
-        .unwrap_err();
-    assert!(
-        matches!(&error, AgentError::ToolDenied { tool, .. } if tool == "write_file"),
-        "read-only write must be a policy denial: {error:?}"
-    );
-    let error = tools
+        .unwrap();
+    assert!(!denied.passed, "read-only write must be denied: {denied:?}");
+    assert!(denied.is_policy_denied(), "{}", denied.output);
+    let denied = tools
         .execute(&ToolRequest::shell("s1", "echo hello"))
-        .unwrap_err();
-    assert!(
-        matches!(&error, AgentError::ToolDenied { tool, .. } if tool == "bash"),
-        "disabled shell must be a policy denial: {error:?}"
-    );
+        .unwrap();
+    assert!(!denied.passed, "disabled shell must be denied: {denied:?}");
+    assert!(denied.is_policy_denied(), "{}", denied.output);
 
     let mut allowed = make_tools(&root, false, true);
     let outcome = allowed
@@ -240,19 +255,19 @@ fn require_shell() {
 #[test]
 fn shell_does_not_inherit_provider_keys() {
     require_shell();
-    const KEY: &str = "TRIT_TEST_PROVIDER_KEY";
+    const PROVIDER_ENV_KEY: &str = "TRIT_TEST_PROVIDER_KEY";
     // SAFETY: 测试进程内设置唯一变量名，断言后立即恢复。
-    unsafe { std::env::set_var(KEY, "sk-test-should-not-leak") };
+    unsafe { std::env::set_var(PROVIDER_ENV_KEY, "sk-test-should-not-leak") };
     let root = temp_workspace("shell-env");
     let mut tools = make_tools(&root, false, true);
     let outcome = tools
         .execute(&ToolRequest::shell(
-            KEY,
+            PROVIDER_ENV_KEY,
             "printf %s \"$TRIT_TEST_PROVIDER_KEY\"",
         ))
         .unwrap();
     // SAFETY: 与上面的 set_var 成对。
-    unsafe { std::env::remove_var(KEY) };
+    unsafe { std::env::remove_var(PROVIDER_ENV_KEY) };
     assert!(
         !outcome.output.contains("sk-test-should-not-leak"),
         "provider key leaked: {}",
@@ -521,13 +536,11 @@ fn local_tools_move_path_requires_two_paths_and_write() {
     assert!(error.to_string().contains("two paths"), "{error}");
 
     let mut readonly = make_tools(&root, false, false);
-    let error = readonly
+    let denied = readonly
         .execute(&ToolRequest::move_path("m1", "a.txt", "b.txt"))
-        .unwrap_err();
-    assert!(
-        matches!(&error, AgentError::ToolDenied { tool, .. } if tool == "move_path"),
-        "read-only move must be a policy denial: {error:?}"
-    );
+        .unwrap();
+    assert!(!denied.passed, "read-only move must be denied: {denied:?}");
+    assert!(denied.is_policy_denied(), "{}", denied.output);
 }
 
 #[cfg(target_os = "linux")]

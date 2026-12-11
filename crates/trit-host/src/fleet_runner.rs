@@ -262,6 +262,13 @@ where
         }
         .map_err(fleet_error_from_agent)?;
         if !outcome.judgment.is_complete() {
+            if outcome
+                .receipts
+                .iter()
+                .any(|receipt| receipt.is_policy_denied())
+            {
+                return Err(FleetJobError::policy("子任务被一次策略拒绝的工具调用挡住"));
+            }
             return Err(FleetJobError::unverified(format!(
                 "subtask ended without host-proved completion: {:?} / {:?}",
                 outcome.judgment.verdict, outcome.judgment.ternary

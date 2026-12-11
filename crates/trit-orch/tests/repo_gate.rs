@@ -1,5 +1,7 @@
 //! `repo-gate` 的进程级回归：串仓必须退出 1，不能只靠调用方自觉。
 
+mod support;
+
 mod cli_support;
 
 use std::path::Path;

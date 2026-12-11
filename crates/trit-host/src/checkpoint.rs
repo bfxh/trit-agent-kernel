@@ -1239,21 +1239,7 @@ pub fn rewind_session_with_policy(
     scope: RewindScope,
     allow_unrewindable: bool,
 ) -> Result<RewindReport, AgentError> {
-    let (mut log, records) = SessionLog::open_loaded(session_path)?;
-    let turns = records
-        .iter()
-        .filter(|record| matches!(record.event, crate::SessionEvent::TurnStarted { .. }))
-        .count();
-    if turn >= turns {
-        return Err(AgentError::SessionState(format!(
-            "rewind turn {turn} out of range (session has {turns} turns)"
-        )));
-    }
-    let log_commands = commands_from_session(&records, turn);
-    let mut report = RewindReport {
-        turn,
-        ..RewindReport::default()
-    };
+    let (mut log, log_commands, mut report) = open_rewind_prefix(session_path, turn)?;
     if scope.includes_code() {
         let store = CheckpointStore::open(checkpoint_dir)?;
         let mut commands = store.commands_since(turn)?;
@@ -1270,6 +1256,30 @@ pub fn rewind_session_with_policy(
         report.conversation_truncated = true;
     }
     Ok(report)
+}
+
+/// 回滚前共享的会话读取与轮次边界检查。
+pub(crate) fn open_rewind_prefix(
+    session_path: &Path,
+    turn: usize,
+) -> Result<(SessionLog, Vec<String>, RewindReport), AgentError> {
+    let log = SessionLog::open(session_path)?;
+    let records = log.load()?;
+    let turns = records
+        .iter()
+        .filter(|record| matches!(record.event, SessionEvent::TurnStarted { .. }))
+        .count();
+    if turn >= turns {
+        return Err(AgentError::SessionState(format!(
+            "rewind turn {turn} out of range (session has {turns} turns)"
+        )));
+    }
+    let log_commands = commands_from_session(&records, turn);
+    let report = RewindReport {
+        turn,
+        ..RewindReport::default()
+    };
+    Ok((log, log_commands, report))
 }
 
 pub(crate) fn commands_from_session(records: &[SessionRecord], turn: usize) -> Vec<String> {

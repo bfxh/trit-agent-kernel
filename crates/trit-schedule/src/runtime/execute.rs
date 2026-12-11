@@ -1,10 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
+use std::collections::{BTreeSet, BinaryHeap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex};
 
-use trit_core::value::Ternary;
-
-use crate::{DeferredTask, MAX_TASKS, MAX_WORKERS, ScheduleError, propagate_unknown_deferrals};
+use crate::{DeferredTask, MAX_TASKS, MAX_WORKERS, ScheduleError};
 
 use super::types::{
     CancelToken, Job, Resources, RuntimeConfig, RuntimeError, RuntimeMetrics, RuntimeReport,
@@ -71,109 +69,27 @@ pub fn run_with_config(
         return Err(ScheduleError::TooManyTasks(tasks.len()).into());
     }
     let n = tasks.len();
-    let mut index: BTreeMap<String, usize> = BTreeMap::new();
-    for (position, task) in tasks.iter().enumerate() {
-        if index.insert(task.id.clone(), position).is_some() {
-            return Err(ScheduleError::DuplicateTask(task.id.clone()).into());
-        }
-    }
-
-    let mut true_deps: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut direct_unknown: Vec<Option<String>> = vec![None; n];
-    for (position, task) in tasks.iter().enumerate() {
-        for dependency in &task.deps {
-            let Some(&predecessor) = index.get(&dependency.task) else {
-                return Err(ScheduleError::UnknownDependency {
-                    task: task.id.clone(),
-                    dependency: dependency.task.clone(),
-                }
-                .into());
-            };
-            match dependency.required {
-                Ternary::True => true_deps[position].push(predecessor),
-                Ternary::Unknown => {
-                    if direct_unknown[position].is_none() {
-                        direct_unknown[position] = Some(dependency.task.clone());
-                    }
-                }
-                Ternary::False => {}
-            }
-        }
-    }
-
-    let deferred = propagate_unknown_deferrals(&true_deps, direct_unknown, |position| {
-        tasks[position].id.clone()
-    });
-    let active_count = deferred.iter().filter(|reason| reason.is_none()).count();
-    if let Some(capacity) = capacity {
-        for position in 0..n {
-            if deferred[position].is_some() {
-                continue;
-            }
-            if !tasks[position]
-                .requirements
-                .fits_in(capacity, Resources::default())
-            {
-                return Err(RuntimeError::Unschedulable {
-                    task: tasks[position].id.clone(),
-                    requirements: tasks[position].requirements,
-                    capacity,
-                });
-            }
-        }
-    }
-
-    let mut indegree = vec![0usize; n];
-    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for position in 0..n {
-        if deferred[position].is_some() {
-            continue;
-        }
-        for &predecessor in &true_deps[position] {
-            if deferred[predecessor].is_none() {
-                indegree[position] += 1;
-                dependents[predecessor].push(position);
-            }
-        }
-    }
-    let mut queue: VecDeque<usize> = (0..n)
-        .filter(|&position| deferred[position].is_none() && indegree[position] == 0)
-        .collect();
-    let mut topological = Vec::with_capacity(active_count);
-    while let Some(position) = queue.pop_front() {
-        topological.push(position);
-        for &next in &dependents[position] {
-            indegree[next] -= 1;
-            if indegree[next] == 0 {
-                queue.push_back(next);
-            }
-        }
-    }
-    if topological.len() != active_count {
-        let mut visited = vec![false; n];
-        for &position in &topological {
-            visited[position] = true;
-        }
-        let mut remaining: Vec<&str> = (0..n)
-            .filter(|&position| deferred[position].is_none() && !visited[position])
-            .map(|position| tasks[position].id.as_str())
-            .collect();
-        remaining.sort_unstable();
-        return Err(ScheduleError::Cycle(remaining.join(", ")).into());
-    }
-
-    // 上面的 `indegree` 已被 Kahn 归零；runtime 需要一份独立的剩余依赖计数。
-    let mut run_indegree = vec![0usize; n];
-    for position in 0..n {
-        if deferred[position].is_some() {
-            continue;
-        }
-        for &predecessor in &true_deps[position] {
-            if deferred[predecessor].is_none() {
-                run_indegree[position] += 1;
-            }
-        }
-    }
+    let ids: Vec<String> = tasks.iter().map(|task| task.id.clone()).collect();
+    let deps: Vec<Vec<crate::Dependency>> = tasks.iter().map(|task| task.deps.clone()).collect();
+    let requirements: Vec<Resources> = tasks.iter().map(|task| task.requirements).collect();
+    let graph = crate::graph::prepare_with_capacity(
+        &ids,
+        &deps,
+        &requirements,
+        capacity,
+        |position, requirements| RuntimeError::Unschedulable {
+            task: tasks[position].id.clone(),
+            requirements,
+            capacity: capacity.expect("仅在有容量时构造 Unschedulable"),
+        },
+    )?;
+    let crate::graph::PreparedGraph {
+        dependents,
+        deferred,
+        active_count,
+        run_indegree,
+        ..
+    } = graph;
     let ready: BinaryHeap<(i32, String, usize)> = (0..n)
         .filter(|&position| deferred[position].is_none() && run_indegree[position] == 0)
         .map(|position| {
@@ -184,9 +100,7 @@ pub fn run_with_config(
             )
         })
         .collect();
-    let ids: Vec<String> = tasks.iter().map(|task| task.id.clone()).collect();
     let priorities: Vec<i32> = tasks.iter().map(|task| task.priority).collect();
-    let requirements: Vec<Resources> = tasks.iter().map(|task| task.requirements).collect();
     let jobs: Vec<Option<Job>> = tasks.into_iter().map(|task| Some(task.run)).collect();
     let deferred_out: Vec<DeferredTask> = deferred
         .iter()
@@ -226,6 +140,7 @@ pub fn run_with_config(
             jobs,
             ready,
             dependents,
+            // 上面的 `indegree` 已被 Kahn 归零；runtime 需要一份独立的剩余依赖计数。
             indegree: run_indegree,
             running: 0,
             started: 0,
@@ -244,13 +159,7 @@ pub fn run_with_config(
         Condvar::new(),
     ));
     let effective_workers = workers.min(active_count);
-    std::thread::scope(|scope| {
-        for _ in 0..effective_workers {
-            let shared = Arc::clone(&shared);
-            let cancel = cancel.clone();
-            scope.spawn(move || worker(shared, cancel));
-        }
-    });
+    crate::graph::spawn_workers(&shared, effective_workers, &cancel, worker);
 
     let mut state = shared
         .0

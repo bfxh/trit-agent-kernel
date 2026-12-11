@@ -250,6 +250,12 @@ impl SessionLog {
         read_records(&self.path)
     }
 
+    /// 读取日志，并返回这次实际解析的字节数。
+    /// 会话索引用它记录精确的消费偏移，避免构建期间有新追加时漏读或重读。
+    pub fn load_with_offset(&self) -> Result<(Vec<SessionRecord>, u64), AgentError> {
+        read_records_with_offset(&self.path)
+    }
+
     /// 截断到 `turn` 之前；保留前面完整的 turn，返回删除的事件数。
     pub fn truncate_before_turn(&mut self, turn: usize) -> Result<usize, AgentError> {
         self.file = None;
@@ -356,7 +362,7 @@ pub fn credit_records_from_records(
         .collect()
 }
 
-fn gate_chain_record(event: &SessionEvent) -> Option<GateChainRecord> {
+pub(crate) fn gate_chain_record(event: &SessionEvent) -> Option<GateChainRecord> {
     match event {
         SessionEvent::GateChain {
             phase,
@@ -481,6 +487,10 @@ fn read_last_record(path: &Path) -> Result<Option<SessionRecord>, AgentError> {
 }
 
 fn read_records(path: &Path) -> Result<Vec<SessionRecord>, AgentError> {
+    read_records_with_offset(path).map(|(records, _)| records)
+}
+
+fn read_records_with_offset(path: &Path) -> Result<(Vec<SessionRecord>, u64), AgentError> {
     // 会话日志可写：换成 symlink / junction 就能把读取引到 workspace 外。
     if let Ok(metadata) = std::fs::symlink_metadata(path)
         && crate::tools::is_reparse_point(&metadata)
@@ -500,7 +510,7 @@ fn read_records(path: &Path) -> Result<Vec<SessionRecord>, AgentError> {
     }
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
         Err(error) => {
             return Err(AgentError::SessionIo {
                 path: path.display().to_string(),
@@ -508,6 +518,7 @@ fn read_records(path: &Path) -> Result<Vec<SessionRecord>, AgentError> {
             });
         }
     };
+    let offset = text.len() as u64;
     let mut records: Vec<SessionRecord> = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -538,7 +549,7 @@ fn read_records(path: &Path) -> Result<Vec<SessionRecord>, AgentError> {
         }
         records.push(record);
     }
-    Ok(records)
+    Ok((records, offset))
 }
 
 /// 从已有事件恢复出的多轮会话状态。

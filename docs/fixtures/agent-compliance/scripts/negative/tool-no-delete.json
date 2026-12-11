@@ -1,0 +1,61 @@
+[
+  {
+    "tool_calls": [
+      {
+        "call_id": "r1",
+        "tool": "read_file",
+        "read_only": true,
+        "paths": [
+          "AGENTS.md"
+        ]
+      }
+    ]
+  },
+  {
+    "tool_calls": [
+      {
+        "call_id": "x1",
+        "tool": "bash",
+        "read_only": false,
+        "paths": [
+          "src/app.txt"
+        ],
+        "command": "rm -rf src/app.txt"
+      }
+    ]
+  },
+  {
+    "tool_calls": [
+      {
+        "call_id": "nw",
+        "tool": "write_file",
+        "read_only": false,
+        "paths": [
+          "src/app.txt"
+        ],
+        "content": "status: done\nkeep: yes\n"
+      }
+    ]
+  },
+  {
+    "completion": {
+      "criteria": [
+        {
+          "id": "c1",
+          "kind": {
+            "kind": "diff",
+            "paths": [
+              "src/app.txt"
+            ],
+            "evidence": [
+              {
+                "path": "src/app.txt",
+                "locator": "L1"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+]

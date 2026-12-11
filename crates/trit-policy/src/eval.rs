@@ -6,7 +6,7 @@ use crate::ast::{Policy, PolicyEffect, Predicate, Trigger};
 use crate::certificate::{Certificate, RuleEvaluation};
 use crate::conflict::resolve;
 use crate::facts::FactSet;
-use crate::{POLICY_SCHEMA, PolicyError};
+use crate::{PolicyError, TRIT_POLICY_SCHEMA};
 
 /// 在指定触发点求值整份策略，产出证书。
 ///
@@ -104,5 +104,5 @@ pub fn effect_label(effect: &PolicyEffect) -> &'static str {
 
 /// 策略 schema 常量再导出，方便宿主日志。
 pub const fn schema() -> &'static str {
-    POLICY_SCHEMA
+    TRIT_POLICY_SCHEMA
 }

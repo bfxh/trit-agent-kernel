@@ -5,7 +5,6 @@ use trit_host::{
     AgentHost, OpenAiConfig, Proposal, Protocol, ProviderRequest, ScriptedModel, ScriptedTools,
     ToolOutcome, ToolRequest, TurnContext, VerificationSignal,
 };
-use trit_orch::{TaskBrief, Ternary, TokenUsage};
 use trit_reasonix::{ClaimRequest, CriterionKind, CriterionRequest, HostUsage, TurnSpec};
 
 fn outcome(call_id: &str, command: Option<&str>) -> ToolOutcome {
@@ -33,35 +32,10 @@ fn turn() -> TurnSpec {
     }
 }
 
-fn brief() -> TaskBrief {
-    TaskBrief {
-        task: "verify".into(),
-        epoch: 0,
-        guidance: Default::default(),
-        resolves: Vec::new(),
-        produces: Default::default(),
-        effects: Vec::new(),
-        requirements: Default::default(),
-        max_tokens: 0,
-        admission: Ternary::True,
-        granted_tokens: 0,
-        blockers: Vec::new(),
-        obligations: Vec::new(),
-    }
-}
-
 fn request(verification: Option<VerificationSignal>) -> ProviderRequest {
     ProviderRequest {
-        brief: brief(),
-        tools: Vec::new(),
-        receipts: Vec::new(),
-        step: 0,
-        usage: TokenUsage::default(),
-        context_digest: None,
-        context: None,
-        projection: None,
         verification,
-        assistant_history: Vec::new(),
+        ..ProviderRequest::empty(0, 0)
     }
 }
 
@@ -172,13 +146,8 @@ fn recording_switch_defaults_to_enabled() {
 fn turn_context_is_reachable_for_signal_construction() {
     // 防止 `TurnContext` 导入被误删：信号就是从这里给出的回执算出来的。
     let context = TurnContext {
-        task: "verify".into(),
-        step: 0,
-        usage: TokenUsage::default(),
         receipts: vec![outcome("1", Some("cargo test"))],
-        digest: None,
-        projection: None,
-        history: Vec::new(),
+        ..TurnContext::new("verify", 0, 0)
     };
     assert!(VerificationSignal::from_receipts(&context.receipts).is_some());
 }

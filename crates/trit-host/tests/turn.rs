@@ -300,18 +300,64 @@ fn estimated_usage_propagates() {
 
 #[test]
 fn step_limit_without_completion_fails_closed() {
-    let model = ScriptedModel::new(vec![Proposal {
-        tool_calls: vec![verification_tool("call-1", "cargo test")],
-        completion: None,
-        usage: HostUsage::default(),
-        ..Proposal::default()
-    }]);
+    // 一个探索步 + 一次收口调用：模型在收口回合仍然只发工具调用，宿主不执行，
+    // 以步数用尽收尾（只备了一条回执，真执行会落在 ToolExhausted 上）。
+    let model = ScriptedModel::new(vec![
+        Proposal {
+            tool_calls: vec![verification_tool("call-1", "cargo test")],
+            completion: None,
+            usage: HostUsage::default(),
+            ..Proposal::default()
+        },
+        Proposal {
+            tool_calls: vec![verification_tool("call-2", "cargo test")],
+            completion: None,
+            usage: HostUsage::default(),
+            ..Proposal::default()
+        },
+    ]);
     let tools = ScriptedTools::new(vec![verification_outcome("call-1", "cargo test", true)]);
     let mut host = AgentHost::new(model, tools).with_max_steps(1);
 
     assert_eq!(
         host.run_turn(&turn(1)),
         Err(AgentError::StepLimit { limit: 1 })
+    );
+}
+
+#[test]
+fn tools_are_closed_in_the_wrap_up_turn() {
+    // 两步预算：第 1、2 次调用是探索步（工具开着），第 3 次是收口回合。
+    // 模型在收口回合还想跑命令，宿主必须不执行——ScriptedTools 只备了两条回执，
+    // 真执行会落在 ToolExhausted 上，而不是 StepLimit。
+    let model = ScriptedModel::new(vec![
+        Proposal {
+            tool_calls: vec![verification_tool("call-1", "cargo test")],
+            completion: None,
+            usage: HostUsage::default(),
+            ..Proposal::default()
+        },
+        Proposal {
+            tool_calls: vec![verification_tool("call-2", "cargo test")],
+            completion: None,
+            usage: HostUsage::default(),
+            ..Proposal::default()
+        },
+        Proposal {
+            tool_calls: vec![verification_tool("call-3", "cargo test")],
+            completion: None,
+            usage: HostUsage::default(),
+            ..Proposal::default()
+        },
+    ]);
+    let tools = ScriptedTools::new(vec![
+        verification_outcome("call-1", "cargo test", true),
+        verification_outcome("call-2", "cargo test", true),
+    ]);
+    let mut host = AgentHost::new(model, tools).with_max_steps(2);
+    assert_eq!(
+        host.run_turn(&turn(1)),
+        Err(AgentError::StepLimit { limit: 2 })
     );
 }
 

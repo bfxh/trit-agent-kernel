@@ -1,42 +1,8 @@
-use std::collections::BTreeMap;
+mod support;
+use support::snapshot_rev7 as snapshot;
+use support::task_priority_tokens as spec;
 
-use trit_orch::{
-    Limits, Observation, Plan, Resources, SelectionPressure, Snapshot, Task, TaskSpec, Ternary,
-};
-
-fn spec(id: &str, priority: i32, max_tokens: u64) -> TaskSpec {
-    TaskSpec {
-        task: Task {
-            id: id.into(),
-            priority,
-            duration: 1,
-            deps: Vec::new(),
-        },
-        requirements: Resources::new(1, 1),
-        max_tokens,
-        epoch: 0,
-        ..TaskSpec::default()
-    }
-}
-
-fn snapshot(tasks: &[TaskSpec]) -> Snapshot {
-    Snapshot {
-        revision: 7,
-        observations: tasks
-            .iter()
-            .map(|task| {
-                (
-                    task.task.id.clone(),
-                    Observation {
-                        authorization: Ternary::True,
-                        freshness: Ternary::True,
-                        ..Observation::default()
-                    },
-                )
-            })
-            .collect::<BTreeMap<_, _>>(),
-    }
-}
+use trit_orch::{Limits, Plan, Resources, SelectionPressure};
 
 #[test]
 fn low_cache_hit_prefers_cheaper_tasks_within_the_same_priority() {

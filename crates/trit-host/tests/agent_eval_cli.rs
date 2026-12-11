@@ -1,33 +1,13 @@
 //! `agent-eval` 的进程级回归：真起 `run` 子进程、断言终态、pass@k 与首错步归因。
 
+mod agent_eval_support;
 mod cli_support;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use agent_eval_support::{temp_dir, write};
 use serde_json::Value;
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("系统时钟应晚于纪元")
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "trit-agent-eval-cli-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).unwrap();
-    path
-}
-
-fn write(path: &Path, text: &str) {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    std::fs::write(path, text).unwrap();
-}
 
 const WRITE_SCRIPT: &str = r#"[
   {"tool_calls":[{"call_id":"w1","tool":"write_file","read_only":false,"paths":["src/a.txt"],"content":"ok\n"}]},
@@ -112,7 +92,10 @@ fn terminal_state_assertions_pass_and_attribution_reports_first_error() {
         &["--repeat", "2", "--pass-at", "1", "--allow-assert-exec"],
     );
     assert_eq!(code, Some(0), "stderr: {stderr}");
-    assert_eq!(report["schema"], "trit.agent-eval/1");
+    assert_eq!(
+        report["schema"], "trit.agent-eval/1",
+        "报告 schema 必须是 trit.agent-eval/1"
+    );
     assert_eq!(report["repeat"], 2);
     assert_eq!(
         report["aggregate"]["gate_failures"]

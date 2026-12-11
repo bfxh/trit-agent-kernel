@@ -261,7 +261,7 @@ fn remote_server_rejects_non_loopback_without_token() {
     assert!(
         error
             .to_string()
-            .contains("non-loopback bind requires a bearer token"),
+            .contains("非 loopback 监听必须带 bearer token"),
         "{error}"
     );
     // loopback 无 token 仍然允许。

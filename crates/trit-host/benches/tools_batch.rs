@@ -13,7 +13,7 @@ use serde_json::json;
 use trit_host::tools::{LocalTools, WorkspaceConfig};
 use trit_host::{ToolExecutor, ToolRequest};
 
-const ROUNDS: usize = 5;
+const TOOLS_BATCH_ROUNDS: usize = 5;
 const FILES: usize = 200;
 const BYTES: usize = 4 * 1024;
 
@@ -32,7 +32,7 @@ fn temp() -> PathBuf {
 fn timed(mut run: impl FnMut() -> usize) -> (Duration, usize) {
     let mut count = run();
     let mut best = Duration::MAX;
-    for _ in 0..ROUNDS {
+    for _ in 0..TOOLS_BATCH_ROUNDS {
         let started = Instant::now();
         count = run();
         best = best.min(started.elapsed());

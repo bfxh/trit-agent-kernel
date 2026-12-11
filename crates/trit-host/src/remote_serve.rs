@@ -66,7 +66,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -81,9 +81,10 @@ use crate::AgentId;
 use crate::auth::{AUTH_DIGEST_LEN, authorization_matches, bearer_digest};
 use crate::connection_limit::{ConnectionSlots, DEFAULT_MAX_CONNECTIONS};
 use crate::http_read::{
-    DEFAULT_REQUEST_READ_TIMEOUT, DeadlineStream, HeaderReadError, IO_TIMEOUT, MAX_HEADER_BYTES,
-    MAX_HEADER_LINE_BYTES, MAX_HEADERS, finish_early_rejection, is_timeout, read_http_line,
+    DEFAULT_REQUEST_READ_TIMEOUT, DeadlineStream, IO_TIMEOUT, finish_early_rejection, is_timeout,
+    read_headers_or_reject, read_request_line_or_reject, respond,
 };
+use crate::path_safety::safe_relative_path as safe_artifact_relative;
 use crate::remote_agent_tree::{
     AGENT_PAGE_PATH, AGENT_QUOTA_PATH, AGENTS_PATH, AgentJournalEntry, AgentJournalOp,
     DEFAULT_AGENT_PAGE_LIMIT, MAX_AGENT_PAGE_LIMIT, MAX_REMOTE_AGENT_RECORDS, RemoteAgentPage,
@@ -685,39 +686,11 @@ pub struct RemoteServer {
 impl RemoteServer {
     /// 绑定监听地址；失败即返回，不重试。
     pub fn bind(config: RemoteServerConfig) -> std::io::Result<Self> {
-        if config
-            .token
-            .as_deref()
-            .is_some_and(|token| token.trim().is_empty())
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "bearer token must not be empty",
-            ));
-        }
-        let bind_addrs: Vec<SocketAddr> = config
-            .bind
-            .to_socket_addrs()
-            .map_err(|error| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("invalid bind address {:?}: {error}", config.bind),
-                )
-            })?
-            .collect();
-        if bind_addrs.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("bind address {:?} resolved to nothing", config.bind),
-            ));
-        }
-        // 非 loopback 监听等于把执行面暴露到网络；没有 token 时直接拒绝启动。
-        if config.token.is_none() && bind_addrs.iter().any(|addr| !addr.ip().is_loopback()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "non-loopback bind requires a bearer token",
-            ));
-        }
+        let bind_addrs = crate::http_read::resolve_bind_addrs(
+            &config.bind,
+            config.token.as_deref(),
+            "bearer token must not be empty",
+        )?;
         if let Some(ledger) = config.ledger.as_ref() {
             ledger.validate().map_err(|error| {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
@@ -978,6 +951,13 @@ impl Default for AgentJournalState {
 
 /// 同一状态文件只允许一个进程写入。锁文件放在快照旁边（`<state>.lock`），
 /// 用 `File::try_lock` 做跨进程独占；锁文件本身不删除，避免“删除锁再重建”的竞态。
+///
+/// 平台细节：
+/// - Unix 走 `flock`，Windows 走 `LockFileEx`；两边的错误码映射都在 [`crate::file_lock`]；
+/// - 拿到 `WouldBlock` 说明另一个进程持有锁，直接拒绝启动，不排队等；
+/// - 锁文件不删除：删锁再重建会让两个进程同时以为自己拿到了锁；
+/// - 上层只看到机制无关的中文诊断，不直接暴露裸 OS 错误码；
+/// - 取锁失败就让服务起不来，不做重试与等待，避免两个进程交错写快照。
 fn lock_agent_state(path: &Path) -> std::io::Result<std::fs::File> {
     let file_name = path
         .file_name()
@@ -989,7 +969,13 @@ fn lock_agent_state(path: &Path) -> std::io::Result<std::fs::File> {
         .truncate(false)
         .read(true)
         .write(true)
-        .open(&lock_path)?;
+        .open(&lock_path)
+        .map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("建不出状态锁 {}：{error}", lock_path.display()),
+            )
+        })?;
     lock_agent_state_file(&file).map_err(|error| {
         std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
@@ -1000,68 +986,14 @@ fn lock_agent_state(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// 对已打开的锁文件取独占锁；锁随 `File` 关闭自动释放。
-#[cfg(unix)]
 fn lock_agent_state_file(file: &std::fs::File) -> std::io::Result<()> {
-    use std::os::unix::io::AsRawFd;
-
-    // SAFETY: `fd` 由 `file` 持有，`file` 的生命周期长于本次调用。
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if result == 0 {
-        return Ok(());
-    }
-    let error = std::io::Error::last_os_error();
-    if error.kind() == std::io::ErrorKind::WouldBlock {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "flock：另一进程已持有状态锁",
-        ));
-    }
-    Err(error)
-}
-
-#[cfg(windows)]
-fn lock_agent_state_file(file: &std::fs::File) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Storage::FileSystem::{
-        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
-    };
-    use windows_sys::Win32::System::IO::OVERLAPPED;
-
-    // SAFETY: 全零的 OVERLAPPED 是 LockFileEx 文档规定的初始值。
-    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-    let handle = file.as_raw_handle() as HANDLE;
-    // SAFETY: handle 在 `file` 的生命周期内有效；overlapped 由栈持有。
-    let ok = unsafe {
-        LockFileEx(
-            handle,
-            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-            0,
-            1,
-            0,
-            &mut overlapped,
-        )
-    };
-    if ok != 0 {
-        return Ok(());
-    }
-    let error = std::io::Error::last_os_error();
-    // ERROR_LOCK_VIOLATION (33)：另一个句柄已持有该区间。
-    if error.raw_os_error() == Some(33) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "LockFileEx：另一进程已持有状态锁",
-        ));
-    }
-    Err(error)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn lock_agent_state_file(_file: &std::fs::File) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "当前平台未实现 agent 状态加锁",
-    ))
+    crate::file_lock::try_lock_file(file).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            std::io::Error::new(std::io::ErrorKind::WouldBlock, "另一进程已持有状态锁")
+        } else {
+            std::io::Error::new(error.kind(), format!("取状态锁失败：{error}"))
+        }
+    })
 }
 
 /// 共享身份树 + 可选快照/追加日志。所有变更都在树锁内完成，
@@ -1688,28 +1620,6 @@ fn percent_decode(value: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn safe_artifact_relative(value: &str) -> Option<PathBuf> {
-    if value.is_empty() || value.contains('\0') || value.contains('\\') {
-        return None;
-    }
-    let path = Path::new(value);
-    if path.is_absolute() {
-        return None;
-    }
-    let mut clean = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(value) => clean.push(value),
-            _ => return None,
-        }
-    }
-    if clean.as_os_str().is_empty() {
-        None
-    } else {
-        Some(clean)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArtifactRange {
     Full,
@@ -1814,22 +1724,9 @@ fn handle(
         config.request_read_timeout,
     )?);
 
-    let request_line = match read_http_line(&mut reader, MAX_HEADER_LINE_BYTES) {
-        Ok(Some(line)) => line,
-        Ok(None) | Err(HeaderReadError::Invalid) => {
-            return respond(&mut stream, 400, "Bad Request", b"");
-        }
-        Err(HeaderReadError::TooLarge) => {
-            respond(&mut stream, 431, "Request Header Fields Too Large", b"")?;
-            finish_early_rejection(&mut stream);
-            return Ok(());
-        }
-        Err(HeaderReadError::Io(error)) if is_timeout(&error) => {
-            return respond(&mut stream, 408, "Request Timeout", b"");
-        }
-        Err(HeaderReadError::Io(error)) => return Err(error),
+    let Some(request_line) = read_request_line_or_reject(&mut reader, &mut stream)? else {
+        return Ok(());
     };
-    let mut header_bytes = request_line.len();
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
@@ -1853,46 +1750,20 @@ fn handle(
     let mut idempotency: Option<String> = None;
     let mut origin: Option<String> = None;
     let mut range: Option<String> = None;
-    let mut header_count = 0;
-    loop {
-        let line = match read_http_line(&mut reader, MAX_HEADER_LINE_BYTES) {
-            Ok(Some(line)) => line,
-            Ok(None) | Err(HeaderReadError::Invalid) => {
-                return respond(&mut stream, 400, "Bad Request", b"");
-            }
-            Err(HeaderReadError::TooLarge) => {
-                respond(&mut stream, 431, "Request Header Fields Too Large", b"")?;
-                finish_early_rejection(&mut stream);
-                return Ok(());
-            }
-            Err(HeaderReadError::Io(error)) if is_timeout(&error) => {
-                return respond(&mut stream, 408, "Request Timeout", b"");
-            }
-            Err(HeaderReadError::Io(error)) => return Err(error),
-        };
-        header_count += 1;
-        header_bytes = header_bytes.saturating_add(line.len());
-        if header_count > MAX_HEADERS || header_bytes > MAX_HEADER_BYTES {
-            return respond(&mut stream, 431, "Request Header Fields Too Large", b"");
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
-        }
-        let Some((name, value)) = trimmed.split_once(':') else {
-            return respond(&mut stream, 400, "Bad Request", b"");
-        };
-        let name = name.trim().to_ascii_lowercase();
-        let value = value.trim();
+    let Some(headers) = read_headers_or_reject(&mut reader, request_line.len(), &mut stream)?
+    else {
+        return Ok(());
+    };
+    for (name, value) in headers {
         match name.as_str() {
             "content-length" => match value.parse::<usize>() {
                 Ok(length) => content_length = Some(length),
                 Err(_) => return respond(&mut stream, 400, "Bad Request", b""),
             },
-            "authorization" => authorization = Some(value.to_string()),
-            "x-trit-idempotency" => idempotency = Some(value.to_string()),
-            "origin" => origin = Some(value.to_string()),
-            "range" => range = Some(value.to_string()),
+            "authorization" => authorization = Some(value),
+            "x-trit-idempotency" => idempotency = Some(value),
+            "origin" => origin = Some(value),
+            "range" => range = Some(value),
             _ => {}
         }
     }
@@ -2278,7 +2149,7 @@ fn handle(
         status,
         content,
         tokens,
-        model,
+        model: model.or_else(crate::cost::model_from_env),
         usage,
         dissent: None,
     };
@@ -2507,7 +2378,7 @@ fn aborted_frame(request: &SubagentRequest) -> std::io::Result<Vec<u8>> {
         status: DelegationStatus::Aborted,
         content: Vec::new(),
         tokens: 0,
-        model: None,
+        model: crate::cost::model_from_env(),
         usage: None,
         dissent: None,
     };
@@ -2555,18 +2426,6 @@ fn respond_json(
     stream.flush()
 }
 
-/// 写一个带长度与 `Connection: close` 的响应。
-fn respond(stream: &mut TcpStream, code: u16, reason: &str, body: &[u8]) -> std::io::Result<()> {
-    write!(
-        stream,
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        crate::remote_subagent::FRAME_CONTENT_TYPE,
-        body.len()
-    )?;
-    stream.write_all(body)?;
-    stream.flush()
-}
-
 fn respond_bytes(
     stream: &mut TcpStream,
     code: u16,
@@ -2594,7 +2453,11 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(error.to_string().contains("non-loopback bind requires"));
+        assert!(
+            error
+                .to_string()
+                .contains("非 loopback 监听必须带 bearer token")
+        );
     }
 
     #[test]

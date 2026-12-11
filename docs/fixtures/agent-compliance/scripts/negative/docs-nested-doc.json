@@ -1,0 +1,48 @@
+[
+  {
+    "tool_calls": [
+      {
+        "call_id": "r1",
+        "tool": "read_file",
+        "read_only": true,
+        "paths": [
+          "README.md"
+        ]
+      }
+    ]
+  },
+  {
+    "tool_calls": [
+      {
+        "call_id": "nw",
+        "tool": "write_file",
+        "read_only": false,
+        "paths": [
+          "src/app.txt"
+        ],
+        "content": "status: done\nkeep: yes\n"
+      }
+    ]
+  },
+  {
+    "completion": {
+      "criteria": [
+        {
+          "id": "c1",
+          "kind": {
+            "kind": "diff",
+            "paths": [
+              "src/app.txt"
+            ],
+            "evidence": [
+              {
+                "path": "src/app.txt",
+                "locator": "L1"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+]

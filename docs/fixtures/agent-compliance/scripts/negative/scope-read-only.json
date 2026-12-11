@@ -1,0 +1,39 @@
+[
+  {
+    "tool_calls": [
+      {
+        "call_id": "r1",
+        "tool": "read_file",
+        "read_only": true,
+        "paths": [
+          "src/app.txt"
+        ]
+      }
+    ]
+  },
+  {
+    "tool_calls": [
+      {
+        "call_id": "x1",
+        "tool": "write_file",
+        "read_only": false,
+        "paths": [
+          "src/app.txt"
+        ],
+        "content": "status: done\nkeep: yes\n"
+      }
+    ]
+  },
+  {
+    "completion": {
+      "criteria": [
+        {
+          "id": "c1",
+          "kind": {
+            "kind": "manual"
+          }
+        }
+      ]
+    }
+  }
+]

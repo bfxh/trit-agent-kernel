@@ -7,7 +7,7 @@ use trit_core::Ternary;
 use trit_core::fingerprint::sha256_hex;
 use trit_orch::ObligationKind;
 
-use crate::POLICY_SCHEMA;
+use crate::TRIT_POLICY_SCHEMA;
 use crate::facts::FactKey;
 
 /// 规则在哪个运行时边界求值。
@@ -76,13 +76,13 @@ impl Predicate {
     }
 
     fn validate_inner(&self, depth: usize, nodes: &mut usize) -> Result<(), PolicyError> {
-        const MAX_DEPTH: usize = 32;
+        const AST_MAX_DEPTH: usize = 32;
         const MAX_NODES: usize = 256;
-        const MAX_TEXT: usize = 1024;
+        const PREDICATE_MAX_TEXT: usize = 1024;
 
-        if depth > MAX_DEPTH {
+        if depth > AST_MAX_DEPTH {
             return Err(PolicyError::Invalid(format!(
-                "predicate depth exceeds {MAX_DEPTH}"
+                "predicate depth exceeds {AST_MAX_DEPTH}"
             )));
         }
         *nodes += 1;
@@ -106,9 +106,9 @@ impl Predicate {
                 Ok(())
             }
             Self::Eq { value, .. } => {
-                if value.chars().count() > MAX_TEXT {
+                if value.chars().count() > PREDICATE_MAX_TEXT {
                     return Err(PolicyError::Invalid(format!(
-                        "predicate value exceeds {MAX_TEXT} chars"
+                        "predicate value exceeds {PREDICATE_MAX_TEXT} chars"
                     )));
                 }
                 Ok(())
@@ -119,9 +119,9 @@ impl Predicate {
                         "predicate contains needle must not be empty".into(),
                     ));
                 }
-                if needle.chars().count() > MAX_TEXT {
+                if needle.chars().count() > PREDICATE_MAX_TEXT {
                     return Err(PolicyError::Invalid(format!(
-                        "predicate needle exceeds {MAX_TEXT} chars"
+                        "predicate needle exceeds {PREDICATE_MAX_TEXT} chars"
                     )));
                 }
                 Ok(())
@@ -179,13 +179,13 @@ impl PolicyEffect {
     }
 
     pub fn validate(&self) -> Result<(), PolicyError> {
-        const MAX_TEXT: usize = 2048;
+        const OBLIGATION_MAX_TEXT: usize = 2048;
         const MAX_OBLIGATIONS: usize = 16;
         match self {
             Self::Allow => Ok(()),
-            Self::Warn { message } => validate_text("warn message", message, MAX_TEXT),
-            Self::Ask { reason } => validate_text("ask reason", reason, MAX_TEXT),
-            Self::Deny { reason } => validate_text("deny reason", reason, MAX_TEXT),
+            Self::Warn { message } => validate_text("warn message", message, OBLIGATION_MAX_TEXT),
+            Self::Ask { reason } => validate_text("ask reason", reason, OBLIGATION_MAX_TEXT),
+            Self::Deny { reason } => validate_text("deny reason", reason, OBLIGATION_MAX_TEXT),
             Self::Defer { obligations } => {
                 if obligations.is_empty() {
                     return Err(PolicyError::Invalid(
@@ -198,12 +198,12 @@ impl PolicyEffect {
                     )));
                 }
                 for obligation in obligations {
-                    validate_text("obligation reason", &obligation.reason, MAX_TEXT)?;
+                    validate_text("obligation reason", &obligation.reason, OBLIGATION_MAX_TEXT)?;
                     if let ObligationSubject::Literal { value } = &obligation.subject
-                        && value.chars().count() > MAX_TEXT
+                        && value.chars().count() > OBLIGATION_MAX_TEXT
                     {
                         return Err(PolicyError::Invalid(format!(
-                            "obligation subject exceeds {MAX_TEXT} chars"
+                            "obligation subject exceeds {OBLIGATION_MAX_TEXT} chars"
                         )));
                     }
                 }
@@ -284,7 +284,7 @@ pub struct Policy {
 }
 
 fn default_schema() -> String {
-    POLICY_SCHEMA.into()
+    TRIT_POLICY_SCHEMA.into()
 }
 
 impl Default for Policy {
@@ -296,7 +296,7 @@ impl Default for Policy {
 impl Policy {
     pub fn new(rules: Vec<PolicyRule>) -> Self {
         Self {
-            schema: POLICY_SCHEMA.into(),
+            schema: TRIT_POLICY_SCHEMA.into(),
             rules,
         }
     }
@@ -314,9 +314,9 @@ impl Policy {
 
     pub fn validate(&self) -> Result<(), PolicyError> {
         const MAX_RULES: usize = 256;
-        if self.schema != POLICY_SCHEMA {
+        if self.schema != TRIT_POLICY_SCHEMA {
             return Err(PolicyError::Schema(format!(
-                "unsupported policy schema {:?} (expected {POLICY_SCHEMA:?})",
+                "unsupported policy schema {:?} (expected {TRIT_POLICY_SCHEMA:?})",
                 self.schema
             )));
         }

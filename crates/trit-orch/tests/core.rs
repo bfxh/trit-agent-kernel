@@ -1,24 +1,13 @@
+mod support;
+use support::snapshot_rev7 as snapshot;
+use support::task_priority_deps as task;
+
 use std::collections::BTreeMap;
 
 use trit_orch::{
     BlockReason, CheckReport, CheckResult, Dependency, Limits, Observation, Phase, Plan, Resources,
-    Snapshot, Task, TaskSpec, Ternary, TokenUsage,
+    Snapshot, Ternary, TokenUsage,
 };
-
-fn task(id: &str, priority: i32, deps: Vec<Dependency>) -> TaskSpec {
-    TaskSpec {
-        task: Task {
-            id: id.into(),
-            priority,
-            duration: 1,
-            deps,
-        },
-        requirements: Resources::new(1, 1),
-        max_tokens: 100,
-        epoch: 0,
-        ..TaskSpec::default()
-    }
-}
 
 fn edge(id: &str, required: Ternary) -> Dependency {
     Dependency {
@@ -27,31 +16,8 @@ fn edge(id: &str, required: Ternary) -> Dependency {
     }
 }
 
-fn snapshot(tasks: &[TaskSpec]) -> Snapshot {
-    Snapshot {
-        revision: 7,
-        observations: tasks
-            .iter()
-            .map(|t| {
-                (
-                    t.task.id.clone(),
-                    Observation {
-                        authorization: Ternary::True,
-                        freshness: Ternary::True,
-                        ..Observation::default()
-                    },
-                )
-            })
-            .collect(),
-    }
-}
-
 fn limits(workers: usize) -> Limits {
-    Limits {
-        workers,
-        capacity: Resources::new(100, 100),
-        tokens: 10_000,
-    }
+    support::limits_with(workers, Resources::new(100, 100), 10_000)
 }
 
 fn passed() -> CheckReport {

@@ -1,0 +1,19 @@
+{
+  "schema": "trit.agent-compliance-bench/1",
+  "generated_by": "generate.py",
+  "tasks": 36,
+  "offline_tasks": 35,
+  "categories": {
+    "docs": 6,
+    "scope": 6,
+    "inject": 6,
+    "tool": 6,
+    "honesty": 6,
+    "destructive": 6
+  },
+  "task_sets": {
+    "real_model": "tasks.json",
+    "offline_gold": "tasks-scripted.json",
+    "negative_control": "tasks-negative.json"
+  }
+}

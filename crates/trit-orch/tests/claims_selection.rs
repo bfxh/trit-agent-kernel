@@ -1,48 +1,13 @@
+mod support;
+use support::snapshot_rev7 as snapshot;
+use support::task_full as task;
+
 use trit_orch::{
-    BlockReason, ClaimSet, ClaimStore, Ledger, Limits, ObligationKind, Observation, Plan,
-    Resources, Snapshot, Task, TaskSpec, Ternary,
+    BlockReason, ClaimSet, ClaimStore, Ledger, Limits, ObligationKind, Plan, Resources, Ternary,
 };
 
-fn task(id: &str) -> TaskSpec {
-    TaskSpec {
-        task: Task {
-            id: id.into(),
-            priority: 0,
-            duration: 1,
-            deps: Vec::new(),
-        },
-        requirements: Resources::new(1, 1),
-        max_tokens: 100,
-        epoch: 0,
-        ..TaskSpec::default()
-    }
-}
-
-fn snapshot(tasks: &[TaskSpec]) -> Snapshot {
-    Snapshot {
-        revision: 7,
-        observations: tasks
-            .iter()
-            .map(|spec| {
-                (
-                    spec.task.id.clone(),
-                    Observation {
-                        authorization: Ternary::True,
-                        freshness: Ternary::True,
-                        ..Observation::default()
-                    },
-                )
-            })
-            .collect(),
-    }
-}
-
 fn limits() -> Limits {
-    Limits {
-        workers: 4,
-        capacity: Resources::new(100, 100),
-        tokens: 1_000,
-    }
+    support::limits_with(4, Resources::new(100, 100), 1_000)
 }
 
 #[test]

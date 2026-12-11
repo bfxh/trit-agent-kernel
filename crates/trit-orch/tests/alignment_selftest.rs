@@ -4,6 +4,8 @@
 //! unknown，并且关键失败码不丢。Rust 版对未知字段统一 fail-closed 为
 //! `manifest-unreadable`，与 Python 的逐字段诊断路径不同。
 
+mod support;
+
 use std::fs;
 use std::path::Path;
 

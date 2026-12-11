@@ -135,20 +135,6 @@ impl<T> PolicyTools<T> {
         facts
     }
 
-    fn blocked(&self, request: &ToolRequest, reason: &str) -> ToolOutcome {
-        ToolOutcome {
-            call_id: request.call_id.clone(),
-            tool: request.tool.clone(),
-            command: request.command.clone(),
-            passed: false,
-            exit_code: None,
-            assertions: 0,
-            written_paths: Vec::new(),
-            in_doubt: false,
-            output: format!("blocked: {reason}"),
-        }
-    }
-
     fn record(&mut self, mut certificate: Certificate) {
         // 证书落 session 前脱敏命令；规则已经求值完，不影响决定。
         certificate.redact_command();
@@ -163,7 +149,10 @@ impl<T: ToolExecutor> ToolExecutor for PolicyTools<T> {
         let mut certificate = match evaluate(&self.policy, Trigger::PreTool, &facts) {
             Ok(certificate) => certificate,
             Err(error) => {
-                return Ok(self.blocked(request, &format!("policy evaluation failed: {error}")));
+                return Ok(crate::permissions::blocked(
+                    request,
+                    &format!("policy evaluation failed: {error}"),
+                ));
             }
         };
         // 风险信号只补义务：未知 -> Defer，低于阈值 -> Escalate；样本足够且安全
@@ -195,7 +184,10 @@ impl<T: ToolExecutor> ToolExecutor for PolicyTools<T> {
                         }
                     }
                     self.record(certificate);
-                    return Ok(self.blocked(request, &format!("策略要求延后义务：{reason}")));
+                    return Ok(crate::permissions::blocked(
+                        request,
+                        &format!("策略要求延后义务：{reason}"),
+                    ));
                 }
                 self.record(certificate);
                 let approved = match self.approver.as_mut() {
@@ -205,7 +197,10 @@ impl<T: ToolExecutor> ToolExecutor for PolicyTools<T> {
                 if approved {
                     self.inner.execute(request)
                 } else {
-                    Ok(self.blocked(request, &format!("approval required by policy: {reason}")))
+                    Ok(crate::permissions::blocked(
+                        request,
+                        &format!("approval required by policy: {reason}"),
+                    ))
                 }
             }
             PolicyEffect::Defer { obligations } => {
@@ -219,7 +214,7 @@ impl<T: ToolExecutor> ToolExecutor for PolicyTools<T> {
                     .iter()
                     .map(|obligation| obligation.kind.as_str())
                     .collect();
-                Ok(self.blocked(
+                Ok(crate::permissions::blocked(
                     request,
                     &format!(
                         "policy requires {}",
@@ -233,7 +228,10 @@ impl<T: ToolExecutor> ToolExecutor for PolicyTools<T> {
             }
             PolicyEffect::Deny { reason } => {
                 self.record(certificate);
-                Ok(self.blocked(request, &format!("policy denied: {reason}")))
+                Ok(crate::permissions::blocked(
+                    request,
+                    &format!("policy denied: {reason}"),
+                ))
             }
         }
     }

@@ -1,8 +1,10 @@
+mod support;
+
 use std::collections::BTreeMap;
 
 use trit_orch::{
-    Error, Ledger, Limits, Observation, Plan, Resources, Snapshot, Task, TaskSpec, Ternary,
-    TraceEvent, TraceEventKind, TraceEventStore, TraceLog, TracePayload, TraceStep,
+    Error, Ledger, Limits, Observation, Plan, RedactionPolicy, Resources, Snapshot, Task, TaskSpec,
+    Ternary, TraceEvent, TraceEventKind, TraceEventStore, TraceLog, TracePayload, TraceStep,
     events_from_step,
 };
 
@@ -275,6 +277,30 @@ fn concurrent_appends_are_serialized() {
     }
     let loaded = TraceEventStore::new(path.path()).load().unwrap();
     assert_eq!(loaded.len(), 40, "并发 append 不能丢事件");
+}
+
+#[test]
+fn rewrite_replaces_existing_trace_file_without_losing_events() {
+    let path = temp_path("rewrite-replace");
+    let store = TraceEventStore::new(path.path());
+    let step = replay_step();
+    let event = TraceEvent::new("t1", 1, TraceEventKind::PlanPatched, "plan", 100).with_payload(
+        TracePayload::Plan {
+            revision: step.revision,
+            tasks: step.tasks.clone(),
+        },
+    );
+    store.append(&event).unwrap();
+
+    // 目标文件已存在：Windows 上 rename 会失败，必须走备份/回滚路径，
+    // 不能在替换时把原文件先删掉。
+    let changed = store
+        .redact_before(u64::MAX, &RedactionPolicy::default())
+        .unwrap();
+    assert_eq!(changed, 1, "一条带载荷的事件应被重写");
+    let loaded = store.load().unwrap();
+    assert_eq!(loaded.len(), 1, "重写不能把事件丢成空账本");
+    assert_eq!(loaded[0].seq, 1);
 }
 
 #[test]

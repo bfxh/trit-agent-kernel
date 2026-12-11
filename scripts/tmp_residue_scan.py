@@ -45,8 +45,8 @@ import tempfile
 import time
 from pathlib import Path
 
-POLICY_REL = "docs/agent-tmp-policy.json"
-POLICY_SCHEMA = "trit.agent-tmp-policy/v1"
+TMP_POLICY_REL = "docs/agent-tmp-policy.json"
+TMP_POLICY_SCHEMA = "trit.agent-tmp-policy/v1"
 
 # 只认这些前缀开头的条目：本仓夹具的命名契约就是 `trit-` 打头。
 DEFAULT_MARKERS = ("trit-", "trit_")
@@ -119,8 +119,8 @@ def load_policy(path: Path) -> tuple[dict | None, str | None]:
     if not isinstance(raw, dict):
         return None, f"策略文件形状不认识（应为对象）：{path}"
     schema = raw.get("schema")
-    if schema != POLICY_SCHEMA:
-        return None, f"策略 schema 不匹配：期望 {POLICY_SCHEMA}，实际 {schema!r}"
+    if schema != TMP_POLICY_SCHEMA:
+        return None, f"策略 schema 不匹配：期望 {TMP_POLICY_SCHEMA}，实际 {schema!r}"
     budget = raw.get("budget")
     if not isinstance(budget, dict) or not isinstance(budget.get("max_new_entries"), int):
         return None, f"策略缺少 budget.max_new_entries（整数）：{path}"
@@ -282,7 +282,7 @@ def run_self_test() -> int:
         policy = root / "policy.json"
         policy.write_text(
             json.dumps(
-                {"schema": POLICY_SCHEMA, "budget": {"max_new_entries": 0}, "known_leaks": []},
+                {"schema": TMP_POLICY_SCHEMA, "budget": {"max_new_entries": 0}, "known_leaks": []},
                 ensure_ascii=False,
             ),
             encoding="utf-8",
@@ -308,7 +308,7 @@ def run_self_test() -> int:
         loose = root / "loose.json"
         loose.write_text(
             json.dumps(
-                {"schema": POLICY_SCHEMA, "budget": {"max_new_entries": 5}, "known_leaks": []},
+                {"schema": TMP_POLICY_SCHEMA, "budget": {"max_new_entries": 5}, "known_leaks": []},
                 ensure_ascii=False,
             ),
             encoding="utf-8",
@@ -436,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="TMP 残留门")
     parser.add_argument("--root", default=".", help="仓库根（定位策略文件）")
     parser.add_argument("--tmp-dir", default="", help="要审的临时目录，默认取系统 TEMP")
-    parser.add_argument("--policy", default="", help=f"策略文件，默认 {POLICY_REL}")
+    parser.add_argument("--policy", default="", help=f"策略文件，默认 {TMP_POLICY_REL}")
     parser.add_argument("--check", action="store_true", help="判定模式（默认只体检）")
     parser.add_argument("--inventory", action="store_true", help="只看存量，不判红")
     parser.add_argument("--isolate", action="store_true", help="给被包裹的命令换一个私有 TMP")
@@ -450,7 +450,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         return run_self_test()
 
-    policy_path = Path(args.policy) if args.policy else Path(args.root) / POLICY_REL
+    policy_path = Path(args.policy) if args.policy else Path(args.root) / TMP_POLICY_REL
     policy, error = load_policy(policy_path)
     if policy is None:
         say(f"TMP 残留：判红（{error}）")

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use trit_host::{SubagentProcessConfig, run_subagent};
+use trit_host::{SubagentProcessConfig, run_subagent, run_subagent_reply};
 use trit_orch::{
     AccessMode, CapsuleEntry, ContextCapsule, DelegationStatus, SubagentProfile, SubagentRequest,
     Task, TaskSpec,
@@ -104,6 +104,23 @@ fn published_binary_executes_write_task() {
     assert!(result.reusable(), "{:?}", result.status);
     assert!(result.reference().starts_with("a@0#"));
     assert!(workspace.join("a.txt").is_file());
+
+    let _ = std::fs::remove_dir_all(&workspace);
+    let _ = std::fs::remove_dir_all(&scripts);
+}
+
+#[test]
+fn published_binary_reports_host_model_for_cost_accounting() {
+    let workspace = temp_dir("ws-model");
+    let scripts = temp_dir("script-model");
+    let config = config(&workspace, &script(&scripts)).with_env("TRIT_MODEL", "gpt-4o");
+    let reply = run_subagent_reply(&config, &request(AccessMode::ReadWrite)).unwrap();
+
+    assert_eq!(
+        reply.model.as_deref(),
+        Some("gpt-4o"),
+        "子 agent 回帧必须带宿主侧模型名，否则跨机 USD 预算无法计价"
+    );
 
     let _ = std::fs::remove_dir_all(&workspace);
     let _ = std::fs::remove_dir_all(&scripts);

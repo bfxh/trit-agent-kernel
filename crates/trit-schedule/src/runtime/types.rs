@@ -184,18 +184,18 @@ pub struct RuntimeMetrics {
 
 impl RuntimeMetrics {
     /// Prometheus 指标默认前缀。
-    pub const DEFAULT_PROMETHEUS_PREFIX: &'static str = "trit_schedule";
+    pub const SCHEDULE_DEFAULT_PROMETHEUS_PREFIX: &'static str = "trit_schedule";
 
     /// 导出为 Prometheus/OpenMetrics 文本行。
     pub fn to_prometheus(&self) -> String {
-        self.to_prometheus_with(Self::DEFAULT_PROMETHEUS_PREFIX)
+        self.to_prometheus_with(Self::SCHEDULE_DEFAULT_PROMETHEUS_PREFIX)
     }
 
     /// 用指定前缀导出；空前缀回退到默认值。
     pub fn to_prometheus_with(&self, prefix: &str) -> String {
         use std::fmt::Write as _;
         let prefix = if prefix.is_empty() {
-            Self::DEFAULT_PROMETHEUS_PREFIX
+            Self::SCHEDULE_DEFAULT_PROMETHEUS_PREFIX
         } else {
             prefix
         };

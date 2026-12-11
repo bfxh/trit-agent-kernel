@@ -1,41 +1,14 @@
 //! `trit-host session-callback-verify` 的进程级对账回归。
 
+mod cli_support;
+use cli_support::done_session;
+use cli_support::run_json_at_root as run;
+use cli_support::session_dir as temp_dir;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use trit_host::{SessionEvent, SessionLog};
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "trit-session-verify-cli-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).unwrap();
-    path
-}
-
-fn done_session(path: &Path, task: &str) {
-    let mut log = SessionLog::open(path).unwrap();
-    log.append(SessionEvent::TurnStarted {
-        task: task.into(),
-        objective: "objective".into(),
-        max_steps: 2,
-    })
-    .unwrap();
-    log.append(SessionEvent::TurnFinished {
-        steps: 1,
-        complete: true,
-        metrics: None,
-    })
-    .unwrap();
-}
 
 fn link_child(child: &Path, parent: &str) {
     let mut meta_path = child.as_os_str().to_os_string();
@@ -51,22 +24,7 @@ fn stem(path: &Path) -> String {
     path.file_stem().unwrap().to_str().unwrap().to_owned()
 }
 
-fn run(root: &Path, command: &str, extra: &[&str]) -> serde_json::Value {
-    let mut args = vec![command, "--root", root.to_str().unwrap(), "--compact"];
-    args.extend_from_slice(extra);
-    let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))
-        .args(&args)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap()
-}
-
-fn fixture(tag: &str) -> (PathBuf, PathBuf) {
+fn fixture(tag: &str) -> (trit_test_support::TempDir, PathBuf) {
     let dir = temp_dir(tag);
     done_session(&dir.join("parent.jsonl"), "parent");
     let child = dir.join("child.jsonl");

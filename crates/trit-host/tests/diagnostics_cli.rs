@@ -102,7 +102,10 @@ fn fresh_workspace_reports_without_creating_any_directory() {
     assert_eq!(report["kernel"]["session"], 1);
     assert_eq!(report["kernel"]["write_journal"], 2);
     assert_eq!(report["kernel"]["rewind"], 1);
-    assert_eq!(report["kernel"]["session_index"], 1);
+    assert_eq!(
+        report["kernel"]["session_index"],
+        trit_host::INDEX_SCHEMA as u64
+    );
     assert!(report["warnings"].as_array().unwrap().is_empty());
     assert!(
         !dir.join(".agent").exists(),

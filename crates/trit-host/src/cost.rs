@@ -45,6 +45,27 @@ pub fn usd_cny_rate() -> f64 {
     CONFIGURED_RATE.get().copied().unwrap_or(DEFAULT_USD_CNY)
 }
 
+/// 当前进程配置的模型名：`TRIT_MODEL` 优先，其次各协议的 `*_MODEL`。
+///
+/// 只用于给成本折算选一个宿主侧模型；模型名不是凭据，空值会被忽略。
+pub fn model_from_env() -> Option<String> {
+    const KEYS: &[&str] = &[
+        "TRIT_MODEL",
+        "OPENAI_MODEL",
+        "AZURE_OPENAI_MODEL",
+        "DEEPSEEK_MODEL",
+        "DASHSCOPE_MODEL",
+        "BEDROCK_MODEL",
+        "VERTEX_MODEL",
+        "ANTHROPIC_MODEL",
+        "GEMINI_MODEL",
+    ];
+    KEYS.iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .map(|value| value.trim().to_owned())
+        .find(|value| !value.is_empty())
+}
+
 /// 单一模型的单价，单位：美元 / 百万 token。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ModelPrice {

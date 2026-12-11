@@ -1,23 +1,11 @@
+mod support;
+use support::snapshot_rev7 as snapshot;
+use support::task_deps as task;
+
 use trit_orch::{
     CheckReport, CheckResult, Dependency, Error, EvidenceRails, EvidenceVerdict, Limits,
-    ObligationKind, Observation, Phase, Plan, Progress, Resources, Snapshot, Task, TaskSpec,
-    Ternary,
+    ObligationKind, Observation, Phase, Plan, Progress, Ternary,
 };
-
-fn task(id: &str, deps: Vec<Dependency>) -> TaskSpec {
-    TaskSpec {
-        task: Task {
-            id: id.into(),
-            priority: 0,
-            duration: 1,
-            deps,
-        },
-        requirements: Resources::new(1, 1),
-        max_tokens: 100,
-        epoch: 0,
-        ..TaskSpec::default()
-    }
-}
 
 fn report(result: CheckResult) -> CheckReport {
     CheckReport {
@@ -27,31 +15,8 @@ fn report(result: CheckResult) -> CheckReport {
     }
 }
 
-fn snapshot(tasks: &[TaskSpec]) -> Snapshot {
-    Snapshot {
-        revision: 7,
-        observations: tasks
-            .iter()
-            .map(|spec| {
-                (
-                    spec.task.id.clone(),
-                    Observation {
-                        authorization: Ternary::True,
-                        freshness: Ternary::True,
-                        ..Observation::default()
-                    },
-                )
-            })
-            .collect(),
-    }
-}
-
 fn limits() -> Limits {
-    Limits {
-        workers: 4,
-        capacity: Resources::new(100, 100),
-        tokens: 10_000,
-    }
+    support::limits()
 }
 
 #[test]

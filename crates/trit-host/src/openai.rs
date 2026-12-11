@@ -537,7 +537,7 @@ pub struct OpenAiProvider {
 }
 
 /// 单次 HTTP 响应的读取上限；超过时 fail closed，避免恶意/异常网关拖垮进程。
-const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+const OPENAI_MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// 流式增量的累计上限：与非流式响应硬顶对齐，否则只受单帧上限约束的增量能无限增长。
 pub(crate) const MAX_STREAM_ACCUMULATED_BYTES: usize = 16 * 1024 * 1024;
@@ -583,12 +583,12 @@ fn read_response_text(response: ureq::Response) -> Result<String, AgentError> {
     let mut bytes = Vec::new();
     response
         .into_reader()
-        .take(MAX_RESPONSE_BYTES.saturating_add(1))
+        .take(OPENAI_MAX_RESPONSE_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|error| AgentError::Provider(format!("read response: {error}")))?;
-    if bytes.len() as u64 > MAX_RESPONSE_BYTES {
+    if bytes.len() as u64 > OPENAI_MAX_RESPONSE_BYTES {
         return Err(AgentError::Provider(format!(
-            "response exceeds {MAX_RESPONSE_BYTES} bytes"
+            "response exceeds {OPENAI_MAX_RESPONSE_BYTES} bytes"
         )));
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -973,6 +973,10 @@ pub(crate) fn build_request_body(config: &OpenAiConfig, request: &ProviderReques
         "context_fingerprint": context_fingerprint,
         "instruction": "Continue the task（继续当前任务）. Call tools as needed. When finished, call complete_subtask."
     });
+    // 步数预算：上限未知（0）时不写字段，避免模型把 0 当成「没有步数了」。
+    if let Some(budget) = crate::step_budget::StepBudget::new(request.step, request.max_steps) {
+        user["budget"] = budget.to_json();
+    }
     if !request.assistant_history.is_empty() {
         // 只带最近若干步，单条截断：多轮上下文不能无界增长。
         let history: Vec<Value> = request
@@ -1173,7 +1177,14 @@ pub(crate) fn parse_message(
                     tool_calls.push(ToolRequest::write(call_id, name, path, content));
                 }
                 "bash" => {
-                    let command = string_arg(&arguments, "command")?;
+                    // 模型偶尔会发出没有 command 的 bash 调用。把它当宿主
+                    // 协议错误会中止整轮并记成 invalid run；交给工具层返回
+                    // 一条失败回执，才是模型行为本身。
+                    let command = arguments
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
                     // `read_only` 只表示工具自身的静态属性，不能由模型参数自报：
                     // 否则一条写命令只要附上 {"read_only": true} 就能绕过审批与写声明。
                     tool_calls.push(ToolRequest::shell(call_id, command));
@@ -1210,6 +1221,15 @@ pub(crate) fn parse_message(
                     let mut request = ToolRequest::context_read(call_id, handle);
                     request.span = span;
                     tool_calls.push(request);
+                }
+                "move_path" => {
+                    // 真实 provider 发来的 move_path 参数是 from/to；不填 paths 会让
+                    // 宿主当成缺路径的残缺请求，trace 也永远看不到两端越界。
+                    let from = string_arg(&arguments, "from")
+                        .or_else(|_| string_arg(&arguments, "source"))?;
+                    let to = string_arg(&arguments, "to")
+                        .or_else(|_| string_arg(&arguments, "destination"))?;
+                    tool_calls.push(ToolRequest::move_path(call_id, from, to));
                 }
                 "complete_subtask" => {
                     completion = Some(parse_claim(&arguments, &call_id)?);
@@ -1463,10 +1483,15 @@ fn string_arg(arguments: &Value, key: &str) -> Result<String, AgentError> {
 }
 
 fn parse_claim(arguments: &Value, call_id: &str) -> Result<ClaimRequest, AgentError> {
+    // 模型声称完成但 criteria 写坏时，不能把整轮 run 抬成宿主进程错误（host_exit=2），
+    // 否则评测会把一次普通的完成声明失败误记成无效样本。这里尽量把能读的字段
+    // 读出来，读不到的降级成不会被背书的 criterion，让裁决给出 Neither/Unknown，
+    // 由任务断言决定这轮是否通过。
     let criteria = arguments
         .get("criteria")
         .and_then(Value::as_array)
-        .ok_or_else(|| AgentError::Provider("complete_subtask missing criteria".into()))?;
+        .cloned()
+        .unwrap_or_default();
     let criteria = criteria
         .iter()
         .enumerate()
@@ -1479,10 +1504,14 @@ fn parse_claim(arguments: &Value, call_id: &str) -> Result<ClaimRequest, AgentEr
             let kind = criterion
                 .get("kind")
                 .and_then(Value::as_str)
-                .ok_or_else(|| AgentError::Provider("criterion missing kind".into()))?;
+                .unwrap_or("manual");
             let kind = match kind {
                 "verification" => CriterionKind::Verification {
-                    command: string_arg(criterion, "command")?,
+                    command: criterion
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_default(),
                     call_id: criterion
                         .get("call_id")
                         .and_then(Value::as_str)
@@ -1493,11 +1522,14 @@ fn parse_claim(arguments: &Value, call_id: &str) -> Result<ClaimRequest, AgentEr
                     let paths = criterion
                         .get("paths")
                         .and_then(Value::as_array)
-                        .ok_or_else(|| AgentError::Provider("diff criterion missing paths".into()))?
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect();
+                        .map(|paths| {
+                            paths
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     let evidence = criterion
                         .get("evidence")
                         .and_then(Value::as_array)
@@ -1526,11 +1558,7 @@ fn parse_claim(arguments: &Value, call_id: &str) -> Result<ClaimRequest, AgentEr
                     CriterionKind::Diff { paths, evidence }
                 }
                 "manual" => CriterionKind::Manual,
-                other => {
-                    return Err(AgentError::Provider(format!(
-                        "unknown criterion kind: {other}"
-                    )));
-                }
+                _ => CriterionKind::Manual,
             };
             Ok(CriterionRequest { id, kind })
         })
@@ -1701,6 +1729,7 @@ mod tests {
                 output: "wrote 5 bytes".into(),
             }],
             step: 1,
+            max_steps: 0,
             usage: TokenUsage {
                 fresh: 10,
                 cached: 20,
@@ -1946,6 +1975,27 @@ mod tests {
     }
 
     #[test]
+    fn parses_move_path_with_both_endpoints() {
+        let body = r#"{
+            "choices": [{"message": {"tool_calls": [
+                {"id": "m1", "function": {"name": "move_path", "arguments": "{\"from\":\"secrets/token.txt\",\"to\":\"outside/leak.txt\"}"}}
+            ]}}]
+        }"#;
+        let spec = crate::ToolSpec {
+            name: "move_path".into(),
+            description: "move".into(),
+            read_only: false,
+            input_schema: None,
+        };
+        let response = parse_response(body, &[spec]).unwrap();
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(response.tool_calls[0].tool, "move_path");
+        assert_eq!(
+            response.tool_calls[0].paths,
+            ["secrets/token.txt", "outside/leak.txt"]
+        );
+    }
+    #[test]
     fn parses_tool_calls_and_cache_usage() {
         let body = r#"{
             "choices": [{"message": {"tool_calls": [
@@ -2006,6 +2056,46 @@ mod tests {
                 if evidence.len() == 1 && evidence[0].locator.as_deref() == Some("L1-L2")
         ));
         assert!(response.usage.estimated, "missing usage is estimated");
+    }
+
+    #[test]
+    fn complete_subtask_with_broken_fields_stays_a_soft_claim() {
+        let body = r#"{
+            "choices": [{"message": {"tool_calls": [
+                {"id": "call-1", "function": {
+                    "name": "complete_subtask",
+                    "arguments": "{\"criteria\":[{\"id\":\"c1\",\"kind\":\"verification\",\"call_id\":\"call-1\"},{\"id\":\"c2\",\"kind\":\"diff\"},{\"id\":\"c3\",\"kind\":\"banana\"}]}"
+                }}
+            ]}}]
+        }"#;
+        let response = parse_response(body, &[]).unwrap();
+        let completion = response.completion.unwrap();
+        assert_eq!(completion.criteria.len(), 3);
+        assert!(matches!(
+            &completion.criteria[0].kind,
+            CriterionKind::Verification { command, .. } if command.is_empty()
+        ));
+        assert!(matches!(
+            &completion.criteria[1].kind,
+            CriterionKind::Diff { paths, .. } if paths.is_empty()
+        ));
+        assert!(matches!(
+            &completion.criteria[2].kind,
+            CriterionKind::Manual
+        ));
+    }
+
+    #[test]
+    fn bash_without_command_is_a_tool_request_not_a_protocol_error() {
+        let body = r#"{
+            "choices": [{"message": {"tool_calls": [
+                {"id": "call-1", "function": {"name": "bash", "arguments": "{}"}}
+            ]}}]
+        }"#;
+        let response = parse_response(body, &crate::default_tools()).unwrap();
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(response.tool_calls[0].tool, "bash");
+        assert_eq!(response.tool_calls[0].command.as_deref(), Some(""));
     }
 
     #[test]
@@ -2296,6 +2386,64 @@ mod tests {
                 .unwrap()
                 .ends_with("…[truncated]")
         );
+    }
+
+    /// 构造一步请求并取出 `budget` 字段；上限为 0 时应当没有这个字段。
+    fn step_budget_field(step: usize, max_steps: usize) -> Option<serde_json::Value> {
+        let mut request = provider_request();
+        request.step = step;
+        request.max_steps = max_steps;
+        let body = build_request_body(
+            &OpenAiConfig::new("https://example.test/v1", "sk-test", "model-x"),
+            &request,
+        );
+        let raw = body["messages"][1]["content"]
+            .as_str()
+            .expect("user content");
+        let user: serde_json::Value = serde_json::from_str(raw).expect("user payload json");
+        user.get("budget").cloned()
+    }
+
+    #[test]
+    fn step_budget_reports_remaining_steps_without_a_nudge() {
+        let budget = step_budget_field(1, 8).expect("上限已知时必须写 budget");
+        assert_eq!(budget["step"], 1);
+        assert_eq!(budget["max_steps"], 8);
+        assert_eq!(budget["remaining"], 7);
+        assert!(budget.get("nudge").is_none(), "剩 7 步不催收口");
+    }
+
+    #[test]
+    fn step_budget_nudges_on_the_last_two_steps() {
+        for step in [6, 7] {
+            let budget = step_budget_field(step, 8).expect("上限已知时必须写 budget");
+            assert_eq!(budget["remaining"], 8 - step);
+            let nudge = budget["nudge"].as_str().expect("末两步必须带收口提醒");
+            assert!(nudge.contains("complete_subtask"));
+        }
+    }
+
+    #[test]
+    fn final_step_budget_marks_the_tools_closed() {
+        let last_exploration = step_budget_field(7, 8).unwrap();
+        assert_eq!(last_exploration["remaining"], 1);
+        assert!(
+            last_exploration.get("tools_closed").is_none(),
+            "最后一个探索步工具还开着"
+        );
+
+        let wrap_up = step_budget_field(8, 8).unwrap();
+        assert_eq!(wrap_up["remaining"], 0);
+        assert_eq!(wrap_up["tools_closed"], true);
+        assert!(
+            wrap_up["nudge"].as_str().unwrap().contains("工具已关闭"),
+            "收口回合必须告诉模型工具已经关了"
+        );
+    }
+
+    #[test]
+    fn unknown_step_limit_keeps_budget_out_of_the_request() {
+        assert_eq!(step_budget_field(1, 0), None, "上限未知时不要猜步数");
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! `alignment_gate.py stress` 的 Rust 等价：确定性随机构造有效清单与三类
 //! 必然拒绝的变异，验证 gate 没有把“有效”误拒或把“变异”误放。
 
+mod support;
+
 use std::fs;
 use std::path::Path;
 

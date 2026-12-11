@@ -419,21 +419,10 @@ fn write_lease(file: &File, content: &LeaseFile) -> Result<(), LeaseError> {
     Ok(())
 }
 
-#[cfg(unix)]
 fn try_lock(file: &File) -> Result<bool, LeaseError> {
-    use std::os::unix::io::AsRawFd;
-
-    // SAFETY: `fd` is owned by `file`, which outlives this call.
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if result == 0 {
-        return Ok(true);
-    }
-    let error = std::io::Error::last_os_error();
-    if error.kind() == std::io::ErrorKind::WouldBlock {
-        Ok(false)
-    } else {
-        Err(LeaseError::Io(format!("flock: {error}")))
-    }
+    // 租约文件只在 byte 0 放一个占位锁；Windows 锁这个区间，Unix 的 flock 仍是整文件锁。
+    crate::file_lock::try_lock_range(file, 0, 1)
+        .map_err(|error| LeaseError::Io(format!("lock: {error}")))
 }
 
 #[cfg(unix)]
@@ -449,41 +438,6 @@ fn unlock(file: &File) -> Result<(), LeaseError> {
             "flock unlock: {}",
             std::io::Error::last_os_error()
         )))
-    }
-}
-
-#[cfg(windows)]
-fn try_lock(file: &File) -> Result<bool, LeaseError> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Storage::FileSystem::{
-        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
-    };
-    use windows_sys::Win32::System::IO::OVERLAPPED;
-
-    // SAFETY: zeroed OVERLAPPED is the documented initial value for LockFileEx.
-    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-    let handle = file.as_raw_handle() as HANDLE;
-    // SAFETY: handle is valid for the lifetime of `file`; overlapped is stack-owned.
-    let ok = unsafe {
-        LockFileEx(
-            handle,
-            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-            0,
-            1,
-            0,
-            &mut overlapped,
-        )
-    };
-    if ok != 0 {
-        return Ok(true);
-    }
-    let error = std::io::Error::last_os_error();
-    // ERROR_LOCK_VIOLATION (33): another handle already holds the range.
-    if error.raw_os_error() == Some(33) {
-        Ok(false)
-    } else {
-        Err(LeaseError::Io(format!("LockFileEx: {error}")))
     }
 }
 
@@ -507,13 +461,6 @@ fn unlock(file: &File) -> Result<(), LeaseError> {
             std::io::Error::last_os_error()
         )))
     }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn try_lock(_file: &File) -> Result<bool, LeaseError> {
-    Err(LeaseError::Io(
-        "operation lease is not implemented on this platform".to_owned(),
-    ))
 }
 
 #[cfg(not(any(unix, windows)))]

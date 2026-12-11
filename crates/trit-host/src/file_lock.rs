@@ -52,53 +52,80 @@ fn lock_is_contended(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(33)
 }
 
-#[cfg(unix)]
-fn try_lock_file(file: &File) -> io::Result<()> {
-    use std::os::unix::io::AsRawFd;
+/// 尝试锁定 `[offset, offset + length)`；被占用返回 `Ok(false)`，其它错误原样返回。
+///
+/// Unix 的 `flock` 没有区间语义，按整文件锁处理；Windows 用 `LockFileEx` 锁指定区间。
+/// `file_lock` 传整文件区间，`lease` 传 1 字节区间，两者复用同一套平台分支。
+pub(crate) fn try_lock_range(file: &File, offset: u64, length: u64) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let _ = (offset, length);
 
-    // SAFETY: fd 由 `file` 持有，且在调用期间有效。
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if result == 0 {
-        return Ok(());
+        // SAFETY: fd 由 `file` 持有，且在调用期间有效。
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if result == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock {
+            Ok(false)
+        } else {
+            Err(error)
+        }
     }
-    Err(io::Error::last_os_error())
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+        };
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        // SAFETY: zeroed OVERLAPPED 是 LockFileEx 的文档化初始值。
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        overlapped.Anonymous.Anonymous.Offset = offset as u32;
+        overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+        let handle = file.as_raw_handle() as HANDLE;
+        // SAFETY: handle 在 `file` 生命周期内有效；overlapped 在栈上，调用同步返回。
+        let ok = unsafe {
+            LockFileEx(
+                handle,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                length as u32,
+                (length >> 32) as u32,
+                &mut overlapped,
+            )
+        };
+        if ok != 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        // ERROR_LOCK_VIOLATION (33)：另一个句柄已持有该区间。
+        if error.raw_os_error() == Some(33) {
+            Ok(false)
+        } else {
+            Err(error)
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (offset, length);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "当前平台未实现文件加锁",
+        ))
+    }
 }
 
-#[cfg(windows)]
-fn try_lock_file(file: &File) -> io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Storage::FileSystem::{
-        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
-    };
-    use windows_sys::Win32::System::IO::OVERLAPPED;
-
-    // SAFETY: zeroed OVERLAPPED 是 LockFileEx 的文档化初始值。
-    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-    let handle = file.as_raw_handle() as HANDLE;
-    // 锁整个文件：只锁 offset 0 的 1 字节时，进程关闭该文件的任意句柄就会让锁失效，
-    // 与 Unix `flock` 的整文件语义不一致。
-    // SAFETY: handle 在 `file` 生命周期内有效；overlapped 在栈上，调用同步返回。
-    let ok = unsafe {
-        LockFileEx(
-            handle,
-            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-            0,
-            u32::MAX,
-            u32::MAX,
-            &mut overlapped,
-        )
-    };
-    if ok != 0 {
-        return Ok(());
+pub(crate) fn try_lock_file(file: &File) -> io::Result<()> {
+    if try_lock_range(file, 0, u64::MAX)? {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::WouldBlock, "文件锁已被占用"))
     }
-    Err(io::Error::last_os_error())
-}
-
-#[cfg(not(any(unix, windows)))]
-fn try_lock_file(_file: &File) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "当前平台未实现文件加锁",
-    ))
 }

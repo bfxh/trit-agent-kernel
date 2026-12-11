@@ -1,70 +1,15 @@
 //! `trit-host session-auto` 的进程级回归：扫描 → 截断 → dry-run / apply。
 
+mod cli_support;
+use cli_support::done_session as finish_session;
+use cli_support::open_session;
+use cli_support::session_dir as temp_dir;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use trit_host::{SessionEvent, SessionLog};
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "trit-session-auto-cli-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).unwrap();
-    path
-}
-
-fn open_session(path: &Path, task: &str) {
-    let mut log = SessionLog::open(path).unwrap();
-    log.append(SessionEvent::TurnStarted {
-        task: task.into(),
-        objective: "objective".into(),
-        max_steps: 2,
-    })
-    .unwrap();
-}
-
-fn finish_session(path: &Path, task: &str) {
-    let mut log = SessionLog::open(path).unwrap();
-    log.append(SessionEvent::TurnStarted {
-        task: task.into(),
-        objective: "objective".into(),
-        max_steps: 2,
-    })
-    .unwrap();
-    log.append(SessionEvent::TurnFinished {
-        steps: 1,
-        complete: true,
-        metrics: None,
-    })
-    .unwrap();
-}
 
 fn run(root: &Path, extra: &[&str]) -> serde_json::Value {
-    let mut args = vec![
-        "session-auto",
-        "--root",
-        root.to_str().unwrap(),
-        "--compact",
-    ];
-    args.extend_from_slice(extra);
-    let output = Command::new(env!("CARGO_BIN_EXE_trit-host"))
-        .args(&args)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap()
+    cli_support::run_json_at_root(root, "session-auto", extra)
 }
 
 #[test]

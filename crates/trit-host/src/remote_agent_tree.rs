@@ -1818,15 +1818,11 @@ mod tests {
             RemoteAgentState::Completed
         );
     }
-    fn temp_state_path() -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("trit-agent-tree-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("agents.json")
+    /// 归还 `(根目录, 状态文件)`；根目录由 `TempDir` 托管，测试结束自动清理。
+    fn temp_state_path() -> (trit_test_support::TempDir, std::path::PathBuf) {
+        let root = trit_test_support::TempDir::new("agent-tree").unwrap();
+        let path = root.path().join("agents.json");
+        (root, path)
     }
 
     fn journal_entry(seq: u64, op: AgentJournalOp) -> AgentJournalEntry {
@@ -1835,7 +1831,7 @@ mod tests {
 
     #[test]
     fn journal_replays_records_from_legacy_snapshot() {
-        let path = temp_state_path();
+        let (_root, path) = temp_state_path();
         let mut legacy = RemoteAgentTree::new(10);
         legacy
             .register(&identity("0001000900000001", None, 1), "old")
@@ -1884,7 +1880,7 @@ mod tests {
 
     #[test]
     fn journal_skips_checkpointed_events_and_keeps_new_ones() {
-        let path = temp_state_path();
+        let (_root, path) = temp_state_path();
         let mut source = RemoteAgentTree::new(10);
         source
             .register(&identity("0001000a00000001", None, 1), "a")
@@ -1959,7 +1955,7 @@ mod tests {
 
     #[test]
     fn partial_journal_tail_is_ignored_and_can_be_repaired() {
-        let path = temp_state_path();
+        let (_root, path) = temp_state_path();
         let mut tree = RemoteAgentTree::new(10);
         tree.register(&identity("0001000b00000001", None, 1), "a")
             .unwrap();
@@ -2003,7 +1999,7 @@ mod tests {
 
     #[test]
     fn corrupt_journal_middle_fails_closed() {
-        let path = temp_state_path();
+        let (_root, path) = temp_state_path();
         save_remote_agent_tree(&path, &RemoteAgentTree::new(10), 0).unwrap();
         let journal = agent_journal_path(&path);
         std::fs::write(&journal, b"{\"seq\":1,\"op\":\"finish\"}\nnot json\n").unwrap();

@@ -11,6 +11,9 @@
 #![forbid(unsafe_code)]
 
 pub mod checkpoint;
+/// 任务图构建（查重、依赖解析、未知传播、拓扑序）拆到 [`graph`]；
+/// 静态调度、可恢复执行与 runtime 共用同一份预检，各执行器只留自己的队列逻辑。
+mod graph;
 pub mod resumable;
 pub mod resumable_threaded;
 pub mod runtime;
@@ -31,7 +34,7 @@ pub use runtime::{
 };
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
+use std::collections::{BTreeSet, BinaryHeap};
 
 use serde::{Deserialize, Serialize};
 use trit_core::value::Ternary;
@@ -218,80 +221,14 @@ pub fn schedule(tasks: &[Task], workers: usize) -> Result<Schedule, ScheduleErro
         return Err(ScheduleError::TooManyTasks(tasks.len()));
     }
     let n = tasks.len();
-    let mut index: BTreeMap<&str, usize> = BTreeMap::new();
-    for (position, task) in tasks.iter().enumerate() {
-        if index.insert(task.id.as_str(), position).is_some() {
-            return Err(ScheduleError::DuplicateTask(task.id.clone()));
-        }
-    }
-
-    let mut true_deps: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut direct_unknown: Vec<Option<String>> = vec![None; n];
-    for (position, task) in tasks.iter().enumerate() {
-        for dependency in &task.deps {
-            let Some(&predecessor) = index.get(dependency.task.as_str()) else {
-                return Err(ScheduleError::UnknownDependency {
-                    task: task.id.clone(),
-                    dependency: dependency.task.clone(),
-                });
-            };
-            match dependency.required {
-                Ternary::True => true_deps[position].push(predecessor),
-                Ternary::Unknown => {
-                    if direct_unknown[position].is_none() {
-                        direct_unknown[position] = Some(dependency.task.clone());
-                    }
-                }
-                Ternary::False => {}
-            }
-        }
-    }
-
-    // 直接未知 + 沿 True 边传播。
-    let deferred = propagate_unknown_deferrals(&true_deps, direct_unknown, |position| {
-        tasks[position].id.clone()
-    });
-
-    let active_count = deferred.iter().filter(|reason| reason.is_none()).count();
-    let mut indegree = vec![0usize; n];
-    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for position in 0..n {
-        if deferred[position].is_some() {
-            continue;
-        }
-        for &predecessor in &true_deps[position] {
-            if deferred[predecessor].is_none() {
-                indegree[position] += 1;
-                dependents[predecessor].push(position);
-            }
-        }
-    }
-
-    let mut queue: VecDeque<usize> = (0..n)
-        .filter(|&position| deferred[position].is_none() && indegree[position] == 0)
-        .collect();
-    let mut topological = Vec::with_capacity(active_count);
-    while let Some(position) = queue.pop_front() {
-        topological.push(position);
-        for &next in &dependents[position] {
-            indegree[next] -= 1;
-            if indegree[next] == 0 {
-                queue.push_back(next);
-            }
-        }
-    }
-    if topological.len() != active_count {
-        let mut visited = vec![false; n];
-        for &position in &topological {
-            visited[position] = true;
-        }
-        let mut remaining: Vec<&str> = (0..n)
-            .filter(|&position| deferred[position].is_none() && !visited[position])
-            .map(|position| tasks[position].id.as_str())
-            .collect();
-        remaining.sort_unstable();
-        return Err(ScheduleError::Cycle(remaining.join(", ")));
-    }
+    let ids: Vec<String> = tasks.iter().map(|task| task.id.clone()).collect();
+    let deps: Vec<Vec<Dependency>> = tasks.iter().map(|task| task.deps.clone()).collect();
+    let graph = graph::prepare_graph(&ids, &deps)?;
+    let true_deps = graph.true_deps;
+    let dependents = graph.dependents;
+    let deferred = graph.deferred;
+    let active_count = graph.active_count;
+    let topological = graph.topological;
 
     let mut longest = vec![0u64; n];
     for &position in &topological {

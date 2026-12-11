@@ -2,6 +2,8 @@
 //!
 //! 每个用例用独立临时根；账本路径是 `<root>/.agent/delivery/<packet-id>.json`。
 
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

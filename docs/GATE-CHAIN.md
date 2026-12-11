@@ -226,11 +226,14 @@ trit-host run --task "..." --workspace . \
 ### 查看现状：`trit-host session-status`
 
 ```bash
+# 默认投影 <session>.jsonl.index.db；可用 --db 指定其他路径
 trit-host session-status --session .agent/session.jsonl
 ```
 
-只读输出 turn 数、最新一轮的单轮指标与最新门链裁决；没有带指标的轮次时
-`latest_metrics` 为 `null`（旧日志或指标字段加入前的会话）：
+输出 turn 数、最新一轮的单轮指标与最新门链裁决；session JSONL 本身只读，
+投影是派生缓存，可随时删除重建。投影缺失或过期时自动重建，之后只消费 JSONL 追加段，
+稳态调用不再全量扫描日志。没有带指标的轮次时 `latest_metrics` 为 `null`
+（旧日志或指标字段加入前的会话）：
 
 ```json
 {

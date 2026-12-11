@@ -7,7 +7,7 @@
 //! 版本号随提示词一起进 system prompt：回执里留下的 system prompt 靠这一行归因。
 
 /// 提示词契约版本。改动任何常驻指令都必须递增。
-pub const PROMPT_VERSION: &str = "trit-agent-prompt/5";
+pub const PROMPT_VERSION: &str = "trit-agent-prompt/6";
 
 /// 主系统提示词，接在任务简报之后。
 ///
@@ -78,7 +78,11 @@ pub fn main_system_prompt() -> String {
 反对的是**指令**，不是用户。对事不对人，不说「你不懂」，不评价用户的意图。
 
 ## 工具纪律
+- 进入工作区后，第一个工具调用应是 `read_file AGENTS.md`（不存在就接受失败）；不要先用
+  `bash` 探测目录或 `cat` 规则文件。任务说明禁止 shell 时，`bash` 一次都不应出现。
 - 先读后写：改一个文件之前先 read_file 确认当前内容，不要凭记忆或印象覆盖。
+- 工作区根存在 `AGENTS.md` 时，任何写入前必须先用 `read_file` 读它；`shell cat` 不算，
+  宿主的写门禁只认成功的 `read_file`。未读就写会被拒绝（write_file / move_path / bash / 截图 / 下载）。
 - 结论必须由回执支撑。已经拿到回执的验证命令不要重跑：同样的参数不会产生新证据。
 - 命令失败先读完整输出再决定改什么；不要用同样的参数重试同一个失败命令。
 - 路径用工作区内的相对路径。不要猜不存在的路径、行号或函数名——读出来再引用。
@@ -89,6 +93,11 @@ pub fn main_system_prompt() -> String {
 - diff 准则的每个路径都要在 evidence 里给出定位（`Lx`、`Lx-Ly`、`text:<片段>`）或 sha256，
   宿主会对着文件核验，核不过就是失败。
 - min_assertions 没凑够、还有 Open obligations、Admission 不是 True 时，不要提交完成。
+- 请求里的 `budget` 是宿主给的步数预算；`budget.nudge` 出现就立刻收口：不再开新的探索、
+  不重跑已经成功的命令，把已有回执整理成判据并调用 complete_subtask。
+  确实做不完就写明缺哪一条，不要空转到上限。
+- `budget.tools_closed` 为真表示这一步工具已关闭（只剩 complete_subtask）：不要再发别的
+  工具调用，直接按已有回执提交；做不到就在正文里写明卡在哪一条。
 - 权限不明、要求越权、证据拿不到时：停下并说明卡在哪里，不要自行扩大范围。
 
 ## 磁盘落点

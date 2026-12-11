@@ -2,47 +2,14 @@
 //!
 //! 不依赖真实网络：请求体与响应都是 fixture JSON，流式事件直接喂给解码器。
 
-use std::collections::BTreeMap;
+mod support;
+
+use support::{config, planned_brief, sse};
 
 use serde_json::json;
 use trit_host::openai::AwsCredentials;
 use trit_host::protocol::{ANTHROPIC_VERSION, DEFAULT_ANTHROPIC_MAX_TOKENS, convert_chat_body};
-use trit_host::{OpenAiConfig, Protocol, ProviderRequest, ProviderStreamEvent, SseEvent, ToolSpec};
-use trit_orch::{
-    Limits, Observation, Plan, Resources, Snapshot, TaskBrief, Ternary, TokenUsage, task_brief,
-};
-use trit_reasonix::TurnSpec;
-
-fn brief() -> TaskBrief {
-    let spec = TurnSpec {
-        task: "turn-1".into(),
-        objective: "fix bug".into(),
-        constraints: Vec::new(),
-        stop_when: Vec::new(),
-        min_assertions: 1,
-        max_tokens: 1_000,
-    }
-    .task_spec();
-    let plan = Plan::new(1, vec![spec]).unwrap();
-    let snapshot = Snapshot {
-        revision: 1,
-        observations: BTreeMap::from([(
-            "turn-1".to_owned(),
-            Observation {
-                authorization: Ternary::True,
-                freshness: Ternary::True,
-                ..Observation::default()
-            },
-        )]),
-    };
-    let limits = Limits {
-        workers: 1,
-        capacity: Resources::new(1, 1),
-        tokens: 1_000,
-    };
-    let selection = plan.select(&snapshot, &limits).unwrap();
-    task_brief(&plan, &selection, "turn-1").unwrap()
-}
+use trit_host::{OpenAiConfig, Protocol, ProviderRequest, ProviderStreamEvent, ToolSpec};
 
 fn tool(name: &str) -> ToolSpec {
     ToolSpec {
@@ -55,28 +22,9 @@ fn tool(name: &str) -> ToolSpec {
 
 fn request() -> ProviderRequest {
     ProviderRequest {
-        brief: brief(),
+        brief: planned_brief("turn-1"),
         tools: vec![tool("bash"), tool("read_file")],
-        receipts: Vec::new(),
-        step: 0,
-        usage: TokenUsage::default(),
-        context_digest: None,
-        context: None,
-        projection: None,
-        verification: None,
-        assistant_history: Vec::new(),
-    }
-}
-
-fn config(protocol: Protocol) -> OpenAiConfig {
-    OpenAiConfig::new("https://api.example.test", "sk-test", "model-x").with_protocol(protocol)
-}
-
-fn sse(data: &str) -> SseEvent {
-    SseEvent {
-        event: None,
-        id: None,
-        data: data.into(),
+        ..ProviderRequest::empty(0, 0)
     }
 }
 
@@ -516,6 +464,26 @@ fn gemini_body_carries_system_instruction_and_declarations() {
     assert_eq!(declarations[0]["name"], "bash");
     assert!(declarations[0]["parameters"]["type"].as_str().is_some());
     assert_eq!(body["toolConfig"]["functionCallingConfig"]["mode"], "AUTO");
+}
+
+#[test]
+fn step_budget_reaches_every_protocol_body() {
+    let mut request = request();
+    request.step = 7;
+    request.max_steps = 8;
+
+    for protocol in [
+        Protocol::OpenAiChat,
+        Protocol::AnthropicMessages,
+        Protocol::GeminiGenerateContent,
+    ] {
+        let body = protocol.build_body(&config(protocol), &request);
+        let serialized = body.to_string();
+        assert!(
+            serialized.contains("remaining") && serialized.contains("nudge"),
+            "{protocol:?} 的原生请求里没有步数预算：{serialized}"
+        );
+    }
 }
 
 #[test]

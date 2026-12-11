@@ -18,7 +18,7 @@ mod check;
 pub use check::{DeliveryCheck, check};
 /// 账本格式标识。
 pub const TOOL: &str = "trit-delivery/1";
-const MAX_TEXT: usize = 2000;
+const DELIVERY_MAX_TEXT: usize = 2000;
 const DEFAULT_DIR: &str = ".agent/delivery";
 /// 账本里的四态（小写落盘；与 `ReceiptState` 一一对应）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,9 +257,9 @@ fn check_text(value: &str, label: &str, allow_empty: bool) -> Result<(), Error> 
     if !allow_empty && trimmed.is_empty() {
         return Err(invalid(format!("{label} must be non-empty")));
     }
-    if value.chars().count() > MAX_TEXT {
+    if value.chars().count() > DELIVERY_MAX_TEXT {
         return Err(invalid(format!(
-            "{label} is longer than {MAX_TEXT} characters"
+            "{label} is longer than {DELIVERY_MAX_TEXT} characters"
         )));
     }
     if has_machine_path(value) {

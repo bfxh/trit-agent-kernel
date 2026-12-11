@@ -556,7 +556,7 @@ fn bedrock_body(base: &Value, config: &OpenAiConfig, request: &ProviderRequest) 
     body
 }
 
-fn bedrock_usage(usage: Option<&Value>) -> HostUsage {
+pub(crate) fn bedrock_usage(usage: Option<&Value>) -> HostUsage {
     let Some(usage) = usage else {
         return host_usage_unknown();
     };

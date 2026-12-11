@@ -2,6 +2,8 @@
 //!
 //! 示例文件用 `include_str!` 编进测试，改示例就会改测试输入；不需要运行时去猜相对路径。
 
+mod support;
+
 #[allow(dead_code)]
 mod cli_support;
 

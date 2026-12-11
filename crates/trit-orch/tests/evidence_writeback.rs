@@ -1,50 +1,15 @@
+mod support;
+use support::snapshot;
+use support::task_full as task;
+
 use trit_orch::{
     AdmissionObligation, CheckReport, CheckResult, EvidenceRails, EvidenceVerdict,
-    EvidenceWritebackDeferReason, Limits, ObligationKind, ObligationTaskPolicy, Observation, Phase,
-    Plan, Resources, Snapshot, Task, TaskSpec, Ternary, plan_patch_for_obligations,
-    writeback_obligation_evidence,
+    EvidenceWritebackDeferReason, Limits, ObligationKind, ObligationTaskPolicy, Phase, Plan,
+    Snapshot, plan_patch_for_obligations, writeback_obligation_evidence,
 };
 
-fn task(id: &str) -> TaskSpec {
-    TaskSpec {
-        task: Task {
-            id: id.into(),
-            priority: 0,
-            duration: 1,
-            deps: Vec::new(),
-        },
-        requirements: Resources::new(1, 1),
-        max_tokens: 100,
-        epoch: 0,
-        ..TaskSpec::default()
-    }
-}
-
-fn snapshot(tasks: &[TaskSpec], revision: u64) -> Snapshot {
-    Snapshot {
-        revision,
-        observations: tasks
-            .iter()
-            .map(|spec| {
-                (
-                    spec.task.id.clone(),
-                    Observation {
-                        authorization: Ternary::True,
-                        freshness: Ternary::True,
-                        ..Observation::default()
-                    },
-                )
-            })
-            .collect(),
-    }
-}
-
 fn limits() -> Limits {
-    Limits {
-        workers: 4,
-        capacity: Resources::new(100, 100),
-        tokens: 10_000,
-    }
+    support::limits()
 }
 
 fn report(result: CheckResult) -> CheckReport {

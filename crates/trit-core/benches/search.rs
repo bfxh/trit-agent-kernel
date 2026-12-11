@@ -11,13 +11,11 @@
 //!
 //! 计时取多轮最小值，避免调度抖动；每轮把命中数作为校验和返回，防止优化器删除工作。
 
-use std::time::{Duration, Instant};
-
 use trit_core::search::naive_find;
 use trit_core::{MatchVerdict, TritSearcher};
 
 const TARGET_BYTES: usize = 8 * 1024 * 1024;
-const ROUNDS: usize = 5;
+const SEARCH_ROUNDS: usize = 5;
 const WARMUP: usize = 1;
 
 struct Corpus {
@@ -57,27 +55,9 @@ impl Corpus {
     }
 }
 
-fn measure(mut f: impl FnMut() -> usize) -> (Duration, usize) {
-    for _ in 0..WARMUP {
-        std::hint::black_box(f());
-    }
-    let mut best = Duration::MAX;
-    let mut checksum = 0usize;
-    for _ in 0..ROUNDS {
-        let started = Instant::now();
-        checksum = std::hint::black_box(f());
-        best = best.min(started.elapsed());
-    }
-    (best, checksum)
-}
+mod support;
 
-fn report(case: &str, bytes: usize, elapsed: Duration, hits: usize) {
-    let us = elapsed.as_micros().max(1);
-    let mib_per_s = bytes as f64 / (1024.0 * 1024.0) / (us as f64 / 1_000_000.0);
-    println!(
-        "{{\"case\":\"{case}\",\"bytes\":{bytes},\"us\":{us},\"mib_per_s\":{mib_per_s:.2},\"hits\":{hits}}}"
-    );
-}
+use support::{measure, report};
 
 fn main() {
     let corpus = Corpus::new(TARGET_BYTES);
@@ -93,7 +73,7 @@ fn main() {
     );
 
     let literal = TritSearcher::new("fn open", false).expect("literal pattern");
-    let (elapsed, hits) = measure(|| {
+    let (elapsed, hits) = measure(WARMUP, SEARCH_ROUNDS, || {
         literal
             .find_all(&hay, 0)
             .into_iter()
@@ -103,7 +83,7 @@ fn main() {
     report("find_all_literal", hay.len(), elapsed, hits);
 
     let wildcard = TritSearcher::new("fn ?pen", false).expect("wildcard pattern");
-    let (elapsed, hits) = measure(|| {
+    let (elapsed, hits) = measure(WARMUP, SEARCH_ROUNDS, || {
         wildcard
             .find_all(&hay, 0)
             .into_iter()
@@ -113,10 +93,10 @@ fn main() {
     report("find_all_wildcard", hay.len(), elapsed, hits);
 
     let all_wild = TritSearcher::new("????", false).expect("all-wildcard pattern");
-    let (elapsed, hits) = measure(|| all_wild.find_all(&hay, 0).len());
+    let (elapsed, hits) = measure(WARMUP, SEARCH_ROUNDS, || all_wild.find_all(&hay, 0).len());
     report("find_all_all_wildcard", hay.len(), elapsed, hits);
 
-    let (elapsed, hits) = measure(|| {
+    let (elapsed, hits) = measure(WARMUP, SEARCH_ROUNDS, || {
         literal
             .judge_lines(&lines, 1)
             .into_iter()
@@ -125,7 +105,7 @@ fn main() {
     });
     report("judge_lines_serial", hay.len(), elapsed, hits);
 
-    let (elapsed, hits) = measure(|| {
+    let (elapsed, hits) = measure(WARMUP, SEARCH_ROUNDS, || {
         literal
             .judge_lines(&lines, jobs)
             .into_iter()
@@ -134,7 +114,7 @@ fn main() {
     });
     report("judge_lines_parallel", hay.len(), elapsed, hits);
 
-    let (elapsed, hits) = measure(|| {
+    let (elapsed, hits) = measure(WARMUP, SEARCH_ROUNDS, || {
         lines
             .iter()
             .filter(|line| {

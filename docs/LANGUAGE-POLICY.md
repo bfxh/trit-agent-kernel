@@ -122,5 +122,7 @@ python3 scripts/language_policy_scan.py --root . --update   # 收紧基线
 批量翻译时用 `--update` 把基线往下收，直到可以升级成硬门。
 分类器：含 CJK 判中文；含空白、至少 3 个 ASCII 单词且其中一个长度 ≥ 4 判英文；
 其余判中性——标识符、路径、命令行开关（没有空白）与以 `cargo` / `git` / `python3` 等
-开头的命令串都不算英文，因为策略明说这些不翻译。
+开头的命令串都不算英文，因为策略明说这些不翻译。SQL 的查询/更新语句
+（`SELECT … FROM`、`UPDATE … SET`、`DELETE FROM`、`ALTER TABLE`）与建表语句一样按中性计：
+它们是机器契约，翻译只会改坏接口。
 **已知盲区**：单个英文词的字面量（如 `"exceeds"`）落进中性，棘轮抓不到。
