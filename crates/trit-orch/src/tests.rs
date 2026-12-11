@@ -57,15 +57,15 @@ fn all_dependency_and_admission_truth_tables() {
         [Unknown, Unknown, Unknown],
         [False, Unknown, True],
     ];
-    for (row, required) in Ternary::ALL_VALUES.into_iter().enumerate() {
-        for (column, evidence) in Ternary::ALL_VALUES.into_iter().enumerate() {
+    for (row, required) in Ternary::ALL.into_iter().enumerate() {
+        for (column, evidence) in Ternary::ALL.into_iter().enumerate() {
             assert_eq!(dependency_gate(required, evidence), expected[row][column]);
         }
     }
-    for dependencies in Ternary::ALL_VALUES {
-        for authorization in Ternary::ALL_VALUES {
-            for resources in Ternary::ALL_VALUES {
-                for freshness in Ternary::ALL_VALUES {
+    for dependencies in Ternary::ALL {
+        for authorization in Ternary::ALL {
+            for resources in Ternary::ALL {
+                for freshness in Ternary::ALL {
                     let inputs = [dependencies, authorization, resources, freshness];
                     let expected = if inputs.contains(&False) {
                         False
@@ -142,7 +142,7 @@ fn evidence_judgment_keeps_conflict_separate_from_unknown() {
 
 #[test]
 fn every_declared_edge_is_validated() {
-    for required in Ternary::ALL_VALUES {
+    for required in Ternary::ALL {
         let mut task = spec("a");
         task.task.deps = vec![edge("missing", required)];
         assert!(matches!(
