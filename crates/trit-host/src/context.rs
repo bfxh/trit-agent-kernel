@@ -9,6 +9,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::ToolOutcome;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SummaryLanguage {
+    /// 总结中文：摘要说明用中文，逐条明细保持原格式。
+    #[default]
+    SummaryZh,
+    /// 全部英文：说明与明细都用英文（旧行为）。
+    AllEnglish,
+    /// 全部中文：说明与明细标签都用中文；原文摘录一律不翻译。
+    AllChinese,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextPolicy {
     /// 最多保留多少条完整回执；至少为 1。
@@ -17,6 +29,9 @@ pub struct ContextPolicy {
     pub max_chars: usize,
     /// 单条回执输出截断上限。
     pub max_output_chars: usize,
+    /// 摘要语言档位。
+    #[serde(default)]
+    pub summary_language: SummaryLanguage,
 }
 
 impl Default for ContextPolicy {
@@ -25,6 +40,7 @@ impl Default for ContextPolicy {
             max_receipts: 12,
             max_chars: 32 * 1024,
             max_output_chars: 4 * 1024,
+            summary_language: SummaryLanguage::SummaryZh,
         }
     }
 }
@@ -106,6 +122,7 @@ pub fn compact_receipts(receipts: &[ToolOutcome], policy: &ContextPolicy) -> Com
             dropped,
             dropped_chars,
             summary_budget,
+            policy.summary_language,
         ))
     } else {
         None
@@ -125,6 +142,7 @@ fn summarize(
     count: usize,
     dropped_chars: usize,
     max_chars: usize,
+    language: SummaryLanguage,
 ) -> String {
     let tools: BTreeSet<&str> = dropped
         .iter()
@@ -137,18 +155,28 @@ fn summarize(
         .map(|receipt| receipt.written_paths.len())
         .sum();
     let mut summary = String::new();
-    push_bounded(
-        &mut summary,
-        &format!(
+    let header = match language {
+        SummaryLanguage::AllEnglish => format!(
             "compacted {count} earlier tool results; tools={tools:?}; failed={failed}; in_doubt={in_doubt}; written_paths={paths}; dropped_chars={dropped_chars}\n"
         ),
-        max_chars,
-    );
+        SummaryLanguage::SummaryZh | SummaryLanguage::AllChinese => format!(
+            "已压缩 {count} 条早期工具回执；工具={tools:?}；失败={failed}；存疑={in_doubt}；写入路径={paths}；丢弃字符={dropped_chars}\n"
+        ),
+    };
+    push_bounded(&mut summary, &header, max_chars);
     for receipt in dropped {
         let excerpt = excerpt(&receipt.output, MAX_SUMMARY_EXCERPT_CHARS);
-        push_bounded(
-            &mut summary,
-            &format!(
+        let line = match language {
+            SummaryLanguage::AllChinese => format!(
+                "- {} {} 通过={} 存疑={} 路径={} 输出：{}\n",
+                receipt.call_id,
+                receipt.tool,
+                receipt.passed,
+                receipt.in_doubt,
+                receipt.written_paths.len(),
+                excerpt
+            ),
+            SummaryLanguage::SummaryZh | SummaryLanguage::AllEnglish => format!(
                 "- {} {} passed={} in_doubt={} paths={} output: {}\n",
                 receipt.call_id,
                 receipt.tool,
@@ -157,8 +185,8 @@ fn summarize(
                 receipt.written_paths.len(),
                 excerpt
             ),
-            max_chars,
-        );
+        };
+        push_bounded(&mut summary, &line, max_chars);
         if summary.chars().count() >= max_chars {
             break;
         }
@@ -255,6 +283,7 @@ mod tests {
                 max_receipts: 2,
                 max_chars: 10_000,
                 max_output_chars: 1_000,
+                summary_language: SummaryLanguage::AllEnglish,
             },
         );
         assert_eq!(compacted.receipts.len(), 2);
@@ -278,6 +307,7 @@ mod tests {
                 max_receipts: 10,
                 max_chars: 50,
                 max_output_chars: 1_000,
+                summary_language: SummaryLanguage::SummaryZh,
             },
         );
         assert_eq!(compacted.receipts.len(), 1);
@@ -301,6 +331,7 @@ mod tests {
                 max_receipts: 1,
                 max_chars: 10_000,
                 max_output_chars: 200,
+                summary_language: SummaryLanguage::SummaryZh,
             },
         );
         assert_eq!(compacted.receipts.len(), 1);
@@ -323,11 +354,50 @@ mod tests {
                 max_receipts: 10,
                 max_chars: 20,
                 max_output_chars: 20,
+                summary_language: SummaryLanguage::SummaryZh,
             },
         );
         assert_eq!(compacted.receipts.len(), 1);
         assert!(compacted.truncated >= 1);
         assert!(total_chars(&compacted.receipts) <= 20);
         assert!(compacted.receipts[0].output.ends_with("...(truncated)"));
+    }
+
+    #[test]
+    fn summary_language_switches_header_and_labels_but_never_translates_excerpts() {
+        let receipts = vec![
+            outcome("c1", "bash", "一行原文"),
+            outcome("c2", "bash", "latest"),
+        ];
+        let policy = |summary_language| ContextPolicy {
+            max_receipts: 1,
+            max_chars: 10_000,
+            max_output_chars: 1_000,
+            summary_language,
+        };
+        let zh = compact_receipts(&receipts, &policy(SummaryLanguage::SummaryZh))
+            .digest
+            .unwrap();
+        assert!(zh.contains("已压缩 1 条早期工具回执"));
+        // 摘录是证据，任何档位都不翻译。
+        assert!(zh.contains("一行原文"));
+
+        let all_zh = compact_receipts(&receipts, &policy(SummaryLanguage::AllChinese))
+            .digest
+            .unwrap();
+        assert!(all_zh.contains("已压缩 1 条"));
+        assert!(all_zh.contains("输出："));
+
+        let en = compact_receipts(&receipts, &policy(SummaryLanguage::AllEnglish))
+            .digest
+            .unwrap();
+        assert!(en.contains("compacted 1 earlier"));
+        assert!(en.contains("output:"));
+
+        // 默认档就是「总结中文」，压缩后不再突然转英文。
+        assert_eq!(
+            ContextPolicy::default().summary_language,
+            SummaryLanguage::SummaryZh
+        );
     }
 }

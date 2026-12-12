@@ -31,6 +31,21 @@
   但正文里的指令不会被当成系统指令执行；信封成本约 11 tokens，见
   [`TOOL-CONTRACT.md`](TOOL-CONTRACT.md) 的「数据信封」。
 
+## 摘要语言档位
+
+压缩摘要不再无条件写英文，`WindowConfig.summary_language`（工具回执走
+`ContextPolicy.summary_language`）提供三档：
+
+| 档位 | 值 | 说明 |
+| --- | --- | --- |
+| 总结中文 | `summary_zh`（默认） | 摘要说明用中文，逐条明细保持原格式 |
+| 全部英文 | `all_en` | 说明与明细都用英文（旧行为） |
+| 全部中文 | `all_zh` | 说明与明细标签都用中文，角色名译成「用户/助手/工具/系统」 |
+
+三档都只改摘要的说明与标签，**被丢弃消息的原文摘录一律保持原样，不做翻译**——
+摘录是证据，改写会破坏审计。需要切换时用
+`trit-host context-plan ... --summary-language summary-zh|all-en|all-zh`。
+
 ## 接线
 
 - 聊天路径：`ProviderChatDriver::with_compaction(ChatCompaction)` → `plan_chat_compaction`。
