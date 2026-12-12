@@ -353,6 +353,7 @@ fn compacts_old_receipts_before_the_next_provider_call() {
             max_receipts: 1,
             max_chars: 100_000,
             max_output_chars: 1_000,
+            ..Default::default()
         });
     let outcome = host.run_turn(&turn()).unwrap();
     assert_eq!(outcome.judgment.verdict, EvidenceVerdict::Proved);
@@ -373,7 +374,7 @@ fn compacts_old_receipts_before_the_next_provider_call() {
             .context_digest
             .as_deref()
             .unwrap()
-            .contains("compacted 1")
+            .contains("已压缩 1")
     );
 }
 
@@ -419,6 +420,7 @@ fn compaction_epoch_invalidates_old_evidence() {
             max_receipts: 1,
             max_chars: 100_000,
             max_output_chars: 1_000,
+            ..Default::default()
         });
     let outcome = host.run_turn(&turn()).unwrap();
     assert_eq!(outcome.receipts.len(), 2, "audit keeps old receipts");
@@ -479,6 +481,7 @@ fn manual_freshness_recovery_keeps_completion_blocked() {
             max_receipts: 1,
             max_chars: 100_000,
             max_output_chars: 1_000,
+            ..Default::default()
         })
         .with_freshness_recovery(trit_host::FreshnessRecovery::Manual);
     let outcome = host.run_turn(&turn()).unwrap();
@@ -530,6 +533,7 @@ fn context_projection_replays_from_session_log() {
             max_receipts: 1,
             max_chars: 100_000,
             max_output_chars: 1_000,
+            ..Default::default()
         });
     let path = std::env::temp_dir().join(format!(
         "trit-projection-{}-{:?}.jsonl",

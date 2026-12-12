@@ -2386,7 +2386,8 @@ fn usage() {
          expands one command into prompt text, otherwise the catalog is printed; unknown\n\
          commands, stray files, empty directories and name mismatches fail closed.\n\
          context-plan: trit-host context-plan --file <transcript.json> [--window <n>]\n\
-         [--auto-compact-at <n>] [--target <n>] [--recent-keep <n>] [--prune] [--json]\n\
+         [--auto-compact-at <n>] [--target <n>] [--recent-keep <n>] [--prune]\n\
+        [--summary-language summary-zh|all-en|all-zh] [--json]\n\
          plans one deterministic compaction and prints the receipt; a refused plan exits 1.\n\
          serve: trit-host serve --workspace <dir> [--bind 127.0.0.1:8787] [--token <t>]\n\
          [--origin <url>]... [--libraries <json>] [--no-store] [--max-connections N]\n\
@@ -4519,6 +4520,19 @@ fn run_context_plan(mut args: impl Iterator<Item = String>) -> Result<(), Box<dy
                     parse_u64(&next(&mut args, "--recent-keep")?, "--recent-keep")? as usize
             }
             "--prune" => prune = true,
+            "--summary-language" => {
+                let value = next(&mut args, "--summary-language")?;
+                config.summary_language = match value.as_str() {
+                    "summary-zh" | "总结中文" => trit_host::SummaryLanguage::SummaryZh,
+                    "all-en" | "全部英文" => trit_host::SummaryLanguage::AllEnglish,
+                    "all-zh" | "全部中文" => trit_host::SummaryLanguage::AllChinese,
+                    other => {
+                        return Err(fail(format!(
+                            "context-plan --summary-language 未知档位：{other}"
+                        )));
+                    }
+                };
+            }
             "--json" => json = true,
             other => return Err(fail(format!("context-plan 未知参数：{other}"))),
         }

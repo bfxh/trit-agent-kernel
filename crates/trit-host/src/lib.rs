@@ -2340,7 +2340,7 @@ pub use checkpoint::{
     RewindRecord, RewindRecoveryFailure, RewindRecoveryReport, RewindReport, RewindScope,
     rewind_session, rewind_session_with_policy,
 };
-pub use context::{CompactedContext, ContextPolicy, compact_receipts};
+pub use context::{CompactedContext, ContextPolicy, SummaryLanguage, compact_receipts};
 pub use context_layers::{
     AgentContext, AutonomyPolicy, CacheClass, CacheLedger, CacheObservation, CacheReport,
     CacheSample, CacheStat, CacheTier, CacheTiers, CacheWindow, CacheWindowStats,

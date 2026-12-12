@@ -66,6 +66,41 @@ fn pressure_compacts_and_records_every_drop() {
 }
 
 #[test]
+fn summary_language_flag_switches_digest_locale() {
+    let file = temp_file("language", &transcript());
+    let compact = [
+        "--window",
+        "400",
+        "--auto-compact-at",
+        "300",
+        "--target",
+        "220",
+        "--json",
+    ];
+    let digest = |extra: &[&str]| {
+        let mut args = compact.to_vec();
+        args.extend_from_slice(extra);
+        let output = plan(&file, &args);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let report: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        report["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["kind"] == "compressed_summary")
+            .map(|message| message["content"].as_str().unwrap().to_owned())
+            .expect("compressed summary")
+    };
+
+    // 默认档是「总结中文」，不传参数也不会突然转英文。
+    assert!(digest(&[]).contains("[上下文已压缩]"));
+    assert!(digest(&["--summary-language", "all-en"]).contains("[context-compressed]"));
+    let all_zh = digest(&["--summary-language", "全部中文"]);
+    assert!(all_zh.contains("[上下文已压缩]"));
+    assert!(all_zh.contains("助手:"));
+}
+
+#[test]
 fn anchors_above_target_refuse_with_exit_one() {
     let file = temp_file("refuse", &transcript());
     let output = plan(

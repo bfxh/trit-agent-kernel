@@ -524,6 +524,7 @@ mod tests {
                 recent_keep: 2,
                 preserve_tool_evidence: true,
                 fail_closed: true,
+                summary_language: crate::context::SummaryLanguage::SummaryZh,
             },
             recall_reachable: Ternary::True,
             durable_flushed,

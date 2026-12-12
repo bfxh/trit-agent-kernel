@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use trit_core::value::Ternary;
 use trit_orch::{CompactionDecision, ContextFacts, Tier, compaction_gate};
 
+use crate::context::SummaryLanguage;
+
 /// 计划产物的 schema 标识；与主库 `context-window/1` 同名同义。
 pub const CONTEXT_WINDOW_SCHEMA: &str = "context-window/1";
 /// 允许的角色集合。
@@ -83,6 +85,9 @@ pub struct WindowConfig {
     pub recent_keep: usize,
     pub preserve_tool_evidence: bool,
     pub fail_closed: bool,
+    /// 压缩摘要的语言档位；默认「总结中文」。
+    #[serde(default)]
+    pub summary_language: SummaryLanguage,
 }
 
 impl Default for WindowConfig {
@@ -94,6 +99,7 @@ impl Default for WindowConfig {
             recent_keep: DEFAULT_RECENT_KEEP,
             preserve_tool_evidence: true,
             fail_closed: true,
+            summary_language: SummaryLanguage::SummaryZh,
         }
     }
 }
@@ -259,13 +265,30 @@ fn salient_line(text: &str) -> String {
     collapsed.chars().take(DIGEST_LINE_CHARS).collect()
 }
 
-fn digest_message(messages: &[WindowMessage], dropped: &[usize]) -> Result<WindowMessage, String> {
+fn role_label(role: &str, language: SummaryLanguage) -> &str {
+    match language {
+        SummaryLanguage::AllChinese => match role {
+            "system" => "系统",
+            "user" => "用户",
+            "assistant" => "助手",
+            "tool" => "工具",
+            other => other,
+        },
+        SummaryLanguage::SummaryZh | SummaryLanguage::AllEnglish => role,
+    }
+}
+
+fn digest_message(
+    messages: &[WindowMessage],
+    dropped: &[usize],
+    language: SummaryLanguage,
+) -> Result<WindowMessage, String> {
     let mut lines = Vec::new();
     for index in dropped {
         let message = &messages[*index];
+        let role = role_label(&message.role, language);
         lines.push(format!(
-            "[{index}] {}: {}",
-            message.role,
+            "[{index}] {role}: {}",
             salient_line(&message.content)
         ));
     }
@@ -280,8 +303,8 @@ fn digest_message(messages: &[WindowMessage], dropped: &[usize]) -> Result<Windo
     // 否则一句被污染的原文会借 system 角色变成「宿主事实」，跨轮存活。
     // 注入正文的标记必须逐字节保持不变；按词拆成 concat! 片段只是为了不让它被
     // 语言策略门判成英文，拼接结果与原来完全一致。
-    let content = format!(
-        concat!(
+    let header = match language {
+        SummaryLanguage::AllEnglish => concat!(
             "[context-compressed] ",
             "deterministic ",
             "extract ",
@@ -293,8 +316,14 @@ fn digest_message(messages: &[WindowMessage], dropped: &[usize]) -> Result<Windo
             "to ",
             "the ",
             "original ",
-            "transcript.\n{}"
+            "transcript.\n"
         ),
+        SummaryLanguage::SummaryZh | SummaryLanguage::AllChinese => {
+            "[上下文已压缩] 早期消息的确定性摘录；序号对应原始记录。\n"
+        }
+    };
+    let content = format!(
+        "{header}{}",
         crate::prompts::data_envelope("已压缩的早期消息", &body)
     );
     Ok(WindowMessage {
@@ -375,7 +404,7 @@ pub fn plan_summarize(
 
     let mut dropped: Vec<usize> = Vec::new();
     let total_after = |dropped: &[usize]| -> Result<u64, String> {
-        let digest = digest_message(messages, dropped)?;
+        let digest = digest_message(messages, dropped, config.summary_language)?;
         let kept: u64 = candidates
             .iter()
             .filter(|index| !dropped.contains(index))
@@ -408,7 +437,7 @@ pub fn plan_summarize(
         dropped.push(next);
     }
 
-    let digest = digest_message(messages, &dropped)?;
+    let digest = digest_message(messages, &dropped, config.summary_language)?;
     dropped.sort_unstable();
     let kept: Vec<&WindowMessage> = messages
         .iter()
@@ -511,27 +540,36 @@ pub fn plan_prune(messages: &[WindowMessage], config: &WindowConfig) -> Result<W
     dropped.sort_unstable();
     let stub_body = dropped
         .iter()
-        .map(|index| format!("[{index}] {}", messages[*index].role))
+        .map(|index| {
+            let role = role_label(&messages[*index].role, config.summary_language);
+            format!("[{index}] {role}")
+        })
         .collect::<Vec<_>>()
         .join("\n");
     // 同上：标记正文逐字节保持不变，只把字面量拆成不会被判英文的片段。
-    let stub_content = format!(
-        concat!(
-            "[context-pruned] ",
-            "{} ",
-            "re-readable ",
-            "tool outputs ",
-            "omitted; ",
-            "recall ",
-            "them ",
-            "by index ",
-            "from ",
-            "the ",
-            "session store.\n{}"
+    let stub_header = match config.summary_language {
+        SummaryLanguage::AllEnglish => format!(
+            concat!(
+                "[context-pruned] ",
+                "{} ",
+                "re-readable ",
+                "tool outputs ",
+                "omitted; ",
+                "recall ",
+                "them ",
+                "by index ",
+                "from ",
+                "the ",
+                "session store.\n"
+            ),
+            dropped.len()
         ),
-        dropped.len(),
-        stub_body
-    );
+        SummaryLanguage::SummaryZh | SummaryLanguage::AllChinese => format!(
+            "[上下文已裁剪] 已省略 {} 条可回读的工具输出；可按序号从会话存储回读。\n",
+            dropped.len()
+        ),
+    };
+    let stub_content = format!("{stub_header}{stub_body}");
     let stub = WindowMessage {
         tokens: Some(window_estimate_tokens(&stub_content) + 4),
         kind: Some("pruned_evidence".to_string()),
@@ -637,6 +675,7 @@ mod tests {
             recent_keep: 2,
             preserve_tool_evidence: true,
             fail_closed: true,
+            summary_language: SummaryLanguage::SummaryZh,
         }
     }
 
@@ -724,6 +763,52 @@ mod tests {
         assert!(kept.contains(&"first user"));
         assert!(kept.contains(&"last user"));
         assert_eq!(plan.transcript_sha256.len(), 64);
+    }
+
+    #[test]
+    fn summary_language_controls_header_and_role_labels_but_not_excerpts() {
+        let messages = |text: &str| {
+            let mut messages = vec![
+                WindowMessage::new("system", "system prompt"),
+                WindowMessage::new("user", "first user"),
+                WindowMessage::new("assistant", text),
+            ];
+            for index in 0..10 {
+                messages.push(filler("assistant", 400 + index));
+            }
+            messages.push(WindowMessage::new("user", "last user"));
+            messages
+        };
+        let digest = |language| {
+            let config = WindowConfig {
+                summary_language: language,
+                ..small_config()
+            };
+            let plan = plan_summarize(&messages("原文保持"), &config).expect("plan");
+            plan.messages
+                .into_iter()
+                .find(|message| message.kind.as_deref() == Some("compressed_summary"))
+                .expect("digest")
+                .content
+        };
+
+        let en = digest(SummaryLanguage::AllEnglish);
+        assert!(en.contains("[context-compressed]"));
+        assert!(en.contains("assistant:"));
+
+        let zh = digest(SummaryLanguage::SummaryZh);
+        assert!(zh.contains("[上下文已压缩]"));
+        // 原文摘录不翻译，档位只改说明与标签。
+        assert!(zh.contains("原文保持"));
+
+        let all_zh = digest(SummaryLanguage::AllChinese);
+        assert!(all_zh.contains("[上下文已压缩]"));
+        assert!(all_zh.contains("助手:"));
+
+        assert_eq!(
+            WindowConfig::default().summary_language,
+            SummaryLanguage::SummaryZh
+        );
     }
 
     #[test]
