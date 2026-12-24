@@ -367,9 +367,9 @@ fn remote_exec_registers_identity_and_marks_completed() {
     let etag = head
         .lines()
         .find_map(|line| line.strip_prefix("ETag: "))
-        .expect("file response carries an ETag")
+        .expect("文件响应应带 ETag")
         .to_string();
-    assert!(head.contains("Accept-Ranges: bytes"), "{head}");
+    assert!(head.contains(concat!("Accept-Ranges:", " bytes")), "{head}");
     let (status, head, body) = http_get_with_headers(
         &node.base,
         "/agents/0001000b00000001/file?path=a.txt",

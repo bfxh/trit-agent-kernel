@@ -619,13 +619,13 @@ fn write_artifact_part_etag(part: &Path, etag: Option<&str>) -> Result<(), Agent
     let path = artifact_part_etag_path(part);
     match etag {
         Some(value) => std::fs::write(&path, value).map_err(|error| {
-            AgentError::Provider(format!("write artifact etag {}: {error}", path.display()))
+            AgentError::Provider(format!("写入产物 ETag {} 失败：{error}", path.display()))
         }),
         None => match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(AgentError::Provider(format!(
-                "remove artifact etag {}: {error}",
+                "删除产物 ETag {} 失败：{error}",
                 path.display()
             ))),
         },
@@ -680,7 +680,7 @@ fn remove_stale_artifacts(
             Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Some(Err(error)) => {
                 return Err(AgentError::Provider(format!(
-                    "inspect stale artifact parent {:?}: {error}",
+                    "检查过期产物父路径 {:?} 失败：{error}",
                     file.path
                 )));
             }
@@ -691,7 +691,7 @@ fn remove_stale_artifacts(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
                 return Err(AgentError::Provider(format!(
-                    "inspect stale artifact {:?}: {error}",
+                    "检查过期产物 {:?} 失败：{error}",
                     file.path
                 )));
             }
@@ -707,7 +707,7 @@ fn remove_stale_artifacts(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(AgentError::Provider(format!(
-                    "remove stale artifact {:?}: {error}",
+                    "删除过期产物 {:?} 失败：{error}",
                     file.path
                 )));
             }
@@ -943,7 +943,7 @@ fn download_artifact_file(
                 Some(returned) if Some(returned) != part_etag.as_deref() => {
                     std::fs::remove_file(&item.part).map_err(|error| {
                         AgentError::Provider(format!(
-                            "reset stale artifact part {}: {error}",
+                            "重置过期产物分片 {} 失败：{error}",
                             item.part.display()
                         ))
                     })?;
@@ -953,7 +953,7 @@ fn download_artifact_file(
                 None => {
                     std::fs::remove_file(&item.part).map_err(|error| {
                         AgentError::Provider(format!(
-                            "reset unverifiable artifact part {}: {error}",
+                            "重置无法校验的产物分片 {} 失败：{error}",
                             item.part.display()
                         ))
                     })?;
@@ -1523,7 +1523,7 @@ mod tests {
                         request
                             .to_ascii_lowercase()
                             .contains(&format!("if-range: {etag}").to_ascii_lowercase()),
-                        "missing If-Range header: {request}"
+                        "缺少 If-Range 请求头：{request}"
                     );
                     write_mock_response(
                         &mut stream,
@@ -1598,7 +1598,7 @@ mod tests {
                 } else if index == 1 {
                     assert!(
                         request.to_ascii_lowercase().contains("if-range: \"v1\""),
-                        "missing If-Range: {request}"
+                        "缺少 If-Range：{request}"
                     );
                     write_mock_response(
                         &mut stream,
@@ -1611,7 +1611,7 @@ mod tests {
                     assert_eq!(index, 2);
                     assert!(
                         !request.to_ascii_lowercase().contains("range:"),
-                        "restart must not send Range: {request}"
+                        "重新开始下载时不应发送 Range：{request}"
                     );
                     write_mock_response(
                         &mut stream,
