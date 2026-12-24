@@ -1297,6 +1297,22 @@ enum AgentArtifactKind {
     Stderr,
 }
 
+struct AgentArtifactRequest<'a> {
+    kind: AgentArtifactKind,
+    query: &'a str,
+    range: Option<&'a str>,
+    if_range: Option<&'a str>,
+}
+
+struct FileSlice<'a> {
+    code: u16,
+    start: u64,
+    end: u64,
+    total: u64,
+    partial: bool,
+    etag: &'a str,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 struct AgentWorkspaceFile {
     path: String,
@@ -1336,10 +1352,14 @@ fn handle_agent_artifact(
     config: &RemoteServerConfig,
     agents: &AgentStore,
     agent_id: &str,
-    kind: AgentArtifactKind,
-    query: &str,
-    range: Option<&str>,
+    request: AgentArtifactRequest<'_>,
 ) -> std::io::Result<()> {
+    let AgentArtifactRequest {
+        kind,
+        query,
+        range,
+        if_range,
+    } = request;
     let record = match agents.record(agent_id) {
         Ok(Some(record)) => record,
         Ok(None) => return respond(stream, 404, "Not Found", "找不到 agent".as_bytes()),
@@ -1418,22 +1438,48 @@ fn handle_agent_artifact(
                 return respond(stream, 413, "Payload Too Large", "artifact 过大".as_bytes());
             }
             let total = metadata.len();
-            let range = match range {
-                Some(value) => match parse_artifact_range(value, total) {
-                    Ok(range) => range,
-                    Err(()) => return respond(stream, 400, "Bad Request", b"invalid Range"),
+            let etag = artifact_etag(&metadata);
+            // If-Range 不匹配时必须忽略 Range 回 200 全量；否则客户端会把旧前缀
+            // 拼到新文件尾部。弱验证器按 HTTP 语义视为不匹配。
+            let range = match if_range {
+                Some(value) if value.trim() != etag => ArtifactRange::Full,
+                _ => match range {
+                    Some(value) => match parse_artifact_range(value, total) {
+                        Ok(range) => range,
+                        Err(()) => return respond(stream, 400, "Bad Request", b"invalid Range"),
+                    },
+                    None => ArtifactRange::Full,
                 },
-                None => ArtifactRange::Full,
             };
             match range {
                 ArtifactRange::Full => {
                     let end = total.saturating_sub(1);
-                    respond_file_slice(stream, 200, &target, 0, end, total, false)
+                    respond_file_slice(
+                        stream,
+                        &target,
+                        FileSlice {
+                            code: 200,
+                            start: 0,
+                            end,
+                            total,
+                            partial: false,
+                            etag: &etag,
+                        },
+                    )
                 }
-                ArtifactRange::Partial { start, end } => {
-                    respond_file_slice(stream, 206, &target, start, end, total, true)
-                }
-                ArtifactRange::Unsatisfiable => respond_range_unsatisfiable(stream, total),
+                ArtifactRange::Partial { start, end } => respond_file_slice(
+                    stream,
+                    &target,
+                    FileSlice {
+                        code: 206,
+                        start,
+                        end,
+                        total,
+                        partial: true,
+                        etag: &etag,
+                    },
+                ),
+                ArtifactRange::Unsatisfiable => respond_range_unsatisfiable(stream, total, &etag),
             }
         }
         AgentArtifactKind::Stderr => {
@@ -1665,15 +1711,29 @@ fn parse_artifact_range(value: &str, total: u64) -> Result<ArtifactRange, ()> {
     Ok(ArtifactRange::Partial { start, end })
 }
 
+fn artifact_etag(metadata: &std::fs::Metadata) -> String {
+    let modified_nanos = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("\"{:x}-{:x}\"", metadata.len(), modified_nanos)
+}
+
 fn respond_file_slice(
     stream: &mut TcpStream,
-    code: u16,
     path: &Path,
-    start: u64,
-    end: u64,
-    total: u64,
-    partial: bool,
+    slice: FileSlice<'_>,
 ) -> std::io::Result<()> {
+    let FileSlice {
+        code,
+        start,
+        end,
+        total,
+        partial,
+        etag,
+    } = slice;
     let reason = if partial { "Partial Content" } else { "OK" };
     let length = if total == 0 {
         0
@@ -1683,7 +1743,7 @@ fn respond_file_slice(
     write!(
         stream,
         "HTTP/1.1 {code} {reason}\r\nContent-Type: application/octet-stream\r\n\
-         Content-Length: {length}\r\nAccept-Ranges: bytes\r\n"
+         Content-Length: {length}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\n"
     )?;
     if partial {
         write!(stream, "Content-Range: bytes {start}-{end}/{total}\r\n")?;
@@ -1695,11 +1755,15 @@ fn respond_file_slice(
     stream.flush()
 }
 
-fn respond_range_unsatisfiable(stream: &mut TcpStream, total: u64) -> std::io::Result<()> {
+fn respond_range_unsatisfiable(
+    stream: &mut TcpStream,
+    total: u64,
+    etag: &str,
+) -> std::io::Result<()> {
     write!(
         stream,
         "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Type: application/octet-stream\r\n\
-         Content-Length: 0\r\nAccept-Ranges: bytes\r\n\
+         Content-Length: 0\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\n\
          Content-Range: bytes */{total}\r\nConnection: close\r\n\r\n"
     )?;
     stream.flush()
@@ -1750,6 +1814,7 @@ fn handle(
     let mut idempotency: Option<String> = None;
     let mut origin: Option<String> = None;
     let mut range: Option<String> = None;
+    let mut if_range: Option<String> = None;
     let Some(headers) = read_headers_or_reject(&mut reader, request_line.len(), &mut stream)?
     else {
         return Ok(());
@@ -1764,6 +1829,7 @@ fn handle(
             "x-trit-idempotency" => idempotency = Some(value),
             "origin" => origin = Some(value),
             "range" => range = Some(value),
+            "if-range" => if_range = Some(value),
             _ => {}
         }
     }
@@ -1846,9 +1912,12 @@ fn handle(
             config,
             agents,
             &agent_id,
-            kind,
-            query,
-            range.as_deref(),
+            AgentArtifactRequest {
+                kind,
+                query,
+                range: range.as_deref(),
+                if_range: if_range.as_deref(),
+            },
         );
     }
 

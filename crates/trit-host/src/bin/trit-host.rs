@@ -6697,6 +6697,7 @@ fn run_agent_artifacts(mut args: impl Iterator<Item = String>) -> Result<(), Box
             files: &selected,
             shared: manifest.shared,
             truncated: manifest.truncated,
+            mirror: path.is_none() && !manifest.truncated,
         },
         max_bytes,
         workers,
@@ -6720,6 +6721,7 @@ fn run_agent_artifacts(mut args: impl Iterator<Item = String>) -> Result<(), Box
         "total_bytes": download.total_bytes,
         "downloaded_bytes": download.downloaded_bytes,
         "reused": download.reused,
+        "removed": download.removed,
         "truncated": download.truncated,
         "shared": download.shared,
     });
@@ -7202,6 +7204,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
                             value["artifact_downloaded_bytes"] =
                                 serde_json::json!(artifacts.downloaded_bytes);
                             value["artifact_reused"] = serde_json::json!(artifacts.reused);
+                            value["artifact_removed"] = serde_json::json!(artifacts.removed);
                             value["artifact_path"] = serde_json::Value::String(
                                 artifact_relative_path(machine_id, artifacts.shared),
                             );
@@ -7281,6 +7284,10 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         .iter()
         .filter(|value| value["artifact_reused"].as_bool() == Some(true))
         .count();
+    let artifacts_removed = results
+        .iter()
+        .filter_map(|value| value["artifact_removed"].as_u64())
+        .sum::<u64>();
     let mut verified = 0usize;
     if verify {
         for (machine_id, endpoint, ids) in &expected {
@@ -7319,6 +7326,7 @@ fn run_agent_run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn E
         "artifact_workers": artifact_workers,
         "artifact_downloaded_bytes": artifact_downloaded_bytes,
         "artifacts_reused": artifacts_reused,
+        "artifacts_removed": artifacts_removed,
         "results": results,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -7399,6 +7407,7 @@ fn persist_agent_result(root: &Path, result: AgentResultPersist<'_>) -> std::io:
         value["artifact_bytes"] = serde_json::json!(artifacts.total_bytes);
         value["artifact_downloaded_bytes"] = serde_json::json!(artifacts.downloaded_bytes);
         value["artifact_reused"] = serde_json::json!(artifacts.reused);
+        value["artifact_removed"] = serde_json::json!(artifacts.removed);
         value["artifact_path"] =
             serde_json::Value::String(artifact_relative_path(machine_id, artifacts.shared));
         value["artifact_truncated"] = serde_json::json!(artifacts.truncated);
