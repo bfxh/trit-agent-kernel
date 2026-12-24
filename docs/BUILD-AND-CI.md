@@ -6,7 +6,7 @@
 
 ## 1. 工具链
 
-- MSRV：`Cargo.toml` 的 `workspace.package.rust-version = "1.88"`。
+- MSRV：`Cargo.toml` 的 `workspace.package.rust-version = "1.89"`。
 - 本地默认：根 `rust-toolchain.toml` 的 `channel = "stable"`，带 `rustfmt` / `clippy`。
 - CI：`.github/workflows/ci.yml` 用 `dtolnay/rust-toolchain@stable`。
 - `verified-core`：固定 `1.100.0`（Verus / Trit 验证锚点要求），与日常构建分开；
@@ -27,6 +27,7 @@
 | `cargo test --locked -p trit-orch --test tick --test coordination --test claim_gate_parity --test budgets -- --test-threads=1`（再跑一次默认并行度） | `stress` | 并发 / 预算不变量 |
 | `cargo test --locked -p trit-host --test supervisor_cli -- --test-threads=1`（重复 5 轮） | `stress` | supervisor / MCP 握手竞态 |
 | `cargo-verus verify`（在 `bfxh/trit` 验证锚点内替换本仓 `trit-core`） | `verified-core` | K3 形式验证 |
+| `cargo deny check` | `supply-chain`（ubuntu） | 供应链门：已知漏洞 / yanked / 许可白名单 / 来源（见 `deny.toml`） |
 | `python3 scripts/language_policy_scan.py --root . --check` | `ci.yml`（**仅 Linux**，跑的是 `--check --compare-ref origin/main`） | 产物语言策略门：文档硬门 + 代码注释/字符串棘轮；`--compare-ref` 再加基线只能收紧与逐文件棘轮，两条都可被 [LANGUAGE-POLICY.md](LANGUAGE-POLICY.md) §6.2 的豁免台账接住（本地这条 `--check` 不带 `--compare-ref`，所以台账不生效） |
 | `python3 scripts/cfg_flip_check.py --root . --check` | `cfg-flip`（ubuntu，**必需检查**） | cfg 覆盖判据 + 合成平台双编译（见 [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md) §4）；两遍整工作区 `cargo check` 单独一条腿。2026-12-08 去掉容忍、红就拦合并，且日志里读不到判决行也判红 |
 | `python3 scripts/git_policy_scan.py --root . --check` | `git-policy-check.yml` → `git 规范门` | 分支命名 / 提交信息 / 被跟踪产物 / 主干合入形态（见 [GIT-POLICY.md](GIT-POLICY.md) §二） |

@@ -3,13 +3,13 @@
 > 两条硬要求：**构建必须能一键判定红/绿**，**安全门必须默认开、可审计**。
 > 这里写清现状、缺口和逐条可执行的做法；不要把「本机能编过」当成保障。
 >
-> 最后复核：2026-12-03。构建门与密钥扫描已落地；依赖审计（`cargo audit` / `cargo deny`）与产物准入未接，未落地项在 §2 如实标注。
+> 最后复核：2026-12-24。构建门、密钥扫描与依赖审计（`cargo deny`）已落地；产物准入未接，未落地项在 §2 如实标注。
 
 ## 1. 构建门（已落地）
 
 | 项 | 现状 |
 |---|---|
-| 工具链 | 根 `rust-toolchain.toml`：`channel = "stable"` + `rustfmt`/`clippy`；MSRV 1.88；`verified-core` 固定 1.100.0 |
+| 工具链 | 根 `rust-toolchain.toml`：`channel = "stable"` + `rustfmt`/`clippy`；MSRV 1.89；`verified-core` 固定 1.100.0 |
 | 本地构建门 | `RUSTC_WRAPPER= cargo check --workspace --all-targets`；逐条对照见 [docs/BUILD-AND-CI.md](docs/BUILD-AND-CI.md) |
 | 格式 | `cargo fmt --all -- --check`；CI `test` job 在 Ubuntu / Windows / macOS 跑 |
 | 静态检查 | `cargo clippy --workspace --all-targets -- -D warnings`；同一组 CI job |
@@ -19,13 +19,13 @@
 **判红口径（唯一）**：带 `RUSTC_WRAPPER=` 复跑仍失败 = 代码问题；仅 sccache 报
 `os error 10054` = 环境问题。
 
-## 2. 安全门（仍未全部落地）
+## 2. 安全门（已落地 / 未落地）
 
 | 面 | 现状 | 怎么判 / 还缺什么 |
 |---|---|---|
 | 密钥 | 已落地 `scripts/secret_scan.py`：高置信度前缀、行内 `allowlist secret`、路径豁免必须写理由；CI `test` 的 Linux 分片先跑 `--self-test` 再跑扫描 | 提交前 `bash scripts/install-hooks.sh` 装 pre-commit；`python3 scripts/secret_scan.py --self-test` 与 `--root .` 退出码都为 0。智谱 bigmodel 的 `<32hex>.<base62>` 无厂商前缀，只能按形状认，边界（越界回看 / 长度前瞻 / 后段含大写）由 `--self-test` 的夹具钉住 |
-| 依赖漏洞 | 未接 `cargo audit` | CI 周任务或改 `Cargo.lock` 时跑；当前没有自动证据 |
-| 许可证 / 来源 | 未接 `cargo deny` | 引入新依赖时按 [RIGHTS.md](docs/RIGHTS.md)、[MERGE-POLICY.md](docs/MERGE-POLICY.md) 人工审 |
+| 依赖漏洞 | 已落地 `.github/workflows/supply-chain.yml` 的 `cargo deny check` | 每次 PR / 主干推送及每周定时跑 `cargo deny check`（RustSec advisories + yanked）；豁免只写进 `deny.toml` 并带原因与到期条件 |
+| 许可证 / 来源 | 已落地 `cargo deny check`（`deny.toml`） | 许可白名单与只认 crates.io 的来源限制在每次 PR / 主干推送与周定时自动检查；引入新依赖仍按 [RIGHTS.md](docs/RIGHTS.md)、[MERGE-POLICY.md](docs/MERGE-POLICY.md) 人工审 |
 | 产物入库 | `.gitignore` 已挡 `target/` 等；没有提交期 admission | 需要时复用 `repo_admission.py` + `docs/ADMISSION.md` |
 | 身份 / 归属 | 本机 `pre-push` 版权护栏；仓库 CI 没有 vendor 扫描 | 只允许用户本人账号；禁止 AI 厂商账号 / trailer / remote |
 | 网络 / 子进程 | 代码评审逐条看；没有统一 hazard gate | 复用 `hazard_gate.py` 的做法 |
@@ -37,9 +37,8 @@ python3 scripts/secret_scan.py --root .
 bash scripts/install-hooks.sh          # 安装 pre-commit 跳板：落点预判 → fmt → 密钥 → clippy → git 规范 → 磁盘落点 → 去重 → 存在性声明 → TMP 残留
 bash scripts/install-hooks.sh --check  # 「装了但没门」的复查：跳板能否接到当前 checkout 的判定文件
 
-# 仍未接（在 bfxh/trit 里有现成做法）：
-cargo audit
-cargo deny check licenses sources
+# 供应链门（已接入 CI，可本地复跑）：
+cargo deny check
 git log -1 --format='%an <%ae>'
 git remote -v
 ```
