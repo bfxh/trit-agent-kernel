@@ -34,7 +34,7 @@ L4  第三方 crate / 模型 API / OS / MCP server
 | L3 | 前端 / 桌面 | 展示、启动调度、游戏模式、扩展坞 | L2 + 前端契约 | 前端维护者 | 按仓库 |
 | L4 | 第三方 | crate、模型、MCP server、OS 工具 | 不适用 | 引入方 | 逐个审计 |
 
-工作区统一 `edition = "2024"`、`rust-version = "1.88"`。上层组件不得声明更低的 MSRV 却依赖本栈。
+工作区统一 `edition = "2024"`、`rust-version = "1.89"`。上层组件不得声明更低的 MSRV 却依赖本栈。
 
 ## 3. 三进制原生库：`trit-core`
 

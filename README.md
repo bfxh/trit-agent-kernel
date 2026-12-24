@@ -81,7 +81,7 @@ Rust 三值（ternary）**智能体内核（Agent Kernel，含编排）**。**�
 
 ## 快速开始
 
-需要 Rust 1.88+；Git 后端额外需要 `git`。
+需要 Rust 1.89+；Git 后端额外需要 `git`。
 
 ```bash
 cargo test --workspace
