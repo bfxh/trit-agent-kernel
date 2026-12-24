@@ -360,9 +360,16 @@ fn remote_exec_registers_identity_and_marks_completed() {
     assert_eq!(manifest["files"][0]["size"], 12);
     assert_eq!(manifest["truncated"], false);
 
-    let (status, body) = http_get(&node.base, "/agents/0001000b00000001/file?path=a.txt");
+    let (status, head, body) =
+        http_get_with_headers(&node.base, "/agents/0001000b00000001/file?path=a.txt", "");
     assert_eq!(status, 200);
     assert_eq!(body, b"hello-remote");
+    let etag = head
+        .lines()
+        .find_map(|line| line.strip_prefix("ETag: "))
+        .expect("文件响应应带 ETag")
+        .to_string();
+    assert!(head.contains(concat!("Accept-Ranges:", " bytes")), "{head}");
     let (status, head, body) = http_get_with_headers(
         &node.base,
         "/agents/0001000b00000001/file?path=a.txt",
@@ -370,7 +377,24 @@ fn remote_exec_registers_identity_and_marks_completed() {
     );
     assert_eq!(status, 206);
     assert!(head.contains("Content-Range: bytes 6-11/12"), "{head}");
+    assert!(head.contains(&format!("ETag: {etag}")), "{head}");
     assert_eq!(body, b"remote");
+    let (status, head, body) = http_get_with_headers(
+        &node.base,
+        "/agents/0001000b00000001/file?path=a.txt",
+        &format!("Range: bytes=6-\r\nIf-Range: {etag}\r\n"),
+    );
+    assert_eq!(status, 206);
+    assert!(head.contains(&format!("ETag: {etag}")), "{head}");
+    assert_eq!(body, b"remote");
+    let (status, head, body) = http_get_with_headers(
+        &node.base,
+        "/agents/0001000b00000001/file?path=a.txt",
+        "Range: bytes=6-\r\nIf-Range: \"stale\"\r\n",
+    );
+    assert_eq!(status, 200);
+    assert_eq!(body, b"hello-remote");
+    assert!(head.contains(&format!("ETag: {etag}")), "{head}");
     let (status, head, body) = http_get_with_headers(
         &node.base,
         "/agents/0001000b00000001/file?path=a.txt",

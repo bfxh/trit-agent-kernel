@@ -172,7 +172,7 @@ pub fn fetch_remote_agent_artifact(
     agent_id: &str,
     path: &str,
 ) -> Result<Vec<u8>, AgentError> {
-    let chunk = fetch_remote_agent_artifact_from(endpoint, agent_id, path, 0)?;
+    let chunk = fetch_remote_agent_artifact_from(endpoint, agent_id, path, 0, None)?;
     if chunk.unsatisfiable {
         return Err(AgentError::Provider("远端产物端点拒绝了空区间".into()));
     }
@@ -251,6 +251,8 @@ pub struct RemoteArtifactDownload {
     pub downloaded_bytes: u64,
     /// 是否完全命中本地缓存/已有文件，没有发起文件下载。
     pub reused: bool,
+    /// 本次严格镜像删除的旧文件数；部分同步或截断清单为 0。
+    pub removed: usize,
 }
 
 /// 本地工作区缓存标记：记录上次同步时的 manifest 文件指纹。
@@ -273,6 +275,9 @@ pub struct RemoteArtifactBatch<'a> {
     pub shared: bool,
     /// 远端 manifest 是否因为文件数上限被截断。
     pub truncated: bool,
+    /// 是否按完整清单做严格镜像：删除上次缓存中已不在本次清单里的文件。
+    /// `--path` 部分同步和截断清单必须为 false。
+    pub mirror: bool,
 }
 
 /// 读取远端 manifest 并把文件写到 `target`。远端没有工作区（404）时返回
@@ -324,6 +329,7 @@ pub fn download_remote_agent_workspace_with_options(
         files: &manifest.files,
         shared: manifest.shared,
         truncated: manifest.truncated,
+        mirror: !manifest.truncated,
     };
     download_remote_artifact_batch_with_options(
         endpoint, agent_id, target, batch, max_bytes, workers, true,
@@ -371,8 +377,9 @@ pub fn download_remote_artifact_batch_with_options(
     let target_key = artifact_target_key(&target_root);
     let _lock = lock_artifact_target(target_parent, &target_key)?;
     let cache_path = artifact_cache_path(target_parent, &target_key);
+    let previous_cache = load_artifact_cache(&cache_path);
     let cache = if reuse_cache {
-        load_artifact_cache(&cache_path)
+        previous_cache.as_ref()
     } else {
         None
     };
@@ -404,9 +411,8 @@ pub fn download_remote_artifact_batch_with_options(
                 file.path
             )));
         }
-        let cached = cache
-            .as_ref()
-            .and_then(|cache| cache.files.iter().find(|entry| entry.path == file.path));
+        let cached =
+            cache.and_then(|cache| cache.files.iter().find(|entry| entry.path == file.path));
         let fresh = cached.is_some_and(|entry| {
             entry.size == file.size
                 && entry.modified_unix_ms == file.modified_unix_ms
@@ -466,6 +472,7 @@ pub fn download_remote_artifact_batch_with_options(
             "工作区产物需要下载 {needed} 字节，预算只有 {max_bytes}"
         )));
     }
+    let mirror = batch.mirror && !batch.truncated;
 
     let downloaded = if work.is_empty() {
         prune_artifact_parts(&parts, &work);
@@ -490,7 +497,17 @@ pub fn download_remote_artifact_batch_with_options(
             )));
         }
     }
-    write_artifact_cache(&cache_path, batch.files);
+    let removed = if mirror {
+        remove_stale_artifacts(&target_root, previous_cache.as_ref(), batch.files)?
+    } else {
+        0
+    };
+    let next_cache = if mirror {
+        batch.files.to_vec()
+    } else {
+        merge_artifact_cache(previous_cache.as_ref(), batch.files)
+    };
+    write_artifact_cache(&cache_path, &next_cache);
     let total_bytes = files.iter().map(|file| file.bytes).sum();
     Ok(RemoteArtifactDownload {
         directory: target_root,
@@ -500,6 +517,7 @@ pub fn download_remote_artifact_batch_with_options(
         shared: batch.shared,
         downloaded_bytes: downloaded,
         reused: work.is_empty(),
+        removed,
     })
 }
 
@@ -582,6 +600,148 @@ fn artifact_part_path(
     artifact_parts_dir(target_parent, target_key).join(identity)
 }
 
+fn artifact_part_etag_path(part: &Path) -> PathBuf {
+    part.with_extension("etag")
+}
+
+fn read_artifact_part_etag(part: &Path) -> Option<String> {
+    let path = artifact_part_etag_path(part);
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return None;
+    }
+    let value = std::fs::read_to_string(path).ok()?;
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn write_artifact_part_etag(part: &Path, etag: Option<&str>) -> Result<(), AgentError> {
+    let path = artifact_part_etag_path(part);
+    match etag {
+        Some(value) => std::fs::write(&path, value).map_err(|error| {
+            AgentError::Provider(format!("写入产物 ETag {} 失败：{error}", path.display()))
+        }),
+        None => match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(AgentError::Provider(format!(
+                "删除产物 ETag {} 失败：{error}",
+                path.display()
+            ))),
+        },
+    }
+}
+
+fn merge_artifact_cache(
+    previous: Option<&ArtifactCache>,
+    files: &[RemoteArtifactFile],
+) -> Vec<RemoteArtifactFile> {
+    let mut merged = previous
+        .map(|cache| cache.files.clone())
+        .unwrap_or_default();
+    for file in files {
+        if let Some(existing) = merged.iter_mut().find(|entry| entry.path == file.path) {
+            *existing = file.clone();
+        } else {
+            merged.push(file.clone());
+        }
+    }
+    merged
+}
+
+/// 删除上一次完整同步记录过、但本次 manifest 已不存在的普通文件。
+///
+/// 只动缓存里记录过的路径，不删除用户在目标目录里自己放的文件；符号链接、
+/// 目录和其他特殊文件一律跳过。删除后把变空的父目录收掉，但不越过目标根。
+fn remove_stale_artifacts(
+    target_root: &Path,
+    previous: Option<&ArtifactCache>,
+    current: &[RemoteArtifactFile],
+) -> Result<usize, AgentError> {
+    let Some(previous) = previous else {
+        return Ok(0);
+    };
+    let current: BTreeSet<&str> = current.iter().map(|file| file.path.as_str()).collect();
+    let mut parents = BTreeSet::new();
+    let mut removed = 0usize;
+    for file in &previous.files {
+        if current.contains(file.path.as_str()) {
+            continue;
+        }
+        let Some(relative) = safe_artifact_relative_path(&file.path) else {
+            continue;
+        };
+        let destination = target_root.join(relative);
+        // 缓存里的相对路径也可能是历史数据；删除前重新确认父目录仍在目标根内，
+        // 避免中间目录后来被换成指向外部的符号链接时误删外部文件。
+        let parent = match destination.parent().map(Path::canonicalize) {
+            Some(Ok(parent)) if parent.starts_with(target_root) => parent,
+            Some(Ok(_)) => continue,
+            Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Some(Err(error)) => {
+                return Err(AgentError::Provider(format!(
+                    "检查过期产物父路径 {:?} 失败：{error}",
+                    file.path
+                )));
+            }
+            None => continue,
+        };
+        let metadata = match std::fs::symlink_metadata(&destination) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(AgentError::Provider(format!(
+                    "检查过期产物 {:?} 失败：{error}",
+                    file.path
+                )));
+            }
+        };
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        match std::fs::remove_file(&destination) {
+            Ok(()) => {
+                removed += 1;
+                parents.insert(parent);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(AgentError::Provider(format!(
+                    "删除过期产物 {:?} 失败：{error}",
+                    file.path
+                )));
+            }
+        }
+    }
+    for parent in parents.into_iter().rev() {
+        prune_empty_artifact_dirs(target_root, &parent);
+    }
+    Ok(removed)
+}
+
+fn prune_empty_artifact_dirs(target_root: &Path, start: &Path) {
+    let mut directory = start.to_path_buf();
+    while directory != target_root && directory.starts_with(target_root) {
+        let metadata = match std::fs::symlink_metadata(&directory) {
+            Ok(metadata) => metadata,
+            Err(_) => break,
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            break;
+        }
+        let empty = std::fs::read_dir(&directory)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        if !empty || std::fs::remove_dir(&directory).is_err() {
+            break;
+        }
+        let Some(parent) = directory.parent() else {
+            break;
+        };
+        directory = parent.to_path_buf();
+    }
+}
+
 fn write_artifact_cache(path: &Path, files: &[RemoteArtifactFile]) {
     if let Ok(metadata) = std::fs::symlink_metadata(path)
         && crate::tools::is_reparse_point(&metadata)
@@ -610,11 +770,19 @@ fn prune_artifact_parts(parts: &Path, work: &[ArtifactWork]) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|value| value.to_str()) != Some("part") {
-            continue;
-        }
-        if !work.iter().any(|item| item.part == path) {
-            let _ = std::fs::remove_file(path);
+        match path.extension().and_then(|value| value.to_str()) {
+            Some("part") => {
+                if !work.iter().any(|item| item.part == path) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            Some("etag") => {
+                let part = path.with_extension("part");
+                if !work.iter().any(|item| item.part == part) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -708,7 +876,7 @@ fn download_artifact_file(
     if expected == 0 {
         // size 完全由对端声明：声明 0 就直接清零，会把共享目录里别的节点先前下载的
         // 文件抹掉。必须先向远端确认真的空：200 空体，或 416 且总长声明为 0。
-        let chunk = fetch_remote_agent_artifact_from(endpoint, agent_id, &item.file.path, 0)?;
+        let chunk = fetch_remote_agent_artifact_from(endpoint, agent_id, &item.file.path, 0, None)?;
         let confirmed_empty = chunk.bytes.is_empty()
             && matches!(
                 (chunk.unsatisfiable, chunk.total),
@@ -744,13 +912,20 @@ fn download_artifact_file(
             std::fs::remove_file(&item.part).map_err(|error| {
                 AgentError::Provider(format!("重置超长产物分片 {}：{error}", item.part.display()))
             })?;
+            write_artifact_part_etag(&item.part, None)?;
             continue;
         }
         if part_len == expected {
             break;
         }
-        let chunk =
-            fetch_remote_agent_artifact_from(endpoint, agent_id, &item.file.path, part_len)?;
+        let part_etag = read_artifact_part_etag(&item.part);
+        let chunk = fetch_remote_agent_artifact_from(
+            endpoint,
+            agent_id,
+            &item.file.path,
+            part_len,
+            part_etag.as_deref(),
+        )?;
         if chunk.unsatisfiable {
             if chunk.total == Some(expected) && part_len == expected {
                 break;
@@ -759,6 +934,34 @@ fn download_artifact_file(
                 "产物 {:?} 的区间请求在 {part_len}/{expected} 处被拒绝",
                 item.file.path
             )));
+        }
+        // 服务端若因 If-Range 不匹配回了 200，chunk.start 会是 0，下面会截断重写；
+        // 若服务端回了 206 但 ETag 与本地 part 记录不一致，说明文件已换版本，
+        // 绝不能把新内容追加到旧前缀上。
+        if chunk.start > 0 && part_etag.is_some() {
+            match chunk.etag.as_deref() {
+                Some(returned) if Some(returned) != part_etag.as_deref() => {
+                    std::fs::remove_file(&item.part).map_err(|error| {
+                        AgentError::Provider(format!(
+                            "重置过期产物分片 {} 失败：{error}",
+                            item.part.display()
+                        ))
+                    })?;
+                    write_artifact_part_etag(&item.part, None)?;
+                    continue;
+                }
+                None => {
+                    std::fs::remove_file(&item.part).map_err(|error| {
+                        AgentError::Provider(format!(
+                            "重置无法校验的产物分片 {} 失败：{error}",
+                            item.part.display()
+                        ))
+                    })?;
+                    write_artifact_part_etag(&item.part, None)?;
+                    continue;
+                }
+                _ => {}
+            }
         }
         let remaining = expected.saturating_sub(part_len);
         let limit = if chunk.start == 0 {
@@ -792,6 +995,7 @@ fn download_artifact_file(
         part.write_all(&chunk.bytes).map_err(|error| {
             AgentError::Provider(format!("写入产物分片 {}：{error}", item.part.display()))
         })?;
+        write_artifact_part_etag(&item.part, chunk.etag.as_deref())?;
         downloaded = downloaded.saturating_add(chunk.bytes.len() as u64);
         if chunk.bytes.is_empty() {
             return Err(AgentError::Provider(format!(
@@ -826,6 +1030,7 @@ fn download_artifact_file(
     std::fs::rename(&item.part, &item.destination).map_err(|error| {
         AgentError::Provider(format!("提交产物 {}：{error}", item.destination.display()))
     })?;
+    let _ = std::fs::remove_file(artifact_part_etag_path(&item.part));
     let parent = item
         .destination
         .parent()
@@ -845,6 +1050,7 @@ struct ArtifactChunk {
     start: u64,
     total: Option<u64>,
     unsatisfiable: bool,
+    etag: Option<String>,
 }
 
 fn fetch_remote_agent_artifact_from(
@@ -852,6 +1058,7 @@ fn fetch_remote_agent_artifact_from(
     agent_id: &str,
     path: &str,
     start: u64,
+    if_range: Option<&str>,
 ) -> Result<ArtifactChunk, AgentError> {
     validate_artifact_agent_id(agent_id)?;
     if path.is_empty() {
@@ -866,6 +1073,9 @@ fn fetch_remote_agent_artifact_from(
     if start > 0 {
         call = call.set("Range", &format!("bytes={start}-"));
     }
+    if let Some(etag) = if_range {
+        call = call.set("If-Range", etag);
+    }
     if let Some(token) = endpoint.auth_token.as_deref() {
         call = call.set("Authorization", &format!("Bearer {token}"));
     }
@@ -879,6 +1089,7 @@ fn fetch_remote_agent_artifact_from(
                     .header("Content-Range")
                     .and_then(parse_content_range_total),
                 unsatisfiable: true,
+                etag: None,
             });
         }
         Err(ureq::Error::Status(code, _)) => {
@@ -899,6 +1110,7 @@ fn fetch_remote_agent_artifact_from(
                 .header("Content-Range")
                 .and_then(parse_content_range_total),
             unsatisfiable: true,
+            etag: None,
         });
     }
     if status != 200 && status != 206 {
@@ -924,6 +1136,7 @@ fn fetch_remote_agent_artifact_from(
     } else {
         (0, None, None)
     };
+    let etag = response.header("ETag").map(str::to_string);
     let reader = response.into_reader();
     let mut bytes = Vec::new();
     reader
@@ -948,6 +1161,7 @@ fn fetch_remote_agent_artifact_from(
         start,
         total,
         unsatisfiable: false,
+        etag,
     })
 }
 
@@ -1275,6 +1489,8 @@ mod tests {
         std::fs::create_dir_all(&parts).unwrap();
         let part = artifact_part_path(&dir.join("out"), &key, Path::new("a.txt"), 12, 1);
         std::fs::write(&part, b"hello-").unwrap();
+        let etag = "\"v1\"";
+        std::fs::write(artifact_part_etag_path(&part), etag).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -1303,12 +1519,18 @@ mod tests {
                         request.to_ascii_lowercase().contains("range: bytes=6-"),
                         "缺少 Range 头：{request}"
                     );
+                    assert!(
+                        request
+                            .to_ascii_lowercase()
+                            .contains(&format!("if-range: {etag}").to_ascii_lowercase()),
+                        "缺少 If-Range 请求头：{request}"
+                    );
                     write_mock_response(
                         &mut stream,
                         "206 Partial Content",
                         "application/octet-stream",
                         "remote",
-                        &["Content-Range: bytes 6-11/12"],
+                        &["Content-Range: bytes 6-11/12", "ETag: \"v1\""],
                     );
                 }
             }
@@ -1332,6 +1554,93 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.join("out/workspace/a.txt")).unwrap(),
             "hello-remote"
+        );
+        assert!(!part.exists());
+        assert!(!artifact_part_etag_path(&part).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_restarts_when_server_etag_changed() {
+        use std::net::TcpListener;
+
+        let dir = test_dir("etag-change");
+        std::fs::create_dir_all(dir.join("out/workspace")).unwrap();
+        let target = dir.join("out/workspace").canonicalize().unwrap();
+        let key = artifact_target_key(&target);
+        let parts = artifact_parts_dir(&dir.join("out"), &key);
+        std::fs::create_dir_all(&parts).unwrap();
+        let part = artifact_part_path(&dir.join("out"), &key, Path::new("a.txt"), 12, 2);
+        std::fs::write(&part, b"hello-").unwrap();
+        std::fs::write(artifact_part_etag_path(&part), "\"v1\"").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for index in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                let target = request.split_whitespace().nth(1).unwrap();
+                if target.contains("/workspace") {
+                    write_mock_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        &serde_json::json!({
+                            "agent_id": "0001000d00000002",
+                            "files": [{"path": "a.txt", "size": 12, "modified_unix_ms": 2}],
+                            "total_bytes": 12,
+                            "truncated": false,
+                            "shared": false,
+                        })
+                        .to_string(),
+                        &[],
+                    );
+                } else if index == 1 {
+                    assert!(
+                        request.to_ascii_lowercase().contains("if-range: \"v1\""),
+                        "缺少 If-Range：{request}"
+                    );
+                    write_mock_response(
+                        &mut stream,
+                        "206 Partial Content",
+                        "application/octet-stream",
+                        "xxxxxx",
+                        &["Content-Range: bytes 6-11/12", "ETag: \"v2\""],
+                    );
+                } else {
+                    assert_eq!(index, 2);
+                    assert!(
+                        !request.to_ascii_lowercase().contains("range:"),
+                        "重新开始下载时不应发送 Range：{request}"
+                    );
+                    write_mock_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/octet-stream",
+                        "new-content!",
+                        &["ETag: \"v2\""],
+                    );
+                }
+            }
+        });
+        let endpoint = RemoteEndpoint {
+            url: format!("http://{address}/run"),
+            auth_token: None,
+            timeout_secs: 5,
+        };
+        let download = download_remote_agent_workspace(
+            &endpoint,
+            "0001000d00000002",
+            &dir.join("out/workspace"),
+            1024,
+        )
+        .unwrap()
+        .expect("download");
+        server.join().unwrap();
+        assert_eq!(download.downloaded_bytes, 12);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("out/workspace/a.txt")).unwrap(),
+            "new-content!"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1421,6 +1730,143 @@ mod tests {
             "hello-remote"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_manifest_removes_previously_synced_files_only() {
+        use std::net::TcpListener;
+
+        let dir = test_dir("mirror");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut manifests = 0_usize;
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                let target = request.split_whitespace().nth(1).unwrap();
+                if target.contains("/workspace") {
+                    manifests += 1;
+                    let files = if manifests == 1 {
+                        serde_json::json!([
+                            {"path": "a.txt", "size": 12, "modified_unix_ms": 1},
+                            {"path": "old/nested.txt", "size": 3, "modified_unix_ms": 2},
+                        ])
+                    } else {
+                        serde_json::json!([
+                            {"path": "a.txt", "size": 12, "modified_unix_ms": 1},
+                        ])
+                    };
+                    write_mock_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        &serde_json::json!({
+                            "agent_id": "0001000d00000001",
+                            "files": files,
+                            "total_bytes": 15,
+                            "truncated": false,
+                            "shared": false,
+                        })
+                        .to_string(),
+                        &[],
+                    );
+                } else if target.contains("nested") {
+                    write_mock_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/octet-stream",
+                        "old",
+                        &[],
+                    );
+                } else {
+                    write_mock_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/octet-stream",
+                        "hello-remote",
+                        &[],
+                    );
+                }
+            }
+        });
+        let endpoint = RemoteEndpoint {
+            url: format!("http://{address}/run"),
+            auth_token: None,
+            timeout_secs: 5,
+        };
+        let target = dir.join("out/workspace");
+        let first = download_remote_agent_workspace_with_options(
+            &endpoint,
+            "0001000d00000001",
+            &target,
+            None,
+            1024,
+            2,
+        )
+        .unwrap()
+        .expect("first download");
+        assert_eq!(first.removed, 0);
+        assert_eq!(first.files.len(), 2);
+        let directory = first.directory.clone();
+        std::fs::write(directory.join("user.txt"), "keep").unwrap();
+
+        let second = download_remote_agent_workspace_with_options(
+            &endpoint,
+            "0001000d00000001",
+            &target,
+            None,
+            1024,
+            2,
+        )
+        .unwrap()
+        .expect("second download");
+        server.join().unwrap();
+        assert_eq!(second.downloaded_bytes, 0);
+        assert!(second.reused);
+        assert_eq!(second.removed, 1);
+        assert_eq!(second.files.len(), 1);
+        assert!(!directory.join("old").exists());
+        assert_eq!(
+            std::fs::read_to_string(directory.join("a.txt")).unwrap(),
+            "hello-remote"
+        );
+        assert_eq!(
+            std::fs::read_to_string(directory.join("user.txt")).unwrap(),
+            "keep"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_sync_merges_manifest_into_existing_cache() {
+        let cache = ArtifactCache {
+            schema: ARTIFACT_CACHE_SCHEMA.into(),
+            files: vec![
+                RemoteArtifactFile {
+                    path: "a.txt".into(),
+                    size: 12,
+                    modified_unix_ms: 1,
+                },
+                RemoteArtifactFile {
+                    path: "b.txt".into(),
+                    size: 3,
+                    modified_unix_ms: 2,
+                },
+            ],
+        };
+        let merged = merge_artifact_cache(
+            Some(&cache),
+            &[RemoteArtifactFile {
+                path: "b.txt".into(),
+                size: 4,
+                modified_unix_ms: 3,
+            }],
+        );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].path, "a.txt");
+        assert_eq!(merged[1].size, 4);
+        assert_eq!(merged[1].modified_unix_ms, 3);
     }
 
     fn test_dir(name: &str) -> PathBuf {
