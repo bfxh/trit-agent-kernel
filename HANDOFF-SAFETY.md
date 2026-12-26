@@ -9,7 +9,7 @@
 
 | 项 | 现状 |
 |---|---|
-| 工具链 | 根 `rust-toolchain.toml`：`channel = "stable"` + `rustfmt`/`clippy`；MSRV 1.88；`verified-core` 固定 1.100.0 |
+| 工具链 | 根 `rust-toolchain.toml`：`channel = "1.101.0"` + `rustfmt`/`clippy`；MSRV 1.101；`verified-core` 固定 1.100.0 |
 | 本地构建门 | `RUSTC_WRAPPER= cargo check --workspace --all-targets`；逐条对照见 [docs/BUILD-AND-CI.md](docs/BUILD-AND-CI.md) |
 | 格式 | `cargo fmt --all -- --check`；CI `test` job 在 Ubuntu / Windows / macOS 跑 |
 | 静态检查 | `cargo clippy --workspace --all-targets -- -D warnings`；同一组 CI job |
