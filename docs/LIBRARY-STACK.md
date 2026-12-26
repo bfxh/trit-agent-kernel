@@ -11,7 +11,7 @@ L3  前端 / 桌面 / CLI 展示 / 编辑器插件
         │
 L2  trit-host（无头宿主：模型循环、工具、MCP、会话、检查点、缓存）
         │
-L1  trit-schedule   trit-orch   trit-reasonix
+L1  trit-schedule   trit-orch   trit-reasonix   trit-belnap（opt-in 四值）
         │
 L0  trit-core（三进制原生库：值、代数、AST、位并行）
         │
@@ -27,6 +27,7 @@ L4  第三方 crate / 模型 API / OS / MCP server
 | 层 | Crate | 职责 | 可依赖 | 责任角色 | 许可 |
 | --- | --- | --- | --- | --- | --- |
 | L0 | `trit-core` | `Ternary`、K3/Ł3/B3、AST、解析、位并行、三态总线、拓扑 | 仅第三方 | 原生库所有者 | MIT OR Apache-2.0 |
+| L1 | `trit-belnap` | Belnap 四值（`B4`）代数、真值表、双轨合并（opt-in） | L0 | 内核维护者 | MIT OR Apache-2.0 |
 | L1 | `trit-schedule` | 三值依赖 DAG 的静态调度 | L0 | 内核维护者 | MIT OR Apache-2.0 |
 | L1 | `trit-orch` | 准入、快照、义务 / 证据、预算、影子学习、`tick` | L0/L1 | 内核维护者 | MIT OR Apache-2.0 |
 | L1 | `trit-reasonix` | 完成声明、证据裁决、用量适配 | L0/L1 | 内核维护者 | MIT OR Apache-2.0 |
@@ -68,7 +69,8 @@ L4  第三方 crate / 模型 API / OS / MCP server
 
 - 公开 API 中传递三值语义时优先直接使用 `Ternary`；不要在上层再造一个“差不多”的枚举。
 - 跨进程 / JSON 边界可以转 `0/1/X` 或 `index`，但必须在边界文档写清映射。
-- 业务层需要四值证据（支持 / 反对 / 冲突 / 无证据）时，用 `trit-orch` 的 `EvidenceVerdict`，不要硬塞进 `Ternary` 后丢失冲突。
+- 业务层需要四值证据（支持 / 反对 / 冲突 / 无证据）时，用 `trit-orch` 的 `EvidenceVerdict`，不要硬塞进 `Ternary` 后丢失冲突；`EvidenceVerdict::to_b4` / `from_b4` 负责与 `trit-belnap::B4` 互转，`B`（冲突）不得折成 `N`（无证据）。
+- 需要 B4 代数（`and` / `or` / `not` / `consensus` / `gullibility`、真值表、`from_rails`）时用 `trit-belnap`；它只是 opt-in 四值层，不替代 `trit-core` 的 K3 / Ł3 / B3。
 - 禁止在 L1/L2 复制真值表或手写 `match` 代替 `Algebra`；发现缺失运算先补 L0 测试。
 - 依赖升级必须跑 L0 的全量测试与上层回归；三值语义变更不接受“只改了一个 match”。
 
@@ -81,6 +83,25 @@ L4  第三方 crate / 模型 API / OS / MCP server
 - `Unknown` 不被意外二值化；严格 / 宽松二值化行为明确。
 - 序列化往返、`index` 往返、真值表槽位不重叠。
 - 三态 `Z` 与逻辑 `X` 的转换边界（需要时）。
+
+### 3.5 四值证据（opt-in）：`trit-belnap`
+
+`trit-belnap` 是 L1 的 opt-in 四值层：只在需要区分“证据冲突（B）”与“无证据（N）”时引入，不替代 K3 / Ł3 / B3。准入模板作答：
+
+```text
+名称 / 层 / 责任角色：trit-belnap / L1 / 内核维护者
+职责（一句话）：Belnap 四值（T / F / B / N）的代数、真值表与多源 rails 合并。
+公开 API：B4（from_rails / to_rails、not / and / or / implies / equiv / xor、consensus / gullibility / conflation、leq_truth / leq_knowledge、is_designated、as_char / parse_char）、merge_truth / merge_knowledge、eval、table / table_within、equivalent / equivalent_within。
+不变量 / 语义：四值即 (支持, 反对) 双轨：T=(1,0)、F=(0,1)、B=(1,1)、N=(0,0)；not 交换两轨并把 B 留在 B；and / or 是真值序 meet / join，consensus / gullibility 是信息序 meet / join；矛盾不爆炸（FDE）；K3 嵌入为去掉 B 的子格。
+失败模式与错误类型：真值表枚举复用 trit-core 的 LimitError（深度 / 节点数 / 变量数 / 行数超限），先预算检查再枚举。
+安全边界（文件 / 网络 / 进程 / 密钥）：无 I/O、无进程、无密钥，纯计算。
+依赖（内部 / 第三方）：trit-core；无第三方依赖。
+许可（SPDX）：MIT OR Apache-2.0
+MSRV：1.88（随工作区）
+测试命令与覆盖率重点：cargo test -p trit-belnap；16 项真值表、双序格公理、De Morgan、rails 往返、预算门。
+兼容性策略（什么算破坏性变更）：B4 的枚举顺序 / repr、from_rails 映射、真值表槽位顺序；新语义必须新加 API。
+问题标签与通知对象：layer:L1 / area:belnap；内核维护者（CODEOWNERS）。
+```
 
 ## 4. 新库准入模板
 
