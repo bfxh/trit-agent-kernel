@@ -98,7 +98,7 @@ L4  第三方 crate / 模型 API / OS / MCP server
 依赖（内部 / 第三方）：trit-core；无第三方依赖。
 许可（SPDX）：MIT OR Apache-2.0
 MSRV：1.88（随工作区）
-测试命令与覆盖率重点：cargo test -p trit-belnap；16 项真值表、双序格公理、De Morgan、rails 往返、预算门。
+测试命令与覆盖率重点：cargo test -p trit-belnap；14 项：真值表、双序格公理、De Morgan、rails 往返、预算门。
 兼容性策略（什么算破坏性变更）：B4 的枚举顺序 / repr、from_rails 映射、真值表槽位顺序；新语义必须新加 API。
 问题标签与通知对象：layer:L1 / area:belnap；内核维护者（CODEOWNERS）。
 ```
