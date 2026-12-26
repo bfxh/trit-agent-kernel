@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use trit_belnap::B4;
 
 use crate::error::add_tokens;
 use crate::{
@@ -311,6 +312,35 @@ impl EvidenceVerdict {
     pub const fn is_conflicted(self) -> bool {
         matches!(self, Self::Conflicted)
     }
+
+    /// 映射到 Belnap 四值：`Proved→T`、`Refuted→F`、`Neither→N`、`Conflicted→B`。
+    ///
+    /// `B` 与 `N` 在 [`Self::value`] 下都会折成 `Unknown`；需要区分
+    /// “证据不足”和“证据冲突”的调用方必须走这里，不能只看三值。
+    pub const fn to_b4(self) -> B4 {
+        match self {
+            Self::Proved => B4::T,
+            Self::Refuted => B4::F,
+            Self::Neither => B4::N,
+            Self::Conflicted => B4::B,
+        }
+    }
+
+    /// 从 Belnap 四值还原证据判定；`B` 保持为 `Conflicted`，不会降成 `Neither`。
+    pub const fn from_b4(value: B4) -> Self {
+        match value {
+            B4::T => Self::Proved,
+            B4::F => Self::Refuted,
+            B4::N => Self::Neither,
+            B4::B => Self::Conflicted,
+        }
+    }
+}
+
+impl From<B4> for EvidenceVerdict {
+    fn from(value: B4) -> Self {
+        Self::from_b4(value)
+    }
 }
 
 /// 验收报告。`epoch` 是验收针对的任务定义版本。
@@ -461,7 +491,10 @@ pub enum BlockReason {
     Effect {
         state: Effect,
     },
-    /// 依赖的证据同时包含支持与反对，需要裁决。
+    /// 某份证据同时包含支持与反对（Belnap B），需要裁决。
+    ///
+    /// `task` 指向证据冲突的那个任务：既可能是本任务依赖的前置任务，
+    /// 也可能是已结算任务自己的证据。
     Conflict {
         task: String,
     },
