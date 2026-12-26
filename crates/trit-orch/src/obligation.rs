@@ -553,11 +553,11 @@ pub fn obligations_for(task: &str, reasons: &[BlockReason]) -> Vec<AdmissionObli
                     _ => "路径未认领或认领已过期，先 claim",
                 },
             ),
-            BlockReason::Conflict { task: dependency } => AdmissionObligation::new(
+            BlockReason::Conflict { task: subject } => AdmissionObligation::new(
                 ObligationKind::Adjudicate,
                 task,
-                dependency,
-                "依赖证据冲突，需要裁决",
+                subject,
+                "证据同时含支持与反对，需要裁决",
             ),
             BlockReason::Freshness { .. } => AdmissionObligation::new(
                 ObligationKind::Rebasis,
