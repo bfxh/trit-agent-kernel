@@ -1117,6 +1117,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "trit-belnap"
+version = "0.1.0"
+dependencies = [
+ "trit-core",
+]
+
+[[package]]
 name = "trit-core"
 version = "0.1.0"
 dependencies = [
@@ -1160,6 +1167,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "trit-belnap",
  "trit-core",
  "trit-schedule",
  "trit-test-support",
@@ -1499,7 +1507,7 @@ dependencies = [
 name = "zeroize"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
+checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b8835385083b0a4ae34"
 
 [[package]]
 name = "zerotrie"
