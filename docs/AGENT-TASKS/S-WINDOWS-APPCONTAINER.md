@@ -14,7 +14,7 @@
 - 仓库：`bfxh/trit-agent-kernel`
 - 分支：`feat/gate-chain`（或从 `main` 新开）
 - 起点 SHA：以派发当天的 `main`/分支 HEAD 为准，写进 PR 描述
-- 环境：Windows 10/11 x64，Rust 1.88+，普通用户（不需要管理员）
+- 环境：Windows 10/11 x64，Rust 1.89+，普通用户（不需要管理员）
 - 必读：
   - `docs/SANDBOX.md`（现有 Linux/macOS 后端与边界）
   - `crates/trit-host/src/tools.rs`（`SandboxCommand`、`bash`、`append_shell`）

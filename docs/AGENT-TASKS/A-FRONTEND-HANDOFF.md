@@ -17,7 +17,7 @@
 
 - 仓库：`bfxh/trit-agent-kernel`
 - 分支：从派发当天的 `main` 新开；起点 SHA 写进 PR 描述。
-- 环境：Rust 1.88+（根 `rust-toolchain.toml` 默认 stable）；前端技术栈由前端仓决定。
+- 环境：Rust 1.89+（根 `rust-toolchain.toml` 默认 stable）；前端技术栈由前端仓决定。
 - 必读：
   - [FRONTEND-CONTRACT.md](../FRONTEND-CONTRACT.md)：不变量、数据模型、判定顺序、组规则、设置项。
   - [STARTUP-AND-GAME-MODE.md](../STARTUP-AND-GAME-MODE.md)：启动与游戏模式，前端不得越权拉起。

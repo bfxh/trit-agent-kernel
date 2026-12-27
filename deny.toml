@@ -1,0 +1,48 @@
+# 供应链基线（cargo-deny 0.20 版配置）：advisories / bans / licenses / sources 四个面。
+#
+# 本地跑：cargo deny check
+# CI：.github/workflows/supply-chain.yml
+#
+# 为什么单独成文件：advisory 库一直在变，独立 workflow 可以每周定时复验；
+# 许可白名单和来源限制则钉住这个仓库能引入哪些依赖。
+
+[advisories]
+version = 2
+# 已知漏洞一律失败。真需要豁免就写进 ignore，并在注释里写明原因与到期条件。
+ignore = []
+# 被 yank 的版本必须当场换掉：yank 意味着上游撤回过这个包，留着就是供应链风险。
+yanked = "deny"
+
+[bans]
+multiple-versions = "warn"
+# 工作区内部依赖一律写 `path = "../trit-x"`（不带版本），cargo-deny 会当成通配。
+# 全仓几十处，判 deny 只会整片漂红，所以这里降到 warn 让它可见但不拦。
+wildcards = "warn"
+
+[licenses]
+version = 2
+# 只放行 OSI 认可、且与本仓 Apache-2.0/MIT 双许可兼容的许可。
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "0BSD",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unlicense",
+    "CC0-1.0",
+    "BSL-1.0",
+    # webpki-roots（ureq 的 TLS 根证书包）使用数据许可 CDLA-Permissive-2.0，允许再分发。
+    "CDLA-Permissive-2.0",
+]
+
+[sources]
+# 只认 crates.io：任何 git / 私有 registry 依赖都得先在这里显式开口子。
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
