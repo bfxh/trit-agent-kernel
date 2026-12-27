@@ -6,9 +6,9 @@
 
 ## 1. 工具链
 
-- MSRV：`Cargo.toml` 的 `workspace.package.rust-version = "1.88"`。
-- 本地默认：根 `rust-toolchain.toml` 的 `channel = "stable"`，带 `rustfmt` / `clippy`。
-- CI：`.github/workflows/ci.yml` 用 `dtolnay/rust-toolchain@stable`。
+- MSRV：`Cargo.toml` 的 `workspace.package.rust-version = "1.101"`。
+- 本地默认：根 `rust-toolchain.toml` 的 `channel = "1.101.0"`，带 `rustfmt` / `clippy`。
+- CI：`.github/workflows/ci.yml` 用 `dtolnay/rust-toolchain`（pin 快照）装 `RUST_CHANNEL = "1.101.0"`。
 - `verified-core`：固定 `1.100.0`（Verus / Trit 验证锚点要求），与日常构建分开；
   它证明的是 `trit-core` 的 K3 规格，不代替 workspace 测试。
 
