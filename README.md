@@ -7,7 +7,7 @@ Rust 三值（ternary）**智能体内核（Agent Kernel，含编排）**。**�
 本仓库从 [`bfxh/trit`](https://github.com/bfxh/trit) 中抽出智能体决策内核相关 crate，保留三值逻辑、义务/证据裁决、影子学习、引导干预与编排（`trit-orch`）。它不包含 `trit` 的位平面、GPU、训练、语言服务器等其它工具链。
 
 > **与 [`bfxh/trit-mc`](https://github.com/bfxh/trit-mc) 的关系**：同一套智能体内核的两个落地切片。
-> 本仓库是**智能体内核 + 编排**（`trit-core` / `trit-schedule` / `trit-orch` / `trit-reasonix` / 无头 `trit-host` 宿主）；
+> 本仓库是**智能体内核 + 编排**（`trit-core` / `trit-belnap` / `trit-schedule` / `trit-orch` / `trit-reasonix` / 无头 `trit-host` 宿主）；
 > `bfxh/trit-mc` 是**面向 Minecraft 的具体宿主**（零依赖纯 std 的守护进程 + 游戏侧交互）。
 > **内核以本仓库为准**，宿主仓库只实现 I/O 与游戏交互。
 > 它是智能体的决策内核与编排层：每步输出 `True / Unknown / False`，`Unknown` 一律弃权；模型调用、工具执行与具体界面由宿主负责。
@@ -25,7 +25,8 @@ Rust 三值（ternary）**智能体内核（Agent Kernel，含编排）**。**�
 
 | Crate | 作用 |
 | --- | --- |
-| `trit-core` | K3 / Ł3 / B3 / Belnap B4 三值语义、AST、位并行表示 |
+| `trit-core` | K3 / Ł3 / B3 三值语义、AST、位并行表示 |
+| `trit-belnap` | Belnap 四值（B4 / FDE）的 opt-in 语义、真值表与 `consensus` / `gullibility` 合并 |
 | `trit-schedule` | 三值依赖 DAG 的静态调度器 |
 | `trit-orch` | 准入、快照、义务、预算、证据 rail、影子学习、引导/干预与 `tick` 主循环 |
 | `trit-reasonix` | Reasonix 风格的完成声明、证据裁决与用量适配 |
@@ -33,7 +34,7 @@ Rust 三值（ternary）**智能体内核（Agent Kernel，含编排）**。**�
 
 ## 已实现
 
-- 三值裁决：`True` / `Unknown` / `False`，以及 Belnap 冲突处理。
+- 三值裁决：`True` / `Unknown` / `False`，以及 Belnap 冲突处理；四值证据判定与 `trit-belnap` 的 `B4` 可互转（`EvidenceVerdict::to_b4` / `from_b4`），已结算任务自身的证据冲突也会产出 `Adjudicate` 义务。
 - 任务 brief、准入义务、预算与 claim/fencing。
 - 写工具效果台账；证据不足时 completion 不会自证。
 - 交接账本 `trit-orch delivery`：四态 `Sent → Delivered → Read → Acted` 落盘到 `.agent/delivery/<packet-id>.json`，包字节用 SHA-256 钉住；`gate` 只在 handoff gate 为 True 时补 `sent + delivered`，`check` 是只读预检，`acted` 必须带证据。见 [docs/DELIVERY.md](docs/DELIVERY.md)。
@@ -81,7 +82,7 @@ Rust 三值（ternary）**智能体内核（Agent Kernel，含编排）**。**�
 
 ## 快速开始
 
-需要 Rust 1.89+；Git 后端额外需要 `git`。
+需要 Rust 1.101+；Git 后端额外需要 `git`。
 
 ```bash
 cargo test --workspace

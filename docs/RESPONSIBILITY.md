@@ -8,8 +8,8 @@
 
 | 层 | 范围 | 代码 / 仓库 | 首要责任角色 |
 | --- | --- | --- | --- |
-| L0 原生三进制 | `Ternary`、K3/Ł3/B3/Belnap、AST、位并行、指纹 | `bfxh/trit` 的原生库；本仓 `trit-core` 是抽取副本 | 原生库所有者 |
-| L1 编排语义 | 调度、准入、义务 / 证据、预算、影子学习、Reasonix 裁决 | `trit-schedule`、`trit-orch`、`trit-reasonix` | 内核维护者 |
+| L0 原生三进制 | `Ternary`、K3/Ł3/B3/Belnap、AST、位并行、指纹 | `bfxh/trit` 的原生库；本仓 `trit-core`、`trit-belnap` 是抽取副本 | 原生库所有者 |
+| L1 编排语义 | 调度、准入、义务 / 证据、预算、影子学习、Reasonix 裁决 | `trit-belnap`、`trit-schedule`、`trit-orch`、`trit-reasonix` | 内核维护者 |
 | L2 宿主 / 执行 | 模型 / 工具循环、MCP、工具边界、检查点、会话、缓存、上下文 | `trit-host` | 内核维护者 |
 | L3 前端 / 桌面 | 界面、启动调度、游戏模式、扩展坞、通知展示 | 桌面 / Web 仓库 | 前端维护者 |
 | L4 外部依赖 | 第三方 crate、模型 API、MCP server、Git / shell / OS | 上游 + 版本锁定 | 引入方（内核或前端） |

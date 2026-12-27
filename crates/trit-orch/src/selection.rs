@@ -63,6 +63,14 @@ pub(crate) fn select(
                 // 已完成且结果未被取代：不可派发，但不是「拒绝」。
                 // 输入过期时由宿主刷新 freshness 或 bump epoch，内核不擅自重跑。
                 decision.reasons.push(BlockReason::Settled);
+                // 本任务自己的证据冲突与依赖冲突同属 Belnap B：不能只记成「已结算」。
+                // 没有下游依赖它时也必须产出 Adjudicate 义务，否则冲突无人裁决。
+                if observation.judgment(spec.epoch) == EvidenceVerdict::Conflicted {
+                    decision.reasons.push(BlockReason::Conflict {
+                        task: spec.task.id.clone(),
+                    });
+                    decision.obligations = crate::obligations_for(&spec.task.id, &decision.reasons);
+                }
             }
             Phase::Pending => admit_pending(
                 spec,

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/trit-core",
+    "crates/trit-belnap",
     "crates/trit-schedule",
     "crates/trit-orch",
     "crates/trit-policy",
@@ -14,12 +15,13 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.101"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/bfxh/trit-agent-kernel"
 
 [workspace.dependencies]
 trit-core = { path = "crates/trit-core", version = "0.1.0" }
+trit-belnap = { path = "crates/trit-belnap", version = "0.1.0" }
 trit-schedule = { path = "crates/trit-schedule", version = "0.1.0" }
 trit-orch = { path = "crates/trit-orch", version = "0.1.0" }
 trit-policy = { path = "crates/trit-policy", version = "0.1.0" }

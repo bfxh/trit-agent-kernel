@@ -1131,6 +1131,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "trit-belnap"
+version = "0.1.0"
+dependencies = [
+ "trit-core",
+]
+
+[[package]]
 name = "trit-core"
 version = "0.1.0"
 dependencies = [
@@ -1174,6 +1181,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "trit-belnap",
  "trit-core",
  "trit-schedule",
  "trit-test-support",
